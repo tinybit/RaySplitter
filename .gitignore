@@ -1,6 +1,8 @@
 # Build outputs & caches
 /build/
+/build-deps/
 /out/
+/.deps-prefix/
 /.fetchcontent-cache/
 /.sccache/
 CMakeUserPresets.json

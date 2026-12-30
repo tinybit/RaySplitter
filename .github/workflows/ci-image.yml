@@ -1,0 +1,41 @@
+name: Build Linux CI Image
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/docker/linux-ci.Dockerfile'
+      - 'cmake/deps_versions.cmake'
+      - 'cmake/deps/CMakeLists.txt'
+      - '.github/workflows/ci-image.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-push:
+    name: Publish ghcr.io/tinybit/raysplitter-ci-linux
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Linux CI image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: .github/docker/linux-ci.Dockerfile
+          push: true
+          tags: |
+            ghcr.io/tinybit/raysplitter-ci-linux:latest
+            ghcr.io/tinybit/raysplitter-ci-linux:${{ github.sha }}
