@@ -57,11 +57,9 @@ jobs:
       - name: Build
         run: cmake --build --preset linux-debug --parallel
 
-      - name: Show sccache stats and stop server
+      - name: Show sccache stats
         shell: bash
-        run: |
-          sccache --show-stats
-          sccache --stop-server || true
+        run: sccache --show-stats
 
       - name: Run headless Catch2 tests
         run: ctest --preset linux-debug --output-on-failure
@@ -128,11 +126,9 @@ jobs:
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }} --parallel
 
-      - name: Show sccache stats and stop server
+      - name: Show sccache stats
         shell: bash
-        run: |
-          sccache --show-stats
-          sccache --stop-server || true
+        run: sccache --show-stats
 
       - name: Run headless Catch2 tests
         run: ctest --preset ${{ matrix.preset }} --output-on-failure
