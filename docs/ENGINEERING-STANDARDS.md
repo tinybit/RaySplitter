@@ -1,0 +1,93 @@
+# RaySplitter — Engineering Standards & Team Workflow
+
+This document defines the C++20 coding standards, graphics-stack rules, testing requirements, and Team Lead / sub-agent workflow for **RaySplitter**. Every contributor and sub-agent must follow these rules before writing code.
+
+---
+
+## 1. Team Lead & Sub-Agent Execution Model
+
+RaySplitter is built using a **Team Lead (orchestrator) + specialized sub-agents** workflow:
+
+1. **Wave 0 — Contracts & Skeleton (Team Lead):**
+   - Owns `CMakeLists.txt`, `CMakePresets.json`, `.clang-format`, shared public `.hpp` interfaces, and cross-target wiring.
+   - Commits foundation/contracts to `main` so feature branches/worktrees branch off clean, compiling interfaces.
+2. **Wave 1 — Parallel Implementation (Sub-Agents in Disjoint Worktrees / Branches):**
+   - Each sub-agent receives a bounded task spec, frozen public headers, and **strictly disjoint ownership** (in its own git worktree & feature branch when working against `main`).
+   - Sub-agents commit, push their branch, and open a GitHub PR (or deliver cleanly for Team Lead branch integration).
+   - Sub-agents do **not** invent conflicting public APIs or edit files outside their assigned ownership without Team Lead approval.
+3. **Wave 2 — Verification, Review & Merge (Team Lead):**
+   - Reviews every PR/diff line-by-line for readability, RAII safety, mathematical correctness, and style conformance.
+   - Runs a clean build with strict warnings enabled, runs the full `Catch2` (`ctest`) suite, and performs live interactive verification on macOS.
+   - Merges verified PRs into `main` autonomously once CI, build, tests, and code review pass—keeping the user's review focused on hands-on acceptance testing of the compiled application.
+
+---
+
+## 2. Modern C++20 Standards
+
+- **Standard:** Strict C++20 (`CMAKE_CXX_STANDARD 20`, `CMAKE_CXX_EXTENSIONS OFF`).
+- **Naming & Formatting:**
+  - Files: `snake_case.hpp` / `snake_case.cpp`
+  - Namespaces: lowercase nested (`rs::core`, `rs::scene`, `rs::io`, `rs::gfx`, `rs::editor`)
+  - Types (`class`, `struct`, `enum class`): `PascalCase`
+  - Functions, methods, local variables, struct fields: `camelCase`
+  - Private class members: `m_` prefix (`m_camelCase`, e.g., `m_objects`, `m_window`)
+  - Compile-time constants: `kPascalCase` (e.g., `kMinScale`, `kMaxUndoDepth`)
+  - Formatting: enforced by root `.clang-format` (4-space indent, 100-column limit, `PointerAlignment: Left`).
+- **Memory & Resource Safety (Strict RAII):**
+  - **Zero** raw owning `new`/`delete` or manual `glDelete*`/`SDL_Destroy*` scattered across functions.
+  - Every OpenGL object (`VAO`, `VBO`, `EBO`, `FBO`, `RBO`, `Texture`, `ShaderProgram`) and SDL object (`SDL_Window`, `SDL_GLContext`) is wrapped in a small, move-only RAII type (copy deleted, move constructor and self-safe move assignment implemented).
+  - Prefer stack allocation and value semantics (`std::vector`, `std::array`, `std::unique_ptr`).
+- **Type Safety & Modern Idioms:**
+  - Strongly typed ID wrappers (`ObjectId`, `MaterialId`, `LightId`, `MeshId`) — never pass raw `uint64_t` where a typed ID belongs.
+  - Use `enum class`, `std::span<const T>`, `std::string_view`, `std::optional<T>`, `std::filesystem::path`, and `<numbers>` (`std::numbers::pi_v<float>` — never POSIX `M_PI`).
+  - Mark pure math, intersection, and error-returning functions `[[nodiscard]]`.
+  - Never put `using namespace` in header files.
+- **Error Handling:**
+  - Fallible operations (file I/O, JSON parsing, shader compile/link, SDL/GPU init) return `rs::core::Result<T>` (value or descriptive `std::string` error).
+  - Never silently swallow errors or throw exceptions across subsystem boundaries.
+- **Warnings as Hygiene:**
+  - RaySplitter targets compile clean under `-Wall -Wextra -Wpedantic` (Clang/GCC) and `/W4 /permissive-` (MSVC).
+  - Third-party include paths are marked `SYSTEM` in CMake so external warnings never mask ours.
+
+---
+
+## 3. Architectural & Stack-Specific Hygiene
+
+- **Compiler-Enforced Module Boundaries:**
+  - `rs_core`, `rs_scene`, and `rs_io` must **never** include SDL, ImGui, OpenGL, Metal, or Vulkan headers.
+  - OpenGL / `glad` headers live **exclusively** inside `src/gfx/backends/opengl/`.
+  - `SDL3` headers live **exclusively** inside `src/gfx/`, `src/editor/file_dialogs.*`, and `src/app/`.
+- **HiDPI / Retina Discipline:**
+  - Always distinguish `logicalWidth`/`logicalHeight` (UI points) from `pixelWidth`/`pixelHeight` (physical framebuffer pixels) in variable names and function signatures.
+- **OpenGL State Discipline (`rs_gfx_opengl`):**
+  - Every `renderViewport()` call explicitly sets its FBO, viewport rect, depth test, face culling, and polygon mode — never rely on leftover state from Dear ImGui or a previous viewport.
+  - Use a debug-only `RS_GL_CHECK` helper during shader/FBO/draw setup.
+- **Numerical Safety:**
+  - Clamp scale component magnitudes via `Transform::safeScale()` (`>= 1e-4f`) before matrix inversion so singular transforms never inject `NaN`/`Inf`.
+  - Always transform surface normals with `normalMatrix = transpose(inverse(mat3(model)))`.
+  - Use `std::filesystem::path` for all file paths (never manual `"/"` concatenation) and `std::ios::binary` for binary I/O.
+
+---
+
+## 4. Readability & Commenting Guidelines
+
+- **Keep functions small and focused** (~20–60 lines where natural). Split UI panels, mesh generators, shader setup, and gizmo helpers into cohesive files instead of god-classes.
+- **Comment *why*, not *what*:**
+  - Skip trivial comments that restate syntax.
+  - Document public interfaces and data invariants with concise header comments.
+  - Explain coordinate/API subtleties (e.g., OpenGL FBO UV Y-flip `(0,1) → (1,0)` for ImGui, Top ortho camera `up = (0, 0, -1)` to avoid `-Y` collinearity, SDL3 async dialog thread marshaling).
+  - Include concise mathematical notes for analytic ray-primitive intersections (slab bounds, cylinder cap clamping, cone double-nappe rejection).
+
+---
+
+## 5. Testing & Verification Requirements
+
+Every milestone must pass **all** applicable gates before closing:
+
+1. **Headless Unit Tests (`rs_tests` via Catch2 / `ctest`):**
+   - `rs_core`: `Transform` composition/decomposition round-trips, `safeScale()` zero-guard, `normalMatrix` orthogonality under non-uniform scale, `Aabb` bounds.
+   - `rs_scene`: Perspective & Orthographic `Camera::screenPointToRay` (center, corners, parallel ortho rays, frustum symmetry); all 5 analytic primitives (`Sphere`, `Box`, `Cylinder`, `Cone`, `Plane`) covering hits, misses, interior origins, behind-origin rejection, cap vs. wall hits, and non-uniformly scaled + rotated world normals; `pickScene` occlusion & visibility filtering; `UndoStack` undo/redo/branch-truncation/cap.
+   - `rs_io`: `.scene.json` full round-trip equality (including ID high-water mark restoration), plus error paths (missing file, malformed JSON, unsupported `schemaVersion`, zero-scale sanitization).
+2. **Clean Build Gate:** Zero warnings in all `rs_*` targets; clean headless build of `rs_core + rs_scene + rs_io + rs_tests`.
+3. **Interactive Verification:** Launch `raysplitter` on macOS and confirm crisp Retina rendering, zero GL/SDL runtime errors, smooth 4-viewport navigation, accurate picking, gizmo manipulation, and save/load round-trip.
+4. **Cross-Platform CI:** GitHub Actions green on `macos-latest`, `windows-latest`, and `ubuntu-latest`.

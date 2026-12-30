@@ -1,0 +1,995 @@
+#include "gfx/backends/opengl/opengl_backend.hpp"
+
+#include "core/log.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <glad/gl.h>
+#include <glm/gtc/type_ptr.hpp>
+#include <imgui.h>
+#include <imgui_impl_opengl3.h>
+#include <imgui_impl_sdl3.h>
+#include <string>
+#include <string_view>
+
+namespace rs::gfx::opengl {
+
+namespace {
+
+constexpr size_t kMaxPreviewLights = 8;
+constexpr size_t kInitialLineBufferCapacity = 4096;
+
+constexpr std::string_view kMeshVertexShader = R"GLSL(
+#version 410 core
+
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+
+uniform mat4 uModel;
+uniform mat4 uViewProj;
+uniform mat3 uNormalMatrix;
+
+out vec3 vWorldPos;
+out vec3 vWorldNormal;
+
+void main() {
+    vec4 worldPos = uModel * vec4(aPos, 1.0);
+    vWorldPos = worldPos.xyz;
+    vec3 worldNormal = uNormalMatrix * aNormal;
+    float normalLen = length(worldNormal);
+    vWorldNormal = normalLen > 1e-5 ? worldNormal / normalLen : vec3(0.0, 1.0, 0.0);
+    gl_Position = uViewProj * worldPos;
+}
+)GLSL";
+
+constexpr std::string_view kMeshFragmentShader = R"GLSL(
+#version 410 core
+
+in vec3 vWorldPos;
+in vec3 vWorldNormal;
+
+uniform vec3 uCameraPos;
+uniform vec3 uCameraForward;
+uniform int uIsOrtho;
+
+uniform vec3 uAlbedo;
+uniform vec3 uSpecular;
+uniform float uShininess;
+uniform vec3 uEmission;
+uniform int uSelected;
+uniform int uWireframeOverlay;
+uniform vec3 uWireframeColor;
+
+uniform int uLightCount;
+uniform int uLightType[8];
+uniform vec3 uLightPosDir[8];
+uniform vec3 uLightColorIntensity[8];
+
+out vec4 FragColor;
+
+void main() {
+    if (uWireframeOverlay != 0) {
+        FragColor = vec4(uWireframeColor, 1.0);
+        return;
+    }
+
+    float nLen = length(vWorldNormal);
+    vec3 N = nLen > 1e-5 ? vWorldNormal / nLen : vec3(0.0, 1.0, 0.0);
+    if (!gl_FrontFacing) {
+        N = -N;
+    }
+
+    vec3 toEye = uCameraPos - vWorldPos;
+    float eyeLen = length(toEye);
+    vec3 V = uIsOrtho != 0
+        ? normalize(-uCameraForward)
+        : (eyeLen > 1e-4 ? toEye / eyeLen : vec3(0.0, 0.0, 1.0));
+
+    // Hemisphere ambient + subtle camera headlight keeps geometry legible even with zero lights.
+    float hemi = 0.5 * N.y + 0.5;
+    vec3 ambient = uAlbedo * mix(vec3(0.08, 0.09, 0.11), vec3(0.18, 0.20, 0.24), hemi);
+    float headlightStrength = uLightCount > 0 ? 0.22 : 0.58;
+    vec3 lit = ambient + uAlbedo * (headlightStrength * max(dot(N, V), 0.0));
+
+    int count = min(uLightCount, 8);
+    float specExp = clamp(uShininess, 2.0, 256.0);
+    for (int i = 0; i < count; ++i) {
+        vec3 L;
+        float atten = 1.0;
+        if (uLightType[i] == 0) {
+            vec3 toLight = uLightPosDir[i] - vWorldPos;
+            float dist = length(toLight);
+            L = toLight / max(dist, 1e-4);
+            atten = 1.0 / (1.0 + 0.09 * dist + 0.032 * dist * dist);
+        } else {
+            L = normalize(-uLightPosDir[i]);
+        }
+
+        float ndotl = max(dot(N, L), 0.0);
+        if (ndotl > 0.0) {
+            vec3 hv = L + V;
+            float hvLen = length(hv);
+            float spec = hvLen > 1e-5 ? pow(max(dot(N, hv / hvLen), 0.0), specExp) * 0.25 : 0.0;
+            lit += (uAlbedo * ndotl + uSpecular * spec) * uLightColorIntensity[i] * atten;
+        }
+    }
+
+    lit += uEmission;
+
+    if (uSelected != 0) {
+        float fresnel = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.5);
+        vec3 selTint = vec3(1.0, 0.56, 0.14);
+        lit = mix(lit, selTint, 0.16) + selTint * (0.55 * fresnel);
+    }
+
+    vec3 color = clamp(lit, 0.0, 1.0);
+    FragColor = vec4(pow(color, vec3(1.0 / 2.2)), 1.0);
+}
+)GLSL";
+
+constexpr std::string_view kLineVertexShader = R"GLSL(
+#version 410 core
+
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aColor;
+
+uniform mat4 uViewProj;
+
+out vec3 vColor;
+
+void main() {
+    vColor = aColor;
+    gl_Position = uViewProj * vec4(aPos, 1.0);
+}
+)GLSL";
+
+constexpr std::string_view kLineFragmentShader = R"GLSL(
+#version 410 core
+
+in vec3 vColor;
+out vec4 FragColor;
+
+void main() {
+    FragColor = vec4(vColor, 1.0);
+}
+)GLSL";
+
+void applyStudioTheme(float uiScale) {
+    ImGui::StyleColorsDark();
+    ImGuiStyle& style = ImGui::GetStyle();
+
+    style.WindowRounding = 4.0f;
+    style.ChildRounding = 3.0f;
+    style.FrameRounding = 3.0f;
+    style.PopupRounding = 4.0f;
+    style.ScrollbarRounding = 4.0f;
+    style.GrabRounding = 3.0f;
+    style.TabRounding = 4.0f;
+
+    style.WindowBorderSize = 1.0f;
+    style.ChildBorderSize = 1.0f;
+    style.FrameBorderSize = 1.0f;
+    style.PopupBorderSize = 1.0f;
+    style.TabBorderSize = 0.0f;
+
+    style.WindowPadding = ImVec2(8.0f, 8.0f);
+    style.FramePadding = ImVec2(7.0f, 4.0f);
+    style.ItemSpacing = ImVec2(7.0f, 5.0f);
+    style.ItemInnerSpacing = ImVec2(5.0f, 4.0f);
+    style.ScrollbarSize = 12.0f;
+    style.GrabMinSize = 10.0f;
+
+    ImVec4* colors = style.Colors;
+    colors[ImGuiCol_Text] = ImVec4(0.91f, 0.93f, 0.96f, 1.00f);
+    colors[ImGuiCol_TextDisabled] = ImVec4(0.50f, 0.54f, 0.60f, 1.00f);
+    colors[ImGuiCol_WindowBg] = ImVec4(0.11f, 0.12f, 0.14f, 1.00f);
+    colors[ImGuiCol_ChildBg] = ImVec4(0.09f, 0.10f, 0.12f, 1.00f);
+    colors[ImGuiCol_PopupBg] = ImVec4(0.13f, 0.14f, 0.17f, 0.98f);
+    colors[ImGuiCol_Border] = ImVec4(0.22f, 0.25f, 0.30f, 0.90f);
+    colors[ImGuiCol_BorderShadow] = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
+
+    colors[ImGuiCol_FrameBg] = ImVec4(0.16f, 0.18f, 0.21f, 1.00f);
+    colors[ImGuiCol_FrameBgHovered] = ImVec4(0.21f, 0.24f, 0.29f, 1.00f);
+    colors[ImGuiCol_FrameBgActive] = ImVec4(0.24f, 0.28f, 0.34f, 1.00f);
+
+    colors[ImGuiCol_TitleBg] = ImVec4(0.09f, 0.10f, 0.12f, 1.00f);
+    colors[ImGuiCol_TitleBgActive] = ImVec4(0.13f, 0.15f, 0.18f, 1.00f);
+    colors[ImGuiCol_TitleBgCollapsed] = ImVec4(0.08f, 0.09f, 0.11f, 0.85f);
+    colors[ImGuiCol_MenuBarBg] = ImVec4(0.12f, 0.13f, 0.16f, 1.00f);
+
+    colors[ImGuiCol_ScrollbarBg] = ImVec4(0.09f, 0.10f, 0.12f, 0.70f);
+    colors[ImGuiCol_ScrollbarGrab] = ImVec4(0.26f, 0.29f, 0.35f, 1.00f);
+    colors[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.34f, 0.38f, 0.45f, 1.00f);
+    colors[ImGuiCol_ScrollbarGrabActive] = ImVec4(0.42f, 0.47f, 0.55f, 1.00f);
+
+    colors[ImGuiCol_CheckMark] = ImVec4(0.95f, 0.64f, 0.24f, 1.00f);
+    colors[ImGuiCol_SliderGrab] = ImVec4(0.34f, 0.58f, 0.90f, 1.00f);
+    colors[ImGuiCol_SliderGrabActive] = ImVec4(0.95f, 0.64f, 0.24f, 1.00f);
+
+    colors[ImGuiCol_Button] = ImVec4(0.19f, 0.22f, 0.27f, 1.00f);
+    colors[ImGuiCol_ButtonHovered] = ImVec4(0.26f, 0.31f, 0.38f, 1.00f);
+    colors[ImGuiCol_ButtonActive] = ImVec4(0.30f, 0.50f, 0.78f, 1.00f);
+
+    colors[ImGuiCol_Header] = ImVec4(0.20f, 0.26f, 0.35f, 0.85f);
+    colors[ImGuiCol_HeaderHovered] = ImVec4(0.27f, 0.36f, 0.49f, 0.90f);
+    colors[ImGuiCol_HeaderActive] = ImVec4(0.31f, 0.47f, 0.70f, 1.00f);
+
+    colors[ImGuiCol_Separator] = ImVec4(0.22f, 0.25f, 0.30f, 1.00f);
+    colors[ImGuiCol_SeparatorHovered] = ImVec4(0.36f, 0.58f, 0.86f, 0.80f);
+    colors[ImGuiCol_SeparatorActive] = ImVec4(0.95f, 0.64f, 0.24f, 1.00f);
+
+    colors[ImGuiCol_ResizeGrip] = ImVec4(0.26f, 0.30f, 0.36f, 0.35f);
+    colors[ImGuiCol_ResizeGripHovered] = ImVec4(0.36f, 0.58f, 0.86f, 0.75f);
+    colors[ImGuiCol_ResizeGripActive] = ImVec4(0.95f, 0.64f, 0.24f, 0.95f);
+
+    colors[ImGuiCol_Tab] = ImVec4(0.13f, 0.15f, 0.18f, 1.00f);
+    colors[ImGuiCol_TabHovered] = ImVec4(0.24f, 0.32f, 0.44f, 1.00f);
+    colors[ImGuiCol_TabSelected] = ImVec4(0.21f, 0.30f, 0.44f, 1.00f);
+    colors[ImGuiCol_TabDimmed] = ImVec4(0.10f, 0.11f, 0.14f, 1.00f);
+    colors[ImGuiCol_TabDimmedSelected] = ImVec4(0.16f, 0.20f, 0.26f, 1.00f);
+
+    colors[ImGuiCol_DockingPreview] = ImVec4(0.34f, 0.58f, 0.90f, 0.55f);
+    colors[ImGuiCol_DockingEmptyBg] = ImVec4(0.08f, 0.09f, 0.11f, 1.00f);
+    colors[ImGuiCol_TextSelectedBg] = ImVec4(0.28f, 0.48f, 0.76f, 0.45f);
+
+    if (uiScale > 1.01f) {
+        style.ScaleAllSizes(uiScale);
+    }
+}
+
+void pushLine(std::vector<LineVertex>& lines, const glm::vec3& a, const glm::vec3& b,
+              const glm::vec3& color) {
+    lines.push_back(LineVertex{a, color});
+    lines.push_back(LineVertex{b, color});
+}
+
+void pushOctahedron(std::vector<LineVertex>& lines, const glm::vec3& center, float radius,
+                    const glm::vec3& color) {
+    const glm::vec3 px = center + glm::vec3{radius, 0.0f, 0.0f};
+    const glm::vec3 nx = center + glm::vec3{-radius, 0.0f, 0.0f};
+    const glm::vec3 py = center + glm::vec3{0.0f, radius, 0.0f};
+    const glm::vec3 ny = center + glm::vec3{0.0f, -radius, 0.0f};
+    const glm::vec3 pz = center + glm::vec3{0.0f, 0.0f, radius};
+    const glm::vec3 nz = center + glm::vec3{0.0f, 0.0f, -radius};
+
+    // Equator
+    pushLine(lines, px, pz, color);
+    pushLine(lines, pz, nx, color);
+    pushLine(lines, nx, nz, color);
+    pushLine(lines, nz, px, color);
+    // Upper pyramid
+    pushLine(lines, py, px, color);
+    pushLine(lines, py, pz, color);
+    pushLine(lines, py, nx, color);
+    pushLine(lines, py, nz, color);
+    // Lower pyramid
+    pushLine(lines, ny, px, color);
+    pushLine(lines, ny, pz, color);
+    pushLine(lines, ny, nx, color);
+    pushLine(lines, ny, nz, color);
+}
+
+[[nodiscard]] glm::vec3 mapGridPoint(GridPlane plane, float u, float v) noexcept {
+    switch (plane) {
+    case GridPlane::XZ:
+        return glm::vec3{u, 0.0f, v};
+    case GridPlane::XY:
+        return glm::vec3{u, v, 0.0f};
+    case GridPlane::YZ:
+        return glm::vec3{0.0f, v, u};
+    }
+    return glm::vec3{u, 0.0f, v};
+}
+
+} // namespace
+
+OpenGLBackend::~OpenGLBackend() {
+    shutdown();
+}
+
+SDL_WindowFlags OpenGLBackend::requiredWindowFlags() const noexcept {
+    return SDL_WINDOW_OPENGL;
+}
+
+void OpenGLBackend::configureWindowHints() const {
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+    SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
+}
+
+core::Result<void> OpenGLBackend::init(SDL_Window* window) {
+    if (window == nullptr) {
+        return core::Result<void>::err("OpenGLBackend::init received null SDL_Window");
+    }
+    if (m_initialized) {
+        shutdown();
+    }
+
+    m_window = window;
+    m_glContext = SDL_GL_CreateContext(window);
+    if (m_glContext == nullptr) {
+        m_window = nullptr;
+        return core::Result<void>::err(std::string("SDL_GL_CreateContext failed: ") +
+                                       SDL_GetError());
+    }
+
+    if (!SDL_GL_MakeCurrent(window, m_glContext)) {
+        const std::string err = std::string("SDL_GL_MakeCurrent failed: ") + SDL_GetError();
+        shutdown();
+        return core::Result<void>::err(err);
+    }
+
+    if (!SDL_GL_SetSwapInterval(1)) {
+        core::logWarn("OpenGL", std::string("Could not enable VSync: ") + SDL_GetError());
+    }
+
+    const int glVersion = gladLoadGL(reinterpret_cast<GLADloadfunc>(SDL_GL_GetProcAddress));
+    if (glVersion == 0) {
+        shutdown();
+        return core::Result<void>::err("Failed to load OpenGL 4.1 functions via gladLoadGL");
+    }
+
+    const auto* rendererStr = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
+    const auto* versionStr = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    core::logInfo("OpenGL", std::string("Initialized ") +
+                                (versionStr != nullptr ? versionStr : "OpenGL 4.1") + " on " +
+                                (rendererStr != nullptr ? rendererStr : "unknown GPU"));
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+
+    // On macOS Retina, DisplaySize is in logical points while DisplayFramebufferScale is 2.0,
+    // so displayScale / pixelDensity stays 1.0 (avoiding 2x overscaling). On Windows HiDPI,
+    // pixelDensity is 1.0 and displayScale is e.g. 1.5, scaling UI widgets cleanly.
+    const float displayScale = SDL_GetWindowDisplayScale(window);
+    const float pixelDensity = SDL_GetWindowPixelDensity(window);
+    float uiScale = 1.0f;
+    if (displayScale > 0.0f && pixelDensity > 0.0f) {
+        uiScale = std::clamp(displayScale / pixelDensity, 1.0f, 3.0f);
+    }
+
+    ImFontConfig fontConfig{};
+    fontConfig.SizePixels = std::round(15.0f * uiScale);
+    // Explicitly select the embedded vector font so ImGui v1.93+ never trips its bitmap-vs-vector
+    // heuristic assert on Frame 2 under Windows/Linux when SizePixels >= 15.
+    io.Fonts->AddFontDefaultVector(&fontConfig);
+    applyStudioTheme(uiScale);
+
+    if (!ImGui_ImplSDL3_InitForOpenGL(window, m_glContext)) {
+        shutdown();
+        return core::Result<void>::err("ImGui_ImplSDL3_InitForOpenGL failed");
+    }
+    if (!ImGui_ImplOpenGL3_Init("#version 410 core")) {
+        shutdown();
+        return core::Result<void>::err("ImGui_ImplOpenGL3_Init failed");
+    }
+
+    auto meshShader = GlShaderProgram::compile(kMeshVertexShader, kMeshFragmentShader);
+    if (meshShader.isErr()) {
+        const std::string err = meshShader.error();
+        shutdown();
+        return core::Result<void>::err(err);
+    }
+    m_meshShader = std::move(meshShader).value();
+
+    auto lineShader = GlShaderProgram::compile(kLineVertexShader, kLineFragmentShader);
+    if (lineShader.isErr()) {
+        const std::string err = lineShader.error();
+        shutdown();
+        return core::Result<void>::err(err);
+    }
+    m_lineShader = std::move(lineShader).value();
+
+    constexpr std::array<scene::PrimitiveType, 5> kPrimitives = {
+        scene::PrimitiveType::Sphere, scene::PrimitiveType::Box,   scene::PrimitiveType::Cylinder,
+        scene::PrimitiveType::Cone,   scene::PrimitiveType::Plane,
+    };
+    for (const scene::PrimitiveType primitive : kPrimitives) {
+        const auto index = static_cast<size_t>(primitive);
+        m_primitiveMeshes[index].upload(generateUnitPrimitiveMesh(primitive));
+    }
+
+    m_lineVao.create();
+    m_lineVbo.create();
+    m_lineBufferCapacity = kInitialLineBufferCapacity;
+
+    glBindVertexArray(m_lineVao.id());
+    glBindBuffer(GL_ARRAY_BUFFER, m_lineVbo.id());
+    glBufferData(GL_ARRAY_BUFFER,
+                 static_cast<GLsizeiptr>(m_lineBufferCapacity * sizeof(LineVertex)), nullptr,
+                 GL_DYNAMIC_DRAW);
+
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(LineVertex),
+                          reinterpret_cast<const void*>(offsetof(LineVertex, position)));
+
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(LineVertex),
+                          reinterpret_cast<const void*>(offsetof(LineVertex, color)));
+
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    RS_GL_CHECK();
+    m_initialized = true;
+    return core::Result<void>::ok();
+}
+
+void OpenGLBackend::shutdown() {
+    // Release all OpenGL objects while the context is still current and alive.
+    if (m_glContext != nullptr && m_window != nullptr) {
+        SDL_GL_MakeCurrent(m_window, m_glContext);
+
+        m_meshShader.reset();
+        m_lineShader.reset();
+        for (auto& mesh : m_primitiveMeshes) {
+            mesh.reset();
+        }
+        for (auto& target : m_viewportTargets) {
+            target.reset();
+        }
+        m_lineVao.reset();
+        m_lineVbo.reset();
+        m_lineBufferCapacity = 0;
+        m_imageSlots.clear();
+        m_lineScratch.clear();
+    }
+
+    if (ImGui::GetCurrentContext() != nullptr) {
+        const ImGuiIO& io = ImGui::GetIO();
+        if (io.BackendRendererUserData != nullptr) {
+            ImGui_ImplOpenGL3_Shutdown();
+        }
+        if (io.BackendPlatformUserData != nullptr) {
+            ImGui_ImplSDL3_Shutdown();
+        }
+        ImGui::DestroyContext();
+    }
+
+    if (m_glContext != nullptr) {
+        SDL_GL_DestroyContext(m_glContext);
+        m_glContext = nullptr;
+    }
+
+    m_window = nullptr;
+    m_initialized = false;
+}
+
+void OpenGLBackend::processEvent(const SDL_Event& event) {
+    if (!m_initialized) {
+        return;
+    }
+    ImGui_ImplSDL3_ProcessEvent(&event);
+}
+
+void OpenGLBackend::beginFrame() {
+    if (!m_initialized) {
+        return;
+    }
+    ImGui_ImplOpenGL3_NewFrame();
+    ImGui_ImplSDL3_NewFrame();
+    ImGui::NewFrame();
+}
+
+void OpenGLBackend::endFrame() {
+    if (!m_initialized) {
+        return;
+    }
+
+    ImGui::Render();
+
+    int pixelWidth = 0;
+    int pixelHeight = 0;
+    SDL_GetWindowSizeInPixels(m_window, &pixelWidth, &pixelHeight);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glViewport(0, 0, pixelWidth, pixelHeight);
+    glClearColor(0.09f, 0.10f, 0.12f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    SDL_GL_SwapWindow(m_window);
+}
+
+ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
+                                              const ViewportRenderRequest& request) {
+    if (!m_initialized) {
+        return {};
+    }
+
+    const size_t slot = std::min<size_t>(request.viewportSlot, m_viewportTargets.size() - 1);
+    const uint32_t pixelWidth = std::max<uint32_t>(request.pixelWidth, 1);
+    const uint32_t pixelHeight = std::max<uint32_t>(request.pixelHeight, 1);
+
+    GlOffscreenTarget& target = m_viewportTargets[slot];
+    if (const auto res = target.ensureSize(pixelWidth, pixelHeight); res.isErr()) {
+        core::logError("OpenGL", res.error());
+        return {};
+    }
+
+    // Explicitly reset all relevant GL pipeline state so ImGui or another viewport cannot leak in.
+    glBindFramebuffer(GL_FRAMEBUFFER, target.fboId());
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDepthMask(GL_TRUE);
+    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    glViewport(0, 0, static_cast<GLsizei>(pixelWidth), static_cast<GLsizei>(pixelHeight));
+    glClearColor(request.clearColor.r, request.clearColor.g, request.clearColor.b, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    const float aspect = static_cast<float>(pixelWidth) / static_cast<float>(pixelHeight);
+    const glm::mat4 view = request.camera.viewMatrix();
+    const glm::mat4 proj = request.camera.projectionMatrixGL(aspect);
+    const glm::mat4 viewProj = proj * view;
+
+    // Collect up to 8 active scene lights for viewport preview shading.
+    std::array<GLint, kMaxPreviewLights> lightTypes{};
+    std::array<glm::vec3, kMaxPreviewLights> lightPosDirs{};
+    std::array<glm::vec3, kMaxPreviewLights> lightColors{};
+    size_t lightCount = 0;
+    for (const scene::Light& light : scene.lights()) {
+        if (!light.enabled || lightCount >= kMaxPreviewLights) {
+            continue;
+        }
+        if (light.type == scene::LightType::Directional) {
+            lightTypes[lightCount] = 1;
+            lightPosDirs[lightCount] = light.worldDirection();
+        } else {
+            lightTypes[lightCount] = 0;
+            lightPosDirs[lightCount] = light.transform.position;
+        }
+        lightColors[lightCount] = light.color * std::max(light.intensity, 0.0f);
+        ++lightCount;
+    }
+
+    const GLuint prog = m_meshShader.id();
+    glUseProgram(prog);
+
+    const GLint locModel = glGetUniformLocation(prog, "uModel");
+    const GLint locViewProj = glGetUniformLocation(prog, "uViewProj");
+    const GLint locNormalMatrix = glGetUniformLocation(prog, "uNormalMatrix");
+    const GLint locCameraPos = glGetUniformLocation(prog, "uCameraPos");
+    const GLint locCameraForward = glGetUniformLocation(prog, "uCameraForward");
+    const GLint locIsOrtho = glGetUniformLocation(prog, "uIsOrtho");
+    const GLint locAlbedo = glGetUniformLocation(prog, "uAlbedo");
+    const GLint locSpecular = glGetUniformLocation(prog, "uSpecular");
+    const GLint locShininess = glGetUniformLocation(prog, "uShininess");
+    const GLint locEmission = glGetUniformLocation(prog, "uEmission");
+    const GLint locSelected = glGetUniformLocation(prog, "uSelected");
+    const GLint locWireOverlay = glGetUniformLocation(prog, "uWireframeOverlay");
+    const GLint locWireColor = glGetUniformLocation(prog, "uWireframeColor");
+
+    glUniformMatrix4fv(locViewProj, 1, GL_FALSE, glm::value_ptr(viewProj));
+    glUniform3fv(locCameraPos, 1, glm::value_ptr(request.camera.position));
+    const glm::vec3 camForward = request.camera.forward();
+    glUniform3fv(locCameraForward, 1, glm::value_ptr(camForward));
+    glUniform1i(locIsOrtho,
+                request.camera.projection == scene::ProjectionType::Orthographic ? 1 : 0);
+
+    const auto lightCountGl = static_cast<GLsizei>(lightCount);
+    glUniform1i(glGetUniformLocation(prog, "uLightCount"), lightCountGl);
+    if (lightCount > 0) {
+        glUniform1iv(glGetUniformLocation(prog, "uLightType[0]"), lightCountGl, lightTypes.data());
+        glUniform3fv(glGetUniformLocation(prog, "uLightPosDir[0]"), lightCountGl,
+                     glm::value_ptr(lightPosDirs[0]));
+        glUniform3fv(glGetUniformLocation(prog, "uLightColorIntensity[0]"), lightCountGl,
+                     glm::value_ptr(lightColors[0]));
+    }
+
+    const auto drawSceneObjects = [&](bool wireframePass, bool overlayOnShaded) {
+        glUniform1i(locWireOverlay, wireframePass ? 1 : 0);
+
+        for (const scene::SceneObject& obj : scene.objects()) {
+            if (!obj.visible) {
+                continue;
+            }
+            const auto primIdx = static_cast<size_t>(obj.primitive);
+            if (primIdx >= m_primitiveMeshes.size()) {
+                continue;
+            }
+
+            const glm::mat4 model = obj.transform.modelMatrix();
+            const glm::mat3 normalMat = obj.transform.normalMatrix();
+            const scene::Material& mat = scene.resolveMaterial(obj.materialId);
+            const bool selected = (request.selection.kind == scene::SelectionKind::Object &&
+                                   request.selection.id == obj.id.value);
+
+            // Odd negative scale flips triangle winding in screen space; match glFrontFace so
+            // gl_FrontFacing agrees with outward normalMatrix directions.
+            glFrontFace(glm::determinant(glm::mat3{model}) < 0.0f ? GL_CW : GL_CCW);
+
+            glUniformMatrix4fv(locModel, 1, GL_FALSE, glm::value_ptr(model));
+            glUniformMatrix3fv(locNormalMatrix, 1, GL_FALSE, glm::value_ptr(normalMat));
+            glUniform3fv(locAlbedo, 1, glm::value_ptr(mat.albedo));
+            glUniform3fv(locSpecular, 1, glm::value_ptr(mat.specular));
+            glUniform1f(locShininess, mat.shininess);
+            glUniform3fv(locEmission, 1, glm::value_ptr(mat.emission));
+            glUniform1i(locSelected, selected ? 1 : 0);
+
+            if (wireframePass) {
+                glm::vec3 wireColor{0.10f, 0.12f, 0.15f};
+                if (selected) {
+                    wireColor = glm::vec3{1.0f, 0.64f, 0.18f};
+                } else if (!overlayOnShaded) {
+                    const glm::vec3 srgbAlbedo =
+                        glm::pow(glm::clamp(mat.albedo, 0.0f, 1.0f), glm::vec3{1.0f / 2.2f});
+                    wireColor = glm::mix(glm::vec3{0.58f, 0.63f, 0.72f}, srgbAlbedo, 0.45f);
+                }
+                glUniform3fv(locWireColor, 1, glm::value_ptr(wireColor));
+            }
+
+            m_primitiveMeshes[primIdx].draw();
+        }
+    };
+
+    switch (request.shadingMode) {
+    case ShadingMode::Shaded:
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        drawSceneObjects(false, false);
+        break;
+
+    case ShadingMode::Wireframe:
+        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+        drawSceneObjects(true, false);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        break;
+
+    case ShadingMode::ShadedWireframe:
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(1.0f, 1.0f);
+        drawSceneObjects(false, false);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+
+        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+        drawSceneObjects(true, true);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        break;
+    }
+
+    glFrontFace(GL_CCW);
+    glUseProgram(0);
+
+    // Build and render editor overlay lines (grid, axes, light gizmos, render camera frustum).
+    m_lineScratch.clear();
+    if (request.showGrid) {
+        appendGridLines(m_lineScratch, request.gridPlane, request.camera);
+    }
+    if (request.showLightGizmos) {
+        for (const scene::Light& light : scene.lights()) {
+            const bool selected = (request.selection.kind == scene::SelectionKind::Light &&
+                                   request.selection.id == light.id.value);
+            appendLightGizmoLines(m_lineScratch, light, selected);
+        }
+    }
+    if (request.showRenderCameraFrustum) {
+        const bool selected = (request.selection.kind == scene::SelectionKind::RenderCamera);
+        appendCameraFrustumLines(m_lineScratch, scene.renderCamera(), request.renderCameraAspect,
+                                 selected);
+    }
+    drawLines(viewProj, m_lineScratch);
+
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    RS_GL_CHECK();
+
+    // OpenGL FBO textures have bottom-left origin; flip V to match ImGui's top-left UVs.
+    return ViewportTexture{
+        static_cast<ImTextureID>(static_cast<uintptr_t>(target.colorTextureId())),
+        glm::vec2{0.0f, 1.0f},
+        glm::vec2{1.0f, 0.0f},
+    };
+}
+
+ViewportTexture OpenGLBackend::updateImageTexture(uint32_t imageSlot, uint32_t width,
+                                                  uint32_t height, std::span<const uint8_t> rgba8) {
+    if (!m_initialized || width == 0 || height == 0) {
+        return {};
+    }
+
+    const size_t expectedBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    if (rgba8.size() < expectedBytes) {
+        core::logWarn("OpenGL", "updateImageTexture received undersized RGBA8 buffer");
+        return {};
+    }
+
+    CpuImageSlot& slot = m_imageSlots[imageSlot];
+    if (!slot.texture.valid()) {
+        slot.texture.create();
+    }
+
+    GLint prevAlignment = 4;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevAlignment);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+
+    glBindTexture(GL_TEXTURE_2D, slot.texture.id());
+    if (slot.width != width || slot.height != height) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(width),
+                     static_cast<GLsizei>(height), 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba8.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        slot.width = width;
+        slot.height = height;
+    } else {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(width),
+                        static_cast<GLsizei>(height), GL_RGBA, GL_UNSIGNED_BYTE, rgba8.data());
+    }
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, prevAlignment);
+    RS_GL_CHECK();
+
+    // CPU RGBA8 framebuffers are already top-down, so no vertical UV flip is needed.
+    return ViewportTexture{
+        static_cast<ImTextureID>(static_cast<uintptr_t>(slot.texture.id())),
+        glm::vec2{0.0f, 0.0f},
+        glm::vec2{1.0f, 1.0f},
+    };
+}
+
+void OpenGLBackend::appendGridLines(std::vector<LineVertex>& lines, GridPlane plane,
+                                    const scene::Camera& camera) const {
+    const float viewScale =
+        camera.projection == scene::ProjectionType::Orthographic
+            ? std::max(camera.orthoHalfHeight, 0.25f)
+            : std::clamp(glm::length(camera.position - camera.target), 1.0f, 500.0f);
+
+    float minorStep = 1.0f;
+    int halfCells = 40;
+    if (viewScale > 160.0f) {
+        minorStep = 10.0f;
+        halfCells = 50;
+    } else if (viewScale > 55.0f) {
+        minorStep = 5.0f;
+        halfCells = 45;
+    } else if (viewScale > 18.0f) {
+        minorStep = 2.0f;
+        halfCells = 45;
+    }
+    constexpr int kMajorEvery = 5;
+
+    // Anchor orthographic grids around the panned target (snapped to major lines) so panning
+    // never leaves the grid behind; keep perspective grounded near the target too.
+    float targetU = 0.0f;
+    float targetV = 0.0f;
+    switch (plane) {
+    case GridPlane::XZ:
+        targetU = camera.target.x;
+        targetV = camera.target.z;
+        break;
+    case GridPlane::XY:
+        targetU = camera.target.x;
+        targetV = camera.target.y;
+        break;
+    case GridPlane::YZ:
+        targetU = camera.target.z;
+        targetV = camera.target.y;
+        break;
+    }
+
+    const float majorStep = minorStep * static_cast<float>(kMajorEvery);
+    const int centerUCell =
+        static_cast<int>(std::clamp(std::round(targetU / majorStep), -100000.0f, 100000.0f)) *
+        kMajorEvery;
+    const int centerVCell =
+        static_cast<int>(std::clamp(std::round(targetV / majorStep), -100000.0f, 100000.0f)) *
+        kMajorEvery;
+
+    const int minU = centerUCell - halfCells;
+    const int maxU = centerUCell + halfCells;
+    const int minV = centerVCell - halfCells;
+    const int maxV = centerVCell + halfCells;
+
+    const float uMinWorld = static_cast<float>(minU) * minorStep;
+    const float uMaxWorld = static_cast<float>(maxU) * minorStep;
+    const float vMinWorld = static_cast<float>(minV) * minorStep;
+    const float vMaxWorld = static_cast<float>(maxV) * minorStep;
+
+    const glm::vec3 minorColor{0.20f, 0.22f, 0.26f};
+    const glm::vec3 majorColor{0.30f, 0.33f, 0.40f};
+    const glm::vec3 axisXColor{0.82f, 0.26f, 0.28f};
+    const glm::vec3 axisYColor{0.28f, 0.78f, 0.35f};
+    const glm::vec3 axisZColor{0.28f, 0.54f, 0.92f};
+
+    glm::vec3 axisUColor = axisXColor;
+    glm::vec3 axisVColor = axisZColor;
+    switch (plane) {
+    case GridPlane::XZ:
+        axisUColor = axisXColor;
+        axisVColor = axisZColor;
+        break;
+    case GridPlane::XY:
+        axisUColor = axisXColor;
+        axisVColor = axisYColor;
+        break;
+    case GridPlane::YZ:
+        axisUColor = axisZColor;
+        axisVColor = axisYColor;
+        break;
+    }
+
+    // Lines parallel to V axis (constant U)
+    for (int iu = minU; iu <= maxU; ++iu) {
+        if (iu == 0) {
+            continue;
+        }
+        const float u = static_cast<float>(iu) * minorStep;
+        const glm::vec3 color = (iu % kMajorEvery == 0) ? majorColor : minorColor;
+        pushLine(lines, mapGridPoint(plane, u, vMinWorld), mapGridPoint(plane, u, vMaxWorld),
+                 color);
+    }
+
+    // Lines parallel to U axis (constant V)
+    for (int iv = minV; iv <= maxV; ++iv) {
+        if (iv == 0) {
+            continue;
+        }
+        const float v = static_cast<float>(iv) * minorStep;
+        const glm::vec3 color = (iv % kMajorEvery == 0) ? majorColor : minorColor;
+        pushLine(lines, mapGridPoint(plane, uMinWorld, v), mapGridPoint(plane, uMaxWorld, v),
+                 color);
+    }
+
+    // Crisp colored world axes whenever they intersect the visible grid span.
+    if (minV <= 0 && maxV >= 0) {
+        pushLine(lines, mapGridPoint(plane, uMinWorld, 0.0f), mapGridPoint(plane, uMaxWorld, 0.0f),
+                 axisUColor);
+    }
+    if (minU <= 0 && maxU >= 0) {
+        pushLine(lines, mapGridPoint(plane, 0.0f, vMinWorld), mapGridPoint(plane, 0.0f, vMaxWorld),
+                 axisVColor);
+    }
+}
+
+void OpenGLBackend::appendLightGizmoLines(std::vector<LineVertex>& lines, const scene::Light& light,
+                                          bool selected) const {
+    glm::vec3 color{0.42f, 0.44f, 0.48f};
+    if (selected) {
+        color = glm::vec3{1.0f, 0.80f, 0.20f};
+    } else if (light.enabled) {
+        const glm::vec3 srgbLight =
+            glm::pow(glm::clamp(light.color, 0.0f, 1.0f), glm::vec3{1.0f / 2.2f});
+        color = glm::mix(glm::vec3{0.35f}, srgbLight, 0.85f);
+    }
+
+    const glm::vec3 p = light.transform.position;
+    constexpr float kRadius = 0.22f;
+    pushOctahedron(lines, p, kRadius, color);
+
+    if (light.type == scene::LightType::Point) {
+        constexpr float kRayInner = kRadius * 1.15f;
+        constexpr float kRayOuter = kRadius * 1.75f;
+        const std::array<glm::vec3, 6> axes = {{
+            {1.0f, 0.0f, 0.0f},
+            {-1.0f, 0.0f, 0.0f},
+            {0.0f, 1.0f, 0.0f},
+            {0.0f, -1.0f, 0.0f},
+            {0.0f, 0.0f, 1.0f},
+            {0.0f, 0.0f, -1.0f},
+        }};
+        for (const glm::vec3& axis : axes) {
+            pushLine(lines, p + axis * kRayInner, p + axis * kRayOuter, color);
+        }
+    } else {
+        const glm::vec3 dir = light.worldDirection();
+        const glm::vec3 ref =
+            std::abs(dir.y) < 0.95f ? glm::vec3{0.0f, 1.0f, 0.0f} : glm::vec3{1.0f, 0.0f, 0.0f};
+        const glm::vec3 tangent = glm::normalize(glm::cross(dir, ref));
+        const glm::vec3 bitangent = glm::normalize(glm::cross(dir, tangent));
+
+        const glm::vec3 tip = p + dir * 1.25f;
+        const glm::vec3 headBase = tip - dir * 0.24f;
+        pushLine(lines, p, tip, color);
+        pushLine(lines, tip, headBase + tangent * 0.10f, color);
+        pushLine(lines, tip, headBase - tangent * 0.10f, color);
+        pushLine(lines, tip, headBase + bitangent * 0.10f, color);
+        pushLine(lines, tip, headBase - bitangent * 0.10f, color);
+
+        // Two subtle parallel rays reinforce that directional lights cast parallel illumination.
+        const glm::vec3 rayColor = color * 0.75f;
+        for (const float sign : {-1.0f, 1.0f}) {
+            const glm::vec3 offset = tangent * (0.22f * sign);
+            pushLine(lines, p + offset + dir * 0.25f, p + offset + dir * 0.90f, rayColor);
+        }
+    }
+}
+
+void OpenGLBackend::appendCameraFrustumLines(std::vector<LineVertex>& lines,
+                                             const scene::Camera& renderCamera, float aspect,
+                                             bool selected) const {
+    const glm::vec3 color =
+        selected ? glm::vec3{1.0f, 0.82f, 0.22f} : glm::vec3{0.28f, 0.80f, 0.95f};
+    const glm::vec3 rayColor = color * 0.75f;
+    const float safeAspect = aspect > 1e-4f ? aspect : (16.0f / 9.0f);
+
+    const auto corners = renderCamera.frustumCornersWorld(safeAspect, 0.25f, 2.2f);
+    const glm::vec3 pos = renderCamera.position;
+
+    // Small marker at the camera eye so it remains visible from every orthographic angle.
+    pushOctahedron(lines, pos, 0.10f, color);
+
+    // Near plane rectangle (BL, BR, TR, TL)
+    pushLine(lines, corners[0], corners[1], color);
+    pushLine(lines, corners[1], corners[2], color);
+    pushLine(lines, corners[2], corners[3], color);
+    pushLine(lines, corners[3], corners[0], color);
+
+    // Far plane rectangle
+    pushLine(lines, corners[4], corners[5], color);
+    pushLine(lines, corners[5], corners[6], color);
+    pushLine(lines, corners[6], corners[7], color);
+    pushLine(lines, corners[7], corners[4], color);
+
+    // Connecting frustum edges
+    pushLine(lines, corners[0], corners[4], color);
+    pushLine(lines, corners[1], corners[5], color);
+    pushLine(lines, corners[2], corners[6], color);
+    pushLine(lines, corners[3], corners[7], color);
+
+    // Camera origin rays to the near plane corners
+    for (size_t i = 0; i < 4; ++i) {
+        pushLine(lines, pos, corners[i], rayColor);
+    }
+
+    // "Up" indicator triangle perched above the top near edge (TL=3, TR=2)
+    const glm::vec3 topEdge = corners[2] - corners[3];
+    const float topWidth = glm::length(topEdge);
+    if (topWidth > 1e-4f) {
+        const glm::vec3 topMid = 0.5f * (corners[2] + corners[3]);
+        const glm::vec3 rightDir = topEdge / topWidth;
+        const glm::vec3 upDir = renderCamera.orthoUp();
+
+        const glm::vec3 baseOffset = upDir * (0.06f * topWidth);
+        const glm::vec3 triLeft = topMid - rightDir * (0.25f * topWidth) + baseOffset;
+        const glm::vec3 triRight = topMid + rightDir * (0.25f * topWidth) + baseOffset;
+        const glm::vec3 triApex = topMid + upDir * (0.34f * topWidth) + baseOffset;
+
+        pushLine(lines, triLeft, triRight, color);
+        pushLine(lines, triRight, triApex, color);
+        pushLine(lines, triApex, triLeft, color);
+    }
+}
+
+void OpenGLBackend::drawLines(const glm::mat4& viewProj, const std::vector<LineVertex>& lines) {
+    if (lines.empty() || !m_lineShader.valid() || !m_lineVao.valid() || !m_lineVbo.valid()) {
+        return;
+    }
+
+    glBindBuffer(GL_ARRAY_BUFFER, m_lineVbo.id());
+    if (lines.size() > m_lineBufferCapacity) {
+        m_lineBufferCapacity = std::max(lines.size(), m_lineBufferCapacity * 2);
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(m_lineBufferCapacity * sizeof(LineVertex)), nullptr,
+                     GL_DYNAMIC_DRAW);
+    }
+    glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(lines.size() * sizeof(LineVertex)),
+                    lines.data());
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    glUseProgram(m_lineShader.id());
+    const GLint locViewProj = glGetUniformLocation(m_lineShader.id(), "uViewProj");
+    glUniformMatrix4fv(locViewProj, 1, GL_FALSE, glm::value_ptr(viewProj));
+
+    glBindVertexArray(m_lineVao.id());
+    glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(lines.size()));
+    glBindVertexArray(0);
+    glUseProgram(0);
+}
+
+} // namespace rs::gfx::opengl

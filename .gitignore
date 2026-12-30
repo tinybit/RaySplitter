@@ -1,0 +1,24 @@
+# Build outputs
+/build/
+/out/
+CMakeUserPresets.json
+
+# IDE / OS metadata
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*~
+imgui.ini
+
+# Compiled artifacts
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
