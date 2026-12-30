@@ -6,19 +6,22 @@ This document defines the C++20 coding standards, graphics-stack rules, testing 
 
 ## 1. Team Lead & Sub-Agent Execution Model
 
-RaySplitter is built using a **Team Lead (orchestrator) + specialized sub-agents** workflow:
+RaySplitter is built using a **Team Lead (orchestrator) + specialized sub-agents** workflow with a **fast local-first inner loop** and **asynchronous CI**:
 
 1. **Wave 0 — Contracts & Skeleton (Team Lead):**
    - Owns `CMakeLists.txt`, `CMakePresets.json`, `.clang-format`, shared public `.hpp` interfaces, and cross-target wiring.
    - Commits foundation/contracts to `main` so feature branches/worktrees branch off clean, compiling interfaces.
 2. **Wave 1 — Parallel Implementation (Sub-Agents in Disjoint Worktrees / Branches):**
    - Each sub-agent receives a bounded task spec, frozen public headers, and **strictly disjoint ownership** (in its own git worktree & feature branch when working against `main`).
-   - Sub-agents commit, push their branch, and open a GitHub PR (or deliver cleanly for Team Lead branch integration).
    - Sub-agents do **not** invent conflicting public APIs or edit files outside their assigned ownership without Team Lead approval.
-3. **Wave 2 — Verification, Review & Merge (Team Lead):**
-   - Reviews every PR/diff line-by-line for readability, RAII safety, mathematical correctness, and style conformance.
-   - Runs a clean build with strict warnings enabled, runs the full `Catch2` (`ctest`) suite, and performs live interactive verification on macOS.
-   - Merges verified PRs into `main` autonomously once CI, build, tests, and code review pass—keeping the user's review focused on hands-on acceptance testing of the compiled application.
+3. **Wave 2 — Fast Local macOS Build, Verification & Hand-Off (Team Lead — Never Block on Remote CI):**
+   - Reviews every diff line-by-line for readability, RAII safety, mathematical correctness, and style conformance; runs `clang-format`.
+   - Builds `macos-debug` / `macos-release` locally with zero warnings, runs the full `Catch2` (`ctest`) suite, and verifies the macOS `RaySplitter.app` launches cleanly.
+   - **Hands the freshly compiled local `RaySplitter.app` to the user immediately** so hands-on testing starts within seconds—never block the user waiting for remote GitHub Actions runners before handing over the local binary.
+4. **Wave 3 — Async PR, Background CI & Autonomous Merge (Team Lead):**
+   - Pushes the feature branch and opens a GitHub PR right away, monitoring/subscribing to GitHub Actions CI (`macOS`, `Linux`, `Windows`) **asynchronously in the background** while the user tests locally.
+   - If Linux or Windows CI flags a portability issue, fixes it on the branch immediately.
+   - Once CI is green and any user feedback is addressed, squash-merges into `main` autonomously and fast-forwards local `main`.
 
 ---
 

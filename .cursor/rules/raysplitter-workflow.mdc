@@ -1,0 +1,21 @@
+---
+description: RaySplitter Team Lead workflow, fast local-first macOS build loop, and core C++20 rules
+alwaysApply: true
+---
+
+# RaySplitter Workflow & Standards
+
+Canonical docs: `docs/ARCHITECTURE.md` and `docs/ENGINEERING-STANDARDS.md`.
+
+## Fast Local-First Dev Loop
+- **Never block the user waiting for GitHub Actions CI before handing over a local macOS build.**
+- Inner loop: implement → `clang-format` → local macOS build (`macos-release` / `macos-debug`) + `ctest` → immediately deliver `open build/macos-release/RaySplitter.app` for hands-on testing.
+- Push feature branch + open PR immediately and track GitHub Actions (`macOS`, `Linux`, `Windows`) **asynchronously in the background** (e.g. `subscribe_github_ci`). Fix any cross-platform CI failures and squash-merge to `main` autonomously once CI is green and user acceptance is complete.
+
+## Team Lead & Sub-Agents
+- Act as Team Lead: define frozen `.hpp` contracts first, delegate disjoint modules to parallel sub-agents (in git worktrees/branches when appropriate), review diffs thoroughly, and integrate cleanly.
+
+## C++20 & Architectural Guardrails
+- `camelCase` functions/variables, `m_` private member prefixes, `PascalCase` types, `kPascalCase` constants, 100-col `.clang-format`.
+- Strict module boundaries: `rs_core`, `rs_scene`, `rs_io` have zero SDL/ImGui/GPU deps; OpenGL/`glad` stays strictly inside `src/gfx/backends/opengl/`.
+- Strict RAII for GPU/OS handles; `rs::core::Result<T>` at fallible boundaries (no escaping exceptions); zero warnings under `-Wall -Wextra -Wpedantic` and MSVC `/W4`.
