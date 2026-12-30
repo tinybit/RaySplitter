@@ -1,6 +1,6 @@
 # RaySplitter
 
-A cross-platform (**macOS**, **Windows**, **Linux**) C++20 3D scene editor and ray-tracing studio built around strict, Quake 2–style subsystem separation.
+A cross-platform (**macOS**, **Windows**, **Linux**) C++20 3D scene editor and ray-tracing studio built on a modular layered architecture with decoupled, pluggable viewport and rendering backends.
 
 ## Architecture
 

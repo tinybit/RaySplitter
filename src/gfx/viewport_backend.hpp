@@ -70,7 +70,7 @@ struct ViewportRenderRequest {
     glm::vec3 clearColor{0.13f, 0.14f, 0.16f};
 };
 
-/// Quake 2-style swappable viewport & display backend boundary.
+/// Pluggable interactive viewport & display backend boundary (Render-Delegate seam).
 /// Owns GPU context creation, ImGui renderer integration, offscreen 3D viewports, and RGBA texture
 /// display.
 class IViewportBackend {

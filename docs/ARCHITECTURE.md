@@ -1,6 +1,6 @@
 # RaySplitter — System Architecture & Roadmap
 
-**RaySplitter** is a cross-platform (macOS, Windows, and Linux) C++20 3D scene editor and ray-tracing studio designed around strict, Quake 2–style subsystem separation.
+**RaySplitter** is a cross-platform (macOS, Windows, and Linux) C++20 3D scene editor and ray-tracing studio built on a modular layered architecture with decoupled authoring scenes and pluggable viewport and ray-tracing backends (following the modern Scene / Render-Delegate separation pattern used by USD Hydra and Blender's `RenderEngine`).
 
 ## 1. Core Architectural Principle
 
@@ -51,6 +51,7 @@ RaySplitter separates **interactive viewport display** from **offline/progressiv
 Owns window-context creation flags, GPU device/context lifecycle, Dear ImGui backend integration, offscreen 3D rendering for the 4 editor viewports, and presenting CPU-rendered pixel buffers as GPU textures.
 
 - **Epic 1:** `gfx_opengl` — OpenGL 4.1 Core (macOS, Windows, and Linux). One GLSL 410 shader set, zero shader cross-compilation pipeline, fast iteration.
+- **Planned Multi-Backend Refinement (`ViewportDrawList` in `rs_gfx_api`):** Before implementing a second interactive GPU backend (`gfx_metal` or `gfx_vulkan`), extract CPU-side viewport scene preparation (adaptive grid lines, light gizmo lines, camera frustum lines, visible mesh draw items, and active preview lights) into a backend-agnostic `ViewportDrawList` builder inside `rs_gfx_api`. Each concrete GPU backend then duplicates zero editor logic and remains a thin, idiomatic native hardware executor.
 - **Future (Epic 4+):**
   - `gfx_metal` — Native macOS Metal (`metal-cpp` + thin Objective-C++ glue for `CAMetalLayer` & `imgui_impl_metal.mm`) for direct Apple Silicon pipeline access.
   - `gfx_vulkan` — Native Vulkan backend for Windows and Linux.
@@ -94,10 +95,10 @@ Locking these conventions from Day 1 prevents mismatches between the 4 editor vi
 
 | Epic | Scope | Primary Deliverable |
 | --- | --- | --- |
-| **Epic 1** | Foundations, Quake 2 code layout, 4-View Scene Editor, Scene Persistence | Interactive quad-view macOS/Windows/Linux editor (`docs/EPIC-01-EDITOR.md`) |
+| **Epic 1** | Foundations, modular layered architecture, 4-View Scene Editor, Scene Persistence | Interactive quad-view macOS/Windows/Linux editor (`docs/EPIC-01-EDITOR.md`) |
 | **Epic 2** | Basic CPU Ray Tracer (`IRenderEngine` + `render_whitted`) | Live tile-based CPU render output, Phong/Blinn-Phong, shadows, reflection/refraction, AA, PNG export |
 | **Epic 3** | External Scene & Asset Loading + BVH | Triangle meshes, SAH/midpoint BVH, `.obj`/`.mtl` (`tinyobjloader`), `.gltf`/`.glb` (`fastgltf`), textures & `.hdr` (`stb_image`) |
-| **Epic 4** | Proper PBR Path Tracer & Native GPU Backends | `render_pathtrace` (Monte Carlo GI, GGX PBR, area lights, HDRI, ACES), plus optional `gfx_metal` (macOS) & `gfx_vulkan` (Windows/Linux) |
+| **Epic 4** | Proper PBR Path Tracer & Native GPU Backends | `render_pathtrace` (Monte Carlo GI, GGX PBR, area lights, HDRI, ACES), `ViewportDrawList` extraction, plus optional `gfx_metal` (macOS) & `gfx_vulkan` (Windows/Linux) |
 
 ---
 
@@ -111,6 +112,7 @@ RaySplitter/
 ├── .github/workflows/ci.yml       # macOS + Windows + Linux build & Catch2 tests
 ├── docs/
 │   ├── ARCHITECTURE.md            # This document
+│   ├── ENGINEERING-STANDARDS.md   # C++20, RAII, commenting, testing, and workflow rules
 │   └── EPIC-01-EDITOR.md          # Detailed plan for Epic 1
 ├── third_party/
 │   └── glad/                      # Pre-generated OpenGL 4.1 Core C loader (no Python at build time)

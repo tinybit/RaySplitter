@@ -1,6 +1,6 @@
 # Epic 1 — Foundations & Quad-View 3D Scene Editor
 
-This document is the implementation blueprint for **Epic 1** of **RaySplitter**. No ray-tracing rendering engine is implemented in Epic 1 yet; instead, we establish the permanent Quake 2–style layered codebase, cross-platform CMake build (macOS, Windows, and Linux), interactive 4-viewport 3D scene editor, shared geometric ray-intersection layer (used immediately for picking and reused directly in Epic 2), and lossless `.scene.json` persistence.
+This document is the implementation blueprint for **Epic 1** of **RaySplitter**. No ray-tracing rendering engine is implemented in Epic 1 yet; instead, we establish the permanent modular layered codebase, cross-platform CMake build (macOS, Windows, and Linux), interactive 4-viewport 3D scene editor, shared geometric ray-intersection layer (used immediately for picking and reused directly in Epic 2), and lossless `.scene.json` persistence.
 
 ---
 
@@ -128,7 +128,7 @@ This document is the implementation blueprint for **Epic 1** of **RaySplitter**.
 **Links (`rs_gfx_api`):** `rs_scene`, `SDL3::SDL3-static`, `imgui` (interface only).
 **Links (`rs_gfx_opengl`):** `rs_gfx_api`, `glad` (OpenGL 4.1 Core).
 
-#### The Quake 2 Interface (`src/gfx/viewport_backend.hpp`)
+#### The Viewport Backend Interface (`src/gfx/viewport_backend.hpp`)
 ```cpp
 namespace rs::gfx {
 
@@ -298,7 +298,7 @@ Default layout inside a full-window Dear ImGui DockSpace:
 
 We build Epic 1 in four incremental, runnable, verifiable slices:
 
-### Milestone 1.1 — Build Skeleton, Quake 2 Layout & Quad Viewport Shell
+### Milestone 1.1 — Build Skeleton, Layered Layout & Quad Viewport Shell
 - Set up `CMakeLists.txt`, `CMakePresets.json`, `.gitignore`, vendored `third_party/glad/`, and all static library targets.
 - Implement `rs_core` (`math`, `ids`, `log`, `result`), initial `rs_scene` (`Camera`, `Transform`, `Scene` stub), `rs_gfx_api` (`IViewportBackend`), and `rs_gfx_opengl` (`OpenGLBackend` with 4 offscreen FBOs + grid/axes shader).
 - Implement Dear ImGui docking shell with 2×2 **Quad Viewport** (Top / Front / Right ortho + Perspective) with smooth pan, zoom, orbit, and single-viewport maximize.
