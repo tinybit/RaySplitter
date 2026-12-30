@@ -1,5 +1,10 @@
 cmake_minimum_required(VERSION 3.24)
 
+if(POLICY CMP0141)
+    # Honor CMAKE_MSVC_DEBUG_INFORMATION_FORMAT (needed for /Z7 with sccache on MSVC)
+    cmake_policy(SET CMP0141 NEW)
+endif()
+
 project(RaySplitter VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
@@ -7,6 +12,25 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(RS_BUILD_TESTS "Build RaySplitter headless Catch2 unit tests" ON)
+option(RS_USE_COMPILER_CACHE "Automatically use sccache or ccache when available" ON)
+
+# ------------------------------------------------------------------------------
+# Optional Compiler Cache Auto-Detection (sccache preferred, ccache fallback)
+# ------------------------------------------------------------------------------
+if(RS_USE_COMPILER_CACHE AND NOT CMAKE_C_COMPILER_LAUNCHER AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+    find_program(RS_COMPILER_CACHE_PROGRAM NAMES sccache ccache)
+    if(RS_COMPILER_CACHE_PROGRAM)
+        message(STATUS "RaySplitter: enabling compiler cache: ${RS_COMPILER_CACHE_PROGRAM}")
+        set(CMAKE_C_COMPILER_LAUNCHER "${RS_COMPILER_CACHE_PROGRAM}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${RS_COMPILER_CACHE_PROGRAM}")
+        # Disable PCH (e.g. SDL3's cmake_pch.h) so every third-party .c/.cpp unit hits cache cleanly.
+        set(CMAKE_DISABLE_PRECOMPILE_HEADERS ON CACHE BOOL "" FORCE)
+        if(MSVC AND NOT CMAKE_MSVC_DEBUG_INFORMATION_FORMAT)
+            # Embedded /Z7 debug info allows sccache to cache MSVC object files without .pdb locks.
+            set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "Embedded" CACHE STRING "" FORCE)
+        endif()
+    endif()
+endif()
 
 include(FetchContent)
 
@@ -23,7 +47,7 @@ function(rs_apply_warnings target_name)
 endfunction()
 
 # ------------------------------------------------------------------------------
-# Pinned Third-Party Dependencies
+# Pinned Third-Party Dependencies (HTTP tarballs: far faster than git clone)
 # ------------------------------------------------------------------------------
 set(SDL_SHARED OFF CACHE BOOL "" FORCE)
 set(SDL_STATIC ON CACHE BOOL "" FORCE)
@@ -38,46 +62,41 @@ set(SDL_SENSOR OFF CACHE BOOL "" FORCE)
 
 FetchContent_Declare(
     SDL3
-    GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
-    GIT_TAG release-3.4.22
-    GIT_SHALLOW TRUE
+    URL https://github.com/libsdl-org/SDL/archive/refs/tags/release-3.4.22.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 
 set(GLM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     glm
-    GIT_REPOSITORY https://github.com/g-truc/glm.git
-    GIT_TAG 1.0.3
-    GIT_SHALLOW TRUE
+    URL https://github.com/g-truc/glm/archive/refs/tags/1.0.3.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 
 set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     nlohmann_json
-    GIT_REPOSITORY https://github.com/nlohmann/json.git
-    GIT_TAG v3.12.0
-    GIT_SHALLOW TRUE
+    URL https://github.com/nlohmann/json/archive/refs/tags/v3.12.0.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 
 FetchContent_Declare(
     imgui
-    GIT_REPOSITORY https://github.com/ocornut/imgui.git
-    GIT_TAG v1.93.1-docking
-    GIT_SHALLOW TRUE
+    URL https://github.com/ocornut/imgui/archive/refs/tags/v1.93.1-docking.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 
 FetchContent_Declare(
     imguizmo
-    GIT_REPOSITORY https://github.com/CedricGuillemet/ImGuizmo.git
-    GIT_TAG 5b473bc30438dc128520b90b688745bca85c4a91
+    URL https://github.com/CedricGuillemet/ImGuizmo/archive/5b473bc30438dc128520b90b688745bca85c4a91.tar.gz
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
 )
 
 if(RS_BUILD_TESTS)
     FetchContent_Declare(
         Catch2
-        GIT_REPOSITORY https://github.com/catchorg/Catch2.git
-        GIT_TAG v3.16.1
-        GIT_SHALLOW TRUE
+        URL https://github.com/catchorg/Catch2/archive/refs/tags/v3.16.1.tar.gz
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
     FetchContent_MakeAvailable(SDL3 glm nlohmann_json imgui imguizmo Catch2)
 else()

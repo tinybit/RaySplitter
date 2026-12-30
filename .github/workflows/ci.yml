@@ -3,8 +3,22 @@ name: CI
 on:
   push:
     branches: [ main ]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'AGENTS.md'
+      - '.cursor/**'
   pull_request:
     branches: [ main ]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'AGENTS.md'
+      - '.cursor/**'
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-and-test:
@@ -24,6 +38,10 @@ jobs:
 
     name: Build & Test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+
+    env:
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache
+      SCCACHE_CACHE_SIZE: 2G
 
     steps:
       - name: Checkout
@@ -58,11 +76,35 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
 
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache FetchContent sources
+        uses: actions/cache@v4
+        with:
+          path: .fetchcontent-cache
+          key: ${{ runner.os }}-deps-v1-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Cache sccache objects
+        uses: actions/cache@v4
+        with:
+          path: .sccache
+          key: ${{ runner.os }}-sccache-v1-${{ hashFiles('CMakeLists.txt') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-sccache-v1-${{ hashFiles('CMakeLists.txt') }}-
+            ${{ runner.os }}-sccache-v1-
+
       - name: Configure
-        run: cmake --preset ${{ matrix.preset }}
+        run: cmake --preset ${{ matrix.preset }} -DFETCHCONTENT_BASE_DIR=${{ github.workspace }}/.fetchcontent-cache
 
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }} --parallel
+
+      - name: Show sccache stats and stop server
+        shell: bash
+        run: |
+          sccache --show-stats
+          sccache --stop-server || true
 
       - name: Run headless Catch2 tests
         run: ctest --preset ${{ matrix.preset }} --output-on-failure
