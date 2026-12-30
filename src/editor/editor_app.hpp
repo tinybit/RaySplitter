@@ -1,0 +1,81 @@
+#pragma once
+
+#include "core/result.hpp"
+#include "editor/file_dialogs.hpp"
+#include "editor/hierarchy_panel.hpp"
+#include "editor/inspector_panel.hpp"
+#include "editor/quad_viewport.hpp"
+#include "gfx/viewport_backend.hpp"
+#include "scene/picking.hpp"
+#include "scene/scene.hpp"
+#include "scene/undo_stack.hpp"
+
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <SDL3/SDL.h>
+#include <string>
+
+namespace rs::editor {
+
+struct AppLaunchOptions {
+    gfx::BackendType gfxBackend = gfx::BackendType::OpenGL;
+    std::optional<std::filesystem::path> initialScenePath;
+};
+
+/// Top-level editor application shell: SDL3 window loop, docking workspace, shortcuts,
+/// file operations, and orchestration of QuadViewport, HierarchyPanel, and InspectorPanel.
+class EditorApp {
+public:
+    EditorApp() = default;
+    ~EditorApp();
+
+    EditorApp(const EditorApp&) = delete;
+    EditorApp& operator=(const EditorApp&) = delete;
+
+    [[nodiscard]] core::Result<void> init(const AppLaunchOptions& options);
+    int run();
+    void shutdown();
+
+private:
+    void handleSdlEvent(const SDL_Event& event);
+    void handleGlobalShortcuts();
+    void drawMainMenuBar();
+    void drawDockspaceAndPanels();
+    void drawStatusBar();
+    void drawRenderStubModal();
+    void processCompletedFileDialogs();
+    void updateWindowTitle();
+
+    void actionNewScene();
+    void actionOpenSceneDialog();
+    void actionSaveScene();
+    void actionSaveSceneAsDialog();
+    void actionDuplicateSelected();
+    void actionDeleteSelected();
+    void actionUndo();
+    void actionRedo();
+    void loadSceneFromDisk(const std::filesystem::path& path);
+    void saveSceneToDisk(const std::filesystem::path& path);
+
+    SDL_Window* m_window = nullptr;
+    std::unique_ptr<gfx::IViewportBackend> m_backend;
+    bool m_sdlInitialized = false;
+    bool m_running = false;
+    bool m_dockLayoutInitialized = false;
+
+    scene::Scene m_scene;
+    scene::Selection m_selection{};
+    scene::UndoStack m_undoStack{};
+    bool m_dirty = false;
+    std::optional<std::filesystem::path> m_currentFilePath;
+    std::string m_statusMessage = "Ready";
+    bool m_showRenderStubModal = false;
+
+    QuadViewport m_quadViewport;
+    HierarchyPanel m_hierarchyPanel;
+    InspectorPanel m_inspectorPanel;
+    FileDialogs m_fileDialogs;
+};
+
+} // namespace rs::editor

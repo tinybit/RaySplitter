@@ -1,0 +1,254 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(RaySplitter VERSION 0.1.0 LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(RS_BUILD_TESTS "Build RaySplitter headless Catch2 unit tests" ON)
+
+include(FetchContent)
+
+# ------------------------------------------------------------------------------
+# Warning & Platform Hygiene Helper (applied strictly to RaySplitter targets)
+# ------------------------------------------------------------------------------
+function(rs_apply_warnings target_name)
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE /W4 /permissive- /Zc:__cplusplus /EHsc)
+        target_compile_definitions(${target_name} PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    else()
+        target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endfunction()
+
+# ------------------------------------------------------------------------------
+# Pinned Third-Party Dependencies
+# ------------------------------------------------------------------------------
+set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+set(SDL_STATIC ON CACHE BOOL "" FORCE)
+set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(SDL_AUDIO OFF CACHE BOOL "" FORCE)
+set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
+set(SDL_JOYSTICK OFF CACHE BOOL "" FORCE)
+set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
+set(SDL_SENSOR OFF CACHE BOOL "" FORCE)
+
+FetchContent_Declare(
+    SDL3
+    GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+    GIT_TAG release-3.4.22
+    GIT_SHALLOW TRUE
+)
+
+set(GLM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    glm
+    GIT_REPOSITORY https://github.com/g-truc/glm.git
+    GIT_TAG 1.0.3
+    GIT_SHALLOW TRUE
+)
+
+set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(
+    nlohmann_json
+    GIT_REPOSITORY https://github.com/nlohmann/json.git
+    GIT_TAG v3.12.0
+    GIT_SHALLOW TRUE
+)
+
+FetchContent_Declare(
+    imgui
+    GIT_REPOSITORY https://github.com/ocornut/imgui.git
+    GIT_TAG v1.93.1-docking
+    GIT_SHALLOW TRUE
+)
+
+FetchContent_Declare(
+    imguizmo
+    GIT_REPOSITORY https://github.com/CedricGuillemet/ImGuizmo.git
+    GIT_TAG 5b473bc30438dc128520b90b688745bca85c4a91
+)
+
+if(RS_BUILD_TESTS)
+    FetchContent_Declare(
+        Catch2
+        GIT_REPOSITORY https://github.com/catchorg/Catch2.git
+        GIT_TAG v3.16.1
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(SDL3 glm nlohmann_json imgui imguizmo Catch2)
+else()
+    FetchContent_MakeAvailable(SDL3 glm nlohmann_json imgui imguizmo)
+endif()
+
+# ------------------------------------------------------------------------------
+# Third-Party Wrapper Targets (SYSTEM includes keep external warnings silent)
+# ------------------------------------------------------------------------------
+add_library(rs_glad STATIC
+    third_party/glad/src/gl.c
+)
+target_include_directories(rs_glad SYSTEM PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/glad/include
+)
+
+# Core Dear ImGui (no platform/graphics backend leaked here)
+add_library(rs_imgui STATIC
+    ${imgui_SOURCE_DIR}/imgui.cpp
+    ${imgui_SOURCE_DIR}/imgui_draw.cpp
+    ${imgui_SOURCE_DIR}/imgui_tables.cpp
+    ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+)
+target_include_directories(rs_imgui SYSTEM PUBLIC
+    ${imgui_SOURCE_DIR}
+    ${imgui_SOURCE_DIR}/backends
+)
+
+# ImGuizmo (draws purely onto ImGui::GetWindowDrawList(); graphics-API agnostic)
+if(TARGET imguizmo)
+    # Exclude ImGuizmo's upstream target (which expects a global 'imgui' target and includes
+    # unused GraphEditor/Sequencer sources); we compile only ImGuizmo.cpp into rs_imguizmo.
+    set_target_properties(imguizmo PROPERTIES EXCLUDE_FROM_ALL TRUE)
+endif()
+add_library(rs_imguizmo STATIC
+    ${imguizmo_SOURCE_DIR}/src/ImGuizmo.cpp
+)
+target_include_directories(rs_imguizmo SYSTEM PUBLIC
+    ${imguizmo_SOURCE_DIR}/src
+)
+target_link_libraries(rs_imguizmo PUBLIC rs_imgui)
+
+# ------------------------------------------------------------------------------
+# Layer 1: rs_core (glm + C++20 stdlib only)
+# ------------------------------------------------------------------------------
+add_library(rs_core STATIC
+    src/core/log.cpp
+    src/core/math.cpp
+)
+target_include_directories(rs_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(rs_core PUBLIC glm::glm)
+rs_apply_warnings(rs_core)
+
+# ------------------------------------------------------------------------------
+# Layer 2: rs_scene (depends strictly on rs_core)
+# ------------------------------------------------------------------------------
+add_library(rs_scene STATIC
+    src/scene/camera.cpp
+    src/scene/primitive.cpp
+    src/scene/scene.cpp
+    src/scene/picking.cpp
+    src/scene/framebuffer.cpp
+    src/scene/undo_stack.cpp
+)
+target_link_libraries(rs_scene PUBLIC rs_core)
+rs_apply_warnings(rs_scene)
+
+# ------------------------------------------------------------------------------
+# Layer 3: rs_io (depends strictly on rs_scene + nlohmann_json)
+# ------------------------------------------------------------------------------
+add_library(rs_io STATIC
+    src/io/scene_json.cpp
+)
+target_link_libraries(rs_io PUBLIC rs_scene nlohmann_json::nlohmann_json)
+rs_apply_warnings(rs_io)
+
+# ------------------------------------------------------------------------------
+# Layer 4a: rs_gfx_api (Viewport backend interface — zero OpenGL/Metal/Vulkan)
+# ------------------------------------------------------------------------------
+add_library(rs_gfx_api STATIC
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
+)
+target_link_libraries(rs_gfx_api PUBLIC
+    rs_scene
+    rs_imgui
+    SDL3::SDL3-static
+)
+# Silence warnings only on third-party imgui_impl_sdl3.cpp while keeping ours strict
+set_source_files_properties(${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
+    PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>"
+)
+
+# ------------------------------------------------------------------------------
+# Layer 4a Backend: rs_gfx_opengl (OpenGL 4.1 Core — macOS, Windows, Linux)
+# ------------------------------------------------------------------------------
+find_package(OpenGL REQUIRED)
+
+# Third-party ImGui OpenGL3 backend isolated in its own target so warnings stay quiet cleanly
+add_library(rs_imgui_opengl3 STATIC
+    ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp
+)
+target_link_libraries(rs_imgui_opengl3 PUBLIC rs_imgui)
+
+add_library(rs_gfx_opengl STATIC
+    src/gfx/backends/opengl/gl_resources.cpp
+    src/gfx/backends/opengl/primitive_meshes.cpp
+    src/gfx/backends/opengl/opengl_backend.cpp
+    src/gfx/factory.cpp
+)
+target_link_libraries(rs_gfx_opengl PUBLIC
+    rs_gfx_api
+    PRIVATE
+    rs_imgui_opengl3
+    rs_glad
+    OpenGL::GL
+)
+if(APPLE)
+    target_compile_definitions(rs_gfx_opengl PRIVATE GL_SILENCE_DEPRECATION)
+endif()
+rs_apply_warnings(rs_gfx_opengl)
+
+# ------------------------------------------------------------------------------
+# Layer 5: rs_editor (depends ONLY on scene, io, gfx_api, imgui, imguizmo)
+# ------------------------------------------------------------------------------
+add_library(rs_editor STATIC
+    src/editor/file_dialogs.cpp
+    src/editor/quad_viewport.cpp
+    src/editor/hierarchy_panel.cpp
+    src/editor/inspector_panel.cpp
+    src/editor/editor_app.cpp
+)
+target_link_libraries(rs_editor PUBLIC
+    rs_scene
+    rs_io
+    rs_gfx_api
+    rs_imguizmo
+)
+rs_apply_warnings(rs_editor)
+
+# ------------------------------------------------------------------------------
+# Layer 6: Executable (wires concrete viewport backend at the app boundary)
+# ------------------------------------------------------------------------------
+add_executable(raysplitter
+    src/app/main.cpp
+)
+target_link_libraries(raysplitter PRIVATE
+    rs_editor
+    rs_gfx_opengl
+)
+rs_apply_warnings(raysplitter)
+
+# ------------------------------------------------------------------------------
+# Headless Unit Tests (zero SDL, ImGui, or GPU dependency)
+# ------------------------------------------------------------------------------
+if(RS_BUILD_TESTS)
+    enable_testing()
+    add_executable(rs_tests
+        tests/test_math.cpp
+        tests/test_camera.cpp
+        tests/test_primitives.cpp
+        tests/test_picking.cpp
+        tests/test_undo_stack.cpp
+        tests/test_scene_json.cpp
+    )
+    target_link_libraries(rs_tests PRIVATE
+        rs_io
+        Catch2::Catch2WithMain
+    )
+    rs_apply_warnings(rs_tests)
+
+    include(CTest)
+    include(Catch)
+    catch_discover_tests(rs_tests)
+endif()
