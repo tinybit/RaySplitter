@@ -78,14 +78,19 @@ public:
     /// Must be called on document replacement (New/Open), Undo/Redo, or destructive selection loss.
     void cancelActiveInteractions() noexcept;
 
+    /// Native multi-touch trackpad pinch-to-zoom hooks (fed from SDL_EVENT_PINCH_*).
+    void onPinchBegin() noexcept;
+    void onPinchUpdate(float scale) noexcept;
+    void onPinchEnd() noexcept;
+
 private:
     void syncPerspectiveOrbitCamera(ViewportPaneState& pane) const;
     bool drawSinglePane(uint32_t slot, float logicalWidth, float logicalHeight, scene::Scene& scene,
                         scene::Selection& selection, scene::UndoStack& undoStack,
                         gfx::IViewportBackend& backend);
     bool handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, scene::Scene& scene,
-                              scene::UndoStack& undoStack, float logicalWidth, float logicalHeight,
-                              bool isHovered);
+                              scene::UndoStack& undoStack, glm::vec2 imageMin, float logicalWidth,
+                              float logicalHeight, bool isHovered, bool leftPanActive);
     bool drawGizmoForPane(uint32_t slot, const ViewportPaneState& pane,
                           const scene::Camera& activeCam, glm::vec2 imageMin, glm::vec2 imageSize,
                           scene::Scene& scene, const scene::Selection& selection,
@@ -101,6 +106,15 @@ private:
     float m_translateSnap = 0.25f;
     float m_rotateSnapDeg = 15.0f;
     float m_scaleSnap = 0.1f;
+
+    // 1-finger Left-drag viewport panning state (distinguishes quick click pick vs pan drag)
+    std::optional<uint32_t> m_leftPanArmedSlot;
+    bool m_leftPanActive = false;
+
+    // Native trackpad multi-touch pinch-to-zoom state
+    bool m_pinchActive = false;
+    float m_pendingPinchScale = 1.0f;
+    std::optional<scene::Scene> m_pinchUndoSnapshot;
 
     // Undo coalescing across continuous ImGuizmo drags and locked Render Camera navigation
     bool m_gizmoWasUsing = false;

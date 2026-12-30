@@ -202,6 +202,12 @@ void EditorApp::handleSdlEvent(const SDL_Event& event) {
     } else if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && m_window != nullptr &&
                event.window.windowID == SDL_GetWindowID(m_window)) {
         m_running = false;
+    } else if (event.type == SDL_EVENT_PINCH_BEGIN) {
+        m_quadViewport.onPinchBegin();
+    } else if (event.type == SDL_EVENT_PINCH_UPDATE) {
+        m_quadViewport.onPinchUpdate(event.pinch.scale);
+    } else if (event.type == SDL_EVENT_PINCH_END) {
+        m_quadViewport.onPinchEnd();
     }
 }
 

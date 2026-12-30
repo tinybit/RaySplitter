@@ -222,3 +222,47 @@ TEST_CASE("Camera::frustumCornersWorld is symmetric and matches near/far dimensi
         CHECK(glm::length(corners[7] - corners[4]) == Catch::Approx(8.0f).margin(1e-4f));
     }
 }
+
+TEST_CASE("Camera::zoomOrthographicAt keeps world point under cursor stationary", "[camera]") {
+    using rs::scene::Camera;
+    using rs::scene::ProjectionType;
+
+    Camera cam;
+    cam.projection = ProjectionType::Orthographic;
+    cam.position = glm::vec3{2.0f, 50.0f, -3.0f};
+    cam.target = glm::vec3{2.0f, 0.0f, -3.0f};
+    cam.up = glm::vec3{0.0f, 0.0f, -1.0f};
+    cam.orthoHalfHeight = 8.0f;
+
+    const float aspect = 16.0f / 10.0f;
+    const glm::vec2 cursorUv{0.78f, 0.22f};
+
+    // Helper: intersect ortho ray with ground plane y = 0.
+    auto groundPointAt = [&](const Camera& c) {
+        const auto ray = c.screenPointToRay(cursorUv, aspect);
+        const float t = -ray.origin.y / ray.dir.y;
+        return ray.at(t);
+    };
+
+    const glm::vec3 pointBefore = groundPointAt(cam);
+
+    // Zoom in 2x toward off-center cursor
+    cam.zoomOrthographicAt(0.5f, cursorUv, aspect, 0.1f, 200.0f);
+    CHECK(cam.orthoHalfHeight == Catch::Approx(4.0f).margin(1e-5f));
+    checkVec3Near(groundPointAt(cam), pointBefore, 1e-4f);
+
+    // Zoom back out 3x toward same cursor
+    cam.zoomOrthographicAt(3.0f, cursorUv, aspect, 0.1f, 200.0f);
+    CHECK(cam.orthoHalfHeight == Catch::Approx(12.0f).margin(1e-5f));
+    checkVec3Near(groundPointAt(cam), pointBefore, 1e-4f);
+
+    // Zooming past min clamp still keeps the world point under cursor stationary
+    cam.zoomOrthographicAt(0.001f, cursorUv, aspect, 0.5f, 200.0f);
+    CHECK(cam.orthoHalfHeight == Catch::Approx(0.5f).margin(1e-5f));
+    checkVec3Near(groundPointAt(cam), pointBefore, 1e-4f);
+
+    // Further zoom-in while already clamped must be a no-op (zero drift)
+    const glm::vec3 posClamped = cam.position;
+    cam.zoomOrthographicAt(0.5f, cursorUv, aspect, 0.5f, 200.0f);
+    checkVec3Near(cam.position, posClamped, 1e-6f);
+}

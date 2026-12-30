@@ -182,4 +182,35 @@ std::array<glm::vec3, 8> Camera::frustumCornersWorld(float aspect, float visualN
     };
 }
 
+void Camera::zoomOrthographicAt(float zoomFactor, glm::vec2 uv01, float aspect, float minHalfHeight,
+                                float maxHalfHeight) noexcept {
+    if (!std::isfinite(zoomFactor) || zoomFactor <= 0.0f) {
+        return;
+    }
+
+    const float safeMin = std::max(minHalfHeight, core::kMinScale);
+    const float safeMax = std::max(maxHalfHeight, safeMin);
+    const float oldHalfH = std::clamp(safeOrthoHalfHeight(orthoHalfHeight), safeMin, safeMax);
+    const float newHalfH = std::clamp(oldHalfH * zoomFactor, safeMin, safeMax);
+    const float deltaHalfH = oldHalfH - newHalfH;
+    orthoHalfHeight = newHalfH;
+
+    if (std::abs(deltaHalfH) < 1e-7f) {
+        return;
+    }
+
+    const float safeAspect = safeAspectRatio(aspect);
+    const float clampedU = std::clamp(uv01.x, 0.0f, 1.0f);
+    const float clampedV = std::clamp(uv01.y, 0.0f, 1.0f);
+    const float ndcX = 2.0f * clampedU - 1.0f;
+    const float ndcY = 1.0f - 2.0f * clampedV;
+
+    // Shift camera in the view plane so the world point under `uv01` remains anchored:
+    // P_before - P_after = (oldHalfH - newHalfH) * (ndcX * aspect * right + ndcY * orthoUp).
+    const glm::vec3 shift =
+        (ndcX * deltaHalfH * safeAspect) * right() + (ndcY * deltaHalfH) * orthoUp();
+    position += shift;
+    target += shift;
+}
+
 } // namespace rs::scene
