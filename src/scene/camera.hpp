@@ -52,6 +52,11 @@ struct Camera {
     [[nodiscard]] std::array<glm::vec3, 8> frustumCornersWorld(float aspect, float visualNear,
                                                                float visualFar) const noexcept;
 
+    /// Zooms an orthographic camera by `zoomFactor` (< 1 zooms in, > 1 zooms out) while keeping
+    /// the world-space point under normalized screen UV `uv01` (top-left origin) stationary.
+    void zoomOrthographicAt(float zoomFactor, glm::vec2 uv01, float aspect, float minHalfHeight,
+                            float maxHalfHeight) noexcept;
+
     [[nodiscard]] bool operator==(const Camera&) const noexcept = default;
 };
 

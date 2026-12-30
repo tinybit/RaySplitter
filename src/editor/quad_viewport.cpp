@@ -26,7 +26,8 @@ constexpr float kOrbitMinDistance = 0.5f;
 constexpr float kOrbitMaxDistance = 200.0f;
 constexpr float kOrbitMaxPitchDeg = 89.0f;
 constexpr float kOrbitSensitivityDegPerPx = 0.35f;
-constexpr float kPickMaxDragDistanceSq = 16.0f; // 4 px click tolerance
+constexpr float kLeftPanDragThresholdPx = 4.0f;
+constexpr float kPickMaxDragDistanceSq = kLeftPanDragThresholdPx * kLeftPanDragThresholdPx;
 
 [[nodiscard]] const char* shadingModeLabel(gfx::ShadingMode mode) noexcept {
     switch (mode) {
@@ -257,8 +258,30 @@ void QuadViewport::cancelActiveInteractions() noexcept {
     }
     m_gizmoWasUsing = false;
     m_preDragSnapshot.reset();
+    m_leftPanArmedSlot.reset();
+    m_leftPanActive = false;
+    m_pinchActive = false;
+    m_pendingPinchScale = 1.0f;
+    m_pinchUndoSnapshot.reset();
     m_renderCamDragging = false;
     m_renderCamDragSnapshot.reset();
+}
+
+void QuadViewport::onPinchBegin() noexcept {
+    m_pinchActive = true;
+    m_pendingPinchScale = 1.0f;
+}
+
+void QuadViewport::onPinchUpdate(float scale) noexcept {
+    if (!std::isfinite(scale) || scale <= 0.0f) {
+        return;
+    }
+    const float clamped = std::clamp(scale, 0.25f, 4.0f);
+    m_pendingPinchScale = std::clamp(m_pendingPinchScale * clamped, 0.1f, 10.0f);
+}
+
+void QuadViewport::onPinchEnd() noexcept {
+    m_pinchActive = false;
 }
 
 void QuadViewport::syncPerspectiveOrbitCamera(ViewportPaneState& pane) const {
@@ -392,6 +415,23 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
             m_renderCamDragSnapshot.reset();
         }
     }
+
+    // Finalize coalesced locked Render Camera pinch undo once the multi-touch pinch ends.
+    if (!m_pinchActive && m_pinchUndoSnapshot.has_value()) {
+        if (*m_pinchUndoSnapshot != scene) {
+            undoStack.pushUndoState(std::move(*m_pinchUndoSnapshot), "Zoom Render Camera");
+        }
+        m_pinchUndoSnapshot.reset();
+    }
+
+    // Clear 1-finger left-pan state once left mouse button is released anywhere.
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        m_leftPanArmedSlot.reset();
+        m_leftPanActive = false;
+    }
+
+    // Consume accumulated per-frame pinch scale cleanly so it never replays on the next frame.
+    m_pendingPinchScale = 1.0f;
 
     ImGui::End();
     return sceneMutated;
@@ -542,8 +582,11 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     bool sceneMutated = false;
 
     const bool gizmoActiveBefore = m_gizmoWasUsing;
+    const bool leftPanOwnsOtherPane =
+        m_leftPanActive && m_leftPanArmedSlot.has_value() && (*m_leftPanArmedSlot != slot);
     const bool allowGizmoInteraction =
-        m_gizmoWasUsing ? (slot == m_gizmoOwnerSlot) : (imageHovered || slot == m_activeSlot);
+        !m_leftPanActive &&
+        (m_gizmoWasUsing ? (slot == m_gizmoOwnerSlot) : (imageHovered || slot == m_activeSlot));
 
     const bool gizmoDrawn =
         (m_tool != GizmoTool::Select) && !selection.isEmpty() &&
@@ -560,15 +603,36 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     const bool gizmoUsing = gizmoDrawn && ImGuizmo::IsUsingAny();
     const bool gizmoActiveAfter = m_gizmoWasUsing;
 
-    // Viewport navigation (skip Alt+Left orbit when hovering/dragging gizmo).
-    if (!gizmoActiveBefore && !gizmoActiveAfter && !gizmoUsing) {
-        sceneMutated |=
-            handlePaneNavigation(slot, pane, scene, undoStack, canvasW, canvasH, imageHovered);
+    // Arm 1-finger Left-drag viewport pan when a clean click starts inside this pane outside any
+    // gizmo handle. Short clicks (< 4 px) fall through to CPU ray-picking on release.
+    if (imageHovered && !io.KeyAlt && !gizmoOver && !gizmoUsing && !gizmoActiveBefore &&
+        !gizmoActiveAfter && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        m_leftPanArmedSlot = slot;
+        m_leftPanActive = false;
     }
 
-    // CPU ray-picking on clean left-click release inside this viewport.
+    const bool leftPanArmedForThisPane =
+        m_leftPanArmedSlot.has_value() && (*m_leftPanArmedSlot == slot);
+    if (leftPanArmedForThisPane && !gizmoUsing && !gizmoActiveBefore && !gizmoActiveAfter &&
+        ImGui::IsMouseDragging(ImGuiMouseButton_Left, kLeftPanDragThresholdPx)) {
+        m_leftPanActive = true;
+    }
+
+    const bool leftPanForThisPane = leftPanArmedForThisPane && m_leftPanActive;
+    if (leftPanForThisPane) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    }
+
+    // Viewport navigation (skip when gizmo is active or another pane owns an active left-pan).
+    if (!gizmoActiveBefore && !gizmoActiveAfter && !gizmoUsing && !leftPanOwnsOtherPane) {
+        sceneMutated |=
+            handlePaneNavigation(slot, pane, scene, undoStack, glm::vec2{imageMin.x, imageMin.y},
+                                 canvasW, canvasH, imageHovered, leftPanForThisPane);
+    }
+
+    // CPU ray-picking on clean short left-click release inside this viewport.
     if (imageHovered && !io.KeyAlt && !gizmoOver && !gizmoUsing && !gizmoActiveBefore &&
-        !gizmoActiveAfter && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+        !gizmoActiveAfter && !m_leftPanActive && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
         const ImVec2 clickPos = io.MouseClickedPos[ImGuiMouseButton_Left];
         const bool clickedInside = clickPos.x >= imageMin.x && clickPos.x <= imageMin.x + canvasW &&
                                    clickPos.y >= imageMin.y && clickPos.y <= imageMin.y + canvasH;
@@ -596,20 +660,41 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
 }
 
 bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, scene::Scene& scene,
-                                        scene::UndoStack& undoStack, float logicalWidth,
-                                        float logicalHeight, bool isHovered) {
-    (void)logicalWidth;
-    if (!isHovered) {
+                                        scene::UndoStack& undoStack, glm::vec2 imageMin,
+                                        float logicalWidth, float logicalHeight, bool isHovered,
+                                        bool leftPanActive) {
+    if (!isHovered && !leftPanActive) {
         return false;
     }
 
     const ImGuiIO& io = ImGui::GetIO();
+    const float safeWidth = std::max(1.0f, logicalWidth);
     const float safeHeight = std::max(1.0f, logicalHeight);
+    const float aspect = safeWidth / safeHeight;
 
-    // Orthographic panes (Top, Front, Right): 1:1 world-space pan + exponential wheel zoom.
+    const bool hasWheel = isHovered && (io.MouseWheel != 0.0f);
+    const bool hasPinch = isHovered && (std::abs(m_pendingPinchScale - 1.0f) > 1e-5f);
+    const bool hasZoom = hasWheel || hasPinch;
+
+    // Combine mouse wheel / 2-finger scroll and native multi-touch pinch (scale > 1 zooms in).
+    float zoomFactor = 1.0f;
+    if (hasWheel) {
+        zoomFactor *= std::pow(0.9f, io.MouseWheel);
+    }
+    if (hasPinch) {
+        zoomFactor /= m_pendingPinchScale;
+    }
+
+    const glm::vec2 cursorUv{
+        std::clamp((io.MousePos.x - imageMin.x) / safeWidth, 0.0f, 1.0f),
+        std::clamp((io.MousePos.y - imageMin.y) / safeHeight, 0.0f, 1.0f),
+    };
+
+    // Orthographic panes (Top, Front, Right): 1-finger/Right/Middle pan + cursor-anchored zoom.
     if (pane.isOrtho) {
-        const bool panDrag = ImGui::IsMouseDragging(ImGuiMouseButton_Right, 0.0f) ||
-                             ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f);
+        const bool panDrag =
+            leftPanActive || (isHovered && (ImGui::IsMouseDragging(ImGuiMouseButton_Right, 0.0f) ||
+                                            ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f)));
         if (panDrag && (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f)) {
             const float worldPerPixel = (2.0f * pane.camera.orthoHalfHeight) / safeHeight;
             const glm::vec3 move =
@@ -619,18 +704,18 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
             pane.camera.target += move;
         }
 
-        if (io.MouseWheel != 0.0f) {
-            const float zoomFactor = std::pow(0.9f, io.MouseWheel);
-            pane.camera.orthoHalfHeight = std::clamp(pane.camera.orthoHalfHeight * zoomFactor,
-                                                     kOrthoMinHalfHeight, kOrthoMaxHalfHeight);
+        if (hasZoom) {
+            pane.camera.zoomOrthographicAt(zoomFactor, cursorUv, aspect, kOrthoMinHalfHeight,
+                                           kOrthoMaxHalfHeight);
         }
         return false;
     }
 
-    const bool altLeftDrag = io.KeyAlt && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f);
-    const bool rightDrag = ImGui::IsMouseDragging(ImGuiMouseButton_Right, 0.0f);
-    const bool middleDrag = ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f);
-    const bool panDrag = middleDrag || (io.KeyShift && rightDrag);
+    const bool altLeftDrag =
+        isHovered && io.KeyAlt && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f);
+    const bool rightDrag = isHovered && ImGui::IsMouseDragging(ImGuiMouseButton_Right, 0.0f);
+    const bool middleDrag = isHovered && ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f);
+    const bool panDrag = leftPanActive || middleDrag || (io.KeyShift && rightDrag);
     const bool orbitDrag = !panDrag && (rightDrag || altLeftDrag);
 
     // Locked Render Camera navigation mutates the scene directly (with undo coalescing).
@@ -638,19 +723,21 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
         scene::Camera& cam = scene.renderCamera();
         const bool hasDragMotion =
             (panDrag || orbitDrag) && (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f);
-        const bool hasWheel = io.MouseWheel != 0.0f;
 
-        if (!hasDragMotion && !hasWheel) {
+        if (!hasDragMotion && !hasZoom) {
             return false;
         }
 
-        // Capture a single pre-drag snapshot when continuous navigation begins.
+        // Capture a single pre-drag snapshot when continuous drag or pinch navigation begins.
         if (hasDragMotion && !m_renderCamDragging) {
             m_renderCamDragging = true;
             m_renderCamDragSnapshot = scene;
         }
+        if (hasPinch && !m_pinchUndoSnapshot.has_value()) {
+            m_pinchUndoSnapshot = scene;
+        }
         std::optional<scene::Scene> wheelBefore;
-        if (hasWheel && !m_renderCamDragging) {
+        if (hasWheel && !m_renderCamDragging && !m_pinchActive) {
             wheelBefore = scene;
         }
 
@@ -688,10 +775,9 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
                 mutated = true;
             }
 
-            if (hasWheel) {
-                const float zoomFactor = std::pow(0.9f, io.MouseWheel);
-                cam.orthoHalfHeight = std::clamp(cam.orthoHalfHeight * zoomFactor,
-                                                 kOrthoMinHalfHeight, kOrthoMaxHalfHeight);
+            if (hasZoom) {
+                cam.zoomOrthographicAt(zoomFactor, cursorUv, aspect, kOrthoMinHalfHeight,
+                                       kOrthoMaxHalfHeight);
                 mutated = true;
             }
         } else {
@@ -730,16 +816,16 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
                 mutated = true;
             }
 
-            if (hasWheel) {
-                // Recompute offset after any same-frame orbit so wheel zoom never clobbers orbit.
+            if (hasZoom) {
+                // Recompute offset after any same-frame orbit so zoom never clobbers orbit.
                 offset = cam.position - cam.target;
                 dist = glm::length(offset);
                 if (dist < 0.05f) {
                     offset = glm::vec3{0.0f, 0.0f, 1.0f};
                     dist = 1.0f;
                 }
-                const float newDist = std::clamp(dist * std::pow(0.9f, io.MouseWheel),
-                                                 kOrbitMinDistance, kOrbitMaxDistance);
+                const float newDist =
+                    std::clamp(dist * zoomFactor, kOrbitMinDistance, kOrbitMaxDistance);
                 cam.position = cam.target + (offset / dist) * newDist;
                 mutated = true;
             }
@@ -769,8 +855,7 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
         syncPerspectiveOrbitCamera(pane);
     }
 
-    if (io.MouseWheel != 0.0f) {
-        const float zoomFactor = std::pow(0.9f, io.MouseWheel);
+    if (hasZoom) {
         pane.orbitDistance =
             std::clamp(pane.orbitDistance * zoomFactor, kOrbitMinDistance, kOrbitMaxDistance);
         syncPerspectiveOrbitCamera(pane);

@@ -57,9 +57,10 @@ build\windows-debug\raysplitter.exe
 | Toggle World / Local gizmo space | `X` |
 | Maximize active viewport / Quad view | `Alt+W` |
 | Frame selected object (active / all views) | `F` / `Shift+F` |
-| Ortho Pan / Zoom | Right- or Middle-drag / Scroll wheel |
-| Perspective Orbit / Pan / Dolly | Right-drag (or `Alt+Left-drag`) / Middle-drag / Scroll wheel |
-| Pick object / light / Render Camera | Left-click in any viewport |
+| Pick object / light / Render Camera | 1-finger click / Left-click in any viewport |
+| Pan / translate viewport (all 4 views) | 1-finger click-drag (outside gizmo) or Middle-drag |
+| Orbit Perspective / Render Camera (pan Ortho) | 2-finger click-drag / Right-drag (or `Alt+Left-drag` in Perspective) |
+| Zoom (cursor-anchored in Ortho views) | 2-finger trackpad pinch or Scroll wheel |
 | Undo / Redo | `Cmd+Z` / `Cmd+Shift+Z` (`Ctrl+Z` / `Ctrl+Y` on Windows/Linux) |
 | Duplicate / Delete selected | `Cmd+D` / `Delete` or `Backspace` |
 | New / Open / Save / Save As | `Cmd+N` / `Cmd+O` / `Cmd+S` / `Cmd+Shift+S` |
