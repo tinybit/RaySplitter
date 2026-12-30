@@ -1,6 +1,8 @@
-# Build outputs
+# Build outputs & caches
 /build/
 /out/
+/.fetchcontent-cache/
+/.sccache/
 CMakeUserPresets.json
 
 # IDE / OS metadata
