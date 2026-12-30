@@ -23,7 +23,9 @@ Requires CMake 3.24+, Ninja, and a C++20 compiler (Clang, GCC, or MSVC). All thi
 cmake --preset macos-debug
 cmake --build --preset macos-debug --parallel
 ctest --preset macos-debug --output-on-failure
-./build/macos-debug/raysplitter
+open build/macos-debug/RaySplitter.app
+# Or run directly from terminal (keeps stdout/stderr + still shows native Dock icon):
+./build/macos-debug/RaySplitter.app/Contents/MacOS/RaySplitter
 ```
 
 ### Linux

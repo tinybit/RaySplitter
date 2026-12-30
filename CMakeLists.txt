@@ -218,11 +218,44 @@ target_link_libraries(rs_editor PUBLIC
 rs_apply_warnings(rs_editor)
 
 # ------------------------------------------------------------------------------
-# Layer 6: Executable (wires concrete viewport backend at the app boundary)
+# Layer 6: Executable (wires concrete viewport backend + native OS app icons)
 # ------------------------------------------------------------------------------
-add_executable(raysplitter
-    src/app/main.cpp
-)
+if(APPLE)
+    set(RS_MACOS_ICON "${CMAKE_CURRENT_SOURCE_DIR}/resources/icons/RaySplitter.icns")
+    set_source_files_properties(${RS_MACOS_ICON} PROPERTIES
+        MACOSX_PACKAGE_LOCATION "Resources"
+    )
+    add_executable(raysplitter MACOSX_BUNDLE
+        src/app/main.cpp
+        ${RS_MACOS_ICON}
+    )
+    set_target_properties(raysplitter PROPERTIES
+        OUTPUT_NAME "RaySplitter"
+        MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Info.plist.in"
+        MACOSX_BUNDLE_BUNDLE_NAME "RaySplitter"
+        MACOSX_BUNDLE_GUI_IDENTIFIER "com.tinybit.raysplitter"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_ICON_FILE "RaySplitter.icns"
+    )
+elseif(WIN32)
+    set(RS_WINDOWS_ICON_PATH "${CMAKE_CURRENT_SOURCE_DIR}/resources/icons/RaySplitter.ico")
+    set(RS_WINDOWS_RC "${CMAKE_CURRENT_BINARY_DIR}/raysplitter.rc")
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/raysplitter.rc.in"
+        "${RS_WINDOWS_RC}"
+        @ONLY
+    )
+    add_executable(raysplitter
+        src/app/main.cpp
+        ${RS_WINDOWS_RC}
+    )
+else()
+    add_executable(raysplitter
+        src/app/main.cpp
+    )
+endif()
+
 target_link_libraries(raysplitter PRIVATE
     rs_editor
     rs_gfx_opengl
