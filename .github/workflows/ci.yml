@@ -47,6 +47,7 @@ jobs:
             libxi-dev \
             libxfixes-dev \
             libxss-dev \
+            libxtst-dev \
             libwayland-dev \
             libxkbcommon-dev \
             libegl-dev \

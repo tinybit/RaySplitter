@@ -30,8 +30,8 @@ ctest --preset macos-debug --output-on-failure
 Install X11/Wayland/OpenGL dev headers for SDL3 (e.g. Ubuntu/Debian):
 ```bash
 sudo apt-get install ninja-build pkg-config libx11-dev libxext-dev libxrandr-dev \
-  libxcursor-dev libxi-dev libxfixes-dev libxss-dev libwayland-dev libxkbcommon-dev \
-  libgl1-mesa-dev libdbus-1-dev
+  libxcursor-dev libxi-dev libxfixes-dev libxss-dev libxtst-dev libwayland-dev \
+  libxkbcommon-dev libegl-dev libgl1-mesa-dev libdbus-1-dev
 ```
 Then build and run:
 ```bash
