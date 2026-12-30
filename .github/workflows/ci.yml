@@ -20,7 +20,52 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+  packages: read
+
 jobs:
+  build-and-test-linux:
+    name: Build & Test (Linux)
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/tinybit/raysplitter-ci-linux:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    env:
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache
+      SCCACHE_CACHE_SIZE: 1G
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache sccache objects
+        uses: actions/cache@v4
+        with:
+          path: .sccache
+          key: Linux-container-sccache-v1-${{ hashFiles('cmake/deps_versions.cmake') }}-${{ github.sha }}
+          restore-keys: |
+            Linux-container-sccache-v1-${{ hashFiles('cmake/deps_versions.cmake') }}-
+            Linux-container-sccache-v1-
+
+      - name: Configure
+        run: cmake --preset linux-debug -DRS_DEPS_PREFIX=/opt/raysplitter-deps
+
+      - name: Build
+        run: cmake --build --preset linux-debug --parallel
+
+      - name: Show sccache stats and stop server
+        shell: bash
+        run: |
+          sccache --show-stats
+          sccache --stop-server || true
+
+      - name: Run headless Catch2 tests
+        run: ctest --preset linux-debug --output-on-failure
+
   build-and-test:
     strategy:
       fail-fast: false
@@ -29,9 +74,6 @@ jobs:
           - name: macOS
             os: macos-latest
             preset: macos-debug
-          - name: Linux
-            os: ubuntu-latest
-            preset: linux-debug
           - name: Windows
             os: windows-latest
             preset: windows-debug
@@ -64,31 +106,6 @@ jobs:
         with:
           path: .deps-prefix
           key: ${{ runner.os }}-${{ matrix.preset }}-deps-prefix-v1-${{ hashFiles('cmake/deps_versions.cmake', 'cmake/deps/CMakeLists.txt') }}
-
-      - name: Install Linux build dependencies (full on cold cache, GL only on warm)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          if [ "${{ steps.deps-cache.outputs.cache-hit }}" != "true" ]; then
-            sudo apt-get install -y --no-install-recommends \
-              ninja-build \
-              pkg-config \
-              libx11-dev \
-              libxext-dev \
-              libxrandr-dev \
-              libxcursor-dev \
-              libxi-dev \
-              libxfixes-dev \
-              libxss-dev \
-              libxtst-dev \
-              libwayland-dev \
-              libxkbcommon-dev \
-              libegl-dev \
-              libgl1-mesa-dev \
-              libdbus-1-dev
-          else
-            sudo apt-get install -y --no-install-recommends ninja-build libgl1-mesa-dev
-          fi
 
       - name: Build prebuilt dependency prefix (only on cache miss)
         if: steps.deps-cache.outputs.cache-hit != 'true'
