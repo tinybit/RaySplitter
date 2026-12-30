@@ -41,7 +41,7 @@ jobs:
 
     env:
       SCCACHE_DIR: ${{ github.workspace }}/.sccache
-      SCCACHE_CACHE_SIZE: 2G
+      SCCACHE_CACHE_SIZE: 1G
 
     steps:
       - name: Checkout
@@ -51,27 +51,6 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install ninja
 
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            ninja-build \
-            pkg-config \
-            libx11-dev \
-            libxext-dev \
-            libxrandr-dev \
-            libxcursor-dev \
-            libxi-dev \
-            libxfixes-dev \
-            libxss-dev \
-            libxtst-dev \
-            libwayland-dev \
-            libxkbcommon-dev \
-            libegl-dev \
-            libgl1-mesa-dev \
-            libdbus-1-dev
-
       - name: Setup MSVC environment
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
@@ -79,23 +58,55 @@ jobs:
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
-      - name: Cache FetchContent sources
+      - name: Cache prebuilt dependency prefix
+        id: deps-cache
         uses: actions/cache@v4
         with:
-          path: .fetchcontent-cache
-          key: ${{ runner.os }}-deps-v1-${{ hashFiles('CMakeLists.txt') }}
+          path: .deps-prefix
+          key: ${{ runner.os }}-${{ matrix.preset }}-deps-prefix-v1-${{ hashFiles('cmake/deps_versions.cmake', 'cmake/deps/CMakeLists.txt') }}
+
+      - name: Install Linux build dependencies (full on cold cache, GL only on warm)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          if [ "${{ steps.deps-cache.outputs.cache-hit }}" != "true" ]; then
+            sudo apt-get install -y --no-install-recommends \
+              ninja-build \
+              pkg-config \
+              libx11-dev \
+              libxext-dev \
+              libxrandr-dev \
+              libxcursor-dev \
+              libxi-dev \
+              libxfixes-dev \
+              libxss-dev \
+              libxtst-dev \
+              libwayland-dev \
+              libxkbcommon-dev \
+              libegl-dev \
+              libgl1-mesa-dev \
+              libdbus-1-dev
+          else
+            sudo apt-get install -y --no-install-recommends ninja-build libgl1-mesa-dev
+          fi
+
+      - name: Build prebuilt dependency prefix (only on cache miss)
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        run: |
+          cmake -S cmake/deps -B build-deps -G Ninja -DCMAKE_BUILD_TYPE=Debug "-DCMAKE_INSTALL_PREFIX=${{ github.workspace }}/.deps-prefix"
+          cmake --build build-deps --parallel
 
       - name: Cache sccache objects
         uses: actions/cache@v4
         with:
           path: .sccache
-          key: ${{ runner.os }}-sccache-v1-${{ hashFiles('CMakeLists.txt') }}-${{ github.sha }}
+          key: ${{ runner.os }}-${{ matrix.preset }}-sccache-v2-${{ hashFiles('cmake/deps_versions.cmake') }}-${{ github.sha }}
           restore-keys: |
-            ${{ runner.os }}-sccache-v1-${{ hashFiles('CMakeLists.txt') }}-
-            ${{ runner.os }}-sccache-v1-
+            ${{ runner.os }}-${{ matrix.preset }}-sccache-v2-${{ hashFiles('cmake/deps_versions.cmake') }}-
+            ${{ runner.os }}-${{ matrix.preset }}-sccache-v2-
 
       - name: Configure
-        run: cmake --preset ${{ matrix.preset }} -DFETCHCONTENT_BASE_DIR=${{ github.workspace }}/.fetchcontent-cache
+        run: cmake --preset ${{ matrix.preset }} "-DRS_DEPS_PREFIX=${{ github.workspace }}/.deps-prefix"
 
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }} --parallel

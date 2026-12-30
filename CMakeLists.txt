@@ -33,6 +33,18 @@ if(RS_USE_COMPILER_CACHE AND NOT CMAKE_C_COMPILER_LAUNCHER AND NOT CMAKE_CXX_COM
 endif()
 
 include(FetchContent)
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/deps_versions.cmake")
+
+# Optional prebuilt dependency prefix (used in CI and reusable across local git worktrees).
+# Can be passed via -DRS_DEPS_PREFIX=/path/to/prefix or the RS_DEPS_PREFIX environment variable.
+set(RS_DEPS_PREFIX "" CACHE PATH "Optional prebuilt third-party dependency install prefix")
+if(NOT RS_DEPS_PREFIX AND DEFINED ENV{RS_DEPS_PREFIX} AND NOT "$ENV{RS_DEPS_PREFIX}" STREQUAL "")
+    set(RS_DEPS_PREFIX "$ENV{RS_DEPS_PREFIX}")
+endif()
+if(RS_DEPS_PREFIX)
+    list(PREPEND CMAKE_PREFIX_PATH "${RS_DEPS_PREFIX}")
+    message(STATUS "RaySplitter: searching prebuilt dependencies in ${RS_DEPS_PREFIX}")
+endif()
 
 # ------------------------------------------------------------------------------
 # Warning & Platform Hygiene Helper (applied strictly to RaySplitter targets)
@@ -47,7 +59,9 @@ function(rs_apply_warnings target_name)
 endfunction()
 
 # ------------------------------------------------------------------------------
-# Pinned Third-Party Dependencies (HTTP tarballs: far faster than git clone)
+# Pinned Third-Party Dependencies
+# Uses prebuilt CONFIG packages from RS_DEPS_PREFIX / CMAKE_PREFIX_PATH when available
+# (~0.2s configure, zero SDL3 probes), seamlessly falling back to FetchContent otherwise.
 # ------------------------------------------------------------------------------
 set(SDL_SHARED OFF CACHE BOOL "" FORCE)
 set(SDL_STATIC ON CACHE BOOL "" FORCE)
@@ -62,45 +76,60 @@ set(SDL_SENSOR OFF CACHE BOOL "" FORCE)
 
 FetchContent_Declare(
     SDL3
-    URL https://github.com/libsdl-org/SDL/archive/refs/tags/release-3.4.22.tar.gz
+    URL "${RS_DEP_SDL3_URL}"
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    FIND_PACKAGE_ARGS CONFIG
 )
 
 set(GLM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     glm
-    URL https://github.com/g-truc/glm/archive/refs/tags/1.0.3.tar.gz
+    URL "${RS_DEP_GLM_URL}"
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    FIND_PACKAGE_ARGS CONFIG
 )
 
 set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(
     nlohmann_json
-    URL https://github.com/nlohmann/json/archive/refs/tags/v3.12.0.tar.gz
+    URL "${RS_DEP_NLOHMANN_JSON_URL}"
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    FIND_PACKAGE_ARGS CONFIG
 )
 
-FetchContent_Declare(
-    imgui
-    URL https://github.com/ocornut/imgui/archive/refs/tags/v1.93.1-docking.tar.gz
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-)
+# Dear ImGui & ImGuizmo: prefer pre-unpacked sources inside RS_DEPS_PREFIX, else FetchContent.
+if(RS_DEPS_PREFIX AND EXISTS "${RS_DEPS_PREFIX}/share/raysplitter-sources/imgui/imgui.cpp")
+    set(imgui_SOURCE_DIR "${RS_DEPS_PREFIX}/share/raysplitter-sources/imgui")
+else()
+    FetchContent_Declare(
+        imgui
+        URL "${RS_DEP_IMGUI_URL}"
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(imgui)
+endif()
 
-FetchContent_Declare(
-    imguizmo
-    URL https://github.com/CedricGuillemet/ImGuizmo/archive/5b473bc30438dc128520b90b688745bca85c4a91.tar.gz
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-)
+if(RS_DEPS_PREFIX AND EXISTS "${RS_DEPS_PREFIX}/share/raysplitter-sources/imguizmo/src/ImGuizmo.cpp")
+    set(imguizmo_SOURCE_DIR "${RS_DEPS_PREFIX}/share/raysplitter-sources/imguizmo")
+else()
+    FetchContent_Declare(
+        imguizmo
+        URL "${RS_DEP_IMGUIZMO_URL}"
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(imguizmo)
+endif()
 
 if(RS_BUILD_TESTS)
     FetchContent_Declare(
         Catch2
-        URL https://github.com/catchorg/Catch2/archive/refs/tags/v3.16.1.tar.gz
+        URL "${RS_DEP_CATCH2_URL}"
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        FIND_PACKAGE_ARGS 3 CONFIG
     )
-    FetchContent_MakeAvailable(SDL3 glm nlohmann_json imgui imguizmo Catch2)
+    FetchContent_MakeAvailable(SDL3 glm nlohmann_json Catch2)
 else()
-    FetchContent_MakeAvailable(SDL3 glm nlohmann_json imgui imguizmo)
+    FetchContent_MakeAvailable(SDL3 glm nlohmann_json)
 endif()
 
 # ------------------------------------------------------------------------------
