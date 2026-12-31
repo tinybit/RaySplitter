@@ -13,6 +13,7 @@
 #include <glm/gtc/type_ptr.hpp>
 #include <imgui.h>
 #include <optional>
+#include <SDL3/SDL.h>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -21,12 +22,15 @@ namespace rs::editor {
 
 namespace {
 
-constexpr float kMinZoom = 0.1f;
+constexpr float kMinZoom = 0.02f;
+constexpr float kMinFitScale = 0.005f;
 constexpr float kMaxZoom = 16.0f;
 constexpr float kZoomStepBase = 1.15f;
 constexpr float kCanvasPaddingPx = 16.0f;
 constexpr float kMinVisibleImageMarginPx = 32.0f;
 constexpr float kPixelHighlightMinScale = 4.0f;
+constexpr int kMinRenderWindowWidth = 600;
+constexpr int kMinRenderWindowHeight = 400;
 constexpr int kMinRenderDim = 16;
 constexpr int kMaxRenderDim = 16384;
 constexpr int64_t kLiveUploadIntervalMs = 65;
@@ -231,8 +235,35 @@ void RenderPanel::trackOptionWidgetUndo(const scene::Scene& sceneBeforeWidget, b
     }
 }
 
-bool RenderPanel::drawQuickRenderOptions(scene::Scene& scene, scene::UndoStack& undoStack) {
-    if (!ImGui::CollapsingHeader("Render Options")) {
+glm::vec3 RenderPanel::resolveFocusTarget(const scene::Scene& scene,
+                                          const scene::Selection& selection) const noexcept {
+    if (selection.kind == scene::SelectionKind::Object) {
+        if (const auto* obj = scene.findObject(core::ObjectId{selection.id})) {
+            return obj->transform.position;
+        }
+    } else if (selection.kind == scene::SelectionKind::Light) {
+        if (const auto* light = scene.findLight(core::LightId{selection.id})) {
+            return light->transform.position;
+        }
+    }
+
+    glm::vec3 sum{0.0f};
+    size_t visibleCount = 0;
+    for (const auto& obj : scene.objects()) {
+        if (obj.visible) {
+            sum += obj.transform.position;
+            ++visibleCount;
+        }
+    }
+    if (visibleCount > 0) {
+        return sum / static_cast<float>(visibleCount);
+    }
+    return glm::vec3{0.0f};
+}
+
+bool RenderPanel::drawQuickRenderOptions(scene::Scene& scene, const scene::Selection& selection,
+                                         scene::UndoStack& undoStack) {
+    if (!ImGui::CollapsingHeader("Render Settings")) {
         flushPendingUndo(scene, undoStack);
         return false;
     }
@@ -603,12 +634,29 @@ bool RenderPanel::drawQuickRenderOptions(scene::Scene& scene, scene::UndoStack& 
                 }
                 trackOptionWidgetUndo(before, edited, undoStack, "Edit DoF Focus Distance");
             }
+
+            if (ImGui::Button("Focus on Selected")) {
+                const float dist = glm::length(resolveFocusTarget(scene, selection) -
+                                               scene.renderCamera().position);
+                if (std::isfinite(dist)) {
+                    const float clampedDist = std::clamp(dist, 0.1f, 200.0f);
+                    if (clampedDist != rs.focusDistance) {
+                        flushPendingUndo(scene, undoStack);
+                        undoStack.pushUndoState(scene, "Focus DoF on Selected");
+                        rs.focusDistance = clampedDist;
+                        mutated = true;
+                    }
+                }
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Set focus distance to selected object/light (or scene center)");
+            }
             ImGui::Unindent();
         }
 
         ImGui::PopItemWidth();
 
-        // Right column: Ray depth, tone mapping, ray-tracing features, and distance fog
+        // Right column: Ray depth, environment, tone mapping, ray-tracing features, fog & threads
         ImGui::TableSetColumnIndex(1);
         ImGui::PushItemWidth(150.0f);
 
@@ -632,6 +680,40 @@ bool RenderPanel::drawQuickRenderOptions(scene::Scene& scene, scene::UndoStack& 
                 mutated = true;
             }
             trackOptionWidgetUndo(before, edited, undoStack, "Edit Exposure");
+        }
+
+        {
+            const scene::Scene before = scene;
+            const bool edited = ImGui::ColorEdit3("Background", glm::value_ptr(rs.backgroundColor));
+            if (edited) {
+                mutated = true;
+            }
+            trackOptionWidgetUndo(before, edited, undoStack, "Edit Background Color");
+        }
+
+        {
+            const scene::Scene before = scene;
+            const bool edited =
+                ImGui::SliderFloat("Ambient", &rs.ambientStrength, 0.0f, 1.0f, "%.2f");
+            if (edited) {
+                rs.ambientStrength = std::clamp(rs.ambientStrength, 0.0f, 1.0f);
+                mutated = true;
+            }
+            trackOptionWidgetUndo(before, edited, undoStack, "Edit Ambient Strength");
+        }
+
+        {
+            int threads = static_cast<int>(rs.threadCount);
+            const scene::Scene before = scene;
+            const bool edited = ImGui::DragInt("Threads (0=Auto)", &threads, 0.25f, 0, 256);
+            if (edited) {
+                rs.threadCount = static_cast<uint32_t>(std::clamp(threads, 0, 256));
+                mutated = true;
+            }
+            trackOptionWidgetUndo(before, edited, undoStack, "Edit Thread Count");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Number of CPU worker threads (0 uses all available cores)");
+            }
         }
 
         ImGui::PopItemWidth();
@@ -776,6 +858,7 @@ void RenderPanel::ensureEngineSelected() {
 
 void RenderPanel::startRender(const scene::Scene& scene) {
     m_open = true;
+    m_requestFocus = true;
     ensureEngineSelected();
 
     if (!m_engine) {
@@ -822,6 +905,7 @@ void RenderPanel::shutdown() {
     }
     m_displayTexture = {};
     m_uploadedRevision = 0;
+    m_configuredWindowId = 0;
     m_lastTextureUploadTime = {};
 }
 
@@ -902,21 +986,63 @@ std::string RenderPanel::statusSummary() const {
     }
 }
 
-bool RenderPanel::draw(scene::Scene& scene, scene::UndoStack& undoStack,
-                       gfx::IViewportBackend& backend, bool& outRequestSavePng) {
+bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
+                       scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
+                       bool& outRequestSavePng) {
     outRequestSavePng = false;
     if (!m_open) {
+        m_configuredWindowId = 0;
         flushPendingUndo(scene, undoStack);
         return false;
     }
 
-    ImGui::SetNextWindowSize(ImVec2(980.0f, 680.0f), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Render Output", &m_open)) {
+    // Force Render Output to always live in its own real native OS window (never trapped inside
+    // the main editor viewport), with a genuine OS title bar (native traffic lights / resize /
+    // multi-monitor drag) and no duplicate ImGui title bar underneath.
+    const bool multiViewport = (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0;
+    ImGuiWindowFlags windowFlags = ImGuiWindowFlags_NoDocking;
+    if (multiViewport) {
+        ImGuiWindowClass renderWindowClass{};
+        renderWindowClass.ViewportFlagsOverrideSet = ImGuiViewportFlags_NoAutoMerge;
+        renderWindowClass.ViewportFlagsOverrideClear =
+            ImGuiViewportFlags_NoDecoration | ImGuiViewportFlags_NoTaskBarIcon;
+        ImGui::SetNextWindowClass(&renderWindowClass);
+        windowFlags |= ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse;
+
+        const ImGuiViewport* mainVp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(ImVec2(mainVp->Pos.x + 70.0f, mainVp->Pos.y + 55.0f),
+                                ImGuiCond_FirstUseEver);
+    }
+
+    if (m_requestFocus) {
+        ImGui::SetNextWindowFocus();
+        m_requestFocus = false;
+    }
+
+    ImGui::SetNextWindowSize(ImVec2(1040.0f, 720.0f), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Render Output", &m_open, windowFlags)) {
         ImGui::End();
         if (!m_open) {
+            m_configuredWindowId = 0;
             flushPendingUndo(scene, undoStack);
         }
         return false;
+    }
+
+    // Enforce a clean OS-level minimum window size on the detached Render Output window so
+    // shrinking never collapses or overlaps the toolbar controls.
+    if (multiViewport) {
+        const ImGuiViewport* vp = ImGui::GetWindowViewport();
+        if (vp != nullptr && vp != ImGui::GetMainViewport() && vp->PlatformHandle != nullptr) {
+            const auto windowId =
+                static_cast<SDL_WindowID>(reinterpret_cast<intptr_t>(vp->PlatformHandle));
+            if (windowId != 0 && windowId != m_configuredWindowId) {
+                if (SDL_Window* sdlWin = SDL_GetWindowFromID(windowId)) {
+                    SDL_SetWindowMinimumSize(sdlWin, kMinRenderWindowWidth, kMinRenderWindowHeight);
+                    m_configuredWindowId = windowId;
+                }
+            }
+        }
     }
 
     syncTextureIfNeeded(backend);
@@ -1003,8 +1129,8 @@ bool RenderPanel::draw(scene::Scene& scene, scene::UndoStack& undoStack,
 
     ImGui::Separator();
 
-    // --- Compact Collapsible Quick Settings ---
-    mutated |= drawQuickRenderOptions(scene, undoStack);
+    // --- Compact Collapsible Render Settings ---
+    mutated |= drawQuickRenderOptions(scene, selection, undoStack);
 
     // --- Image Viewer Canvas ---
     const std::string& errorText = !m_lastError.empty() ? m_lastError : prog.errorMessage;
@@ -1050,14 +1176,16 @@ bool RenderPanel::draw(scene::Scene& scene, scene::UndoStack& undoStack,
             const float imgH = static_cast<float>(m_textureHeight);
             const float padW = std::max(1.0f, canvasW - kCanvasPaddingPx);
             const float padH = std::max(1.0f, canvasH - kCanvasPaddingPx);
+            // Uniform aspect-ratio-locked scale so complete or partially rendered images fit
+            // cleanly inside any window size (from 320x240 up to 16K) without distortion.
             const float fitScale =
-                std::clamp(std::min(padW / imgW, padH / imgH), kMinZoom, kMaxZoom);
+                std::clamp(std::min(padW / imgW, padH / imgH), kMinFitScale, kMaxZoom);
 
             if (m_fitToWindow) {
                 m_zoom = fitScale;
                 m_panOffset = glm::vec2{0.0f};
             } else {
-                m_zoom = std::clamp(m_zoom, kMinZoom, kMaxZoom);
+                m_zoom = std::clamp(m_zoom, std::min(kMinZoom, fitScale), kMaxZoom);
             }
 
             // Capture pointer events inside the canvas so Left/Middle drag pans the image rather
@@ -1072,7 +1200,8 @@ bool RenderPanel::draw(scene::Scene& scene, scene::UndoStack& undoStack,
             if (canvasHovered && std::abs(io.MouseWheel) > 1e-4f) {
                 const float prevScale = m_fitToWindow ? fitScale : m_zoom;
                 const float zoomFactor = std::pow(kZoomStepBase, io.MouseWheel);
-                const float nextScale = std::clamp(prevScale * zoomFactor, kMinZoom, kMaxZoom);
+                const float nextScale =
+                    std::clamp(prevScale * zoomFactor, std::min(kMinZoom, fitScale), kMaxZoom);
 
                 // Keep the pixel beneath the cursor stationary as zoom changes.
                 const glm::vec2 prevPan = m_fitToWindow ? glm::vec2{0.0f} : m_panOffset;

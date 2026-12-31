@@ -1,6 +1,7 @@
 #include "gfx/backends/opengl/opengl_backend.hpp"
 
 #include "core/log.hpp"
+#include "gfx/backends/opengl/gl_live_resize.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +23,32 @@ namespace {
 
 constexpr size_t kMaxPreviewLights = 8;
 constexpr size_t kInitialLineBufferCapacity = 4096;
+
+using PlatformCreateWindowFn = void (*)(ImGuiViewport*);
+using PlatformRenderWindowFn = void (*)(ImGuiViewport*, void*);
+
+PlatformCreateWindowFn sOrigPlatformCreateWindow = nullptr;
+PlatformRenderWindowFn sOrigPlatformRenderWindow = nullptr;
+
+void wrappedPlatformCreateWindow(ImGuiViewport* viewport) {
+    if (sOrigPlatformCreateWindow != nullptr) {
+        sOrigPlatformCreateWindow(viewport);
+    }
+    if (viewport != nullptr && viewport->PlatformHandle != nullptr) {
+        const auto windowId =
+            static_cast<SDL_WindowID>(reinterpret_cast<intptr_t>(viewport->PlatformHandle));
+        if (SDL_Window* sdlWindow = SDL_GetWindowFromID(windowId)) {
+            configureWindowForLiveResize(sdlWindow);
+        }
+    }
+}
+
+void wrappedPlatformRenderWindow(ImGuiViewport* viewport, void* renderArg) {
+    if (sOrigPlatformRenderWindow != nullptr) {
+        sOrigPlatformRenderWindow(viewport, renderArg);
+    }
+    flushCurrentGlContextUpdate();
+}
 
 constexpr std::string_view kMeshVertexShader = R"GLSL(
 #version 410 core
@@ -455,6 +482,7 @@ core::Result<void> OpenGLBackend::init(SDL_Window* window) {
 
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+    io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
 
     // On macOS Retina, DisplaySize is in logical points while DisplayFramebufferScale is 2.0,
@@ -474,9 +502,24 @@ core::Result<void> OpenGLBackend::init(SDL_Window* window) {
     io.Fonts->AddFontDefaultVector(&fontConfig);
     applyStudioTheme(uiScale);
 
+    // Match official Dear ImGui multi-viewport style guidance for clean OS platform windows.
+    if ((io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0) {
+        ImGuiStyle& style = ImGui::GetStyle();
+        style.WindowRounding = 0.0f;
+        style.Colors[ImGuiCol_WindowBg].w = 1.0f;
+    }
+
     if (!ImGui_ImplSDL3_InitForOpenGL(window, m_glContext)) {
         shutdown();
         return core::Result<void>::err("ImGui_ImplSDL3_InitForOpenGL failed");
+    }
+    configureWindowForLiveResize(m_window);
+    if ((io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0) {
+        ImGuiPlatformIO& platformIo = ImGui::GetPlatformIO();
+        sOrigPlatformCreateWindow = platformIo.Platform_CreateWindow;
+        sOrigPlatformRenderWindow = platformIo.Platform_RenderWindow;
+        platformIo.Platform_CreateWindow = wrappedPlatformCreateWindow;
+        platformIo.Platform_RenderWindow = wrappedPlatformRenderWindow;
     }
     if (!ImGui_ImplOpenGL3_Init("#version 410 core")) {
         shutdown();
@@ -556,12 +599,17 @@ void OpenGLBackend::shutdown() {
 
     if (ImGui::GetCurrentContext() != nullptr) {
         const ImGuiIO& io = ImGui::GetIO();
+        if ((io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0) {
+            ImGui::DestroyPlatformWindows();
+        }
         if (io.BackendRendererUserData != nullptr) {
             ImGui_ImplOpenGL3_Shutdown();
         }
         if (io.BackendPlatformUserData != nullptr) {
             ImGui_ImplSDL3_Shutdown();
         }
+        sOrigPlatformCreateWindow = nullptr;
+        sOrigPlatformRenderWindow = nullptr;
         ImGui::DestroyContext();
     }
 
@@ -585,6 +633,7 @@ void OpenGLBackend::beginFrame() {
     if (!m_initialized) {
         return;
     }
+    SDL_GL_MakeCurrent(m_window, m_glContext);
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
@@ -600,15 +649,34 @@ void OpenGLBackend::endFrame() {
     int pixelWidth = 0;
     int pixelHeight = 0;
     SDL_GetWindowSizeInPixels(m_window, &pixelWidth, &pixelHeight);
+    const bool mainVisible = pixelWidth > 0 && pixelHeight > 0 &&
+                             (SDL_GetWindowFlags(m_window) & SDL_WINDOW_MINIMIZED) == 0;
 
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glDisable(GL_SCISSOR_TEST);
-    glViewport(0, 0, pixelWidth, pixelHeight);
-    glClearColor(0.09f, 0.10f, 0.12f, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
+    if (mainVisible) {
+        SDL_GL_MakeCurrent(m_window, m_glContext);
+        flushCurrentGlContextUpdate();
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glDisable(GL_SCISSOR_TEST);
+        glViewport(0, 0, pixelWidth, pixelHeight);
+        glClearColor(0.09f, 0.10f, 0.12f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
 
-    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-    SDL_GL_SwapWindow(m_window);
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    }
+
+    // Render independent native OS platform windows (e.g., separate Render Output window).
+    const ImGuiIO& io = ImGui::GetIO();
+    if ((io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0) {
+        SDL_Window* backupWindow = SDL_GL_GetCurrentWindow();
+        SDL_GLContext backupContext = SDL_GL_GetCurrentContext();
+        ImGui::UpdatePlatformWindows();
+        ImGui::RenderPlatformWindowsDefault();
+        SDL_GL_MakeCurrent(backupWindow, backupContext);
+    }
+
+    if (mainVisible) {
+        SDL_GL_SwapWindow(m_window);
+    }
 }
 
 ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
