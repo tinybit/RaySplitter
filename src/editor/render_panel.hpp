@@ -74,14 +74,16 @@ private:
     void syncTextureIfNeeded(gfx::IViewportBackend& backend);
     [[nodiscard]] glm::vec3 resolveFocusTarget(const scene::Scene& scene,
                                                const scene::Selection& selection) const noexcept;
-    bool drawQuickRenderOptions(scene::Scene& scene, const scene::Selection& selection,
-                                scene::UndoStack& undoStack);
+    bool drawRenderSettingsSidebar(scene::Scene& scene, const scene::Selection& selection,
+                                   scene::UndoStack& undoStack);
     void flushPendingUndo(const scene::Scene& currentScene, scene::UndoStack& undoStack);
     void trackOptionWidgetUndo(const scene::Scene& sceneBeforeWidget, bool editedThisFrame,
                                scene::UndoStack& undoStack, const char* label);
 
     bool m_open = false;
     bool m_requestFocus = false;
+    bool m_showSettingsSidebar = false;
+    float m_settingsSidebarWidth = 320.0f;
     uint32_t m_configuredWindowId = 0;
     std::vector<render::RenderEngineInfo> m_engines;
     size_t m_selectedEngineIndex = 0;
