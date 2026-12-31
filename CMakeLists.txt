@@ -203,6 +203,7 @@ rs_apply_warnings(rs_core)
 # ------------------------------------------------------------------------------
 add_library(rs_scene STATIC
     src/scene/bvh.cpp
+    src/scene/bvh4.cpp
     src/scene/camera.cpp
     src/scene/primitive.cpp
     src/scene/scene.cpp

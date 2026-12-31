@@ -149,33 +149,37 @@ void buildRecursive(BuilderContext& ctx, uint32_t start, uint32_t end, uint32_t 
     }
 
     const float leafCost = static_cast<float>(count) * ctx.options.intersectionCost;
-    if (bestAxis < 0 || (bestCost >= leafCost && count <= ctx.options.maxLeafPrimitives * 2u)) {
+    if ((bestAxis < 0 && count <= 65535u) ||
+        (bestAxis >= 0 && bestCost >= leafCost && count <= ctx.options.maxLeafPrimitives * 2u)) {
         makeLeaf();
         return;
     }
 
-    const float minC = centroidBounds.min[bestAxis];
-    const float scale = static_cast<float>(numBins) / centroidExtent[bestAxis];
-    const auto midIt = std::partition(
-        ctx.primitives.begin() + static_cast<std::ptrdiff_t>(start),
-        ctx.primitives.begin() + static_cast<std::ptrdiff_t>(end),
-        [bestAxis, bestSplit, minC, scale, numBins](const BuildPrimitive& p) noexcept {
-            const float rel = (p.centroid[bestAxis] - minC) * scale;
-            const uint32_t b = static_cast<uint32_t>(
-                std::clamp(static_cast<int>(rel), 0, static_cast<int>(numBins) - 1));
-            return b <= bestSplit;
-        });
+    uint32_t mid = start + count / 2u;
+    if (bestAxis >= 0) {
+        const float minC = centroidBounds.min[bestAxis];
+        const float scale = static_cast<float>(numBins) / centroidExtent[bestAxis];
+        const auto midIt = std::partition(
+            ctx.primitives.begin() + static_cast<std::ptrdiff_t>(start),
+            ctx.primitives.begin() + static_cast<std::ptrdiff_t>(end),
+            [bestAxis, bestSplit, minC, scale, numBins](const BuildPrimitive& p) noexcept {
+                const float rel = (p.centroid[bestAxis] - minC) * scale;
+                const uint32_t b = static_cast<uint32_t>(
+                    std::clamp(static_cast<int>(rel), 0, static_cast<int>(numBins) - 1));
+                return b <= bestSplit;
+            });
 
-    uint32_t mid = static_cast<uint32_t>(std::distance(ctx.primitives.begin(), midIt));
-    // Fallback to exact median split on floating-point tie so recursion strictly shrinks.
-    if (mid == start || mid == end) {
-        mid = start + count / 2u;
-        std::nth_element(ctx.primitives.begin() + static_cast<std::ptrdiff_t>(start),
-                         ctx.primitives.begin() + static_cast<std::ptrdiff_t>(mid),
-                         ctx.primitives.begin() + static_cast<std::ptrdiff_t>(end),
-                         [bestAxis](const BuildPrimitive& a, const BuildPrimitive& b) noexcept {
-                             return a.centroid[bestAxis] < b.centroid[bestAxis];
-                         });
+        mid = static_cast<uint32_t>(std::distance(ctx.primitives.begin(), midIt));
+        // Fallback to exact median split on floating-point tie so recursion strictly shrinks.
+        if (mid == start || mid == end) {
+            mid = start + count / 2u;
+            std::nth_element(ctx.primitives.begin() + static_cast<std::ptrdiff_t>(start),
+                             ctx.primitives.begin() + static_cast<std::ptrdiff_t>(mid),
+                             ctx.primitives.begin() + static_cast<std::ptrdiff_t>(end),
+                             [bestAxis](const BuildPrimitive& a, const BuildPrimitive& b) noexcept {
+                                 return a.centroid[bestAxis] < b.centroid[bestAxis];
+                             });
+        }
     }
 
     // DFS preorder: left child is emitted immediately at nodeIdx + 1.

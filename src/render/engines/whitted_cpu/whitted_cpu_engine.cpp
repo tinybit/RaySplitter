@@ -1,7 +1,10 @@
 #include "render/engines/whitted_cpu/whitted_cpu_engine.hpp"
 
+#include "core/simd.hpp"
+
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -488,20 +491,29 @@ struct SkyLut {
     };
 
     const bool effectiveUseBvh =
-        useBvh && !snapshot.bvh.empty() && snapshot.objects.size() >= kMinObjectsForBvh;
+        useBvh && !snapshot.bvh4.empty() && snapshot.objects.size() >= kMinObjectsForBvh;
     if (effectiveUseBvh) {
-        snapshot.bvh.traverseClosest(worldRay, tMin, bestT, testObject);
+        snapshot.bvh4.traverseClosest(worldRay, tMin, bestT, testObject);
     } else {
-        // Precompute ray reciprocals ONCE per ray instead of 3x fdiv per object.
+        // Test 4 SoA world AABBs per NEON/SSE SIMD pass (e.g., 2 SIMD calls for the 6-object
+        // default scene instead of 6 scalar box tests).
         const scene::Bvh::RaySlabData slab = scene::Bvh::makeRaySlabData(worldRay);
-        const auto& aabbs = snapshot.worldAabbs;
-        const uint32_t count = static_cast<uint32_t>(aabbs.size());
-        float tNear = 0.0f;
-        for (uint32_t i = 0; i < count; ++i) {
-            if (!scene::Bvh::intersectAabb(slab, aabbs[i].min, aabbs[i].max, tMin, bestT, tNear)) {
-                continue;
+        const auto& blocks = snapshot.aabb4s;
+        const size_t blockCount = blocks.size();
+        for (size_t b = 0; b < blockCount; ++b) {
+            const core::simd::Aabb4Block& blk = blocks[b];
+            alignas(16) float tNear[4]{};
+            uint32_t hitMask = core::simd::intersect4Aabbs(
+                slab.origin, slab.invDir, slab.zeroAxisMask, blk.minX, blk.maxX, blk.minY, blk.maxY,
+                blk.minZ, blk.maxZ, blk.validMask, tMin, bestT, tNear);
+            const uint32_t baseObj = static_cast<uint32_t>(b * 4u);
+            while (hitMask != 0u) {
+                const uint32_t lane = static_cast<uint32_t>(std::countr_zero(hitMask));
+                hitMask &= (hitMask - 1u);
+                if (tNear[lane] <= bestT) {
+                    testObject(baseObj + lane, bestT);
+                }
             }
-            testObject(i, bestT);
         }
     }
 
@@ -537,7 +549,7 @@ struct SkyLut {
     ++rayCount;
 
     const bool effectiveUseBvh =
-        useBvh && !snapshot.bvh.empty() && snapshot.objects.size() >= kMinObjectsForBvh;
+        useBvh && !snapshot.bvh4.empty() && snapshot.objects.size() >= kMinObjectsForBvh;
 
     if (!snapshot.hasTransmissiveObjects) {
         auto isOpaqueBlocker = [&](uint32_t objIndex) noexcept -> bool {
@@ -548,20 +560,25 @@ struct SkyLut {
 
         bool occluded = false;
         if (effectiveUseBvh) {
-            occluded = snapshot.bvh.traverseAnyHit(shadowRay, kBaseRayBias, maxT, isOpaqueBlocker);
+            occluded = snapshot.bvh4.traverseAnyHit(shadowRay, kBaseRayBias, maxT, isOpaqueBlocker);
         } else {
             const scene::Bvh::RaySlabData slab = scene::Bvh::makeRaySlabData(shadowRay);
-            const auto& aabbs = snapshot.worldAabbs;
-            const uint32_t count = static_cast<uint32_t>(aabbs.size());
-            float tNear = 0.0f;
-            for (uint32_t i = 0; i < count; ++i) {
-                if (!scene::Bvh::intersectAabb(slab, aabbs[i].min, aabbs[i].max, kBaseRayBias, maxT,
-                                               tNear)) {
-                    continue;
-                }
-                if (isOpaqueBlocker(i)) {
-                    occluded = true;
-                    break;
+            const auto& blocks = snapshot.aabb4s;
+            const size_t blockCount = blocks.size();
+            for (size_t b = 0; b < blockCount && !occluded; ++b) {
+                const core::simd::Aabb4Block& blk = blocks[b];
+                alignas(16) float tNear[4]{};
+                uint32_t hitMask = core::simd::intersect4Aabbs(
+                    slab.origin, slab.invDir, slab.zeroAxisMask, blk.minX, blk.maxX, blk.minY,
+                    blk.maxY, blk.minZ, blk.maxZ, blk.validMask, kBaseRayBias, maxT, tNear);
+                const uint32_t baseObj = static_cast<uint32_t>(b * 4u);
+                while (hitMask != 0u) {
+                    const uint32_t lane = static_cast<uint32_t>(std::countr_zero(hitMask));
+                    hitMask &= (hitMask - 1u);
+                    if (isOpaqueBlocker(baseObj + lane)) {
+                        occluded = true;
+                        break;
+                    }
                 }
             }
         }
@@ -600,20 +617,25 @@ struct SkyLut {
 
     bool blocked = false;
     if (effectiveUseBvh) {
-        blocked = snapshot.bvh.traverseAnyHit(shadowRay, kBaseRayBias, maxT, testShadowObject);
+        blocked = snapshot.bvh4.traverseAnyHit(shadowRay, kBaseRayBias, maxT, testShadowObject);
     } else {
         const scene::Bvh::RaySlabData slab = scene::Bvh::makeRaySlabData(shadowRay);
-        const auto& aabbs = snapshot.worldAabbs;
-        const uint32_t count = static_cast<uint32_t>(aabbs.size());
-        float tNear = 0.0f;
-        for (uint32_t i = 0; i < count; ++i) {
-            if (!scene::Bvh::intersectAabb(slab, aabbs[i].min, aabbs[i].max, kBaseRayBias, maxT,
-                                           tNear)) {
-                continue;
-            }
-            if (testShadowObject(i)) {
-                blocked = true;
-                break;
+        const auto& blocks = snapshot.aabb4s;
+        const size_t blockCount = blocks.size();
+        for (size_t b = 0; b < blockCount && !blocked; ++b) {
+            const core::simd::Aabb4Block& blk = blocks[b];
+            alignas(16) float tNear[4]{};
+            uint32_t hitMask = core::simd::intersect4Aabbs(
+                slab.origin, slab.invDir, slab.zeroAxisMask, blk.minX, blk.maxX, blk.minY, blk.maxY,
+                blk.minZ, blk.maxZ, blk.validMask, kBaseRayBias, maxT, tNear);
+            const uint32_t baseObj = static_cast<uint32_t>(b * 4u);
+            while (hitMask != 0u) {
+                const uint32_t lane = static_cast<uint32_t>(std::countr_zero(hitMask));
+                hitMask &= (hitMask - 1u);
+                if (testShadowObject(baseObj + lane)) {
+                    blocked = true;
+                    break;
+                }
             }
         }
     }
@@ -899,9 +921,7 @@ inline void splatSingleSample(float sx, float sy, const glm::vec3& color, float 
         wyBuf[iy] = filterLut.eval(dy);
     }
 
-    const float sr = color.r;
-    const float sg = color.g;
-    const float sb = color.b;
+    const core::simd::Float4 sampleRgba = core::simd::Float4::set(color.r, color.g, color.b, 1.0f);
 
     for (size_t iy = 0; iy < countY; ++iy) {
         const float wyScaled = wyBuf[iy] * sampleScale;
@@ -917,11 +937,11 @@ inline void splatSingleSample(float sx, float sy, const glm::vec3& color, float 
             if (w == 0.0f) {
                 continue;
             }
-            LocalSplatPixel& acc = localSplat[rowBase + colStart + ix];
-            acc.r += w * sr;
-            acc.g += w * sg;
-            acc.b += w * sb;
-            acc.w += w;
+            float* accPtr = &localSplat[rowBase + colStart + ix].r;
+            const core::simd::Float4 acc = core::simd::Float4::load(accPtr);
+            const core::simd::Float4 updated =
+                core::simd::Float4::fma(sampleRgba, core::simd::Float4::splat(w), acc);
+            updated.store(accPtr);
         }
     }
 }
