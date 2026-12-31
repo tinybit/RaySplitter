@@ -50,19 +50,6 @@ constexpr float kPickMaxDragDistanceSq = kLeftPanDragThresholdPx * kLeftPanDragT
     return gfx::ShadingMode::Shaded;
 }
 
-bool drawToggleButton(const char* label, bool active) {
-    if (active) {
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.82f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.54f, 0.90f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.40f, 0.74f, 1.0f));
-    }
-    const bool clicked = ImGui::Button(label);
-    if (active) {
-        ImGui::PopStyleColor(3);
-    }
-    return clicked;
-}
-
 void drawRenderCameraFramingGuides(ImDrawList* drawList, ImVec2 imageMin, float canvasW,
                                    float canvasH, float viewportAspect,
                                    const scene::RenderSettings& settings) {
@@ -300,53 +287,6 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
         ImGui::End();
         return false;
     }
-
-    // Compact top viewport toolbar
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 3.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 4.0f));
-
-        if (drawToggleButton("Select [Q]", m_gizmoSettings.tool == GizmoTool::Select)) {
-            m_gizmoSettings.tool = GizmoTool::Select;
-        }
-        ImGui::SameLine();
-        if (drawToggleButton("Move [W]", m_gizmoSettings.tool == GizmoTool::Translate)) {
-            m_gizmoSettings.tool = GizmoTool::Translate;
-        }
-        ImGui::SameLine();
-        if (drawToggleButton("Rotate [E]", m_gizmoSettings.tool == GizmoTool::Rotate)) {
-            m_gizmoSettings.tool = GizmoTool::Rotate;
-        }
-        ImGui::SameLine();
-        if (drawToggleButton("Scale [R]", m_gizmoSettings.tool == GizmoTool::Scale)) {
-            m_gizmoSettings.tool = GizmoTool::Scale;
-        }
-
-        ImGui::SameLine(0.0f, 10.0f);
-        const char* spaceLabel =
-            (m_gizmoSettings.space == GizmoSpace::World) ? "World [X]" : "Local [X]";
-        if (ImGui::Button(spaceLabel)) {
-            toggleSpace();
-        }
-
-        ImGui::SameLine(0.0f, 8.0f);
-        ImGui::Checkbox("Snap", &m_gizmoSettings.snapEnabled);
-
-        ImGui::SameLine(0.0f, 10.0f);
-        const char* maxLabel = m_maximizedSlot.has_value() ? "Quad [Alt+W]" : "Maximize [Alt+W]";
-        if (ImGui::Button(maxLabel)) {
-            toggleMaximizeActive();
-        }
-
-        ImGui::SameLine();
-        if (ImGui::Button("Reset Views")) {
-            resetCameras();
-        }
-
-        ImGui::PopStyleVar(2);
-    }
-
-    ImGui::Separator();
 
     bool sceneMutated = false;
     const ImVec2 avail = ImGui::GetContentRegionAvail();

@@ -48,6 +48,7 @@ private:
     void processNativeMenuCommands();
     void syncNativeMenuState();
     void drawMainMenuBar();
+    void drawTopToolbar();
     void drawDockspaceAndPanels();
     void drawStatusBar();
     void processCompletedFileDialogs();

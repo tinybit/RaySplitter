@@ -24,6 +24,207 @@ constexpr int kDefaultWindowWidth = 1440;
 constexpr int kDefaultWindowHeight = 900;
 constexpr int kMinWindowWidth = 960;
 constexpr int kMinWindowHeight = 600;
+constexpr float kTopToolbarHeight = 34.0f;
+
+enum class ToolbarIcon {
+    Select,
+    Move,
+    Rotate,
+    Scale,
+    SpaceWorld,
+    SpaceLocal,
+    Snap,
+    Maximize,
+    QuadView,
+    ResetViews,
+};
+
+bool drawToolbarIconButton(const char* id, ToolbarIcon icon, bool active, const char* tooltip) {
+    constexpr ImVec2 kBtnSize(28.0f, 24.0f);
+    if (active) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.82f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.54f, 0.90f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.40f, 0.74f, 1.0f));
+    }
+
+    const bool clicked = ImGui::Button(id, kBtnSize);
+    const ImVec2 rMin = ImGui::GetItemRectMin();
+    const ImVec2 rMax = ImGui::GetItemRectMax();
+    const float cx = std::floor((rMin.x + rMax.x) * 0.5f) + 0.5f;
+    const float cy = std::floor((rMin.y + rMax.y) * 0.5f) + 0.5f;
+
+    const ImU32 col = active ? IM_COL32(255, 255, 255, 255) : ImGui::GetColorU32(ImGuiCol_Text);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    switch (icon) {
+    case ToolbarIcon::Select: {
+        // Classic crisp cursor pointer arrow
+        const std::array<ImVec2, 7> pts = {{
+            {cx - 4.0f, cy - 6.0f},
+            {cx - 4.0f, cy + 5.0f},
+            {cx - 1.2f, cy + 2.4f},
+            {cx + 1.0f, cy + 6.2f},
+            {cx + 2.8f, cy + 5.3f},
+            {cx + 0.6f, cy + 1.6f},
+            {cx + 4.2f, cy + 1.6f},
+        }};
+        dl->AddPolyline(pts.data(), static_cast<int>(pts.size()), col, ImDrawFlags_Closed, 1.5f);
+        break;
+    }
+    case ToolbarIcon::Move: {
+        // Crisp 4-way directional arrows
+        constexpr float kArm = 5.5f;
+        constexpr float kHead = 2.6f;
+        dl->AddLine(ImVec2(cx - kArm, cy), ImVec2(cx + kArm, cy), col, 1.5f);
+        dl->AddLine(ImVec2(cx, cy - kArm), ImVec2(cx, cy + kArm), col, 1.5f);
+        // Up, Down, Left, Right arrowheads
+        dl->AddTriangleFilled(ImVec2(cx, cy - kArm - 1.5f), ImVec2(cx - kHead, cy - kArm + 2.0f),
+                              ImVec2(cx + kHead, cy - kArm + 2.0f), col);
+        dl->AddTriangleFilled(ImVec2(cx, cy + kArm + 1.5f), ImVec2(cx - kHead, cy + kArm - 2.0f),
+                              ImVec2(cx + kHead, cy + kArm - 2.0f), col);
+        dl->AddTriangleFilled(ImVec2(cx - kArm - 1.5f, cy), ImVec2(cx - kArm + 2.0f, cy - kHead),
+                              ImVec2(cx - kArm + 2.0f, cy + kHead), col);
+        dl->AddTriangleFilled(ImVec2(cx + kArm + 1.5f, cy), ImVec2(cx + kArm - 2.0f, cy - kHead),
+                              ImVec2(cx + kArm - 2.0f, cy + kHead), col);
+        break;
+    }
+    case ToolbarIcon::Rotate: {
+        // Crisp circular rotation arc (~275 deg) + curved arrowhead
+        constexpr float kR = 5.5f;
+        constexpr int kSegs = 20;
+        constexpr float kStart = -0.35f;
+        constexpr float kEnd = 4.45f;
+        std::array<ImVec2, kSegs + 1> arc{};
+        for (int i = 0; i <= kSegs; ++i) {
+            const float a = kStart + (kEnd - kStart) * (static_cast<float>(i) / kSegs);
+            arc[static_cast<size_t>(i)] = ImVec2(cx + std::cos(a) * kR, cy + std::sin(a) * kR);
+        }
+        dl->AddPolyline(arc.data(), kSegs + 1, col, ImDrawFlags_None, 1.6f);
+        // Arrowhead at the top-right end (kStart)
+        const ImVec2 tip(cx + std::cos(kStart) * kR, cy + std::sin(kStart) * kR);
+        dl->AddTriangleFilled(ImVec2(tip.x + 1.0f, tip.y - 2.0f),
+                              ImVec2(tip.x - 4.2f, tip.y - 1.8f),
+                              ImVec2(tip.x + 0.5f, tip.y + 3.0f), col);
+        break;
+    }
+    case ToolbarIcon::Scale: {
+        // Classic scale icon: outer frame + inner origin square + diagonal expand arrow
+        dl->AddRect(ImVec2(cx - 5.5f, cy - 5.5f), ImVec2(cx + 5.5f, cy + 5.5f), col, 1.0f, 0, 1.3f);
+        dl->AddRectFilled(ImVec2(cx - 5.5f, cy + 0.5f), ImVec2(cx - 0.5f, cy + 5.5f), col, 0.5f);
+        dl->AddLine(ImVec2(cx - 0.5f, cy + 0.5f), ImVec2(cx + 4.0f, cy - 4.0f), col, 1.5f);
+        dl->AddTriangleFilled(ImVec2(cx + 4.8f, cy - 4.8f), ImVec2(cx + 1.0f, cy - 4.5f),
+                              ImVec2(cx + 4.5f, cy - 1.0f), col);
+        break;
+    }
+    case ToolbarIcon::SpaceWorld: {
+        // Crisp globe: outer circle + equator + vertical axis + meridian ellipse
+        constexpr float kR = 6.0f;
+        dl->AddCircle(ImVec2(cx, cy), kR, col, 24, 1.4f);
+        dl->AddLine(ImVec2(cx - kR, cy), ImVec2(cx + kR, cy), col, 1.2f);
+        dl->AddLine(ImVec2(cx, cy - kR), ImVec2(cx, cy + kR), col, 1.2f);
+        constexpr int kSegs = 16;
+        std::array<ImVec2, kSegs + 1> meridian{};
+        for (int i = 0; i <= kSegs; ++i) {
+            const float a = (2.0f * core::kPi * static_cast<float>(i)) / kSegs;
+            meridian[static_cast<size_t>(i)] =
+                ImVec2(cx + std::cos(a) * (kR * 0.48f), cy + std::sin(a) * kR);
+        }
+        dl->AddPolyline(meridian.data(), kSegs + 1, col, ImDrawFlags_Closed, 1.1f);
+        break;
+    }
+    case ToolbarIcon::SpaceLocal: {
+        // Crisp 3D isometric cube (local object coordinates)
+        const ImVec2 top(cx, cy - 6.0f);
+        const ImVec2 rTop(cx + 5.2f, cy - 3.0f);
+        const ImVec2 rBot(cx + 5.2f, cy + 3.0f);
+        const ImVec2 bot(cx, cy + 6.0f);
+        const ImVec2 lBot(cx - 5.2f, cy + 3.0f);
+        const ImVec2 lTop(cx - 5.2f, cy - 3.0f);
+        const ImVec2 mid(cx, cy);
+        const std::array<ImVec2, 6> hex = {{top, rTop, rBot, bot, lBot, lTop}};
+        dl->AddPolyline(hex.data(), 6, col, ImDrawFlags_Closed, 1.4f);
+        dl->AddLine(mid, lTop, col, 1.2f);
+        dl->AddLine(mid, rTop, col, 1.2f);
+        dl->AddLine(mid, bot, col, 1.2f);
+        break;
+    }
+    case ToolbarIcon::Snap: {
+        // Classic horseshoe magnet (universal 3D Snap icon)
+        constexpr float kR = 4.2f;
+        constexpr int kSegs = 14;
+        std::array<ImVec2, kSegs + 3> uShape{};
+        uShape[0] = ImVec2(cx - kR, cy - 5.2f);
+        for (int i = 0; i <= kSegs; ++i) {
+            const float a = core::kPi - core::kPi * (static_cast<float>(i) / kSegs);
+            uShape[static_cast<size_t>(i + 1)] =
+                ImVec2(cx + std::cos(a) * kR, cy + 1.2f + std::sin(a) * kR);
+        }
+        uShape[kSegs + 2] = ImVec2(cx + kR, cy - 5.2f);
+        dl->AddPolyline(uShape.data(), static_cast<int>(uShape.size()), col, ImDrawFlags_None,
+                        2.1f);
+        // Distinct pole caps at the magnet tips
+        dl->AddLine(ImVec2(cx - kR - 1.2f, cy - 3.0f), ImVec2(cx - kR + 1.2f, cy - 3.0f), col,
+                    1.4f);
+        dl->AddLine(ImVec2(cx + kR - 1.2f, cy - 3.0f), ImVec2(cx + kR + 1.2f, cy - 3.0f), col,
+                    1.4f);
+        break;
+    }
+    case ToolbarIcon::Maximize: {
+        // Single full-frame expand viewport icon
+        dl->AddRect(ImVec2(cx - 5.8f, cy - 5.0f), ImVec2(cx + 5.8f, cy + 5.0f), col, 1.0f, 0, 1.5f);
+        // Corner expand ticks inside
+        dl->AddLine(ImVec2(cx - 3.2f, cy - 2.4f), ImVec2(cx - 3.2f, cy - 0.2f), col, 1.3f);
+        dl->AddLine(ImVec2(cx - 3.2f, cy - 2.4f), ImVec2(cx - 1.0f, cy - 2.4f), col, 1.3f);
+        dl->AddLine(ImVec2(cx + 3.2f, cy + 2.4f), ImVec2(cx + 3.2f, cy + 0.2f), col, 1.3f);
+        dl->AddLine(ImVec2(cx + 3.2f, cy + 2.4f), ImVec2(cx + 1.0f, cy + 2.4f), col, 1.3f);
+        break;
+    }
+    case ToolbarIcon::QuadView: {
+        // Crisp 2x2 quad-view grid icon
+        dl->AddRect(ImVec2(cx - 5.8f, cy - 5.0f), ImVec2(cx - 0.8f, cy - 0.7f), col, 0.5f, 0, 1.3f);
+        dl->AddRect(ImVec2(cx + 0.8f, cy - 5.0f), ImVec2(cx + 5.8f, cy - 0.7f), col, 0.5f, 0, 1.3f);
+        dl->AddRect(ImVec2(cx - 5.8f, cy + 0.7f), ImVec2(cx - 0.8f, cy + 5.0f), col, 0.5f, 0, 1.3f);
+        dl->AddRect(ImVec2(cx + 0.8f, cy + 0.7f), ImVec2(cx + 5.8f, cy + 5.0f), col, 0.5f, 0, 1.3f);
+        break;
+    }
+    case ToolbarIcon::ResetViews: {
+        // Clean home/reset view icon (house silhouette — instantly reads "Reset Views")
+        const std::array<ImVec2, 3> roof = {{
+            {cx - 6.0f, cy - 0.2f},
+            {cx, cy - 5.8f},
+            {cx + 6.0f, cy - 0.2f},
+        }};
+        dl->AddPolyline(roof.data(), 3, col, ImDrawFlags_None, 1.6f);
+        const std::array<ImVec2, 4> walls = {{
+            {cx - 4.2f, cy - 1.2f},
+            {cx - 4.2f, cy + 5.2f},
+            {cx + 4.2f, cy + 5.2f},
+            {cx + 4.2f, cy - 1.2f},
+        }};
+        dl->AddPolyline(walls.data(), 4, col, ImDrawFlags_None, 1.5f);
+        dl->AddRect(ImVec2(cx - 1.4f, cy + 1.4f), ImVec2(cx + 1.4f, cy + 5.2f), col, 0.0f, 0, 1.2f);
+        break;
+    }
+    }
+
+    if (active) {
+        ImGui::PopStyleColor(3);
+    }
+
+    if (tooltip != nullptr && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+        ImGui::SetTooltip("%s", tooltip);
+    }
+    return clicked;
+}
+
+void drawToolbarDivider() {
+    ImGui::SameLine(0.0f, 7.0f);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, p.y + 3.0f), ImVec2(p.x, p.y + 21.0f),
+                                        IM_COL32(72, 78, 88, 180), 1.0f);
+    ImGui::Dummy(ImVec2(1.0f, 24.0f));
+    ImGui::SameLine(0.0f, 7.0f);
+}
 
 [[nodiscard]] const char* gizmoToolName(GizmoTool tool) noexcept {
     switch (tool) {
@@ -229,6 +430,7 @@ void EditorApp::renderFrame(bool isLiveResize) {
         handleGlobalShortcuts();
     }
     drawMainMenuBar();
+    drawTopToolbar();
     drawDockspaceAndPanels();
     drawStatusBar();
     if (!isLiveResize) {
@@ -640,12 +842,89 @@ void EditorApp::drawMainMenuBar() {
     ImGui::EndMainMenuBar();
 }
 
+void EditorApp::drawTopToolbar() {
+    const ImGuiViewport* mainViewport = ImGui::GetMainViewport();
+
+    ImGui::SetNextWindowPos(mainViewport->WorkPos);
+    ImGui::SetNextWindowSize(ImVec2(mainViewport->WorkSize.x, kTopToolbarHeight));
+    ImGui::SetNextWindowViewport(mainViewport->ID);
+
+    constexpr ImGuiWindowFlags barFlags =
+        ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+        ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoScrollbar |
+        ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoBringToFrontOnFocus;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 0.0f));
+
+    if (ImGui::Begin("##TopStudioToolbar", nullptr, barFlags)) {
+        const GizmoTool tool = m_quadViewport.tool();
+        if (drawToolbarIconButton("##ToolSelect", ToolbarIcon::Select, tool == GizmoTool::Select,
+                                  "Select (Q)")) {
+            m_quadViewport.setTool(GizmoTool::Select);
+        }
+        ImGui::SameLine();
+        if (drawToolbarIconButton("##ToolMove", ToolbarIcon::Move, tool == GizmoTool::Translate,
+                                  "Move (W)")) {
+            m_quadViewport.setTool(GizmoTool::Translate);
+        }
+        ImGui::SameLine();
+        if (drawToolbarIconButton("##ToolRotate", ToolbarIcon::Rotate, tool == GizmoTool::Rotate,
+                                  "Rotate (E)")) {
+            m_quadViewport.setTool(GizmoTool::Rotate);
+        }
+        ImGui::SameLine();
+        if (drawToolbarIconButton("##ToolScale", ToolbarIcon::Scale, tool == GizmoTool::Scale,
+                                  "Scale (R)")) {
+            m_quadViewport.setTool(GizmoTool::Scale);
+        }
+
+        drawToolbarDivider();
+
+        const bool isLocal = (m_quadViewport.space() == GizmoSpace::Local);
+        if (drawToolbarIconButton(
+                "##ToolSpace", isLocal ? ToolbarIcon::SpaceLocal : ToolbarIcon::SpaceWorld, isLocal,
+                isLocal ? "Transform Space: Local (X) — click for World"
+                        : "Transform Space: World (X) — click for Local")) {
+            m_quadViewport.toggleSpace();
+        }
+        ImGui::SameLine();
+        const bool snapOn = m_quadViewport.snapEnabled();
+        if (drawToolbarIconButton("##ToolSnap", ToolbarIcon::Snap, snapOn,
+                                  snapOn ? "Snap: ON — click to disable"
+                                         : "Snap: OFF — click to enable")) {
+            m_quadViewport.setSnapEnabled(!snapOn);
+        }
+
+        drawToolbarDivider();
+
+        const bool maximized = m_quadViewport.isMaximized();
+        if (drawToolbarIconButton(
+                "##ToolLayout", maximized ? ToolbarIcon::QuadView : ToolbarIcon::Maximize,
+                maximized,
+                maximized ? "Return to Quad View (Alt+W)" : "Maximize Active Viewport (Alt+W)")) {
+            m_quadViewport.toggleMaximizeActive();
+        }
+        ImGui::SameLine();
+        if (drawToolbarIconButton("##ToolResetViews", ToolbarIcon::ResetViews, false,
+                                  "Reset All Viewport Cameras")) {
+            m_quadViewport.resetCameras();
+        }
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(4);
+}
+
 void EditorApp::drawDockspaceAndPanels() {
     const ImGuiViewport* mainViewport = ImGui::GetMainViewport();
     const float statusBarHeight = ImGui::GetFrameHeight() + 6.0f;
-    const ImVec2 dockPos = mainViewport->WorkPos;
-    const ImVec2 dockSize(std::max(1.0f, mainViewport->WorkSize.x),
-                          std::max(1.0f, mainViewport->WorkSize.y - statusBarHeight));
+    const ImVec2 dockPos(mainViewport->WorkPos.x, mainViewport->WorkPos.y + kTopToolbarHeight);
+    const ImVec2 dockSize(
+        std::max(1.0f, mainViewport->WorkSize.x),
+        std::max(1.0f, mainViewport->WorkSize.y - kTopToolbarHeight - statusBarHeight));
 
     ImGui::SetNextWindowPos(dockPos);
     ImGui::SetNextWindowSize(dockSize);
