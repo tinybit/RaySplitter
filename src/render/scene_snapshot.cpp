@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <utility>
 
 namespace rs::render {
@@ -82,12 +83,44 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
         snapshot->objects.push_back(std::move(compiled));
     }
 
+    // Pack world AABBs into 4-wide SoA blocks (empty trailing lanes stay finite 0.0f and are
+    // masked out by `validMask`) so small scenes (< kMinObjectsForBvh) test 4 boxes/SIMD pass.
+    const size_t objCount = snapshot->worldAabbs.size();
+    const size_t blockCount = (objCount + 3u) / 4u;
+    snapshot->aabb4s.resize(blockCount);
+    for (size_t b = 0; b < blockCount; ++b) {
+        core::simd::Aabb4Block& blk = snapshot->aabb4s[b];
+        blk.validMask = 0u;
+        for (size_t lane = 0; lane < 4u; ++lane) {
+            const size_t idx = b * 4u + lane;
+            if (idx < objCount) {
+                const core::Aabb& box = snapshot->worldAabbs[idx];
+                blk.minX[lane] = box.min.x;
+                blk.maxX[lane] = box.max.x;
+                blk.minY[lane] = box.min.y;
+                blk.maxY[lane] = box.max.y;
+                blk.minZ[lane] = box.min.z;
+                blk.maxZ[lane] = box.max.z;
+                blk.validMask |= (1u << lane);
+            } else {
+                blk.minX[lane] = 0.0f;
+                blk.maxX[lane] = 0.0f;
+                blk.minY[lane] = 0.0f;
+                blk.maxY[lane] = 0.0f;
+                blk.minZ[lane] = 0.0f;
+                blk.maxZ[lane] = 0.0f;
+            }
+        }
+    }
+
     // Object-level analytic primitives are much heavier than ray-box tests: single-object leaves
     // ensure every BVH leaf box IS that exact object's tight AABB (zero wasted sibling transforms).
+    // Collapse the SAH BVH2 into a 4-wide SIMD BVH4 to halve tree depth and test 4 children/step.
     scene::BvhBuildOptions bvhOpts{};
     bvhOpts.maxLeafPrimitives = 1;
     bvhOpts.intersectionCost = 6.0f;
     snapshot->bvh.build(snapshot->worldAabbs, bvhOpts);
+    snapshot->bvh4.buildFromBvh2(snapshot->bvh);
 
     const auto& sceneLights = scene.lights();
     snapshot->lights.reserve(sceneLights.size());

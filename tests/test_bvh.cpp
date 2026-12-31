@@ -1,7 +1,9 @@
 #include "core/math.hpp"
+#include "core/simd.hpp"
 #include "render/registry.hpp"
 #include "render/render_engine.hpp"
 #include "scene/bvh.hpp"
+#include "scene/bvh4.hpp"
 #include "scene/framebuffer.hpp"
 #include "scene/primitive.hpp"
 #include "scene/scene.hpp"
@@ -331,4 +333,183 @@ TEST_CASE("WhittedCpuEngine SAH BVH matches O(N) linear scan bit-for-bit on a 20
     CHECK(w1 == w2);
     CHECK(h1 == h2);
     CHECK(rgbaBvh == rgbaLinear);
+}
+
+TEST_CASE("SIMD intersect4Aabbs matches scalar Bvh::intersectAabb across 1,000 random and "
+          "cardinal rays",
+          "[core][simd][bvh4]") {
+    using rs::core::Aabb;
+    using rs::core::Ray;
+    using rs::core::simd::Aabb4Block;
+    using rs::scene::Bvh;
+
+    uint32_t rng = 0xDEADBEEFu;
+    // Test partial block (3 valid lanes, 1 unused lane) to prove validMask strictly suppresses
+    // unused slots regardless of ray origin/direction.
+    std::array<Aabb, 3> boxes = {{
+        Aabb{glm::vec3{-2.0f, -1.0f, -3.0f}, glm::vec3{0.5f, 2.0f, 1.0f}},
+        Aabb{glm::vec3{1.0f, 0.0f, -1.0f}, glm::vec3{4.0f, 3.0f, 2.5f}},
+        Aabb{glm::vec3{-0.5f, -0.5f, -0.5f}, glm::vec3{0.5f, 0.5f, 0.5f}},
+    }};
+
+    Aabb4Block blk{};
+    blk.validMask = 0b0111u;
+    for (int i = 0; i < 4; ++i) {
+        if (i < 3) {
+            blk.minX[i] = boxes[static_cast<size_t>(i)].min.x;
+            blk.maxX[i] = boxes[static_cast<size_t>(i)].max.x;
+            blk.minY[i] = boxes[static_cast<size_t>(i)].min.y;
+            blk.maxY[i] = boxes[static_cast<size_t>(i)].max.y;
+            blk.minZ[i] = boxes[static_cast<size_t>(i)].min.z;
+            blk.maxZ[i] = boxes[static_cast<size_t>(i)].max.z;
+        } else {
+            blk.minX[i] = blk.maxX[i] = blk.minY[i] = blk.maxY[i] = blk.minZ[i] = blk.maxZ[i] =
+                0.0f;
+        }
+    }
+
+    auto verifyRay = [&](const Ray& ray, float tMin, float tMax) {
+        const Bvh::RaySlabData slab = Bvh::makeRaySlabData(ray);
+        alignas(16) float tNear4[4]{};
+        const uint32_t simdMask = rs::core::simd::intersect4Aabbs(
+            slab.origin, slab.invDir, slab.zeroAxisMask, blk.minX, blk.maxX, blk.minY, blk.maxY,
+            blk.minZ, blk.maxZ, blk.validMask, tMin, tMax, tNear4);
+
+        // Unused lane 3 must NEVER hit.
+        REQUIRE((simdMask & 8u) == 0u);
+
+        for (int i = 0; i < 3; ++i) {
+            float scalarTNear = 0.0f;
+            const bool scalarHit =
+                Bvh::intersectAabb(slab, boxes[static_cast<size_t>(i)].min,
+                                   boxes[static_cast<size_t>(i)].max, tMin, tMax, scalarTNear);
+            const bool simdHit = ((simdMask & (1u << i)) != 0u);
+            REQUIRE(simdHit == scalarHit);
+            if (scalarHit) {
+                REQUIRE(tNear4[i] == Catch::Approx(scalarTNear).margin(1e-5f));
+            }
+        }
+    };
+
+    // Cardinal axis-aligned rays including exact face/origin hits.
+    verifyRay(Ray{{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}}, 1e-4f, 100.0f);
+    verifyRay(Ray{{-5.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}}, 1e-4f, 100.0f);
+    verifyRay(Ray{{2.0f, -5.0f, 1.0f}, {0.0f, 1.0f, 0.0f}}, 1e-4f, 100.0f);
+    verifyRay(Ray{{0.0f, 0.0f, -10.0f}, {0.0f, 0.0f, 1.0f}}, 1e-4f, 100.0f);
+
+    for (int r = 0; r < 1000; ++r) {
+        const glm::vec3 origin{(nextUnitFloat(rng) - 0.5f) * 12.0f,
+                               (nextUnitFloat(rng) - 0.5f) * 12.0f,
+                               (nextUnitFloat(rng) - 0.5f) * 12.0f};
+        glm::vec3 dir{(nextUnitFloat(rng) - 0.5f) * 2.0f, (nextUnitFloat(rng) - 0.5f) * 2.0f,
+                      (nextUnitFloat(rng) - 0.5f) * 2.0f};
+        const float len = glm::length(dir);
+        dir = (len > 1e-5f) ? (dir / len) : glm::vec3{0.0f, 0.0f, -1.0f};
+        verifyRay(Ray{origin, dir}, 1e-4f, 25.0f);
+    }
+}
+
+TEST_CASE("4-wide SIMD Bvh4 matches brute-force oracle across 500 spheres, cuts depth in half, "
+          "and handles edge cases",
+          "[scene][bvh4][simd]") {
+    using rs::core::Aabb;
+    using rs::core::Ray;
+    using rs::scene::Bvh;
+    using rs::scene::Bvh4;
+
+    // 1. Empty & single primitive
+    {
+        Bvh b2;
+        Bvh4 b4;
+        b4.buildFromBvh2(b2);
+        CHECK(b4.empty());
+
+        const std::vector<Aabb> one = {Aabb{glm::vec3{-1.0f}, glm::vec3{1.0f}}};
+        b2.build(one);
+        b4.buildFromBvh2(b2);
+        REQUIRE_FALSE(b4.empty());
+        CHECK(b4.stats().primitiveCount == 1u);
+        uint32_t hitIdx = 999u;
+        float bestT = 100.0f;
+        b4.traverseClosest(Ray{{0.0f, 0.0f, 5.0f}, {0.0f, 0.0f, -1.0f}}, 1e-4f, bestT,
+                           [&](uint32_t idx, float& t) {
+                               hitIdx = idx;
+                               t = 4.0f;
+                           });
+        CHECK(hitIdx == 0u);
+        CHECK(bestT == Catch::Approx(4.0f));
+    }
+
+    // 2. 500 random spheres + 1,000 rays vs brute-force oracle
+    uint32_t rng = 0xB4B44444u;
+    constexpr size_t kSphereCount = 500;
+    std::vector<TestSphere> spheres;
+    std::vector<Aabb> bounds;
+    spheres.reserve(kSphereCount);
+    bounds.reserve(kSphereCount);
+    for (size_t i = 0; i < kSphereCount; ++i) {
+        TestSphere s;
+        s.center =
+            glm::vec3{(nextUnitFloat(rng) - 0.5f) * 40.0f, (nextUnitFloat(rng) - 0.5f) * 20.0f,
+                      (nextUnitFloat(rng) - 0.5f) * 40.0f};
+        s.radius = 0.25f + nextUnitFloat(rng) * 1.25f;
+        spheres.push_back(s);
+        bounds.push_back(s.bounds());
+    }
+
+    Bvh bvh2;
+    bvh2.build(bounds,
+               rs::scene::BvhBuildOptions{.maxLeafPrimitives = 1, .intersectionCost = 6.0f});
+    Bvh4 bvh4;
+    bvh4.buildFromBvh2(bvh2);
+    REQUIRE_FALSE(bvh4.empty());
+    CHECK(bvh4.stats().primitiveCount == kSphereCount);
+    // 4-wide collapse must strictly reduce tree depth compared to binary BVH2.
+    CHECK(bvh4.stats().maxDepth < bvh2.stats().maxDepth);
+
+    constexpr float kTMin = 1e-4f;
+    for (int r = 0; r < 1000; ++r) {
+        const glm::vec3 origin{(nextUnitFloat(rng) - 0.5f) * 50.0f,
+                               (nextUnitFloat(rng) - 0.5f) * 25.0f,
+                               (nextUnitFloat(rng) - 0.5f) * 50.0f};
+        glm::vec3 dir{(nextUnitFloat(rng) - 0.5f) * 2.0f, (nextUnitFloat(rng) - 0.5f) * 2.0f,
+                      (nextUnitFloat(rng) - 0.5f) * 2.0f};
+        const float len = glm::length(dir);
+        dir = (len > 1e-5f) ? (dir / len) : glm::vec3{0.0f, 0.0f, -1.0f};
+        const Ray ray{origin, dir};
+
+        float oracleT = std::numeric_limits<float>::infinity();
+        uint32_t oracleIdx = std::numeric_limits<uint32_t>::max();
+        for (uint32_t i = 0; i < static_cast<uint32_t>(kSphereCount); ++i) {
+            float hitT = 0.0f;
+            if (spheres[i].intersect(ray, kTMin, oracleT, hitT)) {
+                oracleT = hitT;
+                oracleIdx = i;
+            }
+        }
+
+        float bvh4T = std::numeric_limits<float>::infinity();
+        uint32_t bvh4Idx = std::numeric_limits<uint32_t>::max();
+        bvh4.traverseClosest(ray, kTMin, bvh4T, [&](uint32_t idx, float& currentBestT) {
+            float hitT = 0.0f;
+            if (spheres[idx].intersect(ray, kTMin, currentBestT, hitT)) {
+                currentBestT = hitT;
+                bvh4Idx = idx;
+            }
+        });
+
+        REQUIRE(bvh4Idx == oracleIdx);
+        if (oracleIdx != std::numeric_limits<uint32_t>::max()) {
+            REQUIRE(bvh4T == Catch::Approx(oracleT).margin(1e-5f));
+        }
+
+        constexpr float kShadowMaxT = 18.0f;
+        const bool oracleOccluded =
+            (oracleIdx != std::numeric_limits<uint32_t>::max() && oracleT < kShadowMaxT);
+        const bool bvh4Occluded = bvh4.traverseAnyHit(ray, kTMin, kShadowMaxT, [&](uint32_t idx) {
+            float hitT = 0.0f;
+            return spheres[idx].intersect(ray, kTMin, kShadowMaxT, hitT);
+        });
+        REQUIRE(bvh4Occluded == oracleOccluded);
+    }
 }

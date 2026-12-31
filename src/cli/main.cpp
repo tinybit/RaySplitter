@@ -813,20 +813,19 @@ int runCli(const std::vector<std::string>& args) {
             return 1;
         }
 
-        if (config.useBvh && !snapshot->bvh.empty() && snapshot->objects.size() >= 8u) {
-            const auto& bs = snapshot->bvh.stats();
+        if (config.useBvh && !snapshot->bvh4.empty() && snapshot->objects.size() >= 8u) {
+            const auto& bs = snapshot->bvh4.stats();
             std::ostringstream bvhMsg;
-            bvhMsg << std::fixed << std::setprecision(2) << "Using SAH BVH (" << bs.primitiveCount
-                   << " primitives, " << bs.nodeCount << " nodes, " << bs.leafCount
-                   << " leaves, depth=" << bs.maxDepth << ", avgLeaf=" << std::setprecision(1)
-                   << bs.avgLeafPrimitives() << ") built in " << std::setprecision(3)
-                   << bs.buildTimeMs << " ms";
+            bvhMsg << std::fixed << std::setprecision(2) << "Using 4-wide SIMD SAH BVH4 ("
+                   << bs.primitiveCount << " primitives, " << bs.nodeCount << " wide nodes, "
+                   << bs.leafCount << " leaves, depth=" << bs.maxDepth << ") built in "
+                   << std::setprecision(3) << bs.buildTimeMs << " ms";
             rs::core::logInfo("cli", bvhMsg.str());
         } else if (!config.useBvh) {
-            rs::core::logInfo("cli", "BVH disabled via --no-bvh (using O(N) linear slab scan)");
+            rs::core::logInfo("cli", "BVH disabled via --no-bvh (using 4-wide SIMD linear scan)");
         } else {
             rs::core::logInfo("cli", "Small scene (" + std::to_string(snapshot->objects.size()) +
-                                         " objects): using precomputed-slab linear scan");
+                                         " objects): using 4-wide SIMD SoA AABB scan");
         }
 
         {

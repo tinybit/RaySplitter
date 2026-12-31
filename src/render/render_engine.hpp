@@ -2,7 +2,9 @@
 
 #include "core/math.hpp"
 #include "core/result.hpp"
+#include "core/simd.hpp"
 #include "scene/bvh.hpp"
+#include "scene/bvh4.hpp"
 #include "scene/camera.hpp"
 #include "scene/framebuffer.hpp"
 #include "scene/light.hpp"
@@ -149,10 +151,12 @@ struct CompiledLight {
 struct SceneSnapshot {
     scene::Camera camera{};
     std::vector<CompiledObject> objects;
-    std::vector<core::Aabb> worldAabbs; // Contiguous SoA copy of objects[i].worldAabb for L1 scans
+    std::vector<core::Aabb> worldAabbs;         // Contiguous copy of objects[i].worldAabb
+    std::vector<core::simd::Aabb4Block> aabb4s; // 4-wide SoA AABB blocks for SIMD small-scene scan
     std::vector<scene::Light> lights;
     std::vector<CompiledLight> compiledLights;
     scene::Bvh bvh{};
+    scene::Bvh4 bvh4{};
     bool hasTransmissiveObjects = false;
 
     [[nodiscard]] static std::shared_ptr<const SceneSnapshot>
