@@ -47,6 +47,8 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
 
     const auto& sceneObjects = scene.objects();
     snapshot->objects.reserve(sceneObjects.size());
+    std::vector<core::Aabb> worldBounds;
+    worldBounds.reserve(sceneObjects.size());
     for (const scene::SceneObject& obj : sceneObjects) {
         if (!obj.visible) {
             continue;
@@ -59,8 +61,14 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
         compiled.normalMatrix = glm::transpose(glm::inverse(glm::mat3{compiled.modelMatrix}));
         compiled.worldAabb = computeWorldAabb(obj.primitive, compiled.modelMatrix);
         compiled.material = scene.resolveMaterial(obj.materialId);
+        if (compiled.material.transmission > 1e-4f) {
+            snapshot->hasTransmissiveObjects = true;
+        }
+        worldBounds.push_back(compiled.worldAabb);
         snapshot->objects.push_back(std::move(compiled));
     }
+
+    snapshot->bvh.build(worldBounds);
 
     const auto& sceneLights = scene.lights();
     snapshot->lights.reserve(sceneLights.size());

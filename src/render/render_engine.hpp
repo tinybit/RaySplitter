@@ -2,6 +2,7 @@
 
 #include "core/math.hpp"
 #include "core/result.hpp"
+#include "scene/bvh.hpp"
 #include "scene/camera.hpp"
 #include "scene/framebuffer.hpp"
 #include "scene/light.hpp"
@@ -58,6 +59,7 @@ struct RenderConfig {
 
     float exposure = 1.0f;
     bool acesToneMap = true;
+    bool useBvh = true;
 
     [[nodiscard]] static RenderConfig fromSceneSettings(const scene::RenderSettings& s) noexcept {
         RenderConfig cfg{};
@@ -134,6 +136,8 @@ struct SceneSnapshot {
     scene::Camera camera{};
     std::vector<CompiledObject> objects;
     std::vector<scene::Light> lights;
+    scene::Bvh bvh{};
+    bool hasTransmissiveObjects = false;
 
     [[nodiscard]] static std::shared_ptr<const SceneSnapshot>
     buildFromScene(const scene::Scene& scene);

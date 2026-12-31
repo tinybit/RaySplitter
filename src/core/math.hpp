@@ -36,6 +36,7 @@ struct Aabb {
     void expand(const Aabb& other) noexcept;
     [[nodiscard]] glm::vec3 center() const noexcept;
     [[nodiscard]] glm::vec3 extents() const noexcept;
+    [[nodiscard]] float surfaceArea() const noexcept;
 };
 
 /// Object transform in right-handed Y-up world space.

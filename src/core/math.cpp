@@ -48,6 +48,14 @@ glm::vec3 Aabb::extents() const noexcept {
     return max - min;
 }
 
+float Aabb::surfaceArea() const noexcept {
+    if (!valid()) {
+        return 0.0f;
+    }
+    const glm::vec3 e = max - min;
+    return 2.0f * (e.x * e.y + e.y * e.z + e.z * e.x);
+}
+
 glm::vec3 Transform::safeScale() const noexcept {
     return glm::vec3{
         clampScaleComponent(scale.x),

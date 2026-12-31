@@ -7,6 +7,8 @@
 #include "scene/framebuffer.hpp"
 #include "scene/scene.hpp"
 
+#include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -49,6 +51,8 @@ struct CliOptions {
 
     bool enableFog = false;
     bool disableSky = false;
+    bool disableBvh = false;
+    std::optional<uint32_t> benchmarkObjects;
     bool showHelp = false;
 };
 
@@ -190,6 +194,10 @@ void printUsage(std::string_view programName) {
         << "      --focus <float>          Thin-lens focus distance (> 0)\n"
         << "      --fog                    Enable exponential distance fog\n"
         << "      --no-sky                 Disable sky gradient background\n"
+        << "      --no-bvh                 Disable SAH BVH (use O(N) linear scan for A/B "
+           "benchmarks)\n"
+        << "      --benchmark-objects <N>  Render a deterministic procedural N-object stress "
+           "scene\n"
         << "  -h, --help                   Show this help message and available engines\n\n"
         << "Available engines:\n";
 
@@ -285,6 +293,11 @@ void printUsage(std::string_view programName) {
 
         if (!positionalOnly && arg == "--no-sky") {
             opts.disableSky = true;
+            continue;
+        }
+
+        if (!positionalOnly && arg == "--no-bvh") {
+            opts.disableBvh = true;
             continue;
         }
 
@@ -512,6 +525,19 @@ void printUsage(std::string_view programName) {
             continue;
         }
 
+        if (!positionalOnly && flag == "--benchmark-objects") {
+            auto valRes = readValue(flag, inlineValue);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseUInt32Arg(flag, valRes.value(), 1);
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.benchmarkObjects = parsed.value();
+            continue;
+        }
+
         if (!positionalOnly && arg.starts_with('-')) {
             return rs::core::Result<CliOptions>::err("Unknown option '" + std::string(arg) +
                                                      "' (use --help for usage)");
@@ -525,6 +551,117 @@ void printUsage(std::string_view programName) {
     }
 
     return rs::core::Result<CliOptions>::ok(std::move(opts));
+}
+
+[[nodiscard]] rs::scene::Scene buildProceduralBenchmarkScene(uint32_t objectCount) {
+    rs::scene::Scene scene;
+
+    // Ground plane with subtle mirror reflection
+    rs::scene::Material floorMat;
+    floorMat.name = "Bench Floor";
+    floorMat.albedo = glm::vec3{0.55f, 0.58f, 0.62f};
+    floorMat.specular = glm::vec3{0.35f};
+    floorMat.shininess = 64.0f;
+    floorMat.reflectivity = 0.22f;
+    const auto floorMatId = scene.addMaterial(floorMat);
+
+    // Palette of matte, glossy metal, and dielectric glass materials
+    std::vector<rs::core::MaterialId> palette;
+    const std::array<glm::vec3, 6> kColors = {{
+        {0.82f, 0.24f, 0.22f},
+        {0.22f, 0.62f, 0.85f},
+        {0.26f, 0.72f, 0.42f},
+        {0.88f, 0.68f, 0.20f},
+        {0.68f, 0.36f, 0.82f},
+        {0.85f, 0.86f, 0.88f},
+    }};
+    for (size_t i = 0; i < kColors.size(); ++i) {
+        rs::scene::Material m;
+        m.name = "Bench Mat " + std::to_string(i);
+        m.albedo = kColors[i];
+        m.specular = glm::vec3{0.5f};
+        m.shininess = 96.0f;
+        m.reflectivity = (i == 5) ? 0.65f : ((i % 2 == 0) ? 0.15f : 0.05f);
+        palette.push_back(scene.addMaterial(m));
+    }
+
+    rs::scene::Material glassMat;
+    glassMat.name = "Bench Glass";
+    glassMat.albedo = glm::vec3{0.92f, 0.96f, 1.0f};
+    glassMat.specular = glm::vec3{0.9f};
+    glassMat.shininess = 180.0f;
+    glassMat.transmission = 0.92f;
+    glassMat.ior = 1.5f;
+    palette.push_back(scene.addMaterial(glassMat));
+
+    const uint32_t gridSide =
+        std::max(1u, static_cast<uint32_t>(std::ceil(std::sqrt(static_cast<double>(objectCount)))));
+    constexpr float kSpacing = 1.15f;
+    const float halfSpan = 0.5f * static_cast<float>(gridSide - 1u) * kSpacing;
+
+    rs::core::Transform floorTf;
+    floorTf.position = glm::vec3{0.0f, 0.0f, 0.0f};
+    floorTf.scale = glm::vec3{halfSpan * 2.8f + 12.0f, 1.0f, halfSpan * 2.8f + 12.0f};
+    scene.addObject(rs::scene::PrimitiveType::Plane, "Ground", floorTf, floorMatId);
+
+    constexpr std::array<rs::scene::PrimitiveType, 4> kPrims = {
+        rs::scene::PrimitiveType::Sphere,
+        rs::scene::PrimitiveType::Box,
+        rs::scene::PrimitiveType::Cylinder,
+        rs::scene::PrimitiveType::Cone,
+    };
+
+    uint32_t rng = 0x12345678u;
+    auto nextFloat = [&rng]() noexcept -> float {
+        rng = rng * 747796405u + 2891336453u;
+        const uint32_t word = ((rng >> ((rng >> 28u) + 4u)) ^ rng) * 277803737u;
+        const uint32_t h = (word >> 22u) ^ word;
+        return static_cast<float>(h >> 8u) * (1.0f / 16777216.0f);
+    };
+
+    for (uint32_t idx = 0; idx < objectCount; ++idx) {
+        const uint32_t gx = idx % gridSide;
+        const uint32_t gz = idx / gridSide;
+        const float jx = (nextFloat() - 0.5f) * 0.45f;
+        const float jz = (nextFloat() - 0.5f) * 0.45f;
+        const float s = 0.35f + nextFloat() * 0.45f;
+        const float y = s * 0.5f + ((idx % 7 == 0) ? (0.4f + nextFloat() * 1.6f) : 0.0f);
+
+        rs::core::Transform tf;
+        tf.position = glm::vec3{static_cast<float>(gx) * kSpacing - halfSpan + jx, y,
+                                static_cast<float>(gz) * kSpacing - halfSpan + jz};
+        tf.rotationDeg = glm::vec3{0.0f, nextFloat() * 360.0f, 0.0f};
+        tf.scale = glm::vec3{s, s * (0.85f + nextFloat() * 0.5f), s};
+
+        const auto prim = kPrims[idx % kPrims.size()];
+        const auto matId = palette[idx % palette.size()];
+        scene.addObject(prim, "Obj " + std::to_string(idx), tf, matId);
+    }
+
+    rs::core::Transform sunTf;
+    sunTf.position = glm::vec3{10.0f, 18.0f, 10.0f};
+    sunTf.rotationDeg = glm::vec3{-48.0f, 38.0f, 0.0f};
+    const auto sunId = scene.addLight(rs::scene::LightType::Directional, "Sun", sunTf);
+    if (auto* sun = scene.findLight(sunId)) {
+        sun->color = glm::vec3{1.0f, 0.96f, 0.90f};
+        sun->intensity = 1.6f;
+    }
+
+    rs::core::Transform fillTf;
+    fillTf.position = glm::vec3{-halfSpan * 0.7f, 6.0f + halfSpan * 0.35f, halfSpan * 0.9f};
+    const auto fillId = scene.addLight(rs::scene::LightType::Point, "Fill", fillTf);
+    if (auto* fill = scene.findLight(fillId)) {
+        fill->color = glm::vec3{0.65f, 0.80f, 1.0f};
+        fill->intensity = 18.0f;
+    }
+
+    auto& cam = scene.renderCamera();
+    cam.position =
+        glm::vec3{halfSpan * 1.15f + 4.5f, halfSpan * 0.65f + 3.5f, halfSpan * 1.25f + 4.5f};
+    cam.target = glm::vec3{0.0f, 0.6f, 0.0f};
+    cam.fovYDeg = 42.0f;
+
+    return scene;
 }
 
 int runCli(const std::vector<std::string>& args) {
@@ -568,7 +705,12 @@ int runCli(const std::vector<std::string>& args) {
         }
 
         rs::scene::Scene scene;
-        if (opts.scenePath.has_value()) {
+        if (opts.benchmarkObjects.has_value()) {
+            scene = buildProceduralBenchmarkScene(*opts.benchmarkObjects);
+            rs::core::logInfo("cli", "Generated procedural benchmark scene (" +
+                                         std::to_string(scene.objects().size()) + " objects, " +
+                                         std::to_string(scene.lights().size()) + " lights)");
+        } else if (opts.scenePath.has_value()) {
             auto loaded = rs::io::loadSceneFromFile(*opts.scenePath);
             if (!loaded) {
                 rs::core::logError("cli", loaded.error());
@@ -638,6 +780,9 @@ int runCli(const std::vector<std::string>& args) {
         if (opts.disableSky) {
             config.useSkyGradient = false;
         }
+        if (opts.disableBvh) {
+            config.useBvh = false;
+        }
 
         if (config.width == 0 || config.height == 0 || config.width > 16384u ||
             config.height > 16384u) {
@@ -666,6 +811,19 @@ int runCli(const std::vector<std::string>& args) {
         if (!snapshot) {
             rs::core::logError("cli", "Failed to build immutable scene snapshot");
             return 1;
+        }
+
+        if (config.useBvh && !snapshot->bvh.empty()) {
+            const auto& bs = snapshot->bvh.stats();
+            std::ostringstream bvhMsg;
+            bvhMsg << std::fixed << std::setprecision(2) << "Built SAH BVH (" << bs.primitiveCount
+                   << " primitives, " << bs.nodeCount << " nodes, " << bs.leafCount
+                   << " leaves, depth=" << bs.maxDepth << ", avgLeaf=" << std::setprecision(1)
+                   << bs.avgLeafPrimitives() << ") in " << std::setprecision(3) << bs.buildTimeMs
+                   << " ms";
+            rs::core::logInfo("cli", bvhMsg.str());
+        } else {
+            rs::core::logInfo("cli", "BVH disabled (using O(N) linear scan)");
         }
 
         {
