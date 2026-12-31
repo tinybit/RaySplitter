@@ -1099,8 +1099,23 @@ bool InspectorPanel::drawCameraInspector(scene::Scene& scene, scene::UndoStack& 
     bool mutated = false;
     scene::Camera& cam = scene.renderCamera();
 
-    ImGui::TextUnformatted("Render Camera");
+    const std::string& headerName =
+        scene.renderCameraName().empty() ? std::string("Render Camera") : scene.renderCameraName();
+    ImGui::TextUnformatted(headerName.c_str());
     ImGui::Separator();
+
+    {
+        std::string prevName = scene.renderCameraName();
+        char nameBuf[128]{};
+        std::snprintf(nameBuf, sizeof(nameBuf), "%s", prevName.c_str());
+        const bool edited = ImGui::InputText("Name", nameBuf, sizeof(nameBuf));
+        if (edited) {
+            scene.renderCameraName() = nameBuf;
+            mutated = true;
+        }
+        trackLazyFieldUndo(scene, scene.renderCameraName(), prevName, edited, undoStack,
+                           "Rename Camera");
+    }
 
     {
         const glm::vec3 prev = cam.position;
