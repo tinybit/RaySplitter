@@ -1453,7 +1453,7 @@ void RenderPanel::ensureEngineSelected() {
 
 void RenderPanel::startRender(const scene::Scene& scene) {
     m_open = true;
-    m_requestFocus = true;
+    m_pendingRaiseFrames = 3;
     ensureEngineSelected();
 
     if (!m_engine) {
@@ -1633,9 +1633,8 @@ bool RenderPanel::drawSettingsWindow(scene::Scene& scene, const scene::Selection
                                 ImGuiCond_FirstUseEver);
     }
 
-    if (m_requestSettingsFocus) {
+    if (m_pendingSettingsRaiseFrames > 0) {
         ImGui::SetNextWindowFocus();
-        m_requestSettingsFocus = false;
     }
 
     ImGui::SetNextWindowSize(ImVec2(kInitW, kInitH), ImGuiCond_FirstUseEver);
@@ -1643,6 +1642,7 @@ bool RenderPanel::drawSettingsWindow(scene::Scene& scene, const scene::Selection
         ImGui::End();
         if (!m_settingsWindowOpen) {
             m_configuredSettingsWindowId = 0;
+            m_pendingSettingsRaiseFrames = 0;
             flushPendingUndo(scene, undoStack);
         }
         return false;
@@ -1653,14 +1653,22 @@ bool RenderPanel::drawSettingsWindow(scene::Scene& scene, const scene::Selection
         if (vp != nullptr && vp != ImGui::GetMainViewport() && vp->PlatformHandle != nullptr) {
             const auto windowId =
                 static_cast<SDL_WindowID>(reinterpret_cast<intptr_t>(vp->PlatformHandle));
-            if (windowId != 0 && windowId != m_configuredSettingsWindowId) {
+            if (windowId != 0) {
                 if (SDL_Window* sdlWin = SDL_GetWindowFromID(windowId)) {
-                    SDL_SetWindowMinimumSize(sdlWin, kMinSettingsWindowWidth,
-                                             kMinSettingsWindowHeight);
-                    m_configuredSettingsWindowId = windowId;
+                    if (windowId != m_configuredSettingsWindowId) {
+                        SDL_SetWindowMinimumSize(sdlWin, kMinSettingsWindowWidth,
+                                                 kMinSettingsWindowHeight);
+                        m_configuredSettingsWindowId = windowId;
+                    }
+                    if (m_pendingSettingsRaiseFrames > 0) {
+                        SDL_RaiseWindow(sdlWin);
+                        --m_pendingSettingsRaiseFrames;
+                    }
                 }
             }
         }
+    } else if (m_pendingSettingsRaiseFrames > 0) {
+        m_pendingSettingsRaiseFrames = 0;
     }
 
     bool mutated = false;
@@ -1747,9 +1755,8 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
                                 ImGuiCond_FirstUseEver);
     }
 
-    if (m_requestFocus) {
+    if (m_pendingRaiseFrames > 0) {
         ImGui::SetNextWindowFocus();
-        m_requestFocus = false;
     }
 
     ImGui::SetNextWindowSize(ImVec2(1180.0f, 740.0f), ImGuiCond_FirstUseEver);
@@ -1757,6 +1764,7 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         ImGui::End();
         if (!m_open) {
             m_configuredWindowId = 0;
+            m_pendingRaiseFrames = 0;
             if (!m_settingsWindowOpen) {
                 flushPendingUndo(scene, undoStack);
             }
@@ -1764,20 +1772,30 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         return mutated;
     }
 
-    // Enforce a clean OS-level minimum window size on the detached Render Output window so
-    // shrinking never collapses or overlaps the toolbar or sidebar.
+    // Enforce a clean OS-level minimum window size on the detached Render Output window and
+    // raise it explicitly across the multi-viewport transition frames so closing Render Settings
+    // on macOS AppKit never bounces focus back to the main window behind Render Output.
     if (multiViewport) {
         const ImGuiViewport* vp = ImGui::GetWindowViewport();
         if (vp != nullptr && vp != ImGui::GetMainViewport() && vp->PlatformHandle != nullptr) {
             const auto windowId =
                 static_cast<SDL_WindowID>(reinterpret_cast<intptr_t>(vp->PlatformHandle));
-            if (windowId != 0 && windowId != m_configuredWindowId) {
+            if (windowId != 0) {
                 if (SDL_Window* sdlWin = SDL_GetWindowFromID(windowId)) {
-                    SDL_SetWindowMinimumSize(sdlWin, kMinRenderWindowWidth, kMinRenderWindowHeight);
-                    m_configuredWindowId = windowId;
+                    if (windowId != m_configuredWindowId) {
+                        SDL_SetWindowMinimumSize(sdlWin, kMinRenderWindowWidth,
+                                                 kMinRenderWindowHeight);
+                        m_configuredWindowId = windowId;
+                    }
+                    if (m_pendingRaiseFrames > 0) {
+                        SDL_RaiseWindow(sdlWin);
+                        --m_pendingRaiseFrames;
+                    }
                 }
             }
         }
+    } else if (m_pendingRaiseFrames > 0) {
+        m_pendingRaiseFrames = 0;
     }
 
     syncTextureIfNeeded(backend);

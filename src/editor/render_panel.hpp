@@ -33,11 +33,11 @@ public:
 
     void open() noexcept {
         m_open = true;
-        m_requestFocus = true;
+        m_pendingRaiseFrames = 3;
     }
     void openSettingsWindow() noexcept {
         m_settingsWindowOpen = true;
-        m_requestSettingsFocus = true;
+        m_pendingSettingsRaiseFrames = 3;
     }
     [[nodiscard]] bool isOpen() const noexcept { return m_open; }
     [[nodiscard]] bool isSettingsWindowOpen() const noexcept { return m_settingsWindowOpen; }
@@ -105,9 +105,9 @@ private:
                              const char* label, RestorePrevFn&& restorePrevFn);
 
     bool m_open = false;
-    bool m_requestFocus = false;
+    int m_pendingRaiseFrames = 0;
     bool m_settingsWindowOpen = false;
-    bool m_requestSettingsFocus = false;
+    int m_pendingSettingsRaiseFrames = 0;
     bool m_showSettingsSidebar = false;
     float m_settingsSidebarWidth = 320.0f;
     uint32_t m_configuredWindowId = 0;
