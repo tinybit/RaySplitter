@@ -13,6 +13,7 @@ namespace rs::render {
 struct RenderEngineInfo {
     std::string id;
     std::string displayName;
+    std::string details;
 };
 
 /// Lists all compiled ray-tracing engines available for selection in the UI and CLI.

@@ -123,13 +123,13 @@ TEST_CASE("Render engine registry lists and instantiates whitted_cpu and rejects
     const auto engines = rs::render::availableRenderEngines();
     REQUIRE(engines.size() >= 1);
     CHECK(engines[0].id == "whitted_cpu");
-    CHECK(engines[0].displayName == "Whitted CPU (Blinn-Phong)");
+    CHECK(engines[0].displayName == "Whitted (CPU)");
 
     auto engineRes = rs::render::createRenderEngine("whitted_cpu");
     REQUIRE(engineRes.isOk());
     REQUIRE(engineRes.value() != nullptr);
     CHECK(std::string{engineRes.value()->id()} == "whitted_cpu");
-    CHECK(std::string{engineRes.value()->displayName()} == "Whitted CPU (Blinn-Phong)");
+    CHECK(std::string{engineRes.value()->displayName()} == "Whitted (CPU)");
     CHECK_FALSE(engineRes.value()->isRunning());
 
     auto upperRes = rs::render::createRenderEngine("WHITTED_CPU");
