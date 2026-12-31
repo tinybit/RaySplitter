@@ -32,6 +32,8 @@ constexpr float kMinVisibleImageMarginPx = 32.0f;
 constexpr float kPixelHighlightMinScale = 4.0f;
 constexpr int kMinRenderWindowWidth = 640;
 constexpr int kMinRenderWindowHeight = 420;
+constexpr int kMinSettingsWindowWidth = 320;
+constexpr int kMinSettingsWindowHeight = 420;
 constexpr float kSplitterWidth = 6.0f;
 constexpr float kMinSidebarWidth = 285.0f;
 constexpr float kMaxSidebarWidth = 460.0f;
@@ -287,11 +289,35 @@ glm::vec3 RenderPanel::resolveFocusTarget(const scene::Scene& scene,
     return glm::vec3{0.0f};
 }
 
-bool RenderPanel::drawRenderSettingsSidebar(scene::Scene& scene, const scene::Selection& selection,
-                                            scene::UndoStack& undoStack) {
+void RenderPanel::drawEngineCombo(bool rendering) {
+    ImGui::BeginDisabled(rendering || m_engines.empty());
+    const char* enginePreview = (!m_engines.empty() && m_selectedEngineIndex < m_engines.size())
+                                    ? m_engines[m_selectedEngineIndex].displayName.c_str()
+                                    : "No Render Engine";
+    if (ImGui::BeginCombo("##RenderEngine", enginePreview)) {
+        for (size_t i = 0; i < m_engines.size(); ++i) {
+            const bool selected = (i == m_selectedEngineIndex);
+            if (ImGui::Selectable(m_engines[i].displayName.c_str(), selected)) {
+                if (i != m_selectedEngineIndex) {
+                    m_selectedEngineIndex = i;
+                    ensureEngineSelected();
+                }
+            }
+            if (selected) {
+                ImGui::SetItemDefaultFocus();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    ImGui::EndDisabled();
+}
+
+bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Selection& selection,
+                                            scene::UndoStack& undoStack, bool includeEngineSelector,
+                                            bool showHeaderTitle) {
     bool mutated = false;
     scene::RenderSettings& rs = scene.renderSettings();
-    ImGui::PushID("RenderSettingsSidebar");
+    ImGui::PushID(includeEngineSelector ? "RenderSettingsWindow" : "RenderSettingsSidebar");
 
     auto applyResolution = [&](uint32_t newW, uint32_t newH, const char* undoLabel) {
         if (rs.width != newW || rs.height != newH) {
@@ -325,8 +351,19 @@ bool RenderPanel::drawRenderSettingsSidebar(scene::Scene& scene, const scene::Se
         applyResolution(newW, newH, undoLabel);
     };
 
-    ImGui::TextUnformatted("Render Settings");
-    ImGui::Separator();
+    if (showHeaderTitle) {
+        ImGui::TextUnformatted("Render Settings");
+        ImGui::Separator();
+    }
+
+    if (includeEngineSelector) {
+        if (beginPropertyTable("##EngineProps")) {
+            propertyRow("Engine");
+            drawEngineCombo(isRendering());
+            ImGui::EndTable();
+        }
+        ImGui::Spacing();
+    }
 
     // --- 1. Output & Resolution ---
     if (ImGui::CollapsingHeader("Output & Resolution", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -988,6 +1025,7 @@ void RenderPanel::shutdown() {
     m_displayTexture = {};
     m_uploadedRevision = 0;
     m_configuredWindowId = 0;
+    m_configuredSettingsWindowId = 0;
     m_lastTextureUploadTime = {};
 }
 
@@ -1068,14 +1106,121 @@ std::string RenderPanel::statusSummary() const {
     }
 }
 
+bool RenderPanel::drawSettingsWindow(scene::Scene& scene, const scene::Selection& selection,
+                                     scene::UndoStack& undoStack, gfx::IViewportBackend& backend) {
+    if (!m_settingsWindowOpen) {
+        m_configuredSettingsWindowId = 0;
+        return false;
+    }
+
+    const bool multiViewport = (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0;
+    ImGuiWindowFlags windowFlags = ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoScrollbar |
+                                   ImGuiWindowFlags_NoScrollWithMouse;
+    constexpr float kInitW = 360.0f;
+    constexpr float kInitH = 560.0f;
+    if (multiViewport) {
+        ImGuiWindowClass settingsWindowClass{};
+        settingsWindowClass.ViewportFlagsOverrideSet = ImGuiViewportFlags_NoAutoMerge;
+        settingsWindowClass.ViewportFlagsOverrideClear =
+            ImGuiViewportFlags_NoDecoration | ImGuiViewportFlags_NoTaskBarIcon;
+        ImGui::SetNextWindowClass(&settingsWindowClass);
+        windowFlags |= ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse;
+
+        const ImGuiViewport* mainVp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(ImVec2(mainVp->Pos.x + (mainVp->Size.x - kInitW) * 0.5f,
+                                       mainVp->Pos.y + (mainVp->Size.y - kInitH) * 0.5f),
+                                ImGuiCond_FirstUseEver);
+    }
+
+    if (m_requestSettingsFocus) {
+        ImGui::SetNextWindowFocus();
+        m_requestSettingsFocus = false;
+    }
+
+    ImGui::SetNextWindowSize(ImVec2(kInitW, kInitH), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Render Settings", &m_settingsWindowOpen, windowFlags)) {
+        ImGui::End();
+        if (!m_settingsWindowOpen) {
+            m_configuredSettingsWindowId = 0;
+            flushPendingUndo(scene, undoStack);
+        }
+        return false;
+    }
+
+    if (multiViewport) {
+        const ImGuiViewport* vp = ImGui::GetWindowViewport();
+        if (vp != nullptr && vp != ImGui::GetMainViewport() && vp->PlatformHandle != nullptr) {
+            const auto windowId =
+                static_cast<SDL_WindowID>(reinterpret_cast<intptr_t>(vp->PlatformHandle));
+            if (windowId != 0 && windowId != m_configuredSettingsWindowId) {
+                if (SDL_Window* sdlWin = SDL_GetWindowFromID(windowId)) {
+                    SDL_SetWindowMinimumSize(sdlWin, kMinSettingsWindowWidth,
+                                             kMinSettingsWindowHeight);
+                    m_configuredSettingsWindowId = windowId;
+                }
+            }
+        }
+    }
+
+    bool mutated = false;
+    const ImGuiStyle& style = ImGui::GetStyle();
+    constexpr float kRenderButtonHeight = 34.0f;
+    const float footerHeight = style.ItemSpacing.y * 2.0f + kRenderButtonHeight + 2.0f;
+    const float bodyHeight = std::max(100.0f, ImGui::GetContentRegionAvail().y - footerHeight);
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.10f, 0.11f, 0.13f, 1.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
+    const bool bodyVisible =
+        ImGui::BeginChild("##RenderSettingsDialogBody", ImVec2(0.0f, bodyHeight),
+                          ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+
+    if (bodyVisible) {
+        mutated |= drawRenderSettingsContent(scene, selection, undoStack, true, false);
+    }
+    ImGui::EndChild();
+
+    ImGui::Spacing();
+
+    ImGui::BeginDisabled(m_engines.empty());
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.50f, 0.86f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.58f, 0.94f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.14f, 0.42f, 0.76f, 1.0f));
+    if (ImGui::Button("Render", ImVec2(-FLT_MIN, kRenderButtonHeight))) {
+        flushPendingUndo(scene, undoStack);
+        m_settingsWindowOpen = false;
+        m_configuredSettingsWindowId = 0;
+        startRender(scene);
+        syncTextureIfNeeded(backend);
+    }
+    ImGui::PopStyleColor(3);
+    ImGui::EndDisabled();
+
+    ImGui::End();
+    if (!m_settingsWindowOpen) {
+        m_configuredSettingsWindowId = 0;
+        flushPendingUndo(scene, undoStack);
+    }
+    return mutated;
+}
+
 bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
                        scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
                        bool& outRequestSavePng) {
     outRequestSavePng = false;
+    bool mutated = false;
+
+    // Draw the standalone Render Settings pre-flight window first so clicking Render opens and
+    // starts Render Output on the exact same frame without a blank blink.
+    mutated |= drawSettingsWindow(scene, selection, undoStack, backend);
+
     if (!m_open) {
         m_configuredWindowId = 0;
-        flushPendingUndo(scene, undoStack);
-        return false;
+        if (!m_settingsWindowOpen) {
+            flushPendingUndo(scene, undoStack);
+        }
+        return mutated;
     }
 
     // Force Render Output to always live in its own real native OS window (never trapped inside
@@ -1107,9 +1252,11 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         ImGui::End();
         if (!m_open) {
             m_configuredWindowId = 0;
-            flushPendingUndo(scene, undoStack);
+            if (!m_settingsWindowOpen) {
+                flushPendingUndo(scene, undoStack);
+            }
         }
-        return false;
+        return mutated;
     }
 
     // Enforce a clean OS-level minimum window size on the detached Render Output window so
@@ -1130,32 +1277,12 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
 
     syncTextureIfNeeded(backend);
 
-    bool mutated = false;
     const bool rendering = isRendering();
     const render::RenderProgress prog = m_engine ? m_engine->progress() : render::RenderProgress{};
 
     // --- Top Control Toolbar ---
-    ImGui::BeginDisabled(rendering || m_engines.empty());
     ImGui::SetNextItemWidth(200.0f);
-    const char* enginePreview = (!m_engines.empty() && m_selectedEngineIndex < m_engines.size())
-                                    ? m_engines[m_selectedEngineIndex].displayName.c_str()
-                                    : "No Render Engine";
-    if (ImGui::BeginCombo("##RenderEngine", enginePreview)) {
-        for (size_t i = 0; i < m_engines.size(); ++i) {
-            const bool selected = (i == m_selectedEngineIndex);
-            if (ImGui::Selectable(m_engines[i].displayName.c_str(), selected)) {
-                if (i != m_selectedEngineIndex) {
-                    m_selectedEngineIndex = i;
-                    ensureEngineSelected();
-                }
-            }
-            if (selected) {
-                ImGui::SetItemDefaultFocus();
-            }
-        }
-        ImGui::EndCombo();
-    }
-    ImGui::EndDisabled();
+    drawEngineCombo(rendering);
 
     ImGui::SameLine();
     if (rendering) {
@@ -1288,10 +1415,9 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
 
             if (!hasImage() || !m_displayTexture.valid() || m_textureWidth == 0 ||
                 m_textureHeight == 0) {
-                const char* hint =
-                    ImGui::GetIO().ConfigMacOSXBehaviors
-                        ? "Click Render (Cmd+R / F9) to ray-trace the current scene"
-                        : "Click Render (Ctrl+R / F9) to ray-trace the current scene";
+                const char* hint = ImGui::GetIO().ConfigMacOSXBehaviors
+                                       ? "Click Render (F9) or open Render Settings (Cmd+R)"
+                                       : "Click Render (F9) or open Render Settings (Ctrl+R)";
                 const ImVec2 textSize = ImGui::CalcTextSize(hint);
                 ImGui::SetCursorScreenPos(
                     ImVec2(canvasCenter.x - textSize.x * 0.5f, canvasCenter.y - textSize.y * 0.5f));
@@ -1459,17 +1585,19 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         ImGui::PopStyleColor();
 
         if (sidebarVisible) {
-            mutated |= drawRenderSettingsSidebar(scene, selection, undoStack);
+            mutated |= drawRenderSettingsContent(scene, selection, undoStack, false, true);
         }
         ImGui::EndChild();
-    } else {
+    } else if (!m_settingsWindowOpen) {
         flushPendingUndo(scene, undoStack);
     }
 
     ImGui::End();
     if (!m_open) {
         m_configuredWindowId = 0;
-        flushPendingUndo(scene, undoStack);
+        if (!m_settingsWindowOpen) {
+            flushPendingUndo(scene, undoStack);
+        }
     }
     return mutated;
 }

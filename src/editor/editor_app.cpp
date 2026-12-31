@@ -211,9 +211,10 @@ void EditorApp::renderFrame(bool isLiveResize) {
         return;
     }
 
-    // Pause rendering only when the main window is minimized and no separate Render Output
-    // window is open (so minimizing the editor never freezes a detached Render Output window).
-    if ((SDL_GetWindowFlags(m_window) & SDL_WINDOW_MINIMIZED) != 0 && !m_renderPanel.isOpen()) {
+    // Pause rendering only when the main window is minimized and no detached Render windows
+    // are open (so minimizing the editor never freezes Render Output or Render Settings).
+    if ((SDL_GetWindowFlags(m_window) & SDL_WINDOW_MINIMIZED) != 0 &&
+        !m_renderPanel.hasOpenWindow()) {
         if (!isLiveResize) {
             SDL_Delay(16);
         }
@@ -380,6 +381,9 @@ void EditorApp::processNativeMenuCommands() {
         case MenuCommand::ViewResetCameras:
             m_quadViewport.resetCameras();
             break;
+        case MenuCommand::RenderOpenSettings:
+            m_renderPanel.openSettingsWindow();
+            break;
         case MenuCommand::RenderStart:
             actionRenderScene();
             break;
@@ -464,7 +468,7 @@ void EditorApp::handleGlobalShortcuts() {
             return;
         }
         if (!io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_R, false)) {
-            actionRenderScene();
+            m_renderPanel.openSettingsWindow();
             return;
         }
     }
@@ -613,10 +617,13 @@ void EditorApp::drawMainMenuBar() {
     }
 
     if (ImGui::BeginMenu("Render")) {
-        if (ImGui::MenuItem("Render Scene", mac ? "Cmd+R / F9" : "Ctrl+R / F9")) {
+        if (ImGui::MenuItem("Render Scene...", mac ? "Cmd+R" : "Ctrl+R")) {
+            m_renderPanel.openSettingsWindow();
+        }
+        if (ImGui::MenuItem("Quick Render", "F9")) {
             actionRenderScene();
         }
-        if (ImGui::MenuItem("Open Render Output")) {
+        if (ImGui::MenuItem("Show Render Output")) {
             m_renderPanel.open();
         }
         ImGui::Separator();
@@ -733,10 +740,11 @@ void EditorApp::drawStatusBar() {
             m_currentFilePath.has_value() ? pathToUtf8String(*m_currentFilePath) : "Untitled";
 
         const bool isRendering = m_renderPanel.isRendering();
-        if (!isRendering && (m_statusMessage == "Rendering scene..." ||
+        if (!isRendering && (m_wasRendering || m_statusMessage == "Rendering scene..." ||
                              m_statusMessage == "Cancelling render...")) {
             m_statusMessage = m_renderPanel.statusSummary();
         }
+        m_wasRendering = isRendering;
         const std::string statusDisplay =
             isRendering ? m_renderPanel.statusSummary() : m_statusMessage;
 

@@ -28,6 +28,7 @@ enum class MenuCommand {
     ViewFrameSelected,
     ViewFrameAll,
     ViewResetCameras,
+    RenderOpenSettings,
     RenderStart,
     RenderOpenWindow,
     RenderCancel,

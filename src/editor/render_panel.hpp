@@ -34,7 +34,13 @@ public:
         m_open = true;
         m_requestFocus = true;
     }
+    void openSettingsWindow() noexcept {
+        m_settingsWindowOpen = true;
+        m_requestSettingsFocus = true;
+    }
     [[nodiscard]] bool isOpen() const noexcept { return m_open; }
+    [[nodiscard]] bool isSettingsWindowOpen() const noexcept { return m_settingsWindowOpen; }
+    [[nodiscard]] bool hasOpenWindow() const noexcept { return m_open || m_settingsWindowOpen; }
     [[nodiscard]] bool isRendering() const noexcept;
     [[nodiscard]] bool hasImage() const noexcept {
         return m_framebuffer.width() > 0 && m_framebuffer.height() > 0;
@@ -74,17 +80,24 @@ private:
     void syncTextureIfNeeded(gfx::IViewportBackend& backend);
     [[nodiscard]] glm::vec3 resolveFocusTarget(const scene::Scene& scene,
                                                const scene::Selection& selection) const noexcept;
-    bool drawRenderSettingsSidebar(scene::Scene& scene, const scene::Selection& selection,
-                                   scene::UndoStack& undoStack);
+    void drawEngineCombo(bool rendering);
+    bool drawRenderSettingsContent(scene::Scene& scene, const scene::Selection& selection,
+                                   scene::UndoStack& undoStack, bool includeEngineSelector,
+                                   bool showHeaderTitle);
+    bool drawSettingsWindow(scene::Scene& scene, const scene::Selection& selection,
+                            scene::UndoStack& undoStack, gfx::IViewportBackend& backend);
     void flushPendingUndo(const scene::Scene& currentScene, scene::UndoStack& undoStack);
     void trackOptionWidgetUndo(const scene::Scene& sceneBeforeWidget, bool editedThisFrame,
                                scene::UndoStack& undoStack, const char* label);
 
     bool m_open = false;
     bool m_requestFocus = false;
+    bool m_settingsWindowOpen = false;
+    bool m_requestSettingsFocus = false;
     bool m_showSettingsSidebar = false;
     float m_settingsSidebarWidth = 320.0f;
     uint32_t m_configuredWindowId = 0;
+    uint32_t m_configuredSettingsWindowId = 0;
     std::vector<render::RenderEngineInfo> m_engines;
     size_t m_selectedEngineIndex = 0;
 
