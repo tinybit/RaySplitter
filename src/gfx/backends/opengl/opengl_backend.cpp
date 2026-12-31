@@ -950,7 +950,10 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
             glUniform3fv(locAlbedo, 1, glm::value_ptr(mat.albedo));
             glUniform3fv(locSpecular, 1, glm::value_ptr(mat.specular));
             glUniform1f(locShininess, mat.shininess);
-            glUniform3fv(locEmission, 1, glm::value_ptr(mat.emission));
+            const float emissiveStrength =
+                std::isfinite(mat.emissiveStrength) ? std::max(mat.emissiveStrength, 0.0f) : 1.0f;
+            const glm::vec3 effectiveEmission = mat.emission * emissiveStrength;
+            glUniform3fv(locEmission, 1, glm::value_ptr(effectiveEmission));
             glUniform1i(locSelected, selected ? 1 : 0);
 
             if (wireframePass) {
@@ -1575,9 +1578,10 @@ void OpenGLBackend::appendLightGizmoLines(std::vector<LineVertex>& lines, const 
 
     const glm::vec3 p = light.transform.position;
     constexpr float kRadius = 0.22f;
-    pushOctahedron(lines, p, kRadius, color);
 
-    if (light.type == scene::LightType::Point) {
+    switch (light.type) {
+    case scene::LightType::Point: {
+        pushOctahedron(lines, p, kRadius, color);
         constexpr float kRayInner = kRadius * 1.15f;
         constexpr float kRayOuter = kRadius * 1.75f;
         const std::array<glm::vec3, 6> axes = {{
@@ -1591,7 +1595,11 @@ void OpenGLBackend::appendLightGizmoLines(std::vector<LineVertex>& lines, const 
         for (const glm::vec3& axis : axes) {
             pushLine(lines, p + axis * kRayInner, p + axis * kRayOuter, color);
         }
-    } else {
+        break;
+    }
+
+    case scene::LightType::Directional: {
+        pushOctahedron(lines, p, kRadius, color);
         const glm::vec3 dir = light.worldDirection();
         const glm::vec3 ref =
             std::abs(dir.y) < 0.95f ? glm::vec3{0.0f, 1.0f, 0.0f} : glm::vec3{1.0f, 0.0f, 0.0f};
@@ -1612,6 +1620,66 @@ void OpenGLBackend::appendLightGizmoLines(std::vector<LineVertex>& lines, const 
             const glm::vec3 offset = tangent * (0.22f * sign);
             pushLine(lines, p + offset + dir * 0.25f, p + offset + dir * 0.90f, rayColor);
         }
+        break;
+    }
+
+    case scene::LightType::Area: {
+        const glm::vec3 dir = light.worldDirection();
+        const glm::vec3 right = light.worldRight();
+        const glm::vec3 up = light.worldUp();
+        const float halfW =
+            0.5f * (std::isfinite(light.width) ? std::max(0.01f, light.width) : 2.0f);
+        const float halfH =
+            0.5f * (std::isfinite(light.height) ? std::max(0.01f, light.height) : 2.0f);
+
+        const glm::vec3 c0 = p - right * halfW - up * halfH;
+        const glm::vec3 c1 = p + right * halfW - up * halfH;
+        const glm::vec3 c2 = p + right * halfW + up * halfH;
+        const glm::vec3 c3 = p - right * halfW + up * halfH;
+
+        // Exact width x height rectangular softbox frame
+        pushLine(lines, c0, c1, color);
+        pushLine(lines, c1, c2, color);
+        pushLine(lines, c2, c3, color);
+        pushLine(lines, c3, c0, color);
+
+        // Subtle diagonal crossbars inside the softbox
+        const glm::vec3 crossbarColor = color * 0.65f;
+        pushLine(lines, c0, c2, crossbarColor);
+        pushLine(lines, c1, c3, crossbarColor);
+
+        // Compact center marker so small softboxes stay clearly legible from any view
+        const float centerMark = std::clamp(std::min(halfW, halfH) * 0.16f, 0.04f, 0.12f);
+        pushOctahedron(lines, p, centerMark, color);
+
+        // Crisp emission normal arrow along worldDirection()
+        const float arrowLen = std::clamp(std::max(halfW, halfH) * 0.75f, 0.65f, 1.50f);
+        const float headLen = arrowLen * 0.22f;
+        const float headWidth = arrowLen * 0.09f;
+        const glm::vec3 tip = p + dir * arrowLen;
+        const glm::vec3 headBase = tip - dir * headLen;
+        pushLine(lines, p, tip, color);
+        pushLine(lines, tip, headBase + right * headWidth, color);
+        pushLine(lines, tip, headBase - right * headWidth, color);
+        pushLine(lines, tip, headBase + up * headWidth, color);
+        pushLine(lines, tip, headBase - up * headWidth, color);
+
+        // Shorter reverse normal arrow when double-sided emission is active
+        if (light.doubleSided) {
+            const glm::vec3 backColor = color * 0.80f;
+            const float backLen = arrowLen * 0.62f;
+            const float backHeadLen = backLen * 0.25f;
+            const float backHeadWidth = backLen * 0.10f;
+            const glm::vec3 backTip = p - dir * backLen;
+            const glm::vec3 backHeadBase = backTip + dir * backHeadLen;
+            pushLine(lines, p, backTip, backColor);
+            pushLine(lines, backTip, backHeadBase + right * backHeadWidth, backColor);
+            pushLine(lines, backTip, backHeadBase - right * backHeadWidth, backColor);
+            pushLine(lines, backTip, backHeadBase + up * backHeadWidth, backColor);
+            pushLine(lines, backTip, backHeadBase - up * backHeadWidth, backColor);
+        }
+        break;
+    }
     }
 }
 

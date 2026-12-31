@@ -65,6 +65,10 @@ struct Dim2 {
     return dw >= kResizeDeadzonePx || dh >= kResizeDeadzonePx;
 }
 
+[[nodiscard]] bool isPathTracerEngine(std::string_view engineId) noexcept {
+    return engineId.starts_with("pathtracer_");
+}
+
 } // namespace
 
 ViewportPreview::~ViewportPreview() {
@@ -72,15 +76,21 @@ ViewportPreview::~ViewportPreview() {
 }
 
 bool ViewportPreview::isGpuEngine() const noexcept {
-    return m_activeEngineId == "whitted_metal_gpu";
+    return m_activeEngineId == "whitted_metal_gpu" || m_activeEngineId == "pathtracer_metal_gpu";
 }
 
 std::string ViewportPreview::shortEngineLabel() const {
     if (m_activeEngineId == "whitted_metal_gpu") {
-        return "Metal GPU";
+        return "Whitted GPU";
+    }
+    if (m_activeEngineId == "pathtracer_metal_gpu") {
+        return "Path Tracer GPU";
+    }
+    if (m_activeEngineId == "pathtracer_cpu") {
+        return "Path Tracer CPU";
     }
     if (m_activeEngineId == "whitted_cpu") {
-        return "CPU";
+        return "Whitted CPU";
     }
     if (m_engine) {
         return m_engine->displayName();
@@ -170,16 +180,25 @@ void ViewportPreview::syncCompletedOrProgressiveTexture(gfx::IViewportBackend& b
         return;
     }
 
-    // While running: keep fast draft & fast GPU refined passes completely atomic (zero flicker).
-    // For slower refined passes (> 90ms) or the very first render, stream progressive tiles live.
-    if (m_inFlightIsDraft || prog.tilesCompleted == 0) {
+    // While running: keep fast draft & fast Whitted GPU refined passes completely atomic (zero
+    // flicker). For Path Tracer refined passes and slower CPU refined passes (> 90ms) or the very
+    // first render, stream progressive tiles / passes live.
+    const bool isPathTracer = isPathTracerEngine(m_activeEngineId);
+    const uint64_t rev = m_framebuffer.revision();
+    const bool hasProgressiveData = isPathTracer
+                                        ? (prog.tilesCompleted > 0 || rev != m_uploadedRevision)
+                                        : (prog.tilesCompleted > 0);
+    if (m_inFlightIsDraft || !hasProgressiveData) {
         return;
     }
 
     const auto now = std::chrono::steady_clock::now();
     const int64_t runElapsedMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(now - m_launchTime).count();
-    if (m_displayTexture.valid() && runElapsedMs < kProgressiveRevealThresholdMs) {
+    const bool readyToReveal = !m_displayTexture.valid() ||
+                               (isPathTracer && prog.tilesCompleted > 0) ||
+                               runElapsedMs >= kProgressiveRevealThresholdMs;
+    if (!readyToReveal) {
         return;
     }
 
@@ -191,7 +210,6 @@ void ViewportPreview::syncCompletedOrProgressiveTexture(gfx::IViewportBackend& b
         return;
     }
 
-    const uint64_t rev = m_framebuffer.revision();
     if (rev == m_uploadedRevision && m_displayTexture.valid()) {
         return;
     }
@@ -233,6 +251,7 @@ void ViewportPreview::launchRender(const scene::Scene& scene, uint64_t sceneVers
     render::RenderConfig cfg = render::RenderConfig::fromSceneSettings(scene.renderSettings());
     const float targetAspect = scene.renderSettings().aspectRatio();
     const bool gpu = isGpuEngine();
+    const bool pathTracer = isPathTracerEngine(m_activeEngineId);
 
     if (draft) {
         const Dim2 dim =
@@ -240,12 +259,18 @@ void ViewportPreview::launchRender(const scene::Scene& scene, uint64_t sceneVers
                                    gpu ? 0.50f : 0.35f, gpu ? kMaxGpuDraftDim : kMaxCpuDraftDim);
         cfg.width = dim.width;
         cfg.height = dim.height;
-        cfg.samplesPerPixel = gpu ? std::min<uint32_t>(cfg.samplesPerPixel, 2u) : 1u;
         cfg.adaptiveSampling = false;
         cfg.reconstructionFilter = scene::ReconstructionFilter::Box;
         cfg.filterRadius = 0.5f;
-        if (!gpu) {
-            cfg.maxDepth = std::min<uint32_t>(cfg.maxDepth, 3u);
+        if (pathTracer) {
+            cfg.samplesPerPixel = 1u;
+            cfg.pathTracerBounces = std::min<uint32_t>(cfg.pathTracerBounces, gpu ? 4u : 3u);
+            cfg.enableDenoise = false;
+        } else {
+            cfg.samplesPerPixel = gpu ? std::min<uint32_t>(cfg.samplesPerPixel, 2u) : 1u;
+            if (!gpu) {
+                cfg.maxDepth = std::min<uint32_t>(cfg.maxDepth, 3u);
+            }
         }
     } else {
         const Dim2 dim = computeAspectLockedDim(framePixelWidth, framePixelHeight, targetAspect,
@@ -255,6 +280,7 @@ void ViewportPreview::launchRender(const scene::Scene& scene, uint64_t sceneVers
     }
 
     auto snapshot = render::SceneSnapshot::buildFromScene(scene);
+    const uint64_t preStartRev = m_framebuffer.revision();
     const auto startRes = m_engine->startRender(std::move(snapshot), cfg, m_framebuffer);
     if (startRes.isErr()) {
         core::logError("ViewportPreview", startRes.error());
@@ -266,7 +292,7 @@ void ViewportPreview::launchRender(const scene::Scene& scene, uint64_t sceneVers
     m_inFlightSceneVersion = sceneVersion;
     m_inFlightTargetW = framePixelWidth;
     m_inFlightTargetH = framePixelHeight;
-    m_uploadedRevision = 0;
+    m_uploadedRevision = preStartRev;
     m_launchTime = std::chrono::steady_clock::now();
     m_lastUploadTime = {};
 }

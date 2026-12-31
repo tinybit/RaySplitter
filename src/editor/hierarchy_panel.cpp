@@ -189,11 +189,18 @@ struct HierarchyEntry {
 
 [[nodiscard]] core::Transform defaultTransformForLight(scene::LightType type) noexcept {
     core::Transform t{};
-    if (type == scene::LightType::Directional) {
+    switch (type) {
+    case scene::LightType::Directional:
         t.position = glm::vec3{0.0f, 4.0f, 0.0f};
         t.rotationDeg = glm::vec3{-45.0f, 35.0f, 0.0f};
-    } else {
+        break;
+    case scene::LightType::Area:
+        t.position = glm::vec3{0.0f, 4.2f, 1.5f};
+        t.rotationDeg = glm::vec3{20.0f, 0.0f, 0.0f};
+        break;
+    case scene::LightType::Point:
         t.position = glm::vec3{0.0f, 3.0f, 0.0f};
+        break;
     }
     return t;
 }
@@ -327,6 +334,7 @@ enum class EntityGlyph {
     Mesh,
     PointLight,
     DirectionalLight,
+    AreaLight,
 };
 
 [[nodiscard]] EntityGlyph glyphForPrimitive(scene::PrimitiveType type) noexcept {
@@ -348,8 +356,15 @@ enum class EntityGlyph {
 }
 
 [[nodiscard]] EntityGlyph glyphForLight(scene::LightType type) noexcept {
-    return (type == scene::LightType::Directional) ? EntityGlyph::DirectionalLight
-                                                   : EntityGlyph::PointLight;
+    switch (type) {
+    case scene::LightType::Point:
+        return EntityGlyph::PointLight;
+    case scene::LightType::Directional:
+        return EntityGlyph::DirectionalLight;
+    case scene::LightType::Area:
+        return EntityGlyph::AreaLight;
+    }
+    return EntityGlyph::PointLight;
 }
 
 [[nodiscard]] ImU32 applyDimAlpha(ImU32 rgba, bool dimmed) noexcept {
@@ -516,6 +531,33 @@ void drawEntityTypeIcon(ImDrawList* dl, float centerX, float centerY, EntityGlyp
         }
         break;
     }
+
+    case EntityGlyph::AreaLight: {
+        // Tilted overhead studio softbox rectangle + 2 downward emission rays
+        const ImU32 col = applyDimAlpha(IM_COL32(252, 214, 102, 248), dimmed);
+        const ImU32 fillCol = applyDimAlpha(IM_COL32(252, 214, 102, 56), dimmed);
+        const ImVec2 panel[4] = {
+            {cx - 4.0f, cy - 5.2f},
+            {cx + 4.0f, cy - 5.2f},
+            {cx + 5.8f, cy - 0.8f},
+            {cx - 5.8f, cy - 0.8f},
+        };
+        dl->AddQuadFilled(panel[0], panel[1], panel[2], panel[3], fillCol);
+        dl->AddPolyline(panel, 4, col, ImDrawFlags_Closed, 1.25f);
+
+        const ImVec2 leftStart(cx - 2.3f, cy + 0.8f);
+        const ImVec2 leftEnd(cx - 2.9f, cy + 5.4f);
+        dl->AddLine(leftStart, leftEnd, col, 1.15f);
+        dl->AddLine(ImVec2(leftEnd.x - 1.5f, leftEnd.y - 1.7f), leftEnd, col, 1.1f);
+        dl->AddLine(ImVec2(leftEnd.x + 1.5f, leftEnd.y - 1.5f), leftEnd, col, 1.1f);
+
+        const ImVec2 rightStart(cx + 2.3f, cy + 0.8f);
+        const ImVec2 rightEnd(cx + 2.9f, cy + 5.4f);
+        dl->AddLine(rightStart, rightEnd, col, 1.15f);
+        dl->AddLine(ImVec2(rightEnd.x - 1.5f, rightEnd.y - 1.5f), rightEnd, col, 1.1f);
+        dl->AddLine(ImVec2(rightEnd.x + 1.5f, rightEnd.y - 1.7f), rightEnd, col, 1.1f);
+        break;
+    }
     }
 }
 
@@ -632,6 +674,19 @@ bool HierarchyPanel::draw(scene::Scene& scene, scene::Selection& selection,
             const core::LightId id =
                 scene.addLight(scene::LightType::Directional, {},
                                defaultTransformForLight(scene::LightType::Directional));
+            selection = scene::Selection{scene::SelectionKind::Light, id.value};
+            m_lastClickedObjectId.reset();
+            mutated = true;
+        }
+        if (ImGui::MenuItem("Area Light")) {
+            undoStack.pushUndoState(scene, "Add Area Light");
+            const core::LightId id = scene.addLight(
+                scene::LightType::Area, {}, defaultTransformForLight(scene::LightType::Area));
+            if (auto* light = scene.findLight(id)) {
+                light->intensity = 8.0f;
+                light->width = 2.5f;
+                light->height = 2.0f;
+            }
             selection = scene::Selection{scene::SelectionKind::Light, id.value};
             m_lastClickedObjectId.reset();
             mutated = true;

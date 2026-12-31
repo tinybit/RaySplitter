@@ -117,13 +117,13 @@ bool drawAccentToggleButton(const char* label, bool active) {
     return clicked;
 }
 
-bool beginPropertyTable(const char* id) {
+bool beginPropertyTable(const char* id, float labelWidth = kPropertyLabelWidth) {
     constexpr ImGuiTableFlags kFlags =
         ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoBordersInBody;
     if (!ImGui::BeginTable(id, 2, kFlags)) {
         return false;
     }
-    ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, kPropertyLabelWidth);
+    ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, labelWidth);
     ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthStretch);
     return true;
 }
@@ -175,7 +175,7 @@ void formatRayCount(uint64_t rays, char* buf, size_t bufSize) {
 
 void drawTelemetryBar(const render::RenderProgress& prog, uint32_t textureWidth,
                       uint32_t textureHeight, const render::RenderConfig& frozenConfig,
-                      bool hasFrozenConfig, const HoveredPixelInfo& hoveredPixel,
+                      bool hasFrozenConfig, bool isPathTracer, const HoveredPixelInfo& hoveredPixel,
                       const std::string& errorText) {
     char progressText[128]{};
     const float fraction = std::clamp(prog.fraction(), 0.0f, 1.0f);
@@ -224,9 +224,14 @@ void drawTelemetryBar(const render::RenderProgress& prog, uint32_t textureWidth,
         std::snprintf(resBuf, sizeof(resBuf), "--x--");
     }
 
-    char sppBuf[48]{};
+    char sppBuf[64]{};
     if (hasFrozenConfig) {
-        if (frozenConfig.samplesPerPixel <= 1u && !frozenConfig.enableDof) {
+        if (isPathTracer) {
+            const float avg = (prog.pixelsCompleted > 0u) ? prog.avgSamplesPerPixel() : 0.0f;
+            std::snprintf(sppBuf, sizeof(sppBuf), "%.0f / %u spp (Progressive%s)", avg,
+                          static_cast<unsigned>(frozenConfig.samplesPerPixel),
+                          frozenConfig.enableDenoise ? ", Denoised" : "");
+        } else if (frozenConfig.samplesPerPixel <= 1u && !frozenConfig.enableDof) {
             std::snprintf(sppBuf, sizeof(sppBuf), "1 spp (No AA)");
         } else if (frozenConfig.adaptiveSampling) {
             const float avg = (prog.pixelsCompleted > 0u) ? prog.avgSamplesPerPixel() : 0.0f;
@@ -838,7 +843,188 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
         ImGui::Spacing();
     }
 
-    // --- 3. Depth of Field ---
+    // --- 3. Path Tracer (Monte Carlo GI) ---
+    const std::string_view activeEngineId = selectedEngineId();
+    const bool isPathTracer = activeEngineId.starts_with("pathtracer_");
+    {
+        ImGuiStorage* storage = ImGui::GetStateStorage();
+        const ImGuiID lastPtKey = ImGui::GetID("##LastWasPathTracer");
+        const int prevPtState = storage->GetInt(lastPtKey, -1);
+        const int curPtState = isPathTracer ? 1 : 0;
+        if (prevPtState != curPtState) {
+            ImGui::SetNextItemOpen(isPathTracer, ImGuiCond_Always);
+            storage->SetInt(lastPtKey, curPtState);
+        }
+    }
+    const ImGuiTreeNodeFlags ptFlags =
+        isPathTracer ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None;
+    if (ImGui::CollapsingHeader("Path Tracer (Monte Carlo GI)", ptFlags)) {
+        if (!isPathTracer) {
+            ImGui::TextDisabled("Select a Path Tracer engine to use Monte Carlo GI.");
+        }
+
+        const float ptLabelW = std::min(156.0f, ImGui::GetContentRegionAvail().x * 0.56f);
+        if (beginPropertyTable("##PathTracerProps", ptLabelW)) {
+            propertyRow("Samples / px",
+                        "Monte Carlo path samples per pixel (higher = cleaner GI & reflections; "
+                        "64-256 recommended for final renders)");
+            {
+                const uint32_t prevSpp = rs.samplesPerPixel;
+                const uint32_t prevMinSpp = rs.minAdaptiveSamples;
+                int spp = static_cast<int>(rs.samplesPerPixel);
+                const bool edited = ImGui::DragInt("##PtSpp", &spp, 2.0f, 1, 4096);
+                if (edited) {
+                    rs.samplesPerPixel = static_cast<uint32_t>(std::clamp(spp, 1, 4096));
+                    if (rs.minAdaptiveSamples > rs.samplesPerPixel) {
+                        rs.minAdaptiveSamples = rs.samplesPerPixel;
+                    }
+                    mutated = true;
+                }
+                trackLazyOptionUndo(scene, edited, undoStack, "Edit Path Tracer Samples",
+                                    [prevSpp, prevMinSpp](scene::Scene& snap) {
+                                        snap.renderSettings().samplesPerPixel = prevSpp;
+                                        snap.renderSettings().minAdaptiveSamples = prevMinSpp;
+                                    });
+            }
+
+            propertyRow("Quality Presets", "Quick sample counts for Monte Carlo Path Tracing");
+            {
+                constexpr std::array<uint32_t, 5> kPtPresets = {16u, 64u, 128u, 256u, 512u};
+                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3.0f, 2.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5.0f, 2.0f));
+                for (size_t pi = 0; pi < kPtPresets.size(); ++pi) {
+                    if (pi > 0u) {
+                        ImGui::SameLine();
+                    }
+                    const uint32_t presetSpp = kPtPresets[pi];
+                    const bool active = (rs.samplesPerPixel == presetSpp);
+                    if (active) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.46f, 0.84f, 1.0f));
+                    }
+                    char pLabel[24]{};
+                    std::snprintf(pLabel, sizeof(pLabel), "%u##PtPreset%u",
+                                  static_cast<unsigned>(presetSpp),
+                                  static_cast<unsigned>(presetSpp));
+                    if (ImGui::Button(pLabel)) {
+                        if (rs.samplesPerPixel != presetSpp) {
+                            flushPendingUndo(scene, undoStack);
+                            undoStack.pushUndoState(scene, "Set Path Tracer Samples");
+                            rs.samplesPerPixel = presetSpp;
+                            if (rs.minAdaptiveSamples > rs.samplesPerPixel) {
+                                rs.minAdaptiveSamples = rs.samplesPerPixel;
+                            }
+                            mutated = true;
+                        }
+                    }
+                    if (active) {
+                        ImGui::PopStyleColor();
+                    }
+                }
+                ImGui::PopStyleVar(2);
+            }
+
+            propertyRow("GI Max Bounces",
+                        "Maximum Monte Carlo path bounce depth for global illumination");
+            {
+                const uint32_t prevBounces = rs.pathTracerBounces;
+                int bounces = std::clamp(static_cast<int>(rs.pathTracerBounces), 1, 32);
+                const bool edited = ImGui::SliderInt("##PtBounces", &bounces, 1, 32);
+                if (edited) {
+                    rs.pathTracerBounces = static_cast<uint32_t>(std::clamp(bounces, 1, 32));
+                    mutated = true;
+                }
+                trackLazyOptionUndo(scene, edited, undoStack, "Edit GI Max Bounces",
+                                    [prevBounces](scene::Scene& snap) {
+                                        snap.renderSettings().pathTracerBounces = prevBounces;
+                                    });
+            }
+
+            propertyRow("Russian Roulette Depth",
+                        "Bounce depth at which unbiased Russian Roulette termination begins");
+            {
+                const uint32_t prevRr = rs.russianRouletteDepth;
+                int rrDepth = std::clamp(static_cast<int>(rs.russianRouletteDepth), 1, 16);
+                const bool edited = ImGui::SliderInt("##PtRrDepth", &rrDepth, 1, 16);
+                if (edited) {
+                    rs.russianRouletteDepth = static_cast<uint32_t>(std::clamp(rrDepth, 1, 16));
+                    mutated = true;
+                }
+                trackLazyOptionUndo(scene, edited, undoStack, "Edit Russian Roulette Depth",
+                                    [prevRr](scene::Scene& snap) {
+                                        snap.renderSettings().russianRouletteDepth = prevRr;
+                                    });
+            }
+
+            propertyRow(
+                "Firefly Clamp",
+                "Indirect-bounce radiance clamp to suppress bright fireflies (0 = Unclamped)");
+            {
+                const float prevClamp = rs.fireflyClamp;
+                const char* fmt = (rs.fireflyClamp <= 0.0f) ? "0 = Unclamped" : "%.1f";
+                const bool edited = ImGui::DragFloat("##PtFireflyClamp", &rs.fireflyClamp, 0.25f,
+                                                     0.0f, 100.0f, fmt);
+                if (edited) {
+                    rs.fireflyClamp = std::clamp(rs.fireflyClamp, 0.0f, 100.0f);
+                    mutated = true;
+                }
+                trackLazyOptionUndo(scene, edited, undoStack, "Edit Firefly Clamp",
+                                    [prevClamp](scene::Scene& snap) {
+                                        snap.renderSettings().fireflyClamp = prevClamp;
+                                    });
+            }
+
+            ImGui::EndTable();
+        }
+
+        {
+            bool nee = rs.enableNextEventEstimation;
+            if (ImGui::Checkbox("Next-Event Estimation (MIS)", &nee)) {
+                flushPendingUndo(scene, undoStack);
+                undoStack.pushUndoState(scene, nee ? "Enable Next-Event Estimation"
+                                                   : "Disable Next-Event Estimation");
+                rs.enableNextEventEstimation = nee;
+                mutated = true;
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip("Direct light sampling combined with BSDF sampling via "
+                                  "Multiple Importance Sampling");
+            }
+        }
+
+        {
+            bool hdriIs = rs.enableHdriImportanceSampling;
+            if (ImGui::Checkbox("HDRI Importance Sampling", &hdriIs)) {
+                flushPendingUndo(scene, undoStack);
+                undoStack.pushUndoState(scene, hdriIs ? "Enable HDRI Importance Sampling"
+                                                      : "Disable HDRI Importance Sampling");
+                rs.enableHdriImportanceSampling = hdriIs;
+                mutated = true;
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip(
+                    "2D luminance-weighted CDF sampling of equirectangular HDRI environment maps");
+            }
+        }
+
+        {
+            bool denoise = rs.enableDenoise;
+            if (ImGui::Checkbox("Edge-Preserving Denoise", &denoise)) {
+                flushPendingUndo(scene, undoStack);
+                undoStack.pushUndoState(scene, denoise ? "Enable Edge-Preserving Denoise"
+                                                       : "Disable Edge-Preserving Denoise");
+                rs.enableDenoise = denoise;
+                mutated = true;
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip(
+                    "Fast linear-HDR bilateral / A-Trous denoising pass on render completion");
+            }
+        }
+
+        ImGui::Spacing();
+    }
+
+    // --- 4. Depth of Field ---
     if (ImGui::CollapsingHeader("Depth of Field")) {
         if (beginPropertyTable("##DofProps")) {
             propertyRow("Enable DoF");
@@ -908,7 +1094,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
         ImGui::Spacing();
     }
 
-    // --- 4. Environment & Lighting ---
+    // --- 5. Environment & Lighting ---
     if (ImGui::CollapsingHeader("Environment & Lighting###Ray Tracing & Lighting")) {
         if (beginPropertyTable("##RayProps")) {
             propertyRow("Max Depth");
@@ -1092,7 +1278,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
         ImGui::Spacing();
     }
 
-    // --- 5. Atmosphere ---
+    // --- 6. Atmosphere ---
     if (ImGui::CollapsingHeader("Atmosphere")) {
         if (beginPropertyTable("##AtmoProps")) {
             propertyRow("Distance Fog");
@@ -1142,7 +1328,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
         ImGui::Spacing();
     }
 
-    // --- 6. Tone Mapping & Compute ---
+    // --- 7. Tone Mapping & Compute ---
     if (ImGui::CollapsingHeader("Tone Mapping & Compute")) {
         if (beginPropertyTable("##OutputProps")) {
             propertyRow("Exposure");
@@ -1172,8 +1358,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             }
 
             const bool isGpuEngine =
-                (!m_engines.empty() && m_selectedEngineIndex < m_engines.size() &&
-                 m_engines[m_selectedEngineIndex].id == "whitted_metal_gpu");
+                (activeEngineId == "whitted_metal_gpu" || activeEngineId == "pathtracer_metal_gpu");
             propertyRow("Threads",
                         isGpuEngine
                             ? "Compute threadgroups are scheduled automatically on Metal GPU"
@@ -1883,8 +2068,9 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         }
         ImGui::EndChild();
 
+        const bool isPtEngine = selectedEngineId().starts_with("pathtracer_");
         drawTelemetryBar(prog, m_textureWidth, m_textureHeight, m_lastRenderConfig,
-                         m_hasRenderConfig, hoveredPixel, errorText);
+                         m_hasRenderConfig, isPtEngine, hoveredPixel, errorText);
     }
     ImGui::EndChild();
 

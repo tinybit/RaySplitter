@@ -74,6 +74,11 @@ public:
     /// and bumps the revision counter.
     void resolveToRgba8(float exposure = 1.0f, bool acesToneMap = false);
 
+    /// Applies a fast edge-preserving À-Trous / bilateral denoiser in linear HDR space, then
+    /// re-resolves to sRGB RGBA8 and bumps the revision counter (great for 16-32 SPP path traces).
+    void applyEdgePreservingDenoise(float exposure = 1.0f, bool acesToneMap = true,
+                                    uint32_t iterations = 3u);
+
     /// Thread-safely copies the current RGBA8 buffer and dimensions for UI upload or PNG export.
     /// Returns false if the framebuffer is empty (width == 0 || height == 0).
     [[nodiscard]] bool copyRgba8(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,

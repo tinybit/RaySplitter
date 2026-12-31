@@ -269,15 +269,17 @@ find_package(Threads REQUIRED)
 
 set(RS_RENDER_WHITTED_SOURCES
     src/render/engines/whitted_cpu/whitted_cpu_engine.cpp
+    src/render/engines/pathtracer_cpu/pathtracer_cpu_engine.cpp
     src/render/registry.cpp
 )
 
 if(APPLE)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+
     set(RS_METAL_SHADER_IN
         "${CMAKE_CURRENT_SOURCE_DIR}/src/render/engines/whitted_metal/whitted_metal_shader.metal")
     set(RS_METAL_SHADER_OUT
         "${CMAKE_CURRENT_BINARY_DIR}/generated/whitted_metal_shader_src.hpp")
-    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
     add_custom_command(
         OUTPUT "${RS_METAL_SHADER_OUT}"
         COMMAND "${CMAKE_COMMAND}"
@@ -288,9 +290,30 @@ if(APPLE)
         COMMENT "Embedding Whitted Metal compute shader"
         VERBATIM
     )
+
+    set(RS_PT_METAL_SHADER_IN
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/render/engines/pathtracer_metal/pathtracer_metal_shader.metal")
+    set(RS_PT_METAL_SHADER_OUT
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/pathtracer_metal_shader_src.hpp")
+    add_custom_command(
+        OUTPUT "${RS_PT_METAL_SHADER_OUT}"
+        COMMAND "${CMAKE_COMMAND}"
+                "-DINPUT_FILE=${RS_PT_METAL_SHADER_IN}"
+                "-DOUTPUT_FILE=${RS_PT_METAL_SHADER_OUT}"
+                "-DSHADER_NAMESPACE=rs::render::pathtracer_metal"
+                "-DSHADER_FUNC=pathtracerMetalShaderSource"
+                "-DSHADER_CHUNKS_VAR=kPathTracerMetalShaderChunks"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_shader.cmake"
+        DEPENDS "${RS_PT_METAL_SHADER_IN}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_shader.cmake"
+        COMMENT "Embedding Path Tracer Metal compute shader"
+        VERBATIM
+    )
+
     list(APPEND RS_RENDER_WHITTED_SOURCES
         src/render/engines/whitted_metal/whitted_metal_engine.mm
         "${RS_METAL_SHADER_OUT}"
+        src/render/engines/pathtracer_metal/pathtracer_metal_engine.mm
+        "${RS_PT_METAL_SHADER_OUT}"
     )
 endif()
 
@@ -306,7 +329,9 @@ target_link_libraries(rs_render_whitted
 if(APPLE)
     target_include_directories(rs_render_whitted PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     target_compile_definitions(rs_render_whitted PRIVATE RS_HAS_METAL_ENGINE=1)
-    set_source_files_properties(src/render/engines/whitted_metal/whitted_metal_engine.mm
+    set_source_files_properties(
+        src/render/engines/whitted_metal/whitted_metal_engine.mm
+        src/render/engines/pathtracer_metal/pathtracer_metal_engine.mm
         PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
     )
     target_link_libraries(rs_render_whitted PRIVATE "-framework Metal" "-framework Foundation")
@@ -481,6 +506,7 @@ if(RS_BUILD_TESTS)
         tests/test_mesh_import.cpp
         tests/test_recent_files.cpp
         tests/test_whitted_render.cpp
+        tests/test_pathtracer.cpp
     )
     target_link_libraries(rs_tests PRIVATE
         rs_io

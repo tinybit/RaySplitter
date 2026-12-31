@@ -1330,17 +1330,15 @@ struct GltfPrimitiveKeyHash {
         mat.normalStrength = clampFinite(gltfMat->normal_texture.scale, 0.0f, 4.0f, 1.0f);
     }
 
-    float emissiveMult = 1.0f;
-    if (gltfMat->has_emissive_strength &&
-        std::isfinite(gltfMat->emissive_strength.emissive_strength) &&
-        gltfMat->emissive_strength.emissive_strength >= 0.0f) {
-        emissiveMult = gltfMat->emissive_strength.emissive_strength;
-    }
     mat.emission = glm::vec3{
-        std::max(0.0f, finiteOr(gltfMat->emissive_factor[0], 0.0f) * emissiveMult),
-        std::max(0.0f, finiteOr(gltfMat->emissive_factor[1], 0.0f) * emissiveMult),
-        std::max(0.0f, finiteOr(gltfMat->emissive_factor[2], 0.0f) * emissiveMult),
+        std::max(0.0f, finiteOr(gltfMat->emissive_factor[0], 0.0f)),
+        std::max(0.0f, finiteOr(gltfMat->emissive_factor[1], 0.0f)),
+        std::max(0.0f, finiteOr(gltfMat->emissive_factor[2], 0.0f)),
     };
+    if (gltfMat->has_emissive_strength) {
+        mat.emissiveStrength =
+            std::max(0.0f, finiteOr(gltfMat->emissive_strength.emissive_strength, 1.0f));
+    }
     if (gltfMat->emissive_texture.texture != nullptr) {
         mat.emissiveTextureId =
             loadGltfTexture(data, gltfMat->emissive_texture.texture, scene::TextureColorSpace::Srgb,
@@ -1352,6 +1350,26 @@ struct GltfPrimitiveKeyHash {
     }
     if (gltfMat->has_ior && std::isfinite(gltfMat->ior.ior) && gltfMat->ior.ior >= 1.0f) {
         mat.ior = std::clamp(gltfMat->ior.ior, 1.0f, 3.0f);
+    }
+    if (gltfMat->has_anisotropy) {
+        mat.anisotropy = clampFinite(gltfMat->anisotropy.anisotropy_strength, 0.0f, 1.0f, 0.0f);
+        mat.anisotropyRotationDeg =
+            finiteOr(gltfMat->anisotropy.anisotropy_rotation, 0.0f) * core::kRadToDeg;
+    }
+    if (gltfMat->has_clearcoat) {
+        mat.clearcoat = clampFinite(gltfMat->clearcoat.clearcoat_factor, 0.0f, 1.0f, 0.0f);
+        mat.clearcoatRoughness =
+            clampFinite(gltfMat->clearcoat.clearcoat_roughness_factor, 0.01f, 1.0f, 0.05f);
+    }
+    if (gltfMat->has_volume) {
+        mat.volumeAttenuationColor =
+            clampFiniteVec3(gltfMat->volume.attenuation_color, 0.001f, 1.0f, glm::vec3{1.0f});
+        const float attDist = gltfMat->volume.attenuation_distance;
+        // cgltf defaults omitted attenuationDistance to FLT_MAX (glTF +Infinity = no absorption).
+        mat.volumeAttenuationDistance = (std::isfinite(attDist) && attDist > 0.0f &&
+                                         attDist < 0.5f * std::numeric_limits<float>::max())
+                                            ? attDist
+                                            : 0.0f;
     }
 
     const core::MaterialId matId = scene.addMaterial(std::move(mat));

@@ -82,6 +82,14 @@ struct RenderSettings {
     bool acesToneMap = true;
     uint32_t threadCount = 0; // 0 = auto (hardware_concurrency)
 
+    // Epic 4 Monte Carlo PBR Path Tracer controls (optional with safe defaults for v1-v3 JSON)
+    uint32_t pathTracerBounces = 8;
+    uint32_t russianRouletteDepth = 3;
+    float fireflyClamp = 4.0f; // Indirect-bounce radiance clamp (0 = unclamped)
+    bool enableNextEventEstimation = true;
+    bool enableHdriImportanceSampling = true;
+    bool enableDenoise = false;
+
     [[nodiscard]] float aspectRatio() const noexcept {
         return height > 0 ? static_cast<float>(width) / static_cast<float>(height) : 16.0f / 9.0f;
     }

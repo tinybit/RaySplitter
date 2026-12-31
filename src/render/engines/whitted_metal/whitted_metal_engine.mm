@@ -516,9 +516,13 @@ core::Result<void> WhittedMetalEngine::startRender(std::shared_ptr<const SceneSn
                     dst.specShininess[2] = src.material.specular.b;
                     dst.specShininess[3] = src.material.shininess;
 
-                    dst.emissionTrans[0] = src.material.emission.r;
-                    dst.emissionTrans[1] = src.material.emission.g;
-                    dst.emissionTrans[2] = src.material.emission.b;
+                    const float emissiveStrength =
+                        std::isfinite(src.material.emissiveStrength)
+                            ? std::max(src.material.emissiveStrength, 0.0f)
+                            : 1.0f;
+                    dst.emissionTrans[0] = src.material.emission.r * emissiveStrength;
+                    dst.emissionTrans[1] = src.material.emission.g * emissiveStrength;
+                    dst.emissionTrans[2] = src.material.emission.b * emissiveStrength;
                     dst.emissionTrans[3] = src.material.transmission;
 
                     dst.matParams[0] = std::isfinite(src.material.metallic)
@@ -562,16 +566,20 @@ core::Result<void> WhittedMetalEngine::startRender(std::shared_ptr<const SceneSn
                 for (size_t i = 0; i < lightCount; ++i) {
                     const CompiledLight& src = snapshot->compiledLights[i];
                     GpuLight& dst = gpuLights[i];
-                    if (src.type == scene::LightType::Point) {
+                    switch (src.type) {
+                    case scene::LightType::Point:
+                    case scene::LightType::Area:
                         dst.posOrDir[0] = src.position.x;
                         dst.posOrDir[1] = src.position.y;
                         dst.posOrDir[2] = src.position.z;
                         dst.posOrDir[3] = 0.0f;
-                    } else {
+                        break;
+                    case scene::LightType::Directional:
                         dst.posOrDir[0] = src.dirToLight.x;
                         dst.posOrDir[1] = src.dirToLight.y;
                         dst.posOrDir[2] = src.dirToLight.z;
                         dst.posOrDir[3] = 1.0f;
+                        break;
                     }
                     dst.radiance[0] = src.radiance.r;
                     dst.radiance[1] = src.radiance.g;
