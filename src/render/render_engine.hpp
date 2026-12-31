@@ -135,6 +135,7 @@ struct CompiledObject {
     glm::mat3 normalMatrix{1.0f};
     core::Aabb worldAabb{};
     scene::Material material{};
+    uint16_t intShininess = 0; // Non-zero when material.shininess is an exact integer in [2, 512]
 };
 
 /// Precompiled light with cached direction/position and radiance so ray shading never recomputes

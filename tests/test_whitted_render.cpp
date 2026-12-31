@@ -1476,6 +1476,49 @@ TEST_CASE("Framebuffer resizeAndClear and copyDirtyRgba8 track exact dirty bound
     CHECK(staging[redOffset + 1u] == 0u);
     CHECK(staging[redOffset + 2u] == 0u);
     CHECK(staging[0] == 0u);
+
+    // Concurrent lock-free stress: 8 disjoint tile writers + concurrent copyDirtyRgba8 reader must
+    // deliver every single pixel into the staging buffer without losing any dirty tile.
+    Framebuffer stressFb;
+    stressFb.resizeAndClear(64, 64, glm::vec3{0.0f}, 1.0f, false);
+    std::vector<uint8_t> liveStaging;
+    DirtyRect liveDirty{};
+    REQUIRE(stressFb.copyDirtyRgba8(liveStaging, w, h, liveDirty)); // initial full sync
+
+    std::atomic<bool> writersDone{false};
+    std::vector<std::thread> writers;
+    for (uint32_t band = 0; band < 8u; ++band) {
+        writers.emplace_back([&, band]() {
+            const std::vector<glm::vec3> bandTile(64u * 8u, glm::vec3{0.0f, 1.0f, 0.0f});
+            stressFb.writeTile(0u, band * 8u, 64u, 8u, bandTile, 1.0f, false);
+        });
+    }
+
+    // Drain dirty rects concurrently while writers are running.
+    std::thread reader([&]() {
+        while (!writersDone.load(std::memory_order_acquire)) {
+            uint32_t rw = 0, rh = 0;
+            DirtyRect d{};
+            (void)stressFb.copyDirtyRgba8(liveStaging, rw, rh, d);
+            (void)stressFb.sampleLinearPixel(32, 32);
+        }
+    });
+
+    for (auto& t : writers) {
+        t.join();
+    }
+    writersDone.store(true, std::memory_order_release);
+    reader.join();
+
+    // One final dirty-rect sync after writers join must leave liveStaging 100% green (zero lost
+    // dirty tiles across the atomic 64-bit packed dirty box).
+    REQUIRE(stressFb.copyDirtyRgba8(liveStaging, w, h, liveDirty));
+    for (size_t i = 0; i < 64u * 64u; ++i) {
+        REQUIRE(liveStaging[i * 4u + 0u] == 0u);
+        REQUIRE(liveStaging[i * 4u + 1u] == 255u);
+        REQUIRE(liveStaging[i * 4u + 2u] == 0u);
+        REQUIRE(liveStaging[i * 4u + 3u] == 255u);
+    }
 }
 
 #if defined(__APPLE__)

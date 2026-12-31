@@ -291,8 +291,8 @@ static inline bool intersectUnitSphere(Ray ray, float tMin, float tMax, thread f
             return false;
         }
     }
-    float3 p = ray.origin + ray.dir * t;
-    float3 outward = normalize(p);
+    // Canonical unit sphere has radius 0.5 => outward unit normal is p * 2.0f (zero sqrt).
+    float3 outward = (ray.origin + ray.dir * t) * 2.0f;
     outFrontFace = dot(ray.dir, outward) < 0.0f;
     outNormal = outFrontFace ? outward : -outward;
     outT = t;
@@ -390,7 +390,7 @@ static inline bool intersectUnitCylinder(Ray ray, float tMin, float tMax, thread
                         hit = true;
                         float x = ray.origin.x + ray.dir.x * t;
                         float z = ray.origin.z + ray.dir.z * t;
-                        bestOutward = normalize(float3(x, 0.0f, z));
+                        bestOutward = float3(x * 2.0f, 0.0f, z * 2.0f);
                     }
                 }
             }
@@ -464,9 +464,10 @@ static inline bool intersectUnitCone(Ray ray, float tMin, float tMax, thread flo
                         hit = true;
                         float x = ray.origin.x + ray.dir.x * t;
                         float z = ray.origin.z + ray.dir.z * t;
-                        float r = sqrt(x * x + z * z);
+                        float r = 0.5f * (0.5f - y);
                         if (r > 1e-6f) {
-                            bestOutward = normalize(float3(x, 0.5f * r, z));
+                            float invRadial = 0.89442719f / r;
+                            bestOutward = float3(x * invRadial, 0.44721360f, z * invRadial);
                         } else {
                             bestOutward = float3(0.0f, 1.0f, 0.0f);
                         }
@@ -483,8 +484,10 @@ static inline bool intersectUnitCone(Ray ray, float tMin, float tMax, thread flo
                 hit = true;
                 float x = ray.origin.x + ray.dir.x * t;
                 float z = ray.origin.z + ray.dir.z * t;
-                float r = sqrt(x * x + z * z);
-                bestOutward = (r > 1e-6f) ? normalize(float3(x, 0.5f * r, z)) : float3(0.0f, 1.0f, 0.0f);
+                float r = 0.5f * (0.5f - y);
+                bestOutward = (r > 1e-6f)
+                                  ? float3(x * (0.89442719f / r), 0.44721360f, z * (0.89442719f / r))
+                                  : float3(0.0f, 1.0f, 0.0f);
             }
         }
     }
@@ -1045,7 +1048,7 @@ static inline float3 shadeRayIterative(const device GpuObject* objects,
                     float refrThroughput = item.throughput * (1.0f - fresnel);
 
                     if (refrThroughput >= kMinThroughput && stackTop < 16) {
-                        float3 refractDir = normalize(eta * ray.dir + (eta * cosI - cosT) * N);
+                        float3 refractDir = eta * ray.dir + (eta * cosI - cosT) * N;
                         stack[stackTop++] = {offsetPosBelow, refractDir, refrWeight,
                                              item.depth + 1u, refrThroughput};
                     }
@@ -1061,7 +1064,7 @@ static inline float3 shadeRayIterative(const device GpuObject* objects,
             if (params.enableReflections != 0u && reflWeightTotal > 1e-6f && stackTop < 16) {
                 float nextThroughput = item.throughput * reflThroughputWeight;
                 if (nextThroughput >= kMinThroughput) {
-                    float3 reflectDir = normalize(reflect(ray.dir, N));
+                    float3 reflectDir = reflect(ray.dir, N);
                     stack[stackTop++] = {offsetPosAbove, reflectDir, segWeight * reflWeightTotal,
                                          item.depth + 1u, nextThroughput};
                 }
@@ -1257,9 +1260,9 @@ kernel void whittedTraceKernel(
             if (params.adaptiveActive != 0u && samplesTaken >= params.minAdaptiveSamples &&
                 samplesTaken < maxSpp &&
                 ((samplesTaken - params.minAdaptiveSamples) % 4u) == 0u && lumCount >= 2u) {
-                float variance = lumM2 / float(lumCount - 1u);
-                float sem = sqrt(max(variance, 0.0f) / float(lumCount)) / max(lumMean, 0.05f);
-                if (sem < params.adaptiveThreshold) {
+                float variance = max(lumM2 / float(lumCount - 1u), 0.0f);
+                float scaledThresh = params.adaptiveThreshold * max(lumMean, 0.05f);
+                if (variance < scaledThresh * scaledThresh * float(lumCount)) {
                     break;
                 }
             }

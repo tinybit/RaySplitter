@@ -525,7 +525,7 @@ struct SkyLut {
     glm::vec3 worldNormal = bestObject->normalMatrix * bestLocalNormal;
     const float normalLenSq = glm::dot(worldNormal, worldNormal);
     if (normalLenSq > kZeroNormalSqEps) {
-        worldNormal /= std::sqrt(normalLenSq);
+        worldNormal *= core::simd::fastInvSqrt(normalLenSq);
     } else {
         worldNormal = -worldRay.dir;
     }
@@ -725,10 +725,13 @@ struct SkyLut {
             const glm::vec3 halfVec = L + V;
             const float halfLenSq = glm::dot(halfVec, halfVec);
             if (halfLenSq > 1e-10f) {
-                const glm::vec3 H = halfVec / std::sqrt(halfLenSq);
+                const glm::vec3 H = halfVec * core::simd::fastInvSqrt(halfLenSq);
                 const float ndoth = std::max(glm::dot(N, H), 0.0f);
                 if (ndoth > 0.0f) {
-                    specular = specularColor * std::pow(ndoth, shininess);
+                    const float specPow = (hit.object->intShininess != 0u)
+                                              ? core::simd::powInt(ndoth, hit.object->intShininess)
+                                              : core::simd::fastPowUnit(ndoth, shininess);
+                    specular = specularColor * specPow;
                 }
             }
 
@@ -746,7 +749,8 @@ struct SkyLut {
         glm::vec3 cachedReflection{0.0f};
         auto evaluateReflection = [&](float branchWeight) noexcept -> glm::vec3 {
             if (!reflectionTraced) {
-                const glm::vec3 reflectDir = glm::normalize(glm::reflect(ray.dir, N));
+                // Unit ray.dir reflected across unit N is algebraically unit length.
+                const glm::vec3 reflectDir = glm::reflect(ray.dir, N);
                 cachedReflection = shadeRay(snapshot, core::Ray{offsetPosAbove, reflectDir}, config,
                                             skyLut, depth + 1, effectiveMaxDepth,
                                             throughput * branchWeight, cancelFlag, rayCount);
@@ -774,8 +778,8 @@ struct SkyLut {
                 const float fresnel =
                     f0 + (1.0f - f0) * (oneMinusCos2 * oneMinusCos2 * oneMinusCos);
 
-                const glm::vec3 refractDir =
-                    glm::normalize(eta * ray.dir + (eta * cosI - cosT) * N);
+                // Snell vector from unit ray.dir and unit N is algebraically unit length.
+                const glm::vec3 refractDir = eta * ray.dir + (eta * cosI - cosT) * N;
                 const glm::vec3 refracted = shadeRay(
                     snapshot, core::Ray{offsetPosBelow, refractDir}, config, skyLut, depth + 1,
                     effectiveMaxDepth, throughput * (1.0f - fresnel), cancelFlag, rayCount);
@@ -815,7 +819,7 @@ struct SkyLut {
             fogDist = std::max(0.0f, hit.t + snapshot.camera.orthoNear);
         }
         const float fogFactor =
-            std::clamp(1.0f - std::exp(-config.fogDensity * fogDist), 0.0f, 1.0f);
+            std::clamp(1.0f - core::simd::fastExpNeg(config.fogDensity * fogDist), 0.0f, 1.0f);
         color = glm::mix(color, config.fogColor, fogFactor);
     }
 
@@ -852,7 +856,8 @@ struct PixelRenderContext {
 
     [[nodiscard]] inline core::Ray makePrimaryRay(float sx, float sy) const noexcept {
         if (isPerspective) {
-            return core::Ray{camOrigin, glm::normalize(camTopLeft + sx * camStepU + sy * camStepV)};
+            return core::Ray{camOrigin,
+                             core::simd::fastNormalize(camTopLeft + sx * camStepU + sy * camStepV)};
         }
         return core::Ray{camTopLeft + sx * camStepU + sy * camStepV, camForward};
     }
@@ -1011,13 +1016,11 @@ struct AdaptivePixelState {
 
         if (state.samplesTaken >= minStopSamples && state.samplesTaken < ctx.spp &&
             ((state.samplesTaken - minStopSamples) % 4u) == 0u && state.lumCount >= 2u) {
-            const float variance =
-                static_cast<float>(state.lumM2 / static_cast<double>(state.lumCount - 1u));
-            const float meanLum = static_cast<float>(state.lumMean);
-            const float sem =
-                std::sqrt(std::max(variance, 0.0f) / static_cast<float>(state.lumCount)) /
-                std::max(meanLum, 0.05f);
-            if (sem < ctx.adaptiveThreshold) {
+            const float variance = std::max(
+                static_cast<float>(state.lumM2 / static_cast<double>(state.lumCount - 1u)), 0.0f);
+            const float scaledThresh =
+                ctx.adaptiveThreshold * std::max(static_cast<float>(state.lumMean), 0.05f);
+            if (variance < scaledThresh * scaledThresh * static_cast<float>(state.lumCount)) {
                 break;
             }
         }
@@ -1113,12 +1116,10 @@ struct AdaptivePixelState {
                 out.samplesTaken < ctx.spp && ((out.samplesTaken - ctx.minSamples) % 4u) == 0u &&
                 lumCount >= 2u) {
                 const float variance =
-                    static_cast<float>(lumM2 / static_cast<double>(lumCount - 1u));
-                const float meanLum = static_cast<float>(lumMean);
-                const float sem =
-                    std::sqrt(std::max(variance, 0.0f) / static_cast<float>(lumCount)) /
-                    std::max(meanLum, 0.05f);
-                if (sem < ctx.adaptiveThreshold) {
+                    std::max(static_cast<float>(lumM2 / static_cast<double>(lumCount - 1u)), 0.0f);
+                const float scaledThresh =
+                    ctx.adaptiveThreshold * std::max(static_cast<float>(lumMean), 0.05f);
+                if (variance < scaledThresh * scaledThresh * static_cast<float>(lumCount)) {
                     break;
                 }
             }

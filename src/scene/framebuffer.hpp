@@ -1,11 +1,13 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <glm/glm.hpp>
+#include <mutex>
 #include <optional>
-#include <shared_mutex>
 #include <span>
+#include <thread>
 #include <vector>
 
 namespace rs::scene {
@@ -20,8 +22,16 @@ struct DirtyRect {
 };
 
 /// Linear HDR accumulation buffer + tonemapped sRGB RGBA8 display buffer.
-/// Shared contract between IRenderEngine (Epic 2+) and IViewportBackend::updateImageTexture.
-/// Thread-safe for concurrent worker writeTile() calls and UI copyRgba8() / sampleLinearPixel().
+/// Shared contract between IRenderEngine and IViewportBackend::updateImageTexture.
+///
+/// Lock-free worker tile path:
+/// - Concurrent worker tile/strip commits (`writeTile`, `writeMaskedTile`, `writePreResolvedStrip`)
+///   acquire only a thread-local cache-line-isolated atomic stripe (`StripedRwGate` — zero
+///   `std::shared_mutex`, zero internal mutex, zero cross-core cache-line bouncing) while keeping
+///   contiguous plain `std::vector` storage for full SIMD `std::memcpy` memory bandwidth.
+/// - Dirty bounding box `(minX, minY, maxX, maxY)` is packed into one 64-bit
+/// `std::atomic<uint64_t>`
+///   for single-instruction CAS expansion and tear-free snapshot claiming.
 class Framebuffer {
 public:
     Framebuffer() = default;
@@ -41,7 +51,7 @@ public:
     /// Intended for single-threaded callers; multithreaded engines should use writeTile().
     void setPixelLinear(uint32_t x, uint32_t y, const glm::vec3& linearRgb);
 
-    /// Thread-safely commits a rendered rectangular tile (row-major, tileWidth * tileHeight),
+    /// Lock-freely commits a rendered rectangular tile (row-major, tileWidth * tileHeight),
     /// applying exposure, optional ACES filmic tone mapping, and IEC 61966-2-1 linear-to-sRGB
     /// encoding into RGBA8, then increments the revision counter.
     void writeTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uint32_t tileHeight,
@@ -70,8 +80,8 @@ public:
                                  uint32_t& outHeight) const;
 
     /// Thread-safely updates ONLY the accumulated dirty bounding box into `inOutRgba8` (falling
-    /// back to a full copy if `inOutRgba8` dimensions do not match) and resets dirty bounds.
-    /// Eliminates 31-531 MB full-frame copies under lock during 4K/8K/16K live progressive renders.
+    /// back to a full copy if `inOutRgba8` dimensions do not match) and atomically resets the
+    /// 64-bit packed dirty box.
     [[nodiscard]] bool copyDirtyRgba8(std::vector<uint8_t>& inOutRgba8, uint32_t& outWidth,
                                       uint32_t& outHeight, DirtyRect& outDirtyRect);
 
@@ -90,20 +100,110 @@ public:
     [[nodiscard]] std::span<const uint8_t> rgba8Pixels() const noexcept { return m_rgba8; }
 
 private:
+    /// Cache-line-striped lock-free reader/writer gate: concurrent disjoint tile writers touch
+    /// only their own core-local 128-byte stripe (zero `std::shared_mutex`, zero internal mutex,
+    /// zero cross-core lock cache-line invalidations).
+    struct StripedRwGate {
+        static constexpr size_t kStripeCount = 32;
+
+        struct alignas(128) Stripe {
+            std::atomic<uint32_t> active{0};
+        };
+
+        struct SharedGuard {
+            StripedRwGate* gate = nullptr;
+            size_t stripe = 0;
+
+            SharedGuard(StripedRwGate* g, size_t s) noexcept : gate(g), stripe(s) {}
+            ~SharedGuard() {
+                if (gate != nullptr) {
+                    gate->unlockShared(stripe);
+                }
+            }
+            SharedGuard(const SharedGuard&) = delete;
+            SharedGuard& operator=(const SharedGuard&) = delete;
+            SharedGuard(SharedGuard&& other) noexcept : gate(other.gate), stripe(other.stripe) {
+                other.gate = nullptr;
+            }
+            SharedGuard& operator=(SharedGuard&&) = delete;
+        };
+
+        struct ExclusiveGuard {
+            StripedRwGate* gate = nullptr;
+            std::unique_lock<std::mutex> lock;
+
+            explicit ExclusiveGuard(StripedRwGate* g) : gate(g), lock(g->m_exclusiveMutex) {
+                gate->lockExclusiveLocked();
+            }
+            ~ExclusiveGuard() {
+                if (gate != nullptr) {
+                    gate->unlockExclusiveLocked();
+                }
+            }
+            ExclusiveGuard(const ExclusiveGuard&) = delete;
+            ExclusiveGuard& operator=(const ExclusiveGuard&) = delete;
+            ExclusiveGuard(ExclusiveGuard&&) = delete;
+            ExclusiveGuard& operator=(ExclusiveGuard&&) = delete;
+        };
+
+        [[nodiscard]] static size_t threadStripe() noexcept {
+            static std::atomic<size_t> s_nextStripe{0};
+            thread_local const size_t kStripe =
+                s_nextStripe.fetch_add(1u, std::memory_order_relaxed) & (kStripeCount - 1u);
+            return kStripe;
+        }
+
+        [[nodiscard]] SharedGuard lockShared() noexcept {
+            const size_t stripe = threadStripe();
+            for (;;) {
+                m_stripes[stripe].active.fetch_add(1u, std::memory_order_seq_cst);
+                if (!m_exclusiveRequested.load(std::memory_order_seq_cst)) {
+                    return SharedGuard{this, stripe};
+                }
+                m_stripes[stripe].active.fetch_sub(1u, std::memory_order_release);
+                while (m_exclusiveRequested.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+            }
+        }
+
+        void unlockShared(size_t stripe) noexcept {
+            m_stripes[stripe].active.fetch_sub(1u, std::memory_order_release);
+        }
+
+        [[nodiscard]] ExclusiveGuard lockExclusive() { return ExclusiveGuard{this}; }
+
+        void lockExclusiveLocked() noexcept {
+            m_exclusiveRequested.store(true, std::memory_order_seq_cst);
+            for (size_t i = 0; i < kStripeCount; ++i) {
+                while (m_stripes[i].active.load(std::memory_order_seq_cst) != 0u) {
+                    std::this_thread::yield();
+                }
+            }
+        }
+
+        void unlockExclusiveLocked() noexcept {
+            m_exclusiveRequested.store(false, std::memory_order_release);
+        }
+
+        std::mutex m_exclusiveMutex;
+        alignas(128) std::atomic<bool> m_exclusiveRequested{false};
+        std::array<Stripe, kStripeCount> m_stripes{};
+    };
+
+    static constexpr uint64_t kEmptyDirtyBox = (uint64_t{0xFFFFu}) | (uint64_t{0xFFFFu} << 16u);
+
     void markDirtyRegion(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) noexcept;
     void markAllDirtyLocked() noexcept;
-    void resetDirtyLocked() noexcept;
+    void resetDirtyAtomic() noexcept;
 
-    mutable std::shared_mutex m_mutex;
+    mutable StripedRwGate m_gate;
     uint32_t m_width = 0;
     uint32_t m_height = 0;
     std::vector<glm::vec3> m_linearRgb;
     std::vector<uint8_t> m_rgba8;
     std::atomic<uint64_t> m_revision{0};
-    std::atomic<uint32_t> m_dirtyMinX{UINT32_MAX};
-    std::atomic<uint32_t> m_dirtyMinY{UINT32_MAX};
-    std::atomic<uint32_t> m_dirtyMaxX{0};
-    std::atomic<uint32_t> m_dirtyMaxY{0};
+    alignas(128) std::atomic<uint64_t> m_dirtyBox{kEmptyDirtyBox};
 };
 
 } // namespace rs::scene
