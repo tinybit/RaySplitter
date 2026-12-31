@@ -51,6 +51,110 @@ constexpr float kPickMaxDragDistanceSq = kLeftPanDragThresholdPx * kLeftPanDragT
     return gfx::ShadingMode::Shaded;
 }
 
+enum class PaneIcon {
+    Shaded,
+    Wireframe,
+    ShadedWireframe,
+    Grid,
+    Camera,
+    Maximize,
+    Quad,
+};
+
+bool drawPaneIconButton(const char* id, PaneIcon icon, bool active, const char* tooltip,
+                        bool goldAccent = false) {
+    constexpr ImVec2 kBtnSize(22.0f, 18.0f);
+    if (active) {
+        if (goldAccent) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.56f, 0.16f, 0.95f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.86f, 0.64f, 0.20f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.66f, 0.48f, 0.14f, 1.0f));
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.82f, 0.90f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.54f, 0.90f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.40f, 0.74f, 1.0f));
+        }
+    }
+
+    const bool clicked = ImGui::Button(id, kBtnSize);
+    const ImVec2 rMin = ImGui::GetItemRectMin();
+    const ImVec2 rMax = ImGui::GetItemRectMax();
+    const float cx = std::floor((rMin.x + rMax.x) * 0.5f) + 0.5f;
+    const float cy = std::floor((rMin.y + rMax.y) * 0.5f) + 0.5f;
+
+    const ImU32 col = active ? IM_COL32(255, 255, 255, 255) : ImGui::GetColorU32(ImGuiCol_Text);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    switch (icon) {
+    case PaneIcon::Shaded: {
+        // Solid shaded sphere icon with subtle specular crescent
+        constexpr float kR = 4.6f;
+        dl->AddCircleFilled(ImVec2(cx, cy), kR, col, 20);
+        dl->AddCircleFilled(ImVec2(cx - 1.4f, cy - 1.4f), 1.4f, IM_COL32(40, 44, 52, 90), 12);
+        break;
+    }
+    case PaneIcon::Wireframe: {
+        // Wireframe sphere icon (circle + equator + vertical meridian)
+        constexpr float kR = 4.6f;
+        dl->AddCircle(ImVec2(cx, cy), kR, col, 20, 1.2f);
+        dl->AddLine(ImVec2(cx - kR, cy), ImVec2(cx + kR, cy), col, 1.0f);
+        dl->AddLine(ImVec2(cx, cy - kR), ImVec2(cx, cy + kR), col, 1.0f);
+        break;
+    }
+    case PaneIcon::ShadedWireframe: {
+        // Shaded + Wireframe sphere (soft translucent fill + crisp wireframe cross)
+        constexpr float kR = 4.6f;
+        dl->AddCircleFilled(ImVec2(cx, cy), kR, IM_COL32(220, 226, 236, 95), 20);
+        dl->AddCircle(ImVec2(cx, cy), kR, col, 20, 1.2f);
+        dl->AddLine(ImVec2(cx - kR, cy), ImVec2(cx + kR, cy), col, 1.0f);
+        dl->AddLine(ImVec2(cx, cy - kR), ImVec2(cx, cy + kR), col, 1.0f);
+        break;
+    }
+    case PaneIcon::Grid: {
+        // Crisp 3x3 grid icon
+        dl->AddRect(ImVec2(cx - 4.8f, cy - 4.2f), ImVec2(cx + 4.8f, cy + 4.2f), col, 0.5f, 0, 1.1f);
+        dl->AddLine(ImVec2(cx - 1.6f, cy - 4.2f), ImVec2(cx - 1.6f, cy + 4.2f), col, 1.0f);
+        dl->AddLine(ImVec2(cx + 1.6f, cy - 4.2f), ImVec2(cx + 1.6f, cy + 4.2f), col, 1.0f);
+        dl->AddLine(ImVec2(cx - 4.8f, cy - 1.4f), ImVec2(cx + 4.8f, cy - 1.4f), col, 1.0f);
+        dl->AddLine(ImVec2(cx - 4.8f, cy + 1.4f), ImVec2(cx + 4.8f, cy + 1.4f), col, 1.0f);
+        break;
+    }
+    case PaneIcon::Camera: {
+        // Crisp studio camera silhouette (body + right-side lens cone)
+        dl->AddRectFilled(ImVec2(cx - 5.2f, cy - 3.2f), ImVec2(cx + 1.4f, cy + 3.2f), col, 1.2f);
+        dl->AddTriangleFilled(ImVec2(cx + 1.2f, cy), ImVec2(cx + 5.2f, cy - 3.0f),
+                              ImVec2(cx + 5.2f, cy + 3.0f), col);
+        break;
+    }
+    case PaneIcon::Maximize: {
+        // Single full-frame expand icon
+        dl->AddRect(ImVec2(cx - 4.8f, cy - 4.0f), ImVec2(cx + 4.8f, cy + 4.0f), col, 0.5f, 0, 1.2f);
+        dl->AddLine(ImVec2(cx - 2.6f, cy - 1.8f), ImVec2(cx - 2.6f, cy - 0.1f), col, 1.1f);
+        dl->AddLine(ImVec2(cx - 2.6f, cy - 1.8f), ImVec2(cx - 0.9f, cy - 1.8f), col, 1.1f);
+        dl->AddLine(ImVec2(cx + 2.6f, cy + 1.8f), ImVec2(cx + 2.6f, cy + 0.1f), col, 1.1f);
+        dl->AddLine(ImVec2(cx + 2.6f, cy + 1.8f), ImVec2(cx + 0.9f, cy + 1.8f), col, 1.1f);
+        break;
+    }
+    case PaneIcon::Quad: {
+        // Crisp 2x2 quad-view icon
+        dl->AddRect(ImVec2(cx - 4.8f, cy - 4.0f), ImVec2(cx - 0.7f, cy - 0.6f), col, 0.5f, 0, 1.1f);
+        dl->AddRect(ImVec2(cx + 0.7f, cy - 4.0f), ImVec2(cx + 4.8f, cy - 0.6f), col, 0.5f, 0, 1.1f);
+        dl->AddRect(ImVec2(cx - 4.8f, cy + 0.6f), ImVec2(cx - 0.7f, cy + 4.0f), col, 0.5f, 0, 1.1f);
+        dl->AddRect(ImVec2(cx + 0.7f, cy + 0.6f), ImVec2(cx + 4.8f, cy + 4.0f), col, 0.5f, 0, 1.1f);
+        break;
+    }
+    }
+
+    if (active) {
+        ImGui::PopStyleColor(3);
+    }
+
+    if (tooltip != nullptr && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+        ImGui::SetTooltip("%s", tooltip);
+    }
+    return clicked;
+}
+
 void drawRenderCameraFramingGuides(ImDrawList* drawList, ImVec2 imageMin, float canvasW,
                                    float canvasH, float viewportAspect,
                                    const scene::RenderSettings& settings) {
@@ -383,10 +487,10 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
         return false;
     }
 
-    // Sleek 1-line pane header bar
+    // Sleek 1-line pane header bar (label on left, compact vector icon buttons tucked on right)
     {
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 1.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 2.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2.0f, 1.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3.0f, 2.0f));
 
         if (viewingRenderCam) {
             ImGui::TextColored(ImVec4(0.98f, 0.80f, 0.32f, 1.0f), "Render Camera");
@@ -396,44 +500,55 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
             ImGui::TextUnformatted(pane.label);
         }
 
-        ImGui::SameLine(0.0f, 8.0f);
-        if (ImGui::SmallButton(shadingModeLabel(pane.shadingMode))) {
+        const int buttonCount = (slot == 3) ? 4 : 3;
+        constexpr float kBtnW = 22.0f;
+        constexpr float kBtnGap = 3.0f;
+        const float groupW =
+            static_cast<float>(buttonCount) * kBtnW + static_cast<float>(buttonCount - 1) * kBtnGap;
+        const float rightX = ImGui::GetWindowContentRegionMax().x - groupW;
+        if (rightX > ImGui::GetCursorPosX() + 6.0f) {
+            ImGui::SameLine(rightX);
+        } else {
+            ImGui::SameLine(0.0f, 6.0f);
+        }
+
+        const PaneIcon shadeIcon =
+            (pane.shadingMode == gfx::ShadingMode::Shaded)
+                ? PaneIcon::Shaded
+                : (pane.shadingMode == gfx::ShadingMode::Wireframe ? PaneIcon::Wireframe
+                                                                   : PaneIcon::ShadedWireframe);
+        char shadeTip[64]{};
+        std::snprintf(shadeTip, sizeof(shadeTip), "Shading: %s (click to cycle)",
+                      shadingModeLabel(pane.shadingMode));
+        if (drawPaneIconButton("##PaneShade", shadeIcon, false, shadeTip)) {
             pane.shadingMode = nextShadingMode(pane.shadingMode);
             m_activeSlot = slot;
         }
 
         ImGui::SameLine();
-        if (pane.showGrid) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.82f, 0.85f));
-        }
-        if (ImGui::SmallButton("Grid")) {
+        if (drawPaneIconButton("##PaneGrid", PaneIcon::Grid, pane.showGrid,
+                               pane.showGrid ? "Hide Grid" : "Show Grid")) {
             pane.showGrid = !pane.showGrid;
             m_activeSlot = slot;
-        }
-        if (pane.showGrid) {
-            ImGui::PopStyleColor();
         }
 
         if (slot == 3) {
             ImGui::SameLine();
-            if (pane.lockToRenderCamera) {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.56f, 0.16f, 0.95f));
-            }
-            if (ImGui::SmallButton("Cam")) {
+            if (drawPaneIconButton("##PaneCam", PaneIcon::Camera, pane.lockToRenderCamera,
+                                   pane.lockToRenderCamera
+                                       ? "Unlock from Scene Render Camera"
+                                       : "Lock viewport to Scene Render Camera (WYSIWYG framing)",
+                                   true)) {
                 pane.lockToRenderCamera = !pane.lockToRenderCamera;
                 m_activeSlot = slot;
-            }
-            if (pane.lockToRenderCamera) {
-                ImGui::PopStyleColor();
-            }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Lock viewport to Scene Render Camera (WYSIWYG framing)");
             }
         }
 
         ImGui::SameLine();
         const bool isPaneMax = m_maximizedSlot.has_value() && *m_maximizedSlot == slot;
-        if (ImGui::SmallButton(isPaneMax ? "Quad" : "Max")) {
+        if (drawPaneIconButton("##PaneMax", isPaneMax ? PaneIcon::Quad : PaneIcon::Maximize,
+                               isPaneMax,
+                               isPaneMax ? "Return to Quad View" : "Maximize Viewport")) {
             m_activeSlot = slot;
             if (isPaneMax) {
                 m_maximizedSlot.reset();
