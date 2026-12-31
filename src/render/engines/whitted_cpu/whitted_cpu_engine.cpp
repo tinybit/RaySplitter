@@ -355,111 +355,192 @@ struct SamplerGrid {
     return tExit >= tEnter;
 }
 
-/// Finds the closest hit in the compiled snapshot using AABB early-out and precomputed inverse /
-/// normal matrices (preserving the exact scale-invariant math of intersectTransformedPrimitive).
-[[nodiscard]] SceneHit traceClosest(const SceneSnapshot& snapshot, const core::Ray& worldRay,
-                                    float tMin, float tMax, uint64_t& rayCount) noexcept {
-    ++rayCount;
-
-    SceneHit best;
-    best.t = tMax;
-
-    for (const CompiledObject& obj : snapshot.objects) {
-        if (!intersectAabb(worldRay, obj.worldAabb, tMin, best.t)) {
-            continue;
-        }
-
-        const glm::vec3 localOrigin =
-            glm::vec3{obj.invModelMatrix * glm::vec4{worldRay.origin, 1.0f}};
-        const glm::vec3 localDirUnnorm =
-            glm::vec3{obj.invModelMatrix * glm::vec4{worldRay.dir, 0.0f}};
-        const float localDirLen = glm::length(localDirUnnorm);
-        if (!std::isfinite(localDirLen) || localDirLen <= 0.0f) {
-            continue;
-        }
-
-        const core::Ray localRay{localOrigin, localDirUnnorm / localDirLen};
-        const float localTMin = std::isfinite(tMin) ? (tMin * localDirLen) : tMin;
-        const float localTMax = std::isfinite(best.t) ? (best.t * localDirLen) : best.t;
-
-        const scene::LocalHit localHit =
-            scene::intersectUnitPrimitive(obj.primitive, localRay, localTMin, localTMax);
-        if (!localHit.hit) {
-            continue;
-        }
-
-        const float worldT = localHit.t / localDirLen;
-        if (worldT < tMin || worldT >= best.t) {
-            continue;
-        }
-
-        glm::vec3 worldNormal = obj.normalMatrix * localHit.normal;
-        const float normalLenSq = glm::dot(worldNormal, worldNormal);
-        if (normalLenSq > kZeroNormalSqEps) {
-            worldNormal /= std::sqrt(normalLenSq);
-        } else {
-            worldNormal = -worldRay.dir;
-        }
-        // Guarantee the shading normal opposes the incoming ray even at extreme grazing angles.
-        if (glm::dot(worldNormal, worldRay.dir) > 0.0f) {
-            worldNormal = -worldNormal;
-        }
-
-        best.hit = true;
-        best.t = worldT;
-        best.position = worldRay.at(worldT);
-        best.normal = worldNormal;
-        best.frontFace = localHit.frontFace;
-        best.object = &obj;
+/// Intersects a single compiled object in local canonical unit space without computing world
+/// normals (deferred to the winning hit only).
+[[nodiscard]] bool intersectCompiledObject(const CompiledObject& obj, const core::Ray& worldRay,
+                                           float tMin, float tMax, float& outWorldT,
+                                           glm::vec3& outLocalNormal, bool& outFrontFace) noexcept {
+    const glm::vec3 localOrigin = glm::vec3{obj.invModelMatrix * glm::vec4{worldRay.origin, 1.0f}};
+    const glm::vec3 localDirUnnorm = glm::vec3{obj.invModelMatrix * glm::vec4{worldRay.dir, 0.0f}};
+    const float localDirLen = glm::length(localDirUnnorm);
+    if (!std::isfinite(localDirLen) || localDirLen <= 0.0f) {
+        return false;
     }
 
+    const core::Ray localRay{localOrigin, localDirUnnorm / localDirLen};
+    // Pad localTMin/localTMax by 1 ULP margin so float multiplication rounding cannot reject a
+    // hit whose rescaled worldT = localHit.t / localDirLen lies inside [tMin, tMax].
+    const float localTMin = std::isfinite(tMin) ? (tMin * localDirLen * 0.999999f) : tMin;
+    const float localTMax = std::isfinite(tMax) ? (tMax * localDirLen * 1.000001f) : tMax;
+
+    const scene::LocalHit localHit =
+        scene::intersectUnitPrimitive(obj.primitive, localRay, localTMin, localTMax);
+    if (!localHit.hit) {
+        return false;
+    }
+
+    const float worldT = localHit.t / localDirLen;
+    if (worldT < tMin || worldT > tMax) {
+        return false;
+    }
+
+    outWorldT = worldT;
+    outLocalNormal = localHit.normal;
+    outFrontFace = localHit.frontFace;
+    return true;
+}
+
+/// Finds the closest hit using front-to-back Binned-SAH BVH traversal (or linear AABB scan when
+/// `useBvh == false` for A/B benchmarking and equivalence verification).
+[[nodiscard]] SceneHit traceClosest(const SceneSnapshot& snapshot, const core::Ray& worldRay,
+                                    float tMin, float tMax, bool useBvh,
+                                    uint64_t& rayCount) noexcept {
+    ++rayCount;
+
+    float bestT = tMax;
+    uint32_t bestObjIndex = std::numeric_limits<uint32_t>::max();
+    const CompiledObject* bestObject = nullptr;
+    glm::vec3 bestLocalNormal{0.0f, 1.0f, 0.0f};
+    bool bestFrontFace = true;
+
+    auto testObject = [&](uint32_t objIndex, float& currentBestT) noexcept {
+        const CompiledObject& obj = snapshot.objects[objIndex];
+        float worldT = 0.0f;
+        glm::vec3 localNormal{0.0f, 1.0f, 0.0f};
+        bool frontFace = true;
+        if (intersectCompiledObject(obj, worldRay, tMin, currentBestT, worldT, localNormal,
+                                    frontFace)) {
+            if (worldT < currentBestT || (worldT == currentBestT && objIndex < bestObjIndex)) {
+                currentBestT = worldT;
+                bestObjIndex = objIndex;
+                bestObject = &obj;
+                bestLocalNormal = localNormal;
+                bestFrontFace = frontFace;
+            }
+        }
+    };
+
+    if (useBvh && !snapshot.bvh.empty()) {
+        snapshot.bvh.traverseClosest(worldRay, tMin, bestT, testObject);
+    } else {
+        for (uint32_t i = 0; i < static_cast<uint32_t>(snapshot.objects.size()); ++i) {
+            if (!intersectAabb(worldRay, snapshot.objects[i].worldAabb, tMin, bestT)) {
+                continue;
+            }
+            testObject(i, bestT);
+        }
+    }
+
+    SceneHit best{};
+    if (bestObject == nullptr) {
+        return best;
+    }
+
+    glm::vec3 worldNormal = bestObject->normalMatrix * bestLocalNormal;
+    const float normalLenSq = glm::dot(worldNormal, worldNormal);
+    if (normalLenSq > kZeroNormalSqEps) {
+        worldNormal /= std::sqrt(normalLenSq);
+    } else {
+        worldNormal = -worldRay.dir;
+    }
+    // Guarantee the shading normal opposes the incoming ray even at extreme grazing angles.
+    if (glm::dot(worldNormal, worldRay.dir) > 0.0f) {
+        worldNormal = -worldNormal;
+    }
+
+    best.hit = true;
+    best.t = bestT;
+    best.position = worldRay.at(bestT);
+    best.normal = worldNormal;
+    best.frontFace = bestFrontFace;
+    best.object = bestObject;
     return best;
 }
 
-/// Computes RGB shadow transmittance along `shadowRay` up to `maxT`.
-/// Opaque hits block light completely; transmissive surfaces attenuate once per solid (on front
-/// entry faces) and continue marching up to `kMaxGlassShadowInterfaces`. If the glass budget is
-/// exhausted, remaining transmission is blocked so opaque walls behind glass never leak light.
+/// Computes RGB shadow transmittance along `shadowRay` up to `maxT` in a SINGLE BVH traversal:
+/// - Pure opaque scenes exit on the very first blocker (`traverseAnyHit`).
+/// - Scenes with transmissive solids still abort immediately on ANY opaque blocker, and otherwise
+///   accumulate front-face glass transmittance up to `kMaxGlassShadowInterfaces` solids.
 [[nodiscard]] glm::vec3 traceShadow(const SceneSnapshot& snapshot, const core::Ray& shadowRay,
-                                    float maxT, uint64_t& rayCount) noexcept {
-    glm::vec3 transmittance{1.0f};
-    core::Ray probe = shadowRay;
-    float remainingT = maxT;
+                                    float maxT, bool useBvh, uint64_t& rayCount) noexcept {
+    ++rayCount;
 
-    for (int step = 0; step < kMaxGlassShadowInterfaces; ++step) {
-        const SceneHit hit = traceClosest(snapshot, probe, kBaseRayBias, remainingT, rayCount);
-        if (!hit.hit) {
-            return transmittance;
-        }
+    if (!snapshot.hasTransmissiveObjects) {
+        auto isOpaqueBlocker = [&](uint32_t objIndex) noexcept -> bool {
+            const CompiledObject& obj = snapshot.objects[objIndex];
+            float worldT = 0.0f;
+            glm::vec3 localNormal{0.0f};
+            bool frontFace = true;
+            return intersectCompiledObject(obj, shadowRay, kBaseRayBias, maxT, worldT, localNormal,
+                                           frontFace);
+        };
 
-        const float transmission = std::clamp(hit.object->material.transmission, 0.0f, 1.0f);
-        if (transmission <= 1e-4f) {
-            return glm::vec3{0.0f};
-        }
-
-        // Attenuate once per glass primitive (front entry face) so entry+exit do not square loss.
-        if (hit.frontFace) {
-            const glm::vec3 tint =
-                glm::clamp(hit.object->material.albedo, glm::vec3{0.08f}, glm::vec3{1.0f});
-            transmittance *= transmission * tint;
-            if (std::max({transmittance.r, transmittance.g, transmittance.b}) < 1e-3f) {
-                return glm::vec3{0.0f};
+        bool occluded = false;
+        if (useBvh && !snapshot.bvh.empty()) {
+            occluded = snapshot.bvh.traverseAnyHit(shadowRay, kBaseRayBias, maxT, isOpaqueBlocker);
+        } else {
+            for (uint32_t i = 0; i < static_cast<uint32_t>(snapshot.objects.size()); ++i) {
+                if (!intersectAabb(shadowRay, snapshot.objects[i].worldAabb, kBaseRayBias, maxT)) {
+                    continue;
+                }
+                if (isOpaqueBlocker(i)) {
+                    occluded = true;
+                    break;
+                }
             }
         }
-
-        const float advance = hit.t + kBaseRayBias * (1.0f + hit.t * 1e-3f);
-        if (std::isfinite(remainingT)) {
-            remainingT -= advance;
-            if (remainingT <= kBaseRayBias) {
-                return transmittance;
-            }
-        }
-        probe.origin = probe.at(advance);
+        return occluded ? glm::vec3{0.0f} : glm::vec3{1.0f};
     }
 
-    // Budget exhausted: verify no further blocker sits between here and the light.
-    const SceneHit finalCheck = traceClosest(snapshot, probe, kBaseRayBias, remainingT, rayCount);
-    return finalCheck.hit ? glm::vec3{0.0f} : transmittance;
+    glm::vec3 transmittance{1.0f};
+    int glassHits = 0;
+
+    auto testShadowObject = [&](uint32_t objIndex) noexcept -> bool {
+        const CompiledObject& obj = snapshot.objects[objIndex];
+        float worldT = 0.0f;
+        glm::vec3 localNormal{0.0f};
+        bool frontFace = true;
+        if (!intersectCompiledObject(obj, shadowRay, kBaseRayBias, maxT, worldT, localNormal,
+                                     frontFace)) {
+            return false;
+        }
+
+        const float transmission = std::clamp(obj.material.transmission, 0.0f, 1.0f);
+        if (transmission <= 1e-4f) {
+            return true; // Opaque blocker: abort traversal immediately.
+        }
+
+        if (frontFace) {
+            ++glassHits;
+            if (glassHits > kMaxGlassShadowInterfaces) {
+                return true;
+            }
+            const glm::vec3 tint =
+                glm::clamp(obj.material.albedo, glm::vec3{0.08f}, glm::vec3{1.0f});
+            transmittance *= transmission * tint;
+            if (std::max({transmittance.r, transmittance.g, transmittance.b}) < 1e-3f) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    bool blocked = false;
+    if (useBvh && !snapshot.bvh.empty()) {
+        blocked = snapshot.bvh.traverseAnyHit(shadowRay, kBaseRayBias, maxT, testShadowObject);
+    } else {
+        for (uint32_t i = 0; i < static_cast<uint32_t>(snapshot.objects.size()); ++i) {
+            if (!intersectAabb(shadowRay, snapshot.objects[i].worldAabb, kBaseRayBias, maxT)) {
+                continue;
+            }
+            if (testShadowObject(i)) {
+                blocked = true;
+                break;
+            }
+        }
+    }
+
+    return blocked ? glm::vec3{0.0f} : transmittance;
 }
 
 /// Evaluates miss environment color: C^1-continuous horizon-to-zenith sky gradient (zero step seam
@@ -507,7 +588,8 @@ struct SamplerGrid {
     }
 
     const SceneHit hit =
-        traceClosest(snapshot, ray, kBaseRayBias, std::numeric_limits<float>::infinity(), rayCount);
+        traceClosest(snapshot, ray, kBaseRayBias, std::numeric_limits<float>::infinity(),
+                     config.useBvh, rayCount);
     if (!hit.hit) {
         return evaluateBackground(ray, config);
     }
@@ -567,7 +649,8 @@ struct SamplerGrid {
 
             glm::vec3 shadow{1.0f};
             if (config.enableShadows && shadowMaxT > kBaseRayBias) {
-                shadow = traceShadow(snapshot, core::Ray{offsetPosAbove, L}, shadowMaxT, rayCount);
+                shadow = traceShadow(snapshot, core::Ray{offsetPosAbove, L}, shadowMaxT,
+                                     config.useBvh, rayCount);
                 if (std::max({shadow.r, shadow.g, shadow.b}) <= 0.0f) {
                     continue;
                 }

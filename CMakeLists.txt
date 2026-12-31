@@ -192,6 +192,7 @@ rs_apply_warnings(rs_core)
 # Layer 2: rs_scene (depends strictly on rs_core)
 # ------------------------------------------------------------------------------
 add_library(rs_scene STATIC
+    src/scene/bvh.cpp
     src/scene/camera.cpp
     src/scene/primitive.cpp
     src/scene/scene.cpp
@@ -406,6 +407,7 @@ if(RS_BUILD_TESTS)
     enable_testing()
     add_executable(rs_tests
         tests/test_math.cpp
+        tests/test_bvh.cpp
         tests/test_camera.cpp
         tests/test_primitives.cpp
         tests/test_picking.cpp
