@@ -19,6 +19,7 @@ enum class PrimitiveType {
     Cylinder,
     Cone,
     Plane,
+    Mesh,
 };
 
 [[nodiscard]] constexpr std::string_view primitiveTypeName(PrimitiveType type) noexcept {
@@ -33,6 +34,8 @@ enum class PrimitiveType {
         return "Cone";
     case PrimitiveType::Plane:
         return "Plane";
+    case PrimitiveType::Mesh:
+        return "Mesh";
     }
     return "Sphere";
 }

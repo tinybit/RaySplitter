@@ -1,7 +1,7 @@
 # Epic 1 — Foundations & Quad-View 3D Scene Editor
 
-> **Status: Completed** (merged in PRs #1–#10; refined in PRs #12–#15 and #24–#26).
-> Subsequent UX upgrades replaced `ImGuizmo` with our unified native `TransformGizmo` (`src/editor/transform_gizmo.{hpp,cpp}`), added a native macOS AppKit menu bar and smooth live window resizing, moved orthographic blueprint grids behind 3D geometry, added Maya-style thick parametric selection cages via a GLSL 410 geometry shader, and replaced Hierarchy text actions with crisp vector icon buttons.
+> **Status: Completed** (merged in PRs #1–#10; refined in PRs #12–#15, #24–#26, and #28–#32).
+> Subsequent UX upgrades replaced `ImGuizmo` with our unified native `TransformGizmo` (`src/editor/transform_gizmo.{hpp,cpp}`), added a native macOS AppKit menu bar with persistent **`File → Open Recent`** (`rs::io::RecentFiles`), smooth live window resizing, a dedicated top studio icon toolbar + sidebar toggles, per-pane 8-mode view dropdowns (`Perspective`, `Render Camera`, `Top`/`Bottom`/`Front`/`Back`/`Right`/`Left`), live in-viewport ray-traced **Render Preview (IPR)** (`ViewportPreview`), first-person **Fly Mode** (`WASD` + trackpad/mouse free-look), orthographic blueprint grids behind 3D geometry, Maya-style thick parametric selection cages via a GLSL 410 geometry shader, and crisp vector icon buttons across Hierarchy & viewports.
 
 This document is the original implementation blueprint for **Epic 1** of **RaySplitter**. No ray-tracing rendering engine is implemented in Epic 1 yet; instead, we establish the permanent modular layered codebase, cross-platform CMake build (macOS, Windows, and Linux), interactive 4-viewport 3D scene editor, shared geometric ray-intersection layer (used immediately for picking and reused directly in Epic 2), and lossless `.scene.json` persistence.
 

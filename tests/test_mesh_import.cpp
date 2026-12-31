@@ -1,0 +1,822 @@
+#include "io/image_io.hpp"
+#include "io/mesh_import.hpp"
+#include "io/recent_files.hpp"
+#include "io/scene_json.hpp"
+#include "io/texture_io.hpp"
+#include "scene/triangle_mesh.hpp"
+
+#include <array>
+#include <atomic>
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <glm/glm.hpp>
+#include <nlohmann/json.hpp>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+constexpr double kEps = 1e-4;
+
+struct TempDirGuard {
+    std::filesystem::path dir;
+
+    explicit TempDirGuard(std::string_view tag) {
+        static std::atomic<uint64_t> s_seq{0};
+        const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+        const uint64_t seq = s_seq.fetch_add(1, std::memory_order_relaxed);
+        dir = std::filesystem::temp_directory_path() /
+              ("raysplitter_mesh_test_" + std::string(tag) + "_" + std::to_string(ticks) + "_" +
+               std::to_string(seq));
+        std::filesystem::create_directories(dir);
+    }
+
+    ~TempDirGuard() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    TempDirGuard(const TempDirGuard&) = delete;
+    TempDirGuard& operator=(const TempDirGuard&) = delete;
+};
+
+void writeTextFile(const std::filesystem::path& path, std::string_view text) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    REQUIRE(out.is_open());
+    out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    REQUIRE(static_cast<bool>(out));
+}
+
+void writeBinaryFile(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    REQUIRE(out.is_open());
+    out.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+    REQUIRE(static_cast<bool>(out));
+}
+
+std::vector<uint8_t> readBinaryFileBytes(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
+    REQUIRE(in.is_open());
+    const std::streampos endPos = in.tellg();
+    REQUIRE(endPos > 0);
+    in.seekg(0, std::ios::beg);
+    std::vector<uint8_t> bytes(static_cast<size_t>(endPos));
+    in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    REQUIRE(static_cast<bool>(in));
+    return bytes;
+}
+
+void appendLeU32(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+}
+
+void appendBytes(std::vector<uint8_t>& out, const void* src, size_t size) {
+    const auto* ptr = static_cast<const uint8_t*>(src);
+    out.insert(out.end(), ptr, ptr + size);
+}
+
+void writeTestPng(const std::filesystem::path& path) {
+    // 4x4 RGBA8 PNG: top 2 rows bright red (255, 0, 0, 255), bottom 2 rows bright blue (0, 0, 255).
+    constexpr uint32_t kWidth = 4;
+    constexpr uint32_t kHeight = 4;
+    std::vector<uint8_t> rgba(static_cast<size_t>(kWidth) * kHeight * 4u, 0u);
+    for (uint32_t y = 0; y < kHeight; ++y) {
+        for (uint32_t x = 0; x < kWidth; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * kWidth + x) * 4u;
+            if (y < 2u) {
+                rgba[idx + 0u] = 255u;
+                rgba[idx + 1u] = 0u;
+                rgba[idx + 2u] = 0u;
+                rgba[idx + 3u] = 255u;
+            } else {
+                rgba[idx + 0u] = 0u;
+                rgba[idx + 1u] = 0u;
+                rgba[idx + 2u] = 255u;
+                rgba[idx + 3u] = 255u;
+            }
+        }
+    }
+    const auto res = rs::io::saveRgba8ToPng(kWidth, kHeight, rgba, path);
+    REQUIRE(res.isOk());
+}
+
+void writeMultiMaterialObjFixture(const std::filesystem::path& dir,
+                                  const std::filesystem::path& objPath) {
+    writeTestPng(dir / "albedo.png");
+
+    constexpr std::string_view kMtl = R"(
+newmtl MatTextured
+Kd 0.9 0.8 0.7
+Ks 0.5 0.5 0.5
+Ns 64.0
+d 1.0
+Ni 1.45
+Pr 0.30
+Pm 0.20
+map_Kd albedo.png
+
+newmtl MatGlass
+Kd 0.95 0.98 1.0
+Ks 1.0 1.0 1.0
+Ns 200.0
+d 0.20
+Ni 1.52
+Ke 0.1 0.2 0.3
+)";
+    writeTextFile(dir / "test_model.mtl", kMtl);
+
+    // One shape containing 2 quads (triangulated into 4 triangles) across 2 materials.
+    // Quad 1 lies in z = 0 (x in [0, 2], y in [1, 3]) with UVs (0,0)-(1,1) and NO explicit vn
+    // so finalize() generates smooth normals & tangents.
+    // Quad 2 lies in z = 1 (x in [0, 2], y in [1, 3]) with MatGlass.
+    constexpr std::string_view kObj = R"(
+mtllib test_model.mtl
+o DualQuadPanel
+
+v 0.0 1.0 0.0
+v 2.0 1.0 0.0
+v 2.0 3.0 0.0
+v 0.0 3.0 0.0
+
+v 0.0 1.0 1.0
+v 2.0 1.0 1.0
+v 2.0 3.0 1.0
+v 0.0 3.0 1.0
+
+vt 0.0 0.0
+vt 1.0 0.0
+vt 1.0 1.0
+vt 0.0 1.0
+
+usemtl MatTextured
+f 1/1 2/2 3/3 4/4
+
+usemtl MatGlass
+f 5/1 6/2 7/3 8/4
+)";
+    writeTextFile(objPath, kObj);
+}
+
+void writeTwoNodeCubeGlb(const std::filesystem::path& dir, const std::filesystem::path& glbPath) {
+    // Generate a valid 4x4 PNG to embed inside the GLB binary chunk.
+    const std::filesystem::path tempPng = dir / "embedded_albedo_src.png";
+    writeTestPng(tempPng);
+    const std::vector<uint8_t> pngBytes = readBinaryFileBytes(tempPng);
+
+    // 24-vertex unit cube [-0.5, +0.5]^3 (6 faces * 4 verts, 12 triangles = 36 uint16 indices).
+    struct FaceDef {
+        glm::vec3 normal;
+        std::array<glm::vec3, 4> corners;
+    };
+    const std::array<FaceDef, 6> faces = {{
+        {{0.0f, 0.0f, 1.0f},
+         {{{-0.5f, -0.5f, 0.5f}, {0.5f, -0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, {-0.5f, 0.5f, 0.5f}}}},
+        {{0.0f, 0.0f, -1.0f},
+         {{{0.5f, -0.5f, -0.5f},
+           {-0.5f, -0.5f, -0.5f},
+           {-0.5f, 0.5f, -0.5f},
+           {0.5f, 0.5f, -0.5f}}}},
+        {{1.0f, 0.0f, 0.0f},
+         {{{0.5f, -0.5f, 0.5f}, {0.5f, -0.5f, -0.5f}, {0.5f, 0.5f, -0.5f}, {0.5f, 0.5f, 0.5f}}}},
+        {{-1.0f, 0.0f, 0.0f},
+         {{{-0.5f, -0.5f, -0.5f},
+           {-0.5f, -0.5f, 0.5f},
+           {-0.5f, 0.5f, 0.5f},
+           {-0.5f, 0.5f, -0.5f}}}},
+        {{0.0f, 1.0f, 0.0f},
+         {{{-0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, 0.5f}, {0.5f, 0.5f, -0.5f}, {-0.5f, 0.5f, -0.5f}}}},
+        {{0.0f, -1.0f, 0.0f},
+         {{{-0.5f, -0.5f, -0.5f},
+           {0.5f, -0.5f, -0.5f},
+           {0.5f, -0.5f, 0.5f},
+           {-0.5f, -0.5f, 0.5f}}}},
+    }};
+
+    const std::array<glm::vec2, 4> faceUvs = {
+        {{0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, 0.0f}}};
+
+    std::vector<float> positions;
+    std::vector<float> normals;
+    std::vector<float> texCoords;
+    std::vector<uint16_t> indices;
+    positions.reserve(24u * 3u);
+    normals.reserve(24u * 3u);
+    texCoords.reserve(24u * 2u);
+    indices.reserve(36u);
+
+    for (size_t f = 0; f < faces.size(); ++f) {
+        const auto base = static_cast<uint16_t>(f * 4u);
+        for (size_t c = 0; c < 4u; ++c) {
+            positions.push_back(faces[f].corners[c].x);
+            positions.push_back(faces[f].corners[c].y);
+            positions.push_back(faces[f].corners[c].z);
+            normals.push_back(faces[f].normal.x);
+            normals.push_back(faces[f].normal.y);
+            normals.push_back(faces[f].normal.z);
+            texCoords.push_back(faceUvs[c].x);
+            texCoords.push_back(faceUvs[c].y);
+        }
+        indices.push_back(static_cast<uint16_t>(base + 0u));
+        indices.push_back(static_cast<uint16_t>(base + 1u));
+        indices.push_back(static_cast<uint16_t>(base + 2u));
+        indices.push_back(static_cast<uint16_t>(base + 0u));
+        indices.push_back(static_cast<uint16_t>(base + 2u));
+        indices.push_back(static_cast<uint16_t>(base + 3u));
+    }
+
+    std::vector<uint8_t> binData;
+    const size_t posOffset = binData.size();
+    const size_t posByteLen = positions.size() * sizeof(float);
+    appendBytes(binData, positions.data(), posByteLen);
+
+    const size_t normOffset = binData.size();
+    const size_t normByteLen = normals.size() * sizeof(float);
+    appendBytes(binData, normals.data(), normByteLen);
+
+    const size_t uvOffset = binData.size();
+    const size_t uvByteLen = texCoords.size() * sizeof(float);
+    appendBytes(binData, texCoords.data(), uvByteLen);
+
+    const size_t idxOffset = binData.size();
+    const size_t idxByteLen = indices.size() * sizeof(uint16_t);
+    appendBytes(binData, indices.data(), idxByteLen);
+
+    while ((binData.size() % 4u) != 0u) {
+        binData.push_back(0u);
+    }
+    const size_t imgOffset = binData.size();
+    const size_t imgByteLen = pngBytes.size();
+    appendBytes(binData, pngBytes.data(), imgByteLen);
+
+    while ((binData.size() % 4u) != 0u) {
+        binData.push_back(0u);
+    }
+
+    nlohmann::json gltf = {
+        {"asset", {{"version", "2.0"}, {"generator", "RaySplitterTest"}}},
+        {"extensionsUsed", {"KHR_materials_ior", "KHR_materials_transmission"}},
+        {"scene", 0},
+        {"scenes", nlohmann::json::array({{{"nodes", {0}}}})},
+        {"nodes", nlohmann::json::array({
+                      {
+                          {"name", "ParentCube"},
+                          {"mesh", 0},
+                          {"translation", {2.0, 1.0, -1.0}},
+                          {"children", {1}},
+                      },
+                      {
+                          {"name", "ChildCube"},
+                          {"mesh", 0},
+                          {"translation", {0.0, 3.0, 0.0}},
+                          {"scale", {0.5, 0.5, 0.5}},
+                      },
+                  })},
+        {"meshes",
+         nlohmann::json::array({
+             {
+                 {"name", "UnitCube"},
+                 {"primitives",
+                  nlohmann::json::array({
+                      {
+                          {"attributes", {{"POSITION", 0}, {"NORMAL", 1}, {"TEXCOORD_0", 2}}},
+                          {"indices", 3},
+                          {"material", 0},
+                          {"mode", 4},
+                      },
+                  })},
+             },
+         })},
+        {"materials", nlohmann::json::array({
+                          {
+                              {"name", "BrushedCopper"},
+                              {"pbrMetallicRoughness",
+                               {
+                                   {"baseColorFactor", {0.9, 0.5, 0.3, 1.0}},
+                                   {"metallicFactor", 0.8},
+                                   {"roughnessFactor", 0.25},
+                                   {"baseColorTexture", {{"index", 0}}},
+                               }},
+                              {"emissiveFactor", {0.05, 0.02, 0.0}},
+                              {"extensions",
+                               {
+                                   {"KHR_materials_ior", {{"ior", 1.6}}},
+                                   {"KHR_materials_transmission", {{"transmissionFactor", 0.15}}},
+                               }},
+                          },
+                      })},
+        {"textures", nlohmann::json::array({{{"source", 0}, {"name", "EmbeddedAlbedoTex"}}})},
+        {"images",
+         nlohmann::json::array({
+             {{"bufferView", 4}, {"mimeType", "image/png"}, {"name", "EmbeddedAlbedoImg"}},
+         })},
+        {"buffers", nlohmann::json::array({{{"byteLength", binData.size()}}})},
+        {"bufferViews", nlohmann::json::array({
+                            {{"buffer", 0},
+                             {"byteOffset", posOffset},
+                             {"byteLength", posByteLen},
+                             {"target", 34962}},
+                            {{"buffer", 0},
+                             {"byteOffset", normOffset},
+                             {"byteLength", normByteLen},
+                             {"target", 34962}},
+                            {{"buffer", 0},
+                             {"byteOffset", uvOffset},
+                             {"byteLength", uvByteLen},
+                             {"target", 34962}},
+                            {{"buffer", 0},
+                             {"byteOffset", idxOffset},
+                             {"byteLength", idxByteLen},
+                             {"target", 34963}},
+                            {{"buffer", 0}, {"byteOffset", imgOffset}, {"byteLength", imgByteLen}},
+                        })},
+        {"accessors",
+         nlohmann::json::array({
+             {{"bufferView", 0},
+              {"componentType", 5126},
+              {"count", 24},
+              {"type", "VEC3"},
+              {"min", {-0.5, -0.5, -0.5}},
+              {"max", {0.5, 0.5, 0.5}}},
+             {{"bufferView", 1}, {"componentType", 5126}, {"count", 24}, {"type", "VEC3"}},
+             {{"bufferView", 2}, {"componentType", 5126}, {"count", 24}, {"type", "VEC2"}},
+             {{"bufferView", 3}, {"componentType", 5123}, {"count", 36}, {"type", "SCALAR"}},
+         })},
+    };
+
+    std::string jsonStr = gltf.dump();
+    while ((jsonStr.size() % 4u) != 0u) {
+        jsonStr.push_back(' ');
+    }
+
+    const uint32_t totalLength =
+        static_cast<uint32_t>(12u + 8u + jsonStr.size() + 8u + binData.size());
+
+    std::vector<uint8_t> glb;
+    glb.reserve(totalLength);
+    // GLB Header
+    appendLeU32(glb, 0x46546C67u); // "glTF"
+    appendLeU32(glb, 2u);          // version 2
+    appendLeU32(glb, totalLength);
+    // JSON Chunk
+    appendLeU32(glb, static_cast<uint32_t>(jsonStr.size()));
+    appendLeU32(glb, 0x4E4F534Au); // "JSON"
+    appendBytes(glb, jsonStr.data(), jsonStr.size());
+    // BIN Chunk
+    appendLeU32(glb, static_cast<uint32_t>(binData.size()));
+    appendLeU32(glb, 0x004E4942u); // "BIN\0"
+    appendBytes(glb, binData.data(), binData.size());
+
+    writeBinaryFile(glbPath, glb);
+}
+
+void writeRadianceHdrFixture(const std::filesystem::path& hdrPath) {
+    // Valid 4x2 uncompressed Radiance RGBE image (width < 8 stores raw 4-byte RGBE pixels).
+    // Pixel (0, 0): (128, 64, 32, 132) -> 2^(132-136) = 1/16 -> RGB = (8.0, 4.0, 2.0) HDR!
+    // Remaining 7 pixels: (128, 128, 128, 130) -> 2^(130-136) = 1/64 -> RGB = (2.0, 2.0, 2.0).
+    constexpr std::string_view kHeader = "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 4\n";
+    std::vector<uint8_t> bytes;
+    bytes.reserve(kHeader.size() + 4u * 2u * 4u);
+    appendBytes(bytes, kHeader.data(), kHeader.size());
+
+    const std::array<uint8_t, 4> brightSun = {128u, 64u, 32u, 132u};
+    const std::array<uint8_t, 4> brightSky = {128u, 128u, 128u, 130u};
+    appendBytes(bytes, brightSun.data(), brightSun.size());
+    for (int i = 1; i < 8; ++i) {
+        appendBytes(bytes, brightSky.data(), brightSky.size());
+    }
+    writeBinaryFile(hdrPath, bytes);
+}
+
+} // namespace
+
+TEST_CASE("OBJ + MTL + PNG multi-material import splits submeshes, flips UVs, and builds BLAS",
+          "[io][mesh_import]") {
+    TempDirGuard tmp("obj_multimat");
+    const std::filesystem::path objPath = tmp.dir / "test_model.obj";
+    writeMultiMaterialObjFixture(tmp.dir, objPath);
+
+    rs::scene::Scene scene;
+    const auto importRes = rs::io::importModelIntoScene(objPath, scene);
+    REQUIRE(importRes.isOk());
+
+    const auto& summary = importRes.value();
+    REQUIRE(summary.addedMeshes.size() == 2u);
+    REQUIRE(summary.addedObjects.size() == 2u);
+    REQUIRE(summary.addedMaterials.size() == 2u);
+    REQUIRE(summary.addedTextures.size() == 1u);
+    REQUIRE(summary.totalVertices == 8u);
+    REQUIRE(summary.totalTriangles == 4u);
+
+    // Submesh 0 (MatTextured)
+    const auto* obj0 = scene.findObject(summary.addedObjects[0]);
+    REQUIRE(obj0 != nullptr);
+    REQUIRE(obj0->primitive == rs::scene::PrimitiveType::Mesh);
+    REQUIRE(obj0->meshId == summary.addedMeshes[0]);
+
+    const auto mesh0 = scene.findMesh(summary.addedMeshes[0]);
+    REQUIRE(mesh0 != nullptr);
+    REQUIRE(mesh0->vertexCount() == 4u);
+    REQUIRE(mesh0->triangleCount() == 2u);
+    REQUIRE(mesh0->sourcePath == rs::io::RecentFiles::pathToUtf8(objPath));
+    REQUIRE(mesh0->sourceSubmeshIndex == 0u);
+    REQUIRE(mesh0->hasTexCoords);
+    REQUIRE(mesh0->normals.size() == 4u);
+    REQUIRE(mesh0->tangents.size() == 4u);
+    REQUIRE(mesh0->hasTangents);
+    REQUIRE(mesh0->localBounds.valid());
+    REQUIRE_FALSE(mesh0->blas.empty());
+    REQUIRE_FALSE(mesh0->blas4.empty());
+    REQUIRE_FALSE(mesh0->tri4Blocks.empty());
+
+    // Verify OBJ V-flip independently of ear-clipping vertex insertion order:
+    // bottom-left vertex (0, 1, 0) had OBJ vt(0, 0) -> top-left UV(0, 1);
+    // top-right vertex (2, 3, 0) had OBJ vt(1, 1) -> top-left UV(1, 0).
+    bool sawBottomLeft = false;
+    bool sawTopRight = false;
+    for (size_t i = 0; i < mesh0->positions.size(); ++i) {
+        const glm::vec3& p = mesh0->positions[i];
+        const glm::vec2& uv = mesh0->texCoords[i];
+        if (glm::length(p - glm::vec3{0.0f, 1.0f, 0.0f}) < kEps) {
+            REQUIRE(uv.x == Catch::Approx(0.0f).margin(kEps));
+            REQUIRE(uv.y == Catch::Approx(1.0f).margin(kEps));
+            sawBottomLeft = true;
+        } else if (glm::length(p - glm::vec3{2.0f, 3.0f, 0.0f}) < kEps) {
+            REQUIRE(uv.x == Catch::Approx(1.0f).margin(kEps));
+            REQUIRE(uv.y == Catch::Approx(0.0f).margin(kEps));
+            sawTopRight = true;
+        }
+    }
+    REQUIRE(sawBottomLeft);
+    REQUIRE(sawTopRight);
+
+    // Verify smooth normals are normalized +Z on the front quad.
+    for (const glm::vec3& n : mesh0->normals) {
+        REQUIRE(glm::length(n) == Catch::Approx(1.0f).margin(kEps));
+        REQUIRE(n.z == Catch::Approx(1.0f).margin(kEps));
+    }
+
+    // Verify BLAS ray query hits the quad cleanly.
+    const rs::core::Ray hitRay{glm::vec3{1.0f, 2.0f, 2.0f}, glm::vec3{0.0f, 0.0f, -1.0f}};
+    const rs::scene::MeshHit meshHit = mesh0->intersectLocalClosest(hitRay, 1e-4f, 100.0f);
+    REQUIRE(meshHit.hit);
+    REQUIRE(meshHit.t == Catch::Approx(2.0f).margin(kEps));
+
+    // Verify MatTextured + decoded PNG albedo texture.
+    const auto* mat0 = scene.findMaterial(obj0->materialId);
+    REQUIRE(mat0 != nullptr);
+    REQUIRE(mat0->name == "MatTextured");
+    REQUIRE(mat0->albedo.x == Catch::Approx(0.9f).margin(kEps));
+    REQUIRE(mat0->albedo.y == Catch::Approx(0.8f).margin(kEps));
+    REQUIRE(mat0->albedo.z == Catch::Approx(0.7f).margin(kEps));
+    REQUIRE(mat0->shininess == Catch::Approx(64.0f).margin(kEps));
+    REQUIRE(mat0->ior == Catch::Approx(1.45f).margin(kEps));
+    REQUIRE(mat0->roughness == Catch::Approx(0.30f).margin(kEps));
+    REQUIRE(mat0->metallic == Catch::Approx(0.20f).margin(kEps));
+    REQUIRE(mat0->albedoTextureId.valid());
+
+    const auto tex0 = scene.findTexture(mat0->albedoTextureId);
+    REQUIRE(tex0 != nullptr);
+    REQUIRE(tex0->valid());
+    REQUIRE(tex0->width == 4u);
+    REQUIRE(tex0->height == 4u);
+    REQUIRE(tex0->colorSpace == rs::scene::TextureColorSpace::Srgb);
+    REQUIRE(tex0->rgba8[0] == 255u);
+    REQUIRE(tex0->rgba8[2] == 0u);
+
+    // Submesh 1 (MatGlass)
+    const auto* obj1 = scene.findObject(summary.addedObjects[1]);
+    REQUIRE(obj1 != nullptr);
+    const auto mesh1 = scene.findMesh(summary.addedMeshes[1]);
+    REQUIRE(mesh1 != nullptr);
+    REQUIRE(mesh1->sourceSubmeshIndex == 1u);
+    REQUIRE(mesh1->vertexCount() == 4u);
+    REQUIRE(mesh1->triangleCount() == 2u);
+
+    const auto* mat1 = scene.findMaterial(obj1->materialId);
+    REQUIRE(mat1 != nullptr);
+    REQUIRE(mat1->name == "MatGlass");
+    REQUIRE(mat1->transmission == Catch::Approx(0.8f).margin(kEps));
+    REQUIRE(mat1->ior == Catch::Approx(1.52f).margin(kEps));
+    REQUIRE(mat1->emission.x == Catch::Approx(0.1f).margin(kEps));
+    REQUIRE(mat1->emission.y == Catch::Approx(0.2f).margin(kEps));
+    REQUIRE(mat1->emission.z == Catch::Approx(0.3f).margin(kEps));
+
+    // Verify loadSubmeshFromFile reloads exact submesh 1 cleanly.
+    const auto reloadedSubmesh = rs::io::loadSubmeshFromFile(objPath, 1u);
+    REQUIRE(reloadedSubmesh.isOk());
+    REQUIRE(reloadedSubmesh.value().vertexCount() == 4u);
+    REQUIRE(reloadedSubmesh.value().triangleCount() == 2u);
+    REQUIRE(reloadedSubmesh.value().positions[0].z == Catch::Approx(1.0f).margin(kEps));
+
+    SECTION("Import options normalize scale, center XZ, and place combined bounds on y = 0") {
+        rs::scene::Scene placedScene;
+        rs::io::MeshImportOptions opts{};
+        opts.normalizeScale = true;
+        opts.targetMaxExtent = 4.0f;
+        opts.placeOnGroundPlane = true;
+        opts.centerXZ = true;
+
+        const auto placedRes = rs::io::importModelIntoScene(objPath, placedScene, opts);
+        REQUIRE(placedRes.isOk());
+
+        rs::core::Aabb worldBounds{};
+        for (const auto objId : placedRes.value().addedObjects) {
+            const auto* obj = placedScene.findObject(objId);
+            REQUIRE(obj != nullptr);
+            const auto mesh = placedScene.findMesh(obj->meshId);
+            REQUIRE(mesh != nullptr);
+            const glm::mat4 m = obj->transform.modelMatrix();
+            for (const glm::vec3& p : mesh->positions) {
+                worldBounds.expand(glm::vec3(m * glm::vec4(p, 1.0f)));
+            }
+        }
+        const glm::vec3 ext = worldBounds.extents();
+        const float maxExt = std::max({ext.x, ext.y, ext.z});
+        REQUIRE(maxExt == Catch::Approx(4.0f).margin(kEps));
+        REQUIRE(worldBounds.min.y == Catch::Approx(0.0f).margin(kEps));
+        REQUIRE(worldBounds.center().x == Catch::Approx(0.0f).margin(kEps));
+        REQUIRE(worldBounds.center().z == Catch::Approx(0.0f).margin(kEps));
+    }
+}
+
+TEST_CASE("Binary .glb glTF 2.0 import shares instanced MeshId, composes hierarchy, and decodes "
+          "embedded PBR texture",
+          "[io][mesh_import]") {
+    TempDirGuard tmp("glb_instanced");
+    const std::filesystem::path glbPath = tmp.dir / "two_cubes.glb";
+    writeTwoNodeCubeGlb(tmp.dir, glbPath);
+
+    rs::scene::Scene scene;
+    const auto importRes = rs::io::importModelIntoScene(glbPath, scene);
+    REQUIRE(importRes.isOk());
+
+    const auto& summary = importRes.value();
+    REQUIRE(summary.addedMeshes.size() == 1u);
+    REQUIRE(summary.addedObjects.size() == 2u);
+    REQUIRE(summary.addedMaterials.size() == 1u);
+    REQUIRE(summary.addedTextures.size() == 1u);
+    REQUIRE(summary.totalVertices == 24u);
+    REQUIRE(summary.totalTriangles == 12u);
+
+    const auto* parentObj = scene.findObject(summary.addedObjects[0]);
+    const auto* childObj = scene.findObject(summary.addedObjects[1]);
+    REQUIRE(parentObj != nullptr);
+    REQUIRE(childObj != nullptr);
+
+    // Instanced nodes share the exact same MeshId & BLAS.
+    REQUIRE(parentObj->meshId == summary.addedMeshes[0]);
+    REQUIRE(childObj->meshId == summary.addedMeshes[0]);
+    REQUIRE(parentObj->materialId == childObj->materialId);
+
+    // Parent world transform: translation (2, 1, -1), scale (1, 1, 1).
+    REQUIRE(parentObj->name == "ParentCube");
+    REQUIRE(parentObj->transform.position.x == Catch::Approx(2.0f).margin(kEps));
+    REQUIRE(parentObj->transform.position.y == Catch::Approx(1.0f).margin(kEps));
+    REQUIRE(parentObj->transform.position.z == Catch::Approx(-1.0f).margin(kEps));
+    REQUIRE(parentObj->transform.scale.x == Catch::Approx(1.0f).margin(kEps));
+
+    // Child world transform composed with parent: position (2, 4, -1), scale (0.5, 0.5, 0.5).
+    REQUIRE(childObj->name == "ChildCube");
+    REQUIRE(childObj->transform.position.x == Catch::Approx(2.0f).margin(kEps));
+    REQUIRE(childObj->transform.position.y == Catch::Approx(4.0f).margin(kEps));
+    REQUIRE(childObj->transform.position.z == Catch::Approx(-1.0f).margin(kEps));
+    REQUIRE(childObj->transform.scale.x == Catch::Approx(0.5f).margin(kEps));
+    REQUIRE(childObj->transform.scale.y == Catch::Approx(0.5f).margin(kEps));
+    REQUIRE(childObj->transform.scale.z == Catch::Approx(0.5f).margin(kEps));
+
+    // Verify PBR material mapping + KHR extensions.
+    const auto* mat = scene.findMaterial(parentObj->materialId);
+    REQUIRE(mat != nullptr);
+    REQUIRE(mat->name == "BrushedCopper");
+    REQUIRE(mat->albedo.x == Catch::Approx(0.9f).margin(kEps));
+    REQUIRE(mat->albedo.y == Catch::Approx(0.5f).margin(kEps));
+    REQUIRE(mat->albedo.z == Catch::Approx(0.3f).margin(kEps));
+    REQUIRE(mat->metallic == Catch::Approx(0.8f).margin(kEps));
+    REQUIRE(mat->roughness == Catch::Approx(0.25f).margin(kEps));
+    REQUIRE(mat->shininess > 100.0f);
+    REQUIRE(mat->reflectivity > 0.55f);
+    REQUIRE(mat->ior == Catch::Approx(1.6f).margin(kEps));
+    REQUIRE(mat->transmission == Catch::Approx(0.15f).margin(kEps));
+    REQUIRE(mat->emission.x == Catch::Approx(0.05f).margin(kEps));
+    REQUIRE(mat->emission.y == Catch::Approx(0.02f).margin(kEps));
+    REQUIRE(mat->albedoTextureId.valid());
+
+    // Verify embedded PNG texture decoded accurately from the GLB bufferView.
+    const auto tex = scene.findTexture(mat->albedoTextureId);
+    REQUIRE(tex != nullptr);
+    REQUIRE(tex->valid());
+    REQUIRE(tex->width == 4u);
+    REQUIRE(tex->height == 4u);
+    REQUIRE(tex->colorSpace == rs::scene::TextureColorSpace::Srgb);
+    REQUIRE(tex->rgba8[0] == 255u);
+    REQUIRE(tex->rgba8[1] == 0u);
+    REQUIRE(tex->rgba8[2] == 0u);
+    // Bottom row is blue (row 3, col 0 -> offset 12 * 4 = 48).
+    REQUIRE(tex->rgba8[48] == 0u);
+    REQUIRE(tex->rgba8[50] == 255u);
+
+    // Verify finalized mesh & BLAS + loadSubmeshFromFile.
+    const auto mesh = scene.findMesh(summary.addedMeshes[0]);
+    REQUIRE(mesh != nullptr);
+    REQUIRE(mesh->vertexCount() == 24u);
+    REQUIRE(mesh->triangleCount() == 12u);
+    REQUIRE_FALSE(mesh->blas.empty());
+    REQUIRE_FALSE(mesh->blas4.empty());
+
+    const auto reloaded = rs::io::loadSubmeshFromFile(glbPath, 0u);
+    REQUIRE(reloaded.isOk());
+    REQUIRE(reloaded.value().vertexCount() == 24u);
+    REQUIRE(reloaded.value().triangleCount() == 12u);
+}
+
+TEST_CASE("Radiance .hdr environment map decodes float32 HDR luminance > 1.0", "[io][texture_io]") {
+    TempDirGuard tmp("radiance_hdr");
+    const std::filesystem::path hdrPath = tmp.dir / "studio_sky.hdr";
+    writeRadianceHdrFixture(hdrPath);
+
+    const auto envRes = rs::io::loadEnvironmentMapFromFile(hdrPath);
+    REQUIRE(envRes.isOk());
+
+    const rs::scene::Texture& env = envRes.value();
+    REQUIRE(env.valid());
+    REQUIRE(env.isHdr());
+    REQUIRE(env.colorSpace == rs::scene::TextureColorSpace::HdrFloat);
+    REQUIRE(env.width == 4u);
+    REQUIRE(env.height == 2u);
+    REQUIRE(env.rgbFloat.size() == 24u);
+    REQUIRE(env.sourcePath == rs::io::RecentFiles::pathToUtf8(hdrPath));
+
+    REQUIRE(env.rgbFloat[0] == Catch::Approx(8.0f).margin(kEps));
+    REQUIRE(env.rgbFloat[1] == Catch::Approx(4.0f).margin(kEps));
+    REQUIRE(env.rgbFloat[2] == Catch::Approx(2.0f).margin(kEps));
+
+    const float luminance =
+        0.2126f * env.rgbFloat[0] + 0.7152f * env.rgbFloat[1] + 0.0722f * env.rgbFloat[2];
+    REQUIRE(luminance > 4.0f);
+
+    // LDR PNG environment map auto-detects Srgb.
+    const std::filesystem::path pngPath = tmp.dir / "ldr_sky.png";
+    writeTestPng(pngPath);
+    const auto ldrRes = rs::io::loadEnvironmentMapFromFile(pngPath);
+    REQUIRE(ldrRes.isOk());
+    REQUIRE_FALSE(ldrRes.value().isHdr());
+    REQUIRE(ldrRes.value().colorSpace == rs::scene::TextureColorSpace::Srgb);
+}
+
+TEST_CASE("Scene JSON round-trips inline meshes, external OBJ meshes, textures, material slots, "
+          "and HDRI environment",
+          "[io][scene_json][mesh_import]") {
+    TempDirGuard tmp("scene_json_epic3");
+    const std::filesystem::path objPath = tmp.dir / "test_model.obj";
+    const std::filesystem::path hdrPath = tmp.dir / "env.hdr";
+    const std::filesystem::path scenePath = tmp.dir / "epic3_roundtrip.scene.json";
+
+    writeMultiMaterialObjFixture(tmp.dir, objPath);
+    writeRadianceHdrFixture(hdrPath);
+
+    rs::scene::Scene original;
+
+    // 1. Add inline procedural TriangleMesh (empty sourcePath)
+    rs::scene::TriangleMesh inlineCube = rs::scene::TriangleMesh::makeUnitCube();
+    inlineCube.name = "Procedural Cube";
+    const rs::core::MeshId inlineMeshId = original.addMesh(std::move(inlineCube));
+
+    // 2. Import external .obj + .mtl + PNG texture
+    const auto objRes = rs::io::importModelIntoScene(objPath, original);
+    REQUIRE(objRes.isOk());
+    const rs::core::TextureId albedoTexId = objRes.value().addedTextures[0];
+
+    // 3. Load HDRI environment map & configure RenderSettings
+    auto hdrRes = rs::io::loadEnvironmentMapFromFile(hdrPath);
+    REQUIRE(hdrRes.isOk());
+    const rs::core::TextureId envTexId = original.addTexture(std::move(hdrRes).value());
+
+    original.renderSettings().environmentTextureId = envTexId;
+    original.renderSettings().environmentIntensity = 2.25f;
+    original.renderSettings().environmentRotationDeg = 45.0f;
+
+    // 4. Add textured Material referencing multiple texture slots + assign to inline mesh object
+    rs::scene::Material customMat{};
+    customMat.name = "Full Textured PBR";
+    customMat.albedo = {0.85f, 0.75f, 0.65f};
+    customMat.metallic = 0.4f;
+    customMat.roughness = 0.35f;
+    customMat.albedoTextureId = albedoTexId;
+    customMat.normalTextureId = albedoTexId;
+    customMat.metallicRoughnessTextureId = albedoTexId;
+    customMat.emissiveTextureId = albedoTexId;
+    customMat.normalStrength = 0.75f;
+    const rs::core::MaterialId customMatId = original.addMaterial(std::move(customMat));
+
+    const rs::core::Transform inlineTransform{
+        glm::vec3{-2.5f, 0.5f, 1.25f},
+        glm::vec3{0.0f, 30.0f, 0.0f},
+        glm::vec3{1.5f, 1.0f, 2.0f},
+    };
+    const rs::core::ObjectId inlineObjId =
+        original.addMeshObject(inlineMeshId, "Inline Cube Object", inlineTransform, customMatId);
+
+    // Save & reload through disk .scene.json
+    const auto saveRes = rs::io::saveSceneToFile(original, scenePath);
+    REQUIRE(saveRes.isOk());
+
+    const auto loadRes = rs::io::loadSceneFromFile(scenePath);
+    REQUIRE(loadRes.isOk());
+    rs::scene::Scene loaded = std::move(loadRes).value();
+
+    // Verify HDRI environment settings
+    REQUIRE(loaded.renderSettings().environmentTextureId == envTexId);
+    REQUIRE(loaded.renderSettings().environmentIntensity == Catch::Approx(2.25f).margin(kEps));
+    REQUIRE(loaded.renderSettings().environmentRotationDeg == Catch::Approx(45.0f).margin(kEps));
+
+    // Verify textures reloaded (both PNG and HDR)
+    REQUIRE(loaded.textures().size() == original.textures().size());
+    const auto loadedAlbedoTex = loaded.findTexture(albedoTexId);
+    REQUIRE(loadedAlbedoTex != nullptr);
+    REQUIRE(loadedAlbedoTex->valid());
+    REQUIRE(loadedAlbedoTex->width == 4u);
+    REQUIRE(loadedAlbedoTex->height == 4u);
+
+    const auto loadedEnvTex = loaded.findTexture(envTexId);
+    REQUIRE(loadedEnvTex != nullptr);
+    REQUIRE(loadedEnvTex->valid());
+    REQUIRE(loadedEnvTex->isHdr());
+    REQUIRE(loadedEnvTex->rgbFloat[0] == Catch::Approx(8.0f).margin(kEps));
+
+    // Verify meshes reloaded (1 inline + 2 external OBJ submeshes)
+    REQUIRE(loaded.meshes().size() == 3u);
+
+    const auto loadedInlineMesh = loaded.findMesh(inlineMeshId);
+    REQUIRE(loadedInlineMesh != nullptr);
+    REQUIRE(loadedInlineMesh->name == "Procedural Cube");
+    REQUIRE(loadedInlineMesh->sourcePath.empty());
+    REQUIRE(loadedInlineMesh->vertexCount() == original.findMesh(inlineMeshId)->vertexCount());
+    REQUIRE(loadedInlineMesh->triangleCount() == original.findMesh(inlineMeshId)->triangleCount());
+    REQUIRE_FALSE(loadedInlineMesh->blas.empty());
+    REQUIRE_FALSE(loadedInlineMesh->blas4.empty());
+
+    const auto loadedExternalMesh = loaded.findMesh(objRes.value().addedMeshes[1]);
+    REQUIRE(loadedExternalMesh != nullptr);
+    REQUIRE(loadedExternalMesh->sourcePath == rs::io::RecentFiles::pathToUtf8(objPath));
+    REQUIRE(loadedExternalMesh->sourceSubmeshIndex == 1u);
+    REQUIRE(loadedExternalMesh->vertexCount() == 4u);
+    REQUIRE(loadedExternalMesh->triangleCount() == 2u);
+    REQUIRE_FALSE(loadedExternalMesh->blas.empty());
+
+    // Verify material texture slots & normalStrength
+    const auto* loadedCustomMat = loaded.findMaterial(customMatId);
+    REQUIRE(loadedCustomMat != nullptr);
+    REQUIRE(loadedCustomMat->albedoTextureId == albedoTexId);
+    REQUIRE(loadedCustomMat->normalTextureId == albedoTexId);
+    REQUIRE(loadedCustomMat->metallicRoughnessTextureId == albedoTexId);
+    REQUIRE(loadedCustomMat->emissiveTextureId == albedoTexId);
+    REQUIRE(loadedCustomMat->normalStrength == Catch::Approx(0.75f).margin(kEps));
+
+    // Verify inline mesh object & meshId
+    const auto* loadedInlineObj = loaded.findObject(inlineObjId);
+    REQUIRE(loadedInlineObj != nullptr);
+    REQUIRE(loadedInlineObj->primitive == rs::scene::PrimitiveType::Mesh);
+    REQUIRE(loadedInlineObj->meshId == inlineMeshId);
+    REQUIRE(loadedInlineObj->materialId == customMatId);
+    REQUIRE(loadedInlineObj->transform.position.x == Catch::Approx(-2.5f).margin(kEps));
+
+    // Verify ID high-water marks do not collide after load
+    const rs::core::MeshId nextMeshId = loaded.addMesh(rs::scene::TriangleMesh::makeUnitCube());
+    REQUIRE(nextMeshId.value > objRes.value().addedMeshes.back().value);
+    const rs::core::TextureId nextTexId =
+        loaded.addTexture(rs::scene::Texture::makeCheckerboard(8, 8, 2));
+    REQUIRE(nextTexId.value > envTexId.value);
+}
+
+TEST_CASE("Mesh and texture loaders reject invalid paths and corrupt data cleanly",
+          "[io][mesh_import][texture_io]") {
+    TempDirGuard tmp("error_paths");
+    rs::scene::Scene scene;
+
+    REQUIRE(rs::io::importModelIntoScene(tmp.dir / "model.fbx", scene).isErr());
+    REQUIRE(rs::io::importModelIntoScene(tmp.dir / "missing.obj", scene).isErr());
+    REQUIRE(rs::io::importModelIntoScene(tmp.dir / "missing.glb", scene).isErr());
+    REQUIRE(rs::io::loadTextureFromFile(tmp.dir / "missing.png").isErr());
+    REQUIRE(rs::io::loadEnvironmentMapFromFile(tmp.dir / "missing.hdr").isErr());
+
+    const std::array<uint8_t, 8> garbage = {0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u, 0x08u};
+    REQUIRE(rs::io::loadTextureFromMemory(garbage, rs::scene::TextureColorSpace::Srgb, "corrupt")
+                .isErr());
+    REQUIRE(rs::io::loadTextureFromMemory({}, rs::scene::TextureColorSpace::Srgb, "empty").isErr());
+
+    const std::filesystem::path objPath = tmp.dir / "test_model.obj";
+    writeMultiMaterialObjFixture(tmp.dir, objPath);
+    REQUIRE(rs::io::loadSubmeshFromFile(objPath, 99u).isErr());
+}

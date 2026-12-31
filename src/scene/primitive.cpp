@@ -564,6 +564,8 @@ LocalHit intersectUnitPrimitive(PrimitiveType type, const core::Ray& localRay, f
         return intersectCone(localRay, tMin, tMax);
     case PrimitiveType::Plane:
         return intersectPlane(localRay, tMin, tMax);
+    case PrimitiveType::Mesh:
+        return {};
     }
     return {};
 }
@@ -584,6 +586,8 @@ bool intersectUnitPrimitiveShadow(PrimitiveType type, const core::Ray& localRay,
         return intersectConeShadow(localRay, tMin, tMax, outT, outFrontFace);
     case PrimitiveType::Plane:
         return intersectPlaneShadow(localRay, tMin, tMax, outT, outFrontFace);
+    case PrimitiveType::Mesh:
+        return false;
     }
     return false;
 }

@@ -76,9 +76,11 @@ public:
 
     /// Draws the Render Output window when open.
     /// Sets `outRequestSavePng = true` when the user clicks "Save PNG...".
+    /// Sets `*outRequestOpenHdri = true` when the user clicks Browse for an Environment Map.
     /// Returns true if scene render settings were mutated.
     bool draw(scene::Scene& scene, const scene::Selection& selection, scene::UndoStack& undoStack,
-              gfx::IViewportBackend& backend, bool& outRequestSavePng);
+              gfx::IViewportBackend& backend, bool& outRequestSavePng,
+              bool* outRequestOpenHdri = nullptr);
 
     [[nodiscard]] std::string statusSummary() const;
 
@@ -90,9 +92,10 @@ private:
     void drawEngineCombo(bool rendering);
     bool drawRenderSettingsContent(scene::Scene& scene, const scene::Selection& selection,
                                    scene::UndoStack& undoStack, bool includeEngineSelector,
-                                   bool showHeaderTitle);
+                                   bool showHeaderTitle, bool* outRequestOpenHdri);
     bool drawSettingsWindow(scene::Scene& scene, const scene::Selection& selection,
-                            scene::UndoStack& undoStack, gfx::IViewportBackend& backend);
+                            scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
+                            bool* outRequestOpenHdri);
     void flushPendingUndo(const scene::Scene& currentScene, scene::UndoStack& undoStack);
     template <typename RestorePrevFn>
     void trackLazyOptionUndo(scene::Scene& scene, bool editedThisFrame, scene::UndoStack& undoStack,

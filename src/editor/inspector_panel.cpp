@@ -4,11 +4,15 @@
 #include "scene/light.hpp"
 #include "scene/material.hpp"
 #include "scene/primitive.hpp"
+#include "scene/texture.hpp"
+#include "scene/triangle_mesh.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <glm/gtc/type_ptr.hpp>
 #include <imgui.h>
 #include <string>
@@ -17,12 +21,76 @@
 
 namespace rs::editor {
 
+namespace {
+
+[[nodiscard]] std::string utf8FilenameFromPath(std::string_view utf8Path) {
+    if (utf8Path.empty()) {
+        return {};
+    }
+    const std::filesystem::path p(
+        std::u8string_view(reinterpret_cast<const char8_t*>(utf8Path.data()), utf8Path.size()));
+    const std::u8string u8 = p.filename().u8string();
+    if (u8.empty()) {
+        return std::string(utf8Path);
+    }
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+[[nodiscard]] std::string formatUnsignedWithCommas(uint32_t value) {
+    const std::string digits = std::to_string(value);
+    std::string out;
+    out.reserve(digits.size() + digits.size() / 3u);
+    const size_t len = digits.size();
+    for (size_t i = 0; i < len; ++i) {
+        if (i > 0 && ((len - i) % 3u) == 0u) {
+            out.push_back(',');
+        }
+        out.push_back(digits[i]);
+    }
+    return out;
+}
+
+[[nodiscard]] const char* textureColorSpaceName(scene::TextureColorSpace colorSpace) noexcept {
+    switch (colorSpace) {
+    case scene::TextureColorSpace::Srgb:
+        return "sRGB (8-bit)";
+    case scene::TextureColorSpace::Linear:
+        return "Linear (8-bit)";
+    case scene::TextureColorSpace::HdrFloat:
+        return "HDR Float32";
+    }
+    return "sRGB (8-bit)";
+}
+
+[[nodiscard]] std::string textureDisplayName(const scene::Texture& tex) {
+    if (!tex.sourcePath.empty()) {
+        return utf8FilenameFromPath(tex.sourcePath);
+    }
+    if (!tex.name.empty()) {
+        return tex.name;
+    }
+    return "Texture #" + std::to_string(tex.id.value);
+}
+
+} // namespace
+
 void InspectorPanel::resetPendingEdit(bool clearLastEntity) noexcept {
     m_activeEditSnapshot.reset();
     m_activeEditLabel.clear();
     m_lastDrawnSelection = {};
     if (clearLastEntity) {
         m_lastEntitySelection = {};
+    }
+}
+
+void InspectorPanel::flushPendingEdit(const scene::Scene& currentScene,
+                                      scene::UndoStack& undoStack) {
+    if (m_activeEditSnapshot.has_value()) {
+        if (*m_activeEditSnapshot != currentScene) {
+            undoStack.pushUndoState(std::move(*m_activeEditSnapshot), m_activeEditLabel);
+        }
+        m_activeEditSnapshot.reset();
+        m_activeEditLabel.clear();
     }
 }
 
@@ -53,7 +121,12 @@ glm::vec3 InspectorPanel::resolveCameraFocusTarget(const scene::Scene& scene) co
 }
 
 bool InspectorPanel::draw(scene::Scene& scene, scene::Selection& selection,
-                          scene::UndoStack& undoStack) {
+                          scene::UndoStack& undoStack,
+                          std::optional<TextureBrowseRequest>* outTextureBrowse) {
+    if (outTextureBrowse != nullptr) {
+        outTextureBrowse->reset();
+    }
+
     if (!ImGui::Begin("Inspector")) {
         ImGui::End();
         return false;
@@ -72,13 +145,7 @@ bool InspectorPanel::draw(scene::Scene& scene, scene::Selection& selection,
 
     // If selection switched while a widget had a pending snapshot, flush it before switching UI.
     if (selection != m_lastDrawnSelection) {
-        if (m_activeEditSnapshot.has_value()) {
-            if (*m_activeEditSnapshot != scene) {
-                undoStack.pushUndoState(std::move(*m_activeEditSnapshot), m_activeEditLabel);
-            }
-            m_activeEditSnapshot.reset();
-            m_activeEditLabel.clear();
-        }
+        flushPendingEdit(scene, undoStack);
         m_lastDrawnSelection = selection;
     }
 
@@ -90,7 +157,7 @@ bool InspectorPanel::draw(scene::Scene& scene, scene::Selection& selection,
     switch (selection.kind) {
     case scene::SelectionKind::Object:
         if (auto* obj = scene.findObject(core::ObjectId{selection.id})) {
-            mutated |= drawObjectInspector(scene, *obj, undoStack);
+            mutated |= drawObjectInspector(scene, *obj, undoStack, outTextureBrowse);
         }
         break;
     case scene::SelectionKind::Light:
@@ -153,7 +220,8 @@ bool InspectorPanel::drawTransformEditor(core::Transform& transform, scene::Scen
 }
 
 bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject& obj,
-                                         scene::UndoStack& undoStack) {
+                                         scene::UndoStack& undoStack,
+                                         std::optional<TextureBrowseRequest>* outTextureBrowse) {
     bool mutated = false;
 
     ImGui::Text("Object  #%llu", static_cast<unsigned long long>(obj.id.value));
@@ -183,7 +251,75 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
     }
 
     // Primitive Type
-    {
+    if (obj.primitive == scene::PrimitiveType::Mesh) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("Primitive");
+        ImGui::SameLine();
+        ImGui::TextUnformatted("Mesh (Triangle Asset)");
+
+        ImGui::Spacing();
+        if (ImGui::CollapsingHeader("Mesh Asset", ImGuiTreeNodeFlags_DefaultOpen)) {
+            const auto mesh = scene.findMesh(obj.meshId);
+            if (!mesh) {
+                ImGui::TextColored(ImVec4(0.95f, 0.36f, 0.36f, 1.0f), "Missing mesh asset (#%llu)",
+                                   static_cast<unsigned long long>(obj.meshId.value));
+            } else if (ImGui::BeginTable("##MeshAssetStats", 2,
+                                         ImGuiTableFlags_SizingStretchProp |
+                                             ImGuiTableFlags_NoBordersInBody)) {
+                ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, 76.0f);
+                ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
+
+                auto statRow = [](const char* key, const char* value,
+                                  const char* tooltip = nullptr) {
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::TextDisabled("%s", key);
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::TextUnformatted(value);
+                    if (tooltip != nullptr && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("%s", tooltip);
+                    }
+                };
+
+                statRow("Mesh", mesh->name.c_str(),
+                        mesh->name.empty() ? nullptr : mesh->name.c_str());
+
+                const std::string vertsStr = formatUnsignedWithCommas(mesh->vertexCount());
+                statRow("Vertices", vertsStr.c_str());
+
+                const std::string trisStr = formatUnsignedWithCommas(mesh->triangleCount());
+                statRow("Triangles", trisStr.c_str());
+
+                const scene::BvhStats& blas2 = mesh->blas.stats();
+                const scene::Bvh4Stats& blas4 = mesh->blas4.stats();
+                const std::string nodesStr = formatUnsignedWithCommas(blas2.nodeCount);
+                char blasBuf[96]{};
+                std::snprintf(blasBuf, sizeof(blasBuf), "Depth %u / %s nodes",
+                              static_cast<unsigned>(blas2.maxDepth), nodesStr.c_str());
+                char blasTip[192]{};
+                std::snprintf(
+                    blasTip, sizeof(blasTip),
+                    "BVH2 (GPU): depth %u, %u nodes, %u leaves\n"
+                    "BVH4 (CPU SIMD): depth %u, %u nodes, %u leaves",
+                    static_cast<unsigned>(blas2.maxDepth), static_cast<unsigned>(blas2.nodeCount),
+                    static_cast<unsigned>(blas2.leafCount), static_cast<unsigned>(blas4.maxDepth),
+                    static_cast<unsigned>(blas4.nodeCount), static_cast<unsigned>(blas4.leafCount));
+                statRow("BLAS", blasBuf, blasTip);
+
+                const char* uvTip = mesh->hasTangents
+                                        ? "Vertex UVs and Gram-Schmidt tangents present"
+                                        : (mesh->hasTexCoords ? "Vertex UVs present" : nullptr);
+                statRow("UVs", mesh->hasTexCoords ? "Yes" : "No", uvTip);
+
+                if (!mesh->sourcePath.empty()) {
+                    const std::string srcFile = utf8FilenameFromPath(mesh->sourcePath);
+                    statRow("Source", srcFile.c_str(), mesh->sourcePath.c_str());
+                }
+
+                ImGui::EndTable();
+            }
+        }
+    } else {
         constexpr std::array<scene::PrimitiveType, 5> kPrimitives = {
             scene::PrimitiveType::Sphere,   scene::PrimitiveType::Box,
             scene::PrimitiveType::Cylinder, scene::PrimitiveType::Cone,
@@ -359,6 +495,119 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
                     mutated = true;
                 }
                 trackLazyFieldUndo(scene, mat->roughness, prev, edited, undoStack, "Edit Material");
+            }
+
+            ImGui::Spacing();
+            if (ImGui::TreeNodeEx("Textures", ImGuiTreeNodeFlags_DefaultOpen |
+                                                  ImGuiTreeNodeFlags_SpanAvailWidth)) {
+                const ImGuiStyle& style = ImGui::GetStyle();
+                auto drawTextureSlot =
+                    [&](const char* slotId, const char* label, core::TextureId& slotTexId,
+                        FileDialogAction browseAction, const char* clearUndoLabel) {
+                        ImGui::PushID(slotId);
+
+                        const bool hasTex = slotTexId.valid();
+                        const float browseW =
+                            ImGui::CalcTextSize("Browse...").x + style.FramePadding.x * 2.0f;
+                        const float clearW =
+                            hasTex ? (ImGui::CalcTextSize("X").x + style.FramePadding.x * 2.0f +
+                                      style.ItemInnerSpacing.x)
+                                   : 0.0f;
+                        const float buttonsW = browseW + clearW;
+
+                        const float rowStartX = ImGui::GetCursorPosX();
+                        const float rowRightX = rowStartX + ImGui::GetContentRegionAvail().x;
+                        const float labelWidth = ImGui::CalcTextSize(label).x;
+
+                        ImGui::TextUnformatted(label);
+
+                        const float btnX = rowRightX - buttonsW;
+                        if (btnX > rowStartX + labelWidth + 6.0f) {
+                            ImGui::SameLine(btnX);
+                        } else {
+                            ImGui::SameLine();
+                        }
+
+                        const bool canBrowse = (outTextureBrowse != nullptr);
+                        ImGui::BeginDisabled(!canBrowse);
+                        if (ImGui::SmallButton("Browse...")) {
+                            if (outTextureBrowse != nullptr) {
+                                *outTextureBrowse = TextureBrowseRequest{mat->id, browseAction};
+                            }
+                        }
+                        ImGui::EndDisabled();
+
+                        if (hasTex) {
+                            ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
+                            if (ImGui::SmallButton("X")) {
+                                flushPendingEdit(scene, undoStack);
+                                undoStack.pushUndoState(scene, clearUndoLabel);
+                                slotTexId = core::TextureId{};
+                                mutated = true;
+                            }
+                            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                                ImGui::SetTooltip("Clear %s", label);
+                            }
+                        }
+
+                        if (const auto tex = scene.findTexture(slotTexId)) {
+                            const std::string displayName = textureDisplayName(*tex);
+                            ImGui::TextDisabled("  %s (%ux%u)", displayName.c_str(),
+                                                static_cast<unsigned>(tex->width),
+                                                static_cast<unsigned>(tex->height));
+                            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                                if (!tex->sourcePath.empty()) {
+                                    ImGui::SetTooltip("%s\n%ux%u  |  %s\n%s", tex->name.c_str(),
+                                                      static_cast<unsigned>(tex->width),
+                                                      static_cast<unsigned>(tex->height),
+                                                      textureColorSpaceName(tex->colorSpace),
+                                                      tex->sourcePath.c_str());
+                                } else {
+                                    ImGui::SetTooltip("%s\n%ux%u  |  %s", tex->name.c_str(),
+                                                      static_cast<unsigned>(tex->width),
+                                                      static_cast<unsigned>(tex->height),
+                                                      textureColorSpaceName(tex->colorSpace));
+                                }
+                            }
+                        } else if (slotTexId.valid()) {
+                            ImGui::TextColored(ImVec4(0.95f, 0.55f, 0.30f, 1.0f),
+                                               "  Missing Texture (#%llu)",
+                                               static_cast<unsigned long long>(slotTexId.value));
+                        } else {
+                            ImGui::TextDisabled("  None");
+                        }
+
+                        ImGui::PopID();
+                    };
+
+                drawTextureSlot("AlbedoMap", "Albedo Map", mat->albedoTextureId,
+                                FileDialogAction::OpenTextureAlbedo, "Clear Albedo Map");
+                ImGui::Spacing();
+
+                drawTextureSlot("NormalMap", "Normal Map", mat->normalTextureId,
+                                FileDialogAction::OpenTextureNormal, "Clear Normal Map");
+                if (mat->normalTextureId.valid()) {
+                    const float prevStrength = mat->normalStrength;
+                    const bool edited = ImGui::DragFloat("Normal Strength", &mat->normalStrength,
+                                                         0.02f, 0.0f, 2.5f, "%.2f");
+                    if (edited) {
+                        mat->normalStrength = std::clamp(mat->normalStrength, 0.0f, 2.5f);
+                        mutated = true;
+                    }
+                    trackLazyFieldUndo(scene, mat->normalStrength, prevStrength, edited, undoStack,
+                                       "Edit Normal Strength");
+                }
+                ImGui::Spacing();
+
+                drawTextureSlot(
+                    "MetalRoughMap", "Metal / Rough Map", mat->metallicRoughnessTextureId,
+                    FileDialogAction::OpenTextureMetallicRoughness, "Clear Metal/Rough Map");
+                ImGui::Spacing();
+
+                drawTextureSlot("EmissiveMap", "Emissive Map", mat->emissiveTextureId,
+                                FileDialogAction::OpenTextureEmissive, "Clear Emissive Map");
+
+                ImGui::TreePop();
             }
 
             ImGui::PopID();

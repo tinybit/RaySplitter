@@ -41,8 +41,25 @@ struct SceneHit {
     float t = std::numeric_limits<float>::infinity();
     glm::vec3 position{0.0f};
     glm::vec3 normal{0.0f, 1.0f, 0.0f};
+    glm::vec3 geometricNormal{0.0f, 1.0f, 0.0f};
+    glm::vec2 texCoord{0.0f, 0.0f};
+    glm::vec4 tangent{1.0f, 0.0f, 0.0f, 1.0f};
     bool frontFace = true;
+    bool hasTexCoord = false;
+    bool hasTangent = false;
     const CompiledObject* object = nullptr;
+};
+
+struct LocalObjectHit {
+    float t = 0.0f;
+    glm::vec3 localShadingNormal{0.0f, 1.0f, 0.0f};
+    glm::vec3 localGeometricNormal{0.0f, 1.0f, 0.0f};
+    glm::vec2 texCoord{0.0f, 0.0f};
+    glm::vec4 localTangent{1.0f, 0.0f, 0.0f, 1.0f};
+    bool frontFace = true;
+    bool isMesh = false;
+    bool hasTexCoord = false;
+    bool hasTangent = false;
 };
 
 /// Fast deterministic 32-bit PCG output permutation (bit-exact across runs and thread counts).
@@ -424,15 +441,58 @@ struct SkyLut {
     return glm::mix(kGold, kCrimson, (t - 0.70f) / 0.30f);
 }
 
-/// Intersects a single compiled object in local canonical unit space using a compact 3x4 affine
-/// transform and unnormalized local ray direction (preserving exact world-space t with zero
-/// per-candidate sqrt or divide). World normals are deferred strictly to the winning hit.
-[[nodiscard]] inline bool intersectCompiledObject(const CompiledObject& obj,
+[[nodiscard]] inline glm::vec3 sampleEnvironmentRadiance(const SceneSnapshot& snapshot,
+                                                         const RenderConfig& config,
+                                                         const glm::vec3& rayDir) noexcept {
+    const float intensity = std::isfinite(config.environmentIntensity)
+                                ? std::max(0.0f, config.environmentIntensity)
+                                : 1.0f;
+    const auto& envTex = *snapshot.textures[static_cast<size_t>(snapshot.environmentTexIndex)];
+    return glm::max(envTex.sampleEnvironment(rayDir, config.environmentRotationDeg) * intensity,
+                    glm::vec3{0.0f});
+}
+
+[[nodiscard]] inline glm::vec3 sampleBackground(const SceneSnapshot& snapshot,
+                                                const RenderConfig& config, const SkyLut& skyLut,
+                                                const glm::vec3& rayDir) noexcept {
+    if (snapshot.environmentTexIndex >= 0 && !skyLut.fogOverridesSky &&
+        static_cast<size_t>(snapshot.environmentTexIndex) < snapshot.textures.size()) {
+        return sampleEnvironmentRadiance(snapshot, config, rayDir);
+    }
+    return skyLut.evaluate(rayDir.y);
+}
+
+/// Intersects a single compiled object in local space using a compact 3x4 affine transform and
+/// unnormalized local ray direction (preserving exact world-space t with zero per-candidate sqrt
+/// or divide). For triangle meshes, traverses the per-mesh 4-wide SIMD BLAS4 + Tri4Block packets.
+/// World normals and tangents are deferred strictly to the winning hit.
+[[nodiscard]] inline bool intersectCompiledObject(const SceneSnapshot& snapshot,
+                                                  const CompiledObject& obj,
                                                   const core::Ray& worldRay, float tMin, float tMax,
-                                                  float& outWorldT, glm::vec3& outLocalNormal,
-                                                  bool& outFrontFace) noexcept {
+                                                  LocalObjectHit& outHit) noexcept {
     const core::Ray localRay{obj.invLinear * worldRay.origin + obj.invTranslation,
                              obj.invLinear * worldRay.dir};
+
+    if (obj.primitive == scene::PrimitiveType::Mesh) {
+        if (obj.meshIndex < 0 || static_cast<size_t>(obj.meshIndex) >= snapshot.meshes.size()) {
+            return false;
+        }
+        const scene::TriangleMesh& mesh = *snapshot.meshes[static_cast<size_t>(obj.meshIndex)];
+        const scene::MeshHit mhit = mesh.intersectLocalClosest(localRay, tMin, tMax);
+        if (!mhit.hit || mhit.t < tMin || mhit.t > tMax) {
+            return false;
+        }
+        outHit.t = mhit.t;
+        outHit.localShadingNormal = mhit.shadingNormal;
+        outHit.localGeometricNormal = mhit.geometricNormal;
+        outHit.texCoord = mhit.texCoord;
+        outHit.localTangent = mhit.tangent;
+        outHit.frontFace = mhit.frontFace;
+        outHit.isMesh = true;
+        outHit.hasTexCoord = mesh.hasTexCoords;
+        outHit.hasTangent = mesh.hasTangents;
+        return true;
+    }
 
     const scene::LocalHit localHit =
         scene::intersectUnitPrimitive(obj.primitive, localRay, tMin, tMax);
@@ -440,19 +500,35 @@ struct SkyLut {
         return false;
     }
 
-    outWorldT = localHit.t;
-    outLocalNormal = localHit.normal;
-    outFrontFace = localHit.frontFace;
+    outHit.t = localHit.t;
+    outHit.localShadingNormal = localHit.normal;
+    outHit.frontFace = localHit.frontFace;
+    outHit.isMesh = false;
     return true;
 }
 
 /// Fast shadow-only intersection using compact 3x4 affine + unnormalized local ray direction,
-/// skipping local surface normal calculation.
-[[nodiscard]] inline bool intersectCompiledObjectShadow(const CompiledObject& obj,
+/// skipping local surface normal calculation and using early-exit BLAS4 any-hit for opaque meshes.
+[[nodiscard]] inline bool intersectCompiledObjectShadow(const SceneSnapshot& snapshot,
+                                                        const CompiledObject& obj,
                                                         const core::Ray& worldRay, float tMin,
                                                         float tMax, bool& outFrontFace) noexcept {
     const core::Ray localRay{obj.invLinear * worldRay.origin + obj.invTranslation,
                              obj.invLinear * worldRay.dir};
+
+    if (obj.primitive == scene::PrimitiveType::Mesh) {
+        if (obj.meshIndex < 0 || static_cast<size_t>(obj.meshIndex) >= snapshot.meshes.size()) {
+            return false;
+        }
+        const scene::TriangleMesh& mesh = *snapshot.meshes[static_cast<size_t>(obj.meshIndex)];
+        if (obj.material.transmission <= 1e-4f) {
+            outFrontFace = true;
+            return mesh.intersectLocalAnyHit(localRay, tMin, tMax);
+        }
+        float hitT = 0.0f;
+        return mesh.intersectLocalShadow(localRay, tMin, tMax, hitT, outFrontFace) &&
+               hitT >= tMin && hitT <= tMax;
+    }
 
     float hitT = 0.0f;
     return scene::intersectUnitPrimitiveShadow(obj.primitive, localRay, tMin, tMax, hitT,
@@ -470,22 +546,18 @@ struct SkyLut {
     float bestT = tMax;
     uint32_t bestObjIndex = std::numeric_limits<uint32_t>::max();
     const CompiledObject* bestObject = nullptr;
-    glm::vec3 bestLocalNormal{0.0f, 1.0f, 0.0f};
-    bool bestFrontFace = true;
+    LocalObjectHit bestLocalHit{};
 
     auto testObject = [&](uint32_t objIndex, float& currentBestT) noexcept {
         const CompiledObject& obj = snapshot.objects[objIndex];
-        float worldT = 0.0f;
-        glm::vec3 localNormal{0.0f, 1.0f, 0.0f};
-        bool frontFace = true;
-        if (intersectCompiledObject(obj, worldRay, tMin, currentBestT, worldT, localNormal,
-                                    frontFace)) {
-            if (worldT < currentBestT || (worldT == currentBestT && objIndex < bestObjIndex)) {
-                currentBestT = worldT;
+        LocalObjectHit candidate{};
+        if (intersectCompiledObject(snapshot, obj, worldRay, tMin, currentBestT, candidate)) {
+            if (candidate.t < currentBestT ||
+                (candidate.t == currentBestT && objIndex < bestObjIndex)) {
+                currentBestT = candidate.t;
                 bestObjIndex = objIndex;
                 bestObject = &obj;
-                bestLocalNormal = localNormal;
-                bestFrontFace = frontFace;
+                bestLocalHit = candidate;
             }
         }
     };
@@ -522,7 +594,7 @@ struct SkyLut {
         return best;
     }
 
-    glm::vec3 worldNormal = bestObject->normalMatrix * bestLocalNormal;
+    glm::vec3 worldNormal = bestObject->normalMatrix * bestLocalHit.localShadingNormal;
     const float normalLenSq = glm::dot(worldNormal, worldNormal);
     if (normalLenSq > kZeroNormalSqEps) {
         worldNormal *= core::simd::fastInvSqrt(normalLenSq);
@@ -537,8 +609,43 @@ struct SkyLut {
     best.t = bestT;
     best.position = worldRay.at(bestT);
     best.normal = worldNormal;
-    best.frontFace = bestFrontFace;
+    best.frontFace = bestLocalHit.frontFace;
     best.object = bestObject;
+
+    if (bestLocalHit.isMesh) {
+        glm::vec3 worldGeomNormal = bestObject->normalMatrix * bestLocalHit.localGeometricNormal;
+        const float geomLenSq = glm::dot(worldGeomNormal, worldGeomNormal);
+        if (geomLenSq > kZeroNormalSqEps) {
+            worldGeomNormal *= core::simd::fastInvSqrt(geomLenSq);
+        } else {
+            worldGeomNormal = worldNormal;
+        }
+        if (glm::dot(worldGeomNormal, worldRay.dir) > 0.0f) {
+            worldGeomNormal = -worldGeomNormal;
+        }
+        best.geometricNormal = worldGeomNormal;
+        best.texCoord = bestLocalHit.texCoord;
+        best.hasTexCoord = bestLocalHit.hasTexCoord;
+
+        if (bestLocalHit.hasTangent) {
+            const glm::mat3 modelLinear{bestObject->modelMatrix};
+            glm::vec3 worldT = modelLinear * glm::vec3{bestLocalHit.localTangent};
+            worldT -= worldNormal * glm::dot(worldNormal, worldT);
+            const float tanLenSq = glm::dot(worldT, worldT);
+            if (tanLenSq > kZeroNormalSqEps && std::isfinite(tanLenSq)) {
+                worldT *= core::simd::fastInvSqrt(tanLenSq);
+                float handedness = (bestLocalHit.localTangent.w < 0.0f) ? -1.0f : 1.0f;
+                if (glm::determinant(modelLinear) < 0.0f) {
+                    handedness = -handedness;
+                }
+                best.tangent = glm::vec4{worldT, handedness};
+                best.hasTangent = true;
+            }
+        }
+    } else {
+        best.geometricNormal = worldNormal;
+    }
+
     return best;
 }
 
@@ -554,7 +661,7 @@ struct SkyLut {
     if (!snapshot.hasTransmissiveObjects) {
         auto isOpaqueBlocker = [&](uint32_t objIndex) noexcept -> bool {
             bool frontFace = true;
-            return intersectCompiledObjectShadow(snapshot.objects[objIndex], shadowRay,
+            return intersectCompiledObjectShadow(snapshot, snapshot.objects[objIndex], shadowRay,
                                                  kBaseRayBias, maxT, frontFace);
         };
 
@@ -591,7 +698,8 @@ struct SkyLut {
     auto testShadowObject = [&](uint32_t objIndex) noexcept -> bool {
         const CompiledObject& obj = snapshot.objects[objIndex];
         bool frontFace = true;
-        if (!intersectCompiledObjectShadow(obj, shadowRay, kBaseRayBias, maxT, frontFace)) {
+        if (!intersectCompiledObjectShadow(snapshot, obj, shadowRay, kBaseRayBias, maxT,
+                                           frontFace)) {
             return false;
         }
 
@@ -643,7 +751,8 @@ struct SkyLut {
     return blocked ? glm::vec3{0.0f} : transmittance;
 }
 
-/// Recursive Whitted shader using precompiled lights/materials and sky LUT.
+/// Recursive Whitted shader using precompiled lights/materials, surface textures, normal maps,
+/// and equirectangular HDRI / sky LUT environment sampling.
 [[nodiscard]] glm::vec3 shadeRay(const SceneSnapshot& snapshot, const core::Ray& ray,
                                  const RenderConfig& config, const SkyLut& skyLut, uint32_t depth,
                                  uint32_t effectiveMaxDepth, float throughput,
@@ -657,24 +766,110 @@ struct SkyLut {
         traceClosest(snapshot, ray, kBaseRayBias, std::numeric_limits<float>::infinity(),
                      config.useBvh, rayCount);
     if (!hit.hit) {
-        return skyLut.evaluate(ray.dir.y);
+        return sampleBackground(snapshot, config, skyLut, ray.dir);
     }
 
-    const scene::Material& mat = hit.object->material;
-    const glm::vec3& albedo = mat.albedo;
+    const CompiledObject& obj = *hit.object;
+    const scene::Material& mat = obj.material;
+    glm::vec3 albedo = mat.albedo;
     const glm::vec3& specularColor = mat.specular;
-    const glm::vec3& emission = mat.emission;
-    const float shininess = mat.shininess;
-    const float reflectivity = mat.reflectivity;
+    glm::vec3 emission = mat.emission;
+    float shininess = mat.shininess;
+    uint16_t intShininess = obj.intShininess;
+    float reflectivity = mat.reflectivity;
     const float transmission = mat.transmission;
-    const float metallic = mat.metallic;
+    float metallic = mat.metallic;
     const float ambientStrength = std::max(config.ambientStrength, 0.0f);
 
-    const glm::vec3 N = hit.normal;
+    glm::vec3 N = hit.normal;
+    if (hit.hasTexCoord) {
+        const size_t texCount = snapshot.textures.size();
+        if (obj.albedoTexIndex >= 0 && static_cast<size_t>(obj.albedoTexIndex) < texCount) {
+            const glm::vec4 sampled =
+                snapshot.textures[static_cast<size_t>(obj.albedoTexIndex)]->sampleBilinear(
+                    hit.texCoord);
+            albedo *= glm::max(glm::vec3{sampled}, glm::vec3{0.0f});
+        }
+        if (obj.emissiveTexIndex >= 0 && static_cast<size_t>(obj.emissiveTexIndex) < texCount) {
+            const glm::vec4 sampled =
+                snapshot.textures[static_cast<size_t>(obj.emissiveTexIndex)]->sampleBilinear(
+                    hit.texCoord);
+            emission *= glm::max(glm::vec3{sampled}, glm::vec3{0.0f});
+        }
+        if (obj.metallicRoughnessTexIndex >= 0 &&
+            static_cast<size_t>(obj.metallicRoughnessTexIndex) < texCount) {
+            const glm::vec4 mr =
+                snapshot.textures[static_cast<size_t>(obj.metallicRoughnessTexIndex)]
+                    ->sampleBilinear(hit.texCoord);
+            const float effRoughness = std::clamp(mat.roughness * mr.g, 0.04f, 1.0f);
+            const float effMetallic = std::clamp(mat.metallic * mr.b, 0.0f, 1.0f);
+            const float r2 = effRoughness * effRoughness;
+            const float r4 = r2 * r2;
+            shininess = std::clamp(2.0f / std::max(r4, 0.004f) - 2.0f, 4.0f, 512.0f);
+            intShininess = 0u;
+            metallic = effMetallic;
+            reflectivity = std::max(mat.reflectivity, effMetallic * (1.0f - effRoughness) * 0.85f);
+        }
+        if (obj.normalTexIndex >= 0 && hit.hasTangent &&
+            static_cast<size_t>(obj.normalTexIndex) < texCount) {
+            const glm::vec3 nTex = glm::vec3{
+                snapshot.textures[static_cast<size_t>(obj.normalTexIndex)]->sampleBilinear(
+                    hit.texCoord)};
+            glm::vec3 tsN = nTex * 2.0f - glm::vec3{1.0f};
+            tsN.x *= mat.normalStrength;
+            tsN.y *= mat.normalStrength;
+            const float tsLenSq = glm::dot(tsN, tsN);
+            if (tsLenSq > kZeroNormalSqEps && std::isfinite(tsLenSq)) {
+                tsN *= core::simd::fastInvSqrt(tsLenSq);
+                const glm::vec3 T = glm::vec3{hit.tangent};
+                const glm::vec3 B = glm::cross(N, T) * hit.tangent.w;
+                glm::vec3 perturbed = T * tsN.x + B * tsN.y + N * tsN.z;
+                const float pLenSq = glm::dot(perturbed, perturbed);
+                if (pLenSq > kZeroNormalSqEps && std::isfinite(pLenSq)) {
+                    perturbed *= core::simd::fastInvSqrt(pLenSq);
+                    const float dotGeom = glm::dot(perturbed, hit.geometricNormal);
+                    if (dotGeom < 0.05f) {
+                        const glm::vec3 safeRef =
+                            (glm::dot(hit.normal, hit.geometricNormal) >= 0.05f)
+                                ? hit.normal
+                                : hit.geometricNormal;
+                        const float refDot = glm::dot(safeRef, hit.geometricNormal);
+                        const float denom = refDot - dotGeom;
+                        const float alpha = (denom > 1e-5f)
+                                                ? std::clamp((0.05f - dotGeom) / denom, 0.0f, 1.0f)
+                                                : 1.0f;
+                        perturbed = glm::mix(perturbed, safeRef, alpha);
+                        const float blendLenSq = glm::dot(perturbed, perturbed);
+                        perturbed = (blendLenSq > kZeroNormalSqEps)
+                                        ? (perturbed * core::simd::fastInvSqrt(blendLenSq))
+                                        : safeRef;
+                    }
+                    const float dotRay = glm::dot(perturbed, ray.dir);
+                    if (dotRay > 0.0f) {
+                        const float refDotRay = glm::dot(hit.normal, ray.dir);
+                        const float denom = dotRay - refDotRay;
+                        const float alpha =
+                            (denom > 1e-5f) ? std::clamp(dotRay / denom, 0.0f, 1.0f) : 1.0f;
+                        perturbed = glm::mix(perturbed, hit.normal, alpha);
+                        const float blendLenSq = glm::dot(perturbed, perturbed);
+                        perturbed = (blendLenSq > kZeroNormalSqEps)
+                                        ? (perturbed * core::simd::fastInvSqrt(blendLenSq))
+                                        : hit.normal;
+                    }
+                    N = perturbed;
+                }
+            }
+        }
+    }
+
     const glm::vec3 V = -ray.dir;
     const float rayBias = kBaseRayBias * (1.0f + hit.t * 1e-3f);
-    const glm::vec3 offsetPosAbove = hit.position + N * rayBias;
-    const glm::vec3 offsetPosBelow = hit.position - N * rayBias;
+    auto offsetOriginForDir = [&](const glm::vec3& dir, bool preferPositive) noexcept -> glm::vec3 {
+        const float d = glm::dot(dir, hit.geometricNormal);
+        const bool positive = preferPositive ? (d >= 0.0f) : (d > 0.0f);
+        return positive ? (hit.position + hit.geometricNormal * rayBias)
+                        : (hit.position - hit.geometricNormal * rayBias);
+    };
 
     const bool isDielectric = config.enableRefractions && transmission > 1e-4f;
     const bool isInternalDielectricExit = isDielectric && !hit.frontFace;
@@ -682,7 +877,13 @@ struct SkyLut {
 
     glm::vec3 direct{0.0f};
     if (!isInternalDielectricExit) {
-        direct = albedo * ambientStrength * (1.0f - effectiveTransmission);
+        if (snapshot.environmentTexIndex >= 0 &&
+            static_cast<size_t>(snapshot.environmentTexIndex) < snapshot.textures.size()) {
+            const glm::vec3 envAmbient = sampleEnvironmentRadiance(snapshot, config, N);
+            direct = albedo * envAmbient * ambientStrength * (1.0f - effectiveTransmission);
+        } else {
+            direct = albedo * ambientStrength * (1.0f - effectiveTransmission);
+        }
 
         for (const CompiledLight& light : snapshot.compiledLights) {
             glm::vec3 L{0.0f, 1.0f, 0.0f};
@@ -710,8 +911,8 @@ struct SkyLut {
 
             glm::vec3 shadow{1.0f};
             if (config.enableShadows && shadowMaxT > kBaseRayBias) {
-                shadow = traceShadow(snapshot, core::Ray{offsetPosAbove, L}, shadowMaxT,
-                                     config.useBvh, rayCount);
+                shadow = traceShadow(snapshot, core::Ray{offsetOriginForDir(L, true), L},
+                                     shadowMaxT, config.useBvh, rayCount);
                 if (std::max({shadow.r, shadow.g, shadow.b}) <= 0.0f) {
                     continue;
                 }
@@ -728,8 +929,8 @@ struct SkyLut {
                 const glm::vec3 H = halfVec * core::simd::fastInvSqrt(halfLenSq);
                 const float ndoth = std::max(glm::dot(N, H), 0.0f);
                 if (ndoth > 0.0f) {
-                    const float specPow = (hit.object->intShininess != 0u)
-                                              ? core::simd::powInt(ndoth, hit.object->intShininess)
+                    const float specPow = (intShininess != 0u)
+                                              ? core::simd::powInt(ndoth, intShininess)
                                               : core::simd::fastPowUnit(ndoth, shininess);
                     specular = specularColor * specPow;
                 }
@@ -751,9 +952,10 @@ struct SkyLut {
             if (!reflectionTraced) {
                 // Unit ray.dir reflected across unit N is algebraically unit length.
                 const glm::vec3 reflectDir = glm::reflect(ray.dir, N);
-                cachedReflection = shadeRay(snapshot, core::Ray{offsetPosAbove, reflectDir}, config,
-                                            skyLut, depth + 1, effectiveMaxDepth,
-                                            throughput * branchWeight, cancelFlag, rayCount);
+                cachedReflection =
+                    shadeRay(snapshot, core::Ray{offsetOriginForDir(reflectDir, true), reflectDir},
+                             config, skyLut, depth + 1, effectiveMaxDepth,
+                             throughput * branchWeight, cancelFlag, rayCount);
                 reflectionTraced = true;
             }
             return cachedReflection;
@@ -780,9 +982,10 @@ struct SkyLut {
 
                 // Snell vector from unit ray.dir and unit N is algebraically unit length.
                 const glm::vec3 refractDir = eta * ray.dir + (eta * cosI - cosT) * N;
-                const glm::vec3 refracted = shadeRay(
-                    snapshot, core::Ray{offsetPosBelow, refractDir}, config, skyLut, depth + 1,
-                    effectiveMaxDepth, throughput * (1.0f - fresnel), cancelFlag, rayCount);
+                const glm::vec3 refracted =
+                    shadeRay(snapshot, core::Ray{offsetOriginForDir(refractDir, false), refractDir},
+                             config, skyLut, depth + 1, effectiveMaxDepth,
+                             throughput * (1.0f - fresnel), cancelFlag, rayCount);
                 const glm::vec3 glassTint =
                     hit.frontFace ? glm::mix(glm::vec3{1.0f}, albedo, 0.25f) : glm::vec3{1.0f};
 

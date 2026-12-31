@@ -66,6 +66,36 @@ PickResult pickScene(const Scene& scene, const core::Ray& worldRay,
         if (!obj.visible) {
             continue;
         }
+        if (obj.primitive == PrimitiveType::Mesh) {
+            const auto mesh = scene.findMesh(obj.meshId);
+            if (!mesh || mesh->empty()) {
+                continue;
+            }
+            const glm::mat4 invModel = glm::inverse(obj.transform.modelMatrix());
+            const core::Ray localRay{
+                glm::vec3{invModel * glm::vec4{worldRay.origin, 1.0f}},
+                glm::vec3{invModel * glm::vec4{worldRay.dir, 0.0f}},
+            };
+            const MeshHit meshHit = mesh->intersectLocalClosest(localRay, kPickTMin, bestT);
+            if (meshHit.hit && meshHit.t >= kPickTMin && meshHit.t < bestT) {
+                bestT = meshHit.t;
+                best.selection = Selection{SelectionKind::Object, obj.id.value};
+                best.distance = meshHit.t;
+                best.hitPoint = worldRay.at(meshHit.t);
+                const glm::vec3 transformedNormal =
+                    obj.transform.normalMatrix() * meshHit.shadingNormal;
+                const float normalLenSq = glm::dot(transformedNormal, transformedNormal);
+                glm::vec3 worldNormal = (normalLenSq > kZeroDirSqEps)
+                                            ? (transformedNormal / std::sqrt(normalLenSq))
+                                            : glm::vec3{0.0f, 1.0f, 0.0f};
+                if (glm::dot(worldNormal, worldRay.dir) > 0.0f) {
+                    worldNormal = -worldNormal;
+                }
+                best.hitNormal = worldNormal;
+            }
+            continue;
+        }
+
         const WorldHit hit =
             intersectTransformedPrimitive(obj.primitive, obj.transform, worldRay, kPickTMin, bestT);
         if (hit.hit && hit.t < bestT) {

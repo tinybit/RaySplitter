@@ -251,6 +251,180 @@ public:
         return false;
     }
 
+    /// Front-to-back 4-wide SIMD closest-hit traversal invoking `intersectLeafRangeFn(begin, count,
+    /// bestT)` once per hit leaf (ideal for 4-wide SIMD `Tri4Block` triangle packets in BLAS4).
+    template <typename IntersectLeafRangeFn>
+    void traverseClosestLeafRange(const core::Ray& ray, float tMin, float& bestT,
+                                  IntersectLeafRangeFn&& intersectLeafRangeFn) const noexcept {
+        if (m_nodes.empty() || tMin > bestT) {
+            return;
+        }
+
+        const Bvh::RaySlabData slab = Bvh::makeRaySlabData(ray);
+
+        struct StackEntry {
+            uint32_t nodeIdx = 0;
+            float tNear = 0.0f;
+        };
+        std::array<StackEntry, 96> stack{};
+        size_t stackTop = 0;
+
+        uint32_t nodeIdx = 0;
+        for (;;) {
+            const Bvh4Node& node = m_nodes[nodeIdx];
+            alignas(16) float tNear[4]{};
+            uint32_t hitMask = core::simd::intersect4Aabbs(
+                slab.origin, slab.invDir, slab.zeroAxisMask, node.minX, node.maxX, node.minY,
+                node.maxY, node.minZ, node.maxZ, node.validMask, tMin, bestT, tNear);
+
+            if (hitMask != 0u) {
+                if ((hitMask & (hitMask - 1u)) == 0u) {
+                    const uint32_t lane = static_cast<uint32_t>(std::countr_zero(hitMask));
+                    if (tNear[lane] <= bestT) {
+                        const uint32_t childRef = node.child[lane];
+                        if ((childRef & Bvh4Node::kLeafFlag) != 0u) {
+                            const uint32_t begin = childRef & ~Bvh4Node::kLeafFlag;
+                            intersectLeafRangeFn(begin, static_cast<uint32_t>(node.leafCount[lane]),
+                                                 bestT);
+                        } else {
+                            nodeIdx = childRef;
+                            continue;
+                        }
+                    }
+                } else {
+                    uint32_t lanes[4]{};
+                    float laneT[4]{};
+                    uint32_t laneCount = 0;
+                    while (hitMask != 0u) {
+                        const uint32_t lane = static_cast<uint32_t>(std::countr_zero(hitMask));
+                        hitMask &= (hitMask - 1u);
+                        lanes[laneCount] = lane;
+                        laneT[laneCount] = tNear[lane];
+                        ++laneCount;
+                    }
+
+                    if (laneCount == 2u) {
+                        if (laneT[0] > laneT[1]) {
+                            std::swap(lanes[0], lanes[1]);
+                            std::swap(laneT[0], laneT[1]);
+                        }
+                    } else {
+                        for (uint32_t i = 1u; i < laneCount; ++i) {
+                            const uint32_t l = lanes[i];
+                            const float t = laneT[i];
+                            uint32_t j = i;
+                            while (j > 0u && laneT[j - 1u] > t) {
+                                lanes[j] = lanes[j - 1u];
+                                laneT[j] = laneT[j - 1u];
+                                --j;
+                            }
+                            lanes[j] = l;
+                            laneT[j] = t;
+                        }
+                    }
+
+                    uint32_t hitNodes[4]{};
+                    float hitT[4]{};
+                    uint32_t internalCount = 0;
+                    for (uint32_t i = 0u; i < laneCount; ++i) {
+                        if (laneT[i] > bestT) {
+                            break;
+                        }
+                        const uint32_t lane = lanes[i];
+                        const uint32_t childRef = node.child[lane];
+                        if ((childRef & Bvh4Node::kLeafFlag) != 0u) {
+                            const uint32_t begin = childRef & ~Bvh4Node::kLeafFlag;
+                            intersectLeafRangeFn(begin, static_cast<uint32_t>(node.leafCount[lane]),
+                                                 bestT);
+                        } else {
+                            hitNodes[internalCount] = childRef;
+                            hitT[internalCount] = laneT[i];
+                            ++internalCount;
+                        }
+                    }
+
+                    if (internalCount > 0u) {
+                        for (uint32_t i = internalCount; i > 1u; --i) {
+                            if (hitT[i - 1u] <= bestT && stackTop < stack.size()) {
+                                stack[stackTop++] = StackEntry{hitNodes[i - 1u], hitT[i - 1u]};
+                            }
+                        }
+                        if (hitT[0] <= bestT) {
+                            nodeIdx = hitNodes[0];
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            bool popped = false;
+            while (stackTop > 0u) {
+                const StackEntry entry = stack[--stackTop];
+                if (entry.tNear <= bestT) {
+                    nodeIdx = entry.nodeIdx;
+                    popped = true;
+                    break;
+                }
+            }
+            if (!popped) {
+                break;
+            }
+        }
+    }
+
+    /// Early-exit 4-wide SIMD occlusion traversal invoking `testLeafRangeFn(begin, count)` per hit
+    /// leaf. Returning `true` aborts traversal immediately.
+    template <typename TestLeafRangeFn>
+    [[nodiscard]] bool traverseAnyHitLeafRange(const core::Ray& ray, float tMin, float tMax,
+                                               TestLeafRangeFn&& testLeafRangeFn) const noexcept {
+        if (m_nodes.empty() || tMin > tMax) {
+            return false;
+        }
+
+        const Bvh::RaySlabData slab = Bvh::makeRaySlabData(ray);
+        std::array<uint32_t, 96> stack{};
+        size_t stackTop = 0;
+
+        uint32_t nodeIdx = 0;
+        for (;;) {
+            const Bvh4Node& node = m_nodes[nodeIdx];
+            alignas(16) float tNear[4]{};
+            uint32_t hitMask = core::simd::intersect4Aabbs(
+                slab.origin, slab.invDir, slab.zeroAxisMask, node.minX, node.maxX, node.minY,
+                node.maxY, node.minZ, node.maxZ, node.validMask, tMin, tMax, tNear);
+
+            uint32_t nextInternal = Bvh4Node::kEmptySlot;
+            while (hitMask != 0u) {
+                const uint32_t lane = static_cast<uint32_t>(std::countr_zero(hitMask));
+                hitMask &= (hitMask - 1u);
+                const uint32_t childRef = node.child[lane];
+                if ((childRef & Bvh4Node::kLeafFlag) != 0u) {
+                    const uint32_t begin = childRef & ~Bvh4Node::kLeafFlag;
+                    if (testLeafRangeFn(begin, static_cast<uint32_t>(node.leafCount[lane]))) {
+                        return true;
+                    }
+                } else {
+                    if (nextInternal == Bvh4Node::kEmptySlot) {
+                        nextInternal = childRef;
+                    } else if (stackTop < stack.size()) {
+                        stack[stackTop++] = childRef;
+                    }
+                }
+            }
+
+            if (nextInternal != Bvh4Node::kEmptySlot) {
+                nodeIdx = nextInternal;
+                continue;
+            }
+            if (stackTop == 0u) {
+                break;
+            }
+            nodeIdx = stack[--stackTop];
+        }
+
+        return false;
+    }
+
 private:
     std::vector<Bvh4Node> m_nodes;
     std::vector<uint32_t> m_primitiveIndices;

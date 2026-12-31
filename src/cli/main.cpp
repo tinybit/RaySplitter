@@ -1,7 +1,9 @@
 #include "core/log.hpp"
 #include "core/result.hpp"
 #include "io/image_io.hpp"
+#include "io/mesh_import.hpp"
 #include "io/scene_json.hpp"
+#include "io/texture_io.hpp"
 #include "render/registry.hpp"
 #include "render/render_engine.hpp"
 #include "scene/framebuffer.hpp"
@@ -29,6 +31,10 @@ namespace {
 
 struct CliOptions {
     std::optional<std::filesystem::path> scenePath;
+    std::vector<std::filesystem::path> importPaths;
+    std::optional<std::filesystem::path> hdriPath;
+    std::optional<float> envIntensity;
+    std::optional<float> envRotationDeg;
     std::filesystem::path outputPath{"render.png"};
     std::string engineId = "whitted_cpu";
 
@@ -175,6 +181,10 @@ void printUsage(std::string_view programName) {
         << "Options:\n"
         << "  -o, --output <file.png>      Output PNG file path (default: render.png)\n"
         << "      --engine <id>            Ray-tracing engine ID (default: whitted_cpu)\n"
+        << "      --import <model>         Import .obj/.gltf/.glb model (repeatable)\n"
+        << "      --hdri <file>            Load equirectangular .hdr/.png/.jpg environment map\n"
+        << "      --env-intensity <float>  Environment map radiance multiplier (>= 0)\n"
+        << "      --env-rotation <deg>     Environment map horizontal yaw rotation in degrees\n"
         << "      --width <N>              Override output image width in pixels\n"
         << "      --height <N>             Override output image height in pixels\n"
         << "      --spp <N>                Override samples per pixel\n"
@@ -234,8 +244,8 @@ void printUsage(std::string_view programName) {
     return rs::core::Result<uint32_t>::ok(parsed);
 }
 
-[[nodiscard]] rs::core::Result<float> parseFloatArg(std::string_view flag, std::string_view value,
-                                                    float minValue, bool inclusiveMin) {
+[[nodiscard]] rs::core::Result<float> parseAnyFloatArg(std::string_view flag,
+                                                       std::string_view value) {
     if (value.empty()) {
         return rs::core::Result<float>::err("Option '" + std::string(flag) +
                                             "' requires a numeric value");
@@ -260,6 +270,16 @@ void printUsage(std::string_view programName) {
         return rs::core::Result<float>::err("Number out of range for '" + std::string(flag) +
                                             "': '" + std::string(value) + "'");
     }
+    return rs::core::Result<float>::ok(parsed);
+}
+
+[[nodiscard]] rs::core::Result<float> parseFloatArg(std::string_view flag, std::string_view value,
+                                                    float minValue, bool inclusiveMin) {
+    auto parsedRes = parseAnyFloatArg(flag, value);
+    if (!parsedRes) {
+        return parsedRes;
+    }
+    const float parsed = parsedRes.value();
     if (inclusiveMin ? (parsed < minValue) : (parsed <= minValue)) {
         return rs::core::Result<float>::err("Option '" + std::string(flag) + "' must be " +
                                             (inclusiveMin ? "at least " : "greater than ") +
@@ -366,6 +386,56 @@ void printUsage(std::string_view programName) {
                 return rs::core::Result<CliOptions>::err("Engine ID cannot be empty");
             }
             opts.engineId = std::string(valRes.value());
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--import") {
+            auto valRes = readValue(flag, inlineValue);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            if (valRes.value().empty()) {
+                return rs::core::Result<CliOptions>::err("Import model path cannot be empty");
+            }
+            opts.importPaths.push_back(utf8ToPath(valRes.value()));
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--hdri") {
+            auto valRes = readValue(flag, inlineValue);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            if (valRes.value().empty()) {
+                return rs::core::Result<CliOptions>::err("HDRI path cannot be empty");
+            }
+            opts.hdriPath = utf8ToPath(valRes.value());
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--env-intensity") {
+            auto valRes = readValue(flag, inlineValue);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseFloatArg(flag, valRes.value(), 0.0f, true);
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.envIntensity = parsed.value();
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--env-rotation") {
+            auto valRes = readValue(flag, inlineValue);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseAnyFloatArg(flag, valRes.value());
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.envRotationDeg = parsed.value();
             continue;
         }
 
@@ -664,6 +734,18 @@ void printUsage(std::string_view programName) {
     return scene;
 }
 
+[[nodiscard]] rs::scene::Scene buildStudioImportScene() {
+    rs::scene::Scene scene = rs::scene::Scene::createDefaultScene();
+    std::erase_if(scene.objects(), [](const rs::scene::SceneObject& obj) noexcept {
+        return obj.primitive != rs::scene::PrimitiveType::Plane;
+    });
+    auto& cam = scene.renderCamera();
+    cam.position = glm::vec3{4.0f, 2.5f, 5.2f};
+    cam.target = glm::vec3{0.0f, 0.9f, 0.0f};
+    cam.fovYDeg = 40.0f;
+    return scene;
+}
+
 int runCli(const std::vector<std::string>& args) {
     try {
         const std::string_view programName = (!args.empty() && !args[0].empty())
@@ -720,11 +802,54 @@ int runCli(const std::vector<std::string>& args) {
             rs::core::logInfo("cli", "Loaded scene '" + pathToUtf8(*opts.scenePath) + "' (" +
                                          std::to_string(scene.objects().size()) + " objects, " +
                                          std::to_string(scene.lights().size()) + " lights)");
+        } else if (!opts.importPaths.empty()) {
+            scene = buildStudioImportScene();
+            rs::core::logInfo("cli", "Created clean studio scene for imported model(s)");
         } else {
             scene = rs::scene::Scene::createDefaultScene();
             rs::core::logInfo("cli", "Using built-in default starter scene (" +
                                          std::to_string(scene.objects().size()) + " objects, " +
                                          std::to_string(scene.lights().size()) + " lights)");
+        }
+
+        for (const std::filesystem::path& importPath : opts.importPaths) {
+            rs::io::MeshImportOptions importOpts{};
+            importOpts.normalizeScale = true;
+            importOpts.targetMaxExtent = 2.5f;
+            importOpts.placeOnGroundPlane = true;
+            importOpts.centerXZ = true;
+
+            auto importRes = rs::io::importModelIntoScene(importPath, scene, importOpts);
+            if (!importRes) {
+                rs::core::logError("cli", importRes.error());
+                return 1;
+            }
+            const auto& summary = importRes.value();
+            for (const std::string& warning : summary.warnings) {
+                rs::core::logWarn("cli", warning);
+            }
+            rs::core::logInfo("cli",
+                              "Imported model '" + pathToUtf8(importPath) + "' (" +
+                                  std::to_string(summary.addedObjects.size()) + " objects, " +
+                                  std::to_string(summary.addedMeshes.size()) + " meshes, " +
+                                  std::to_string(summary.totalTriangles) + " triangles, " +
+                                  std::to_string(summary.addedTextures.size()) + " textures)");
+        }
+
+        if (opts.hdriPath.has_value()) {
+            auto envRes = rs::io::loadEnvironmentMapFromFile(*opts.hdriPath);
+            if (!envRes) {
+                rs::core::logError("cli", envRes.error());
+                return 1;
+            }
+            const uint32_t envW = envRes.value().width;
+            const uint32_t envH = envRes.value().height;
+            const bool envHdr = envRes.value().isHdr();
+            const auto envTexId = scene.addTexture(std::move(envRes).value());
+            scene.renderSettings().environmentTextureId = envTexId;
+            rs::core::logInfo("cli", "Loaded environment map '" + pathToUtf8(*opts.hdriPath) +
+                                         "' (" + std::to_string(envW) + "x" + std::to_string(envH) +
+                                         (envHdr ? ", HDR float" : ", LDR sRGB") + ")");
         }
 
         rs::render::RenderConfig config =
@@ -782,6 +907,12 @@ int runCli(const std::vector<std::string>& args) {
         }
         if (opts.disableBvh) {
             config.useBvh = false;
+        }
+        if (opts.envIntensity.has_value()) {
+            config.environmentIntensity = *opts.envIntensity;
+        }
+        if (opts.envRotationDeg.has_value()) {
+            config.environmentRotationDeg = *opts.envRotationDeg;
         }
 
         if (config.width == 0 || config.height == 0 || config.width > 16384u ||

@@ -12,6 +12,7 @@ enum class MenuCommand {
     FileOpen,
     FileOpenRecent,
     FileClearRecent,
+    FileImportModel,
     FileSave,
     FileSaveAs,
     FileQuit,

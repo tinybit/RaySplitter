@@ -13,6 +13,7 @@
 #include <imgui.h>
 #include <imgui_impl_opengl3.h>
 #include <imgui_impl_sdl3.h>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -23,6 +24,13 @@ namespace {
 
 constexpr size_t kMaxPreviewLights = 8;
 constexpr size_t kInitialLineBufferCapacity = 4096;
+constexpr size_t kCachePruneSlack = 16;
+
+struct TexturedMeshVertex {
+    glm::vec3 pos;
+    glm::vec3 normal;
+    glm::vec2 uv;
+};
 
 using PlatformCreateWindowFn = void (*)(ImGuiViewport*);
 using PlatformRenderWindowFn = void (*)(ImGuiViewport*, void*);
@@ -55,6 +63,7 @@ constexpr std::string_view kMeshVertexShader = R"GLSL(
 
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aTexCoord;
 
 uniform mat4 uModel;
 uniform mat4 uViewProj;
@@ -62,6 +71,7 @@ uniform mat3 uNormalMatrix;
 
 out vec3 vWorldPos;
 out vec3 vWorldNormal;
+out vec2 vTexCoord;
 
 void main() {
     vec4 worldPos = uModel * vec4(aPos, 1.0);
@@ -69,6 +79,7 @@ void main() {
     vec3 worldNormal = uNormalMatrix * aNormal;
     float normalLen = length(worldNormal);
     vWorldNormal = normalLen > 1e-5 ? worldNormal / normalLen : vec3(0.0, 1.0, 0.0);
+    vTexCoord = aTexCoord;
     gl_Position = uViewProj * worldPos;
 }
 )GLSL";
@@ -78,12 +89,16 @@ constexpr std::string_view kMeshFragmentShader = R"GLSL(
 
 in vec3 vWorldPos;
 in vec3 vWorldNormal;
+in vec2 vTexCoord;
 
 uniform vec3 uCameraPos;
 uniform vec3 uCameraForward;
 uniform int uIsOrtho;
 
 uniform vec3 uAlbedo;
+uniform sampler2D uAlbedoTex;
+uniform int uHasAlbedoTex;
+uniform int uAlbedoTexIsSrgb;
 uniform vec3 uSpecular;
 uniform float uShininess;
 uniform vec3 uEmission;
@@ -104,6 +119,15 @@ void main() {
         return;
     }
 
+    vec3 baseAlbedo = uAlbedo;
+    if (uHasAlbedoTex != 0) {
+        vec4 texSample = texture(uAlbedoTex, vTexCoord);
+        vec3 texRgb = uAlbedoTexIsSrgb != 0
+            ? pow(max(texSample.rgb, vec3(0.0)), vec3(2.2))
+            : texSample.rgb;
+        baseAlbedo *= texRgb;
+    }
+
     float nLen = length(vWorldNormal);
     vec3 N = nLen > 1e-5 ? vWorldNormal / nLen : vec3(0.0, 1.0, 0.0);
     if (!gl_FrontFacing) {
@@ -118,9 +142,9 @@ void main() {
 
     // Hemisphere ambient + subtle camera headlight keeps geometry legible even with zero lights.
     float hemi = 0.5 * N.y + 0.5;
-    vec3 ambient = uAlbedo * mix(vec3(0.08, 0.09, 0.11), vec3(0.18, 0.20, 0.24), hemi);
+    vec3 ambient = baseAlbedo * mix(vec3(0.08, 0.09, 0.11), vec3(0.18, 0.20, 0.24), hemi);
     float headlightStrength = uLightCount > 0 ? 0.22 : 0.58;
-    vec3 lit = ambient + uAlbedo * (headlightStrength * max(dot(N, V), 0.0));
+    vec3 lit = ambient + baseAlbedo * (headlightStrength * max(dot(N, V), 0.0));
 
     int count = min(uLightCount, 8);
     float specExp = clamp(uShininess, 2.0, 256.0);
@@ -141,7 +165,7 @@ void main() {
             vec3 hv = L + V;
             float hvLen = length(hv);
             float spec = hvLen > 1e-5 ? pow(max(dot(N, hv / hvLen), 0.0), specExp) * 0.25 : 0.0;
-            lit += (uAlbedo * ndotl + uSpecular * spec) * uLightColorIntensity[i] * atten;
+            lit += (baseAlbedo * ndotl + uSpecular * spec) * uLightColorIntensity[i] * atten;
         }
     }
 
@@ -670,6 +694,8 @@ void OpenGLBackend::shutdown() {
         for (auto& mesh : m_primitiveMeshes) {
             mesh.reset();
         }
+        m_meshCache.clear();
+        m_textureCache.clear();
         for (auto& target : m_viewportTargets) {
             target.reset();
         }
@@ -779,6 +805,9 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
         return {};
     }
 
+    pruneMeshCache(scene);
+    pruneTextureCache(scene);
+
     // Explicitly reset all relevant GL pipeline state so ImGui or another viewport cannot leak in.
     glBindFramebuffer(GL_FRAMEBUFFER, target.fboId());
     glDisable(GL_SCISSOR_TEST);
@@ -842,6 +871,9 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
     const GLint locCameraForward = glGetUniformLocation(prog, "uCameraForward");
     const GLint locIsOrtho = glGetUniformLocation(prog, "uIsOrtho");
     const GLint locAlbedo = glGetUniformLocation(prog, "uAlbedo");
+    const GLint locAlbedoTex = glGetUniformLocation(prog, "uAlbedoTex");
+    const GLint locHasAlbedoTex = glGetUniformLocation(prog, "uHasAlbedoTex");
+    const GLint locAlbedoTexIsSrgb = glGetUniformLocation(prog, "uAlbedoTexIsSrgb");
     const GLint locSpecular = glGetUniformLocation(prog, "uSpecular");
     const GLint locShininess = glGetUniformLocation(prog, "uShininess");
     const GLint locEmission = glGetUniformLocation(prog, "uEmission");
@@ -855,6 +887,9 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
     glUniform3fv(locCameraForward, 1, glm::value_ptr(camForward));
     glUniform1i(locIsOrtho,
                 request.camera.projection == scene::ProjectionType::Orthographic ? 1 : 0);
+    glUniform1i(locAlbedoTex, 0);
+    glUniform1i(locHasAlbedoTex, 0);
+    glUniform1i(locAlbedoTexIsSrgb, 0);
 
     const auto lightCountGl = static_cast<GLsizei>(lightCount);
     glUniform1i(glGetUniformLocation(prog, "uLightCount"), lightCountGl);
@@ -868,14 +903,37 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
 
     const auto drawSceneObjects = [&](bool wireframePass, bool overlayOnShaded) {
         glUniform1i(locWireOverlay, wireframePass ? 1 : 0);
+        glActiveTexture(GL_TEXTURE0);
+        if (wireframePass) {
+            glBindTexture(GL_TEXTURE_2D, 0);
+            glUniform1i(locHasAlbedoTex, 0);
+            glUniform1i(locAlbedoTexIsSrgb, 0);
+        }
 
         for (const scene::SceneObject& obj : scene.objects()) {
             if (!obj.visible) {
                 continue;
             }
-            const auto primIdx = static_cast<size_t>(obj.primitive);
-            if (primIdx >= m_primitiveMeshes.size()) {
-                continue;
+
+            const CachedGlMesh* cachedMesh = nullptr;
+            std::shared_ptr<const scene::TriangleMesh> meshAsset;
+            size_t primIdx = 0;
+
+            if (obj.primitive == scene::PrimitiveType::Mesh) {
+                meshAsset = scene.findMesh(obj.meshId);
+                if (!meshAsset || meshAsset->empty()) {
+                    continue;
+                }
+                cachedMesh = getOrUploadMesh(meshAsset);
+                if (cachedMesh == nullptr || !cachedMesh->vao.valid() ||
+                    cachedMesh->indexCount <= 0) {
+                    continue;
+                }
+            } else {
+                primIdx = static_cast<size_t>(obj.primitive);
+                if (primIdx >= m_primitiveMeshes.size()) {
+                    continue;
+                }
             }
 
             const glm::mat4 model = obj.transform.modelMatrix();
@@ -906,10 +964,40 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
                     wireColor = glm::mix(glm::vec3{0.58f, 0.63f, 0.72f}, srgbAlbedo, 0.45f);
                 }
                 glUniform3fv(locWireColor, 1, glm::value_ptr(wireColor));
+            } else {
+                GLuint boundTexId = 0;
+                int hasAlbedoTex = 0;
+                int albedoTexIsSrgb = 0;
+                if (cachedMesh != nullptr && meshAsset->hasTexCoords &&
+                    mat.albedoTextureId.valid()) {
+                    if (const auto texAsset = scene.findTexture(mat.albedoTextureId);
+                        texAsset && texAsset->valid() && !texAsset->isHdr()) {
+                        if (const CachedGlTexture* cachedTex = getOrUploadTexture(texAsset);
+                            cachedTex != nullptr && cachedTex->texture.valid()) {
+                            boundTexId = cachedTex->texture.id();
+                            hasAlbedoTex = 1;
+                            albedoTexIsSrgb =
+                                (texAsset->colorSpace == scene::TextureColorSpace::Srgb) ? 1 : 0;
+                        }
+                    }
+                }
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, boundTexId);
+                glUniform1i(locHasAlbedoTex, hasAlbedoTex);
+                glUniform1i(locAlbedoTexIsSrgb, albedoTexIsSrgb);
             }
 
-            m_primitiveMeshes[primIdx].draw();
+            if (cachedMesh != nullptr) {
+                glBindVertexArray(cachedMesh->vao.id());
+                glDrawElements(GL_TRIANGLES, cachedMesh->indexCount, GL_UNSIGNED_INT, nullptr);
+                glBindVertexArray(0);
+            } else {
+                m_primitiveMeshes[primIdx].draw();
+            }
         }
+
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, 0);
     };
 
     switch (request.shadingMode) {
@@ -969,7 +1057,8 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
         if (const auto* selectedObj = scene.findObject(core::ObjectId{request.selection.id});
             selectedObj != nullptr && selectedObj->visible) {
             const scene::Material& mat = scene.resolveMaterial(selectedObj->materialId);
-            appendSelectedObjectCageLines(m_cageLineScratch, *selectedObj, mat, request.camera);
+            appendSelectedObjectCageLines(m_cageLineScratch, scene, *selectedObj, mat,
+                                          request.camera);
             const ImGuiIO& io = ImGui::GetIO();
             const float fbScale =
                 (io.DisplayFramebufferScale.x > 0.0f) ? io.DisplayFramebufferScale.x : 1.0f;
@@ -1112,6 +1201,246 @@ ViewportTexture OpenGLBackend::updateImageTextureRegion(uint32_t imageSlot, uint
         glm::vec2{0.0f, 0.0f},
         glm::vec2{1.0f, 1.0f},
     };
+}
+
+const OpenGLBackend::CachedGlMesh*
+OpenGLBackend::getOrUploadMesh(const std::shared_ptr<const scene::TriangleMesh>& mesh) {
+    if (!mesh || !mesh->id.valid() || mesh->empty()) {
+        return nullptr;
+    }
+
+    const uint64_t key = mesh->id.value;
+    if (const auto it = m_meshCache.find(key); it != m_meshCache.end() &&
+                                               it->second.sourcePtr == mesh.get() &&
+                                               !it->second.sourceWeak.expired()) {
+        return &it->second;
+    }
+
+    const size_t vertexCount = mesh->positions.size();
+    const size_t rawIndexCount = (mesh->indices.size() / 3u) * 3u;
+    if (vertexCount == 0 || rawIndexCount == 0) {
+        return nullptr;
+    }
+
+    bool indicesInRange = true;
+    for (size_t i = 0; i < rawIndexCount; ++i) {
+        if (mesh->indices[i] >= vertexCount) {
+            indicesInRange = false;
+            break;
+        }
+    }
+
+    std::vector<uint32_t> sanitizedIndices;
+    const uint32_t* indexData = mesh->indices.data();
+    size_t indexCount = rawIndexCount;
+    if (!indicesInRange) {
+        sanitizedIndices.reserve(rawIndexCount);
+        for (size_t i = 0; i < rawIndexCount; i += 3u) {
+            const uint32_t i0 = mesh->indices[i];
+            const uint32_t i1 = mesh->indices[i + 1u];
+            const uint32_t i2 = mesh->indices[i + 2u];
+            if (i0 < vertexCount && i1 < vertexCount && i2 < vertexCount) {
+                sanitizedIndices.push_back(i0);
+                sanitizedIndices.push_back(i1);
+                sanitizedIndices.push_back(i2);
+            }
+        }
+        if (sanitizedIndices.empty()) {
+            return nullptr;
+        }
+        indexData = sanitizedIndices.data();
+        indexCount = sanitizedIndices.size();
+    }
+
+    if (indexCount > static_cast<size_t>(std::numeric_limits<GLsizei>::max())) {
+        core::logWarn("OpenGL", "Skipping TriangleMesh exceeding GLsizei index limit");
+        return nullptr;
+    }
+
+    const bool hasNormals = (mesh->normals.size() == vertexCount);
+    const bool hasUvs = (mesh->texCoords.size() == vertexCount);
+    std::vector<TexturedMeshVertex> vertices(vertexCount);
+    for (size_t i = 0; i < vertexCount; ++i) {
+        vertices[i] = TexturedMeshVertex{
+            mesh->positions[i],
+            hasNormals ? mesh->normals[i] : glm::vec3{0.0f, 1.0f, 0.0f},
+            hasUvs ? mesh->texCoords[i] : glm::vec2{0.0f, 0.0f},
+        };
+    }
+
+    CachedGlMesh& cached = m_meshCache[key];
+    cached.vao.create();
+    cached.vbo.create();
+    cached.ebo.create();
+    if (!cached.vao.valid() || !cached.vbo.valid() || !cached.ebo.valid()) {
+        cached.vao.reset();
+        cached.vbo.reset();
+        cached.ebo.reset();
+        cached.indexCount = 0;
+        cached.sourcePtr = nullptr;
+        cached.sourceWeak.reset();
+        return nullptr;
+    }
+
+    glBindVertexArray(cached.vao.id());
+
+    glBindBuffer(GL_ARRAY_BUFFER, cached.vbo.id());
+    glBufferData(GL_ARRAY_BUFFER,
+                 static_cast<GLsizeiptr>(vertices.size() * sizeof(TexturedMeshVertex)),
+                 vertices.data(), GL_STATIC_DRAW);
+
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, cached.ebo.id());
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(indexCount * sizeof(uint32_t)),
+                 indexData, GL_STATIC_DRAW);
+
+    const auto stride = static_cast<GLsizei>(sizeof(TexturedMeshVertex));
+    glEnableVertexAttribArray(0);
+    glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride,
+                          reinterpret_cast<const void*>(offsetof(TexturedMeshVertex, pos)));
+
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride,
+                          reinterpret_cast<const void*>(offsetof(TexturedMeshVertex, normal)));
+
+    glEnableVertexAttribArray(2);
+    glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride,
+                          reinterpret_cast<const void*>(offsetof(TexturedMeshVertex, uv)));
+
+    glBindVertexArray(0);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+
+    cached.indexCount = static_cast<GLsizei>(indexCount);
+    cached.sourcePtr = mesh.get();
+    cached.sourceWeak = mesh;
+
+    RS_GL_CHECK();
+    return &cached;
+}
+
+const OpenGLBackend::CachedGlTexture*
+OpenGLBackend::getOrUploadTexture(const std::shared_ptr<const scene::Texture>& texture) {
+    if (!texture || !texture->id.valid() || !texture->valid() || texture->isHdr()) {
+        return nullptr;
+    }
+
+    const uint64_t key = texture->id.value;
+    if (const auto it = m_textureCache.find(key); it != m_textureCache.end() &&
+                                                  it->second.sourcePtr == texture.get() &&
+                                                  !it->second.sourceWeak.expired()) {
+        return &it->second;
+    }
+
+    const uint32_t width = texture->width;
+    const uint32_t height = texture->height;
+    const size_t expectedBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    if (width == 0 || height == 0 || texture->rgba8.size() < expectedBytes) {
+        return nullptr;
+    }
+
+    uint32_t uploadWidth = width;
+    uint32_t uploadHeight = height;
+    std::vector<uint8_t> previewBuf;
+    const uint8_t* uploadData = texture->rgba8.data();
+
+    const uint32_t maxTex = static_cast<uint32_t>(std::max<GLint>(m_maxTextureSize, 1024));
+    if (width > maxTex || height > maxTex) {
+        const double scale = std::min(static_cast<double>(maxTex) / static_cast<double>(width),
+                                      static_cast<double>(maxTex) / static_cast<double>(height));
+        uploadWidth = std::clamp<uint32_t>(
+            static_cast<uint32_t>(std::floor(static_cast<double>(width) * scale + 0.5)), 1u,
+            maxTex);
+        uploadHeight = std::clamp<uint32_t>(
+            static_cast<uint32_t>(std::floor(static_cast<double>(height) * scale + 0.5)), 1u,
+            maxTex);
+        previewBuf = downsampleRgba8Area(texture->rgba8, width, height, uploadWidth, uploadHeight);
+        uploadData = previewBuf.data();
+    }
+
+    CachedGlTexture& cached = m_textureCache[key];
+    cached.texture.create();
+    if (!cached.texture.valid()) {
+        cached.sourcePtr = nullptr;
+        cached.sourceWeak.reset();
+        return nullptr;
+    }
+
+    GLint prevAlignment = 4;
+    GLint prevRowLength = 0;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevAlignment);
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prevRowLength);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, cached.texture.id());
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(uploadWidth),
+                 static_cast<GLsizei>(uploadHeight), 0, GL_RGBA, GL_UNSIGNED_BYTE, uploadData);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, prevRowLength);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, prevAlignment);
+
+    cached.sourcePtr = texture.get();
+    cached.sourceWeak = texture;
+
+    RS_GL_CHECK();
+    return &cached;
+}
+
+void OpenGLBackend::pruneMeshCache(const scene::Scene& scene) {
+    const auto& meshes = scene.meshes();
+    if (m_meshCache.size() <= meshes.size() + kCachePruneSlack) {
+        return;
+    }
+
+    std::unordered_map<uint64_t, const scene::TriangleMesh*> liveMeshes;
+    liveMeshes.reserve(meshes.size());
+    for (const auto& mesh : meshes) {
+        if (mesh) {
+            liveMeshes.emplace(mesh->id.value, mesh.get());
+        }
+    }
+
+    for (auto it = m_meshCache.begin(); it != m_meshCache.end();) {
+        const auto liveIt = liveMeshes.find(it->first);
+        if (liveIt == liveMeshes.end() || liveIt->second != it->second.sourcePtr ||
+            it->second.sourceWeak.expired()) {
+            it = m_meshCache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void OpenGLBackend::pruneTextureCache(const scene::Scene& scene) {
+    const auto& textures = scene.textures();
+    if (m_textureCache.size() <= textures.size() + kCachePruneSlack) {
+        return;
+    }
+
+    std::unordered_map<uint64_t, const scene::Texture*> liveTextures;
+    liveTextures.reserve(textures.size());
+    for (const auto& texture : textures) {
+        if (texture) {
+            liveTextures.emplace(texture->id.value, texture.get());
+        }
+    }
+
+    for (auto it = m_textureCache.begin(); it != m_textureCache.end();) {
+        const auto liveIt = liveTextures.find(it->first);
+        if (liveIt == liveTextures.end() || liveIt->second != it->second.sourcePtr ||
+            it->second.sourceWeak.expired()) {
+            it = m_textureCache.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 void OpenGLBackend::appendGridLines(std::vector<LineVertex>& lines, GridPlane plane,
@@ -1338,6 +1667,7 @@ void OpenGLBackend::appendCameraFrustumLines(std::vector<LineVertex>& lines,
 }
 
 void OpenGLBackend::appendSelectedObjectCageLines(std::vector<LineVertex>& lines,
+                                                  const scene::Scene& scene,
                                                   const scene::SceneObject& obj,
                                                   const scene::Material& mat,
                                                   const scene::Camera& camera) const {
@@ -1520,6 +1850,45 @@ void OpenGLBackend::appendSelectedObjectCageLines(std::vector<LineVertex>& lines
         // Base crosshairs
         pushLocalLine({-r, yBot, 0}, {r, yBot, 0}, kSecondary);
         pushLocalLine({0, yBot, -r}, {0, yBot, r}, kSecondary);
+        break;
+    }
+
+    case scene::PrimitiveType::Mesh: {
+        const auto mesh = scene.findMesh(obj.meshId);
+        if (!mesh || mesh->empty() || !mesh->localBounds.valid()) {
+            break;
+        }
+        const glm::vec3 extents = mesh->localBounds.extents();
+        const float maxExtent = std::max({extents.x, extents.y, extents.z});
+        // Subtle outward extent padding keeps the 12-edge local AABB cage cleanly visible over
+        // coplanar outer faces without z-fighting, while keeping bottom edges flush on non-flat
+        // meshes so models resting on y=0 never clip beneath the Ground Plane.
+        const float pad = std::max(maxExtent * 0.002f, 1e-4f);
+        const float xMin = mesh->localBounds.min.x - pad;
+        const float xMax = mesh->localBounds.max.x + pad;
+        const float zMin = mesh->localBounds.min.z - pad;
+        const float zMax = mesh->localBounds.max.z + pad;
+        const float yBot = (extents.y > pad * 2.0f) ? (mesh->localBounds.min.y + pad * 0.25f)
+                                                    : (mesh->localBounds.min.y - pad);
+        const float yTop = mesh->localBounds.max.y + pad;
+
+        const std::array<glm::vec3, 8> c = {{
+            {xMin, yBot, zMin},
+            {xMax, yBot, zMin},
+            {xMax, yBot, zMax},
+            {xMin, yBot, zMax},
+            {xMin, yTop, zMin},
+            {xMax, yTop, zMin},
+            {xMax, yTop, zMax},
+            {xMin, yTop, zMax},
+        }};
+        for (int i = 0; i < 4; ++i) {
+            const int next = (i + 1) % 4;
+            pushLocalLine(c[static_cast<size_t>(i)], c[static_cast<size_t>(next)], kPrimary);
+            pushLocalLine(c[static_cast<size_t>(i + 4)], c[static_cast<size_t>(next + 4)],
+                          kPrimary);
+            pushLocalLine(c[static_cast<size_t>(i)], c[static_cast<size_t>(i + 4)], kPrimary);
+        }
         break;
     }
     }

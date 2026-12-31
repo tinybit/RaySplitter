@@ -4,28 +4,29 @@ A cross-platform (**macOS**, **Windows**, **Linux**) C++20 3D scene editor and r
 
 ## Highlights
 
-- **Interactive 4-Viewport 3D Editor:** Top / Front / Right orthographic + Perspective / WYSIWYG Render Camera viewports with smooth live OS resizing, unified native sharp **Move (`W`) / Rotate (`E`) / Scale (`R`)** gizmos, Maya-style parametric selection cages, icon-driven Scene Hierarchy, Inspector, Undo/Redo, and native macOS AppKit menu bar.
-- **High-Performance CPU Ray Tracer (`Whitted (CPU)`):** Multithreaded Binned-SAH **4-wide SIMD `Bvh4`** (ARM64 NEON / x86-64 SSE2), PBRT-style film-tile splatting (zero negative-lobe speckles), `R2` / `Stratified` / `UniformGrid` / `Random` AA, 5 reconstruction filters (`Mitchell-Netravali`, `Blackman-Harris`, `Gaussian`, `Tent`, `Box`), 2-pass adaptive sampling + sample heatmap, thin-lens Depth of Field, mirror reflections, dielectric Snell/Schlick refraction + TIR, colored glass shadows, exponential distance fog, and ACES filmic tone mapping — up to **`460.6 MRays/s`** on Apple M5 Max.
-- **Native Apple Metal GPU Engine (`Whitted (Metal GPU)` on macOS):** Pluggable Metal compute engine behind `IRenderEngine` with full feature parity — up to **`6.47 GRays/s`** (`3456×2234` Retina in **~42–49 ms**, `8K` in **~173 ms**, `10,001` objects in **~85 ms** on Apple M5 Max).
-- **Standalone Multi-Window Render Workflow & Headless CLI:** `Cmd+R` / `Ctrl+R` opens standalone `Render Settings`, `F9` runs Quick Render into a dedicated native OS `Render Output` window (Retina `1:1` zoom, double-click to Fit, live pixel HDR/sRGB inspector, atomic PNG export), plus `raysplitter-cli` for zero-GUI batch renders and benchmarks.
+- **Interactive 4-Viewport 3D Editor:** Dedicated top studio icon toolbar + collapsible `Scene` & `Inspector` sidebars, per-pane 8-mode view dropdowns (`Perspective`, `Render Camera`, `Top`, `Bottom`, `Front`, `Back`, `Right`, `Left`), unified native sharp **Move (`W`) / Rotate (`E`) / Scale (`R`)** gizmos, Maya-style parametric selection cages, first-person **Fly Mode** (`WASD` + 1-finger trackpad/mouse free-look), live in-viewport ray-traced **Render Preview (IPR)**, persistent **`File → Open Recent`**, Undo/Redo, and native macOS AppKit menu bar.
+- **Triangle Meshes, Two-Level BVH & External Asset Pipeline:** Import `.obj`/`.mtl` and glTF 2.0 `.gltf`/`.glb` scenes (`Cmd+I` / `Ctrl+I`) with multi-material splitting, node hierarchy flattening, zero-copy instancing, per-mesh Binned-SAH `Bvh`/`Bvh4` BLAS + **4-wide SIMD Möller–Trumbore** (`NEON`/`SSE2`), 2D surface textures (albedo, tangent-space normal maps, metallic-roughness, emissive), and **Radiance `.hdr` equirectangular HDRI environment maps** — rendered live in OpenGL viewports and ray-traced on both CPU and Metal GPU.
+- **High-Performance CPU Ray Tracer (`Whitted (CPU)`):** Multithreaded two-level TLAS + per-mesh BLAS **4-wide SIMD `Bvh4`** (ARM64 NEON / x86-64 SSE2), 4-wide SIMD `Tri4Block` Möller–Trumbore, PBRT-style film-tile splatting (zero negative-lobe speckles), `R2` / `Stratified` / `UniformGrid` / `Random` AA, 5 reconstruction filters (`Mitchell-Netravali`, `Blackman-Harris`, `Gaussian`, `Tent`, `Box`), 2-pass adaptive sampling + sample heatmap, thin-lens Depth of Field, mirror reflections, dielectric Snell/Schlick refraction + TIR, colored glass shadows, exponential distance fog, HDRI skyboxes, and ACES filmic tone mapping — up to **`460.6 MRays/s`** on Apple M5 Max.
+- **Native Apple Metal GPU Engine (`Whitted (Metal GPU)` on macOS):** Pluggable Metal compute engine behind `IRenderEngine` with full feature parity across primitives, triangle meshes + BLAS, surface textures, normal maps, and HDRI environment maps — up to **`6.47 GRays/s`** (`3456×2234` Retina in **~42–49 ms**, `8K` in **~173 ms**, `10,001` objects in **~85 ms**, and **3–4 ms** interactive IPR/Fly Mode preview on Apple M5 Max).
+- **Standalone Multi-Window Render Workflow & Headless CLI:** `Cmd+R` / `Ctrl+R` opens standalone `Render Settings`, `F9` runs Quick Render into a dedicated native OS `Render Output` window (Retina `1:1` zoom, double-click to Fit, live pixel HDR/sRGB inspector, atomic PNG export), plus `raysplitter-cli` (`--import`, `--hdri`, `--benchmark-objects`) for zero-GUI batch renders and benchmarks.
 
 ## Architecture
 
 Every major subsystem is an isolated CMake static library with strict one-way dependencies:
 
-- `rs_core` — Math, transforms, portable 4-wide SIMD (`NEON`/`SSE2`), typed IDs, `Result<T>`, logging (`glm` + C++20 stdlib only)
-- `rs_scene` — Scene graph, analytic primitives, Binned-SAH `Bvh` & 4-wide `Bvh4`, camera math, CPU ray picking, lock-free striped `Framebuffer`, undo stack
-- `rs_io` — Native `.scene.json` atomic persistence (`nlohmann/json`) and atomic PNG export (`stb_image_write`)
+- `rs_core` — Math, transforms, portable 4-wide SIMD (`NEON`/`SSE2`, `intersect4Aabbs`, `intersect4Triangles`), typed IDs, `Result<T>`, logging (`glm` + C++20 stdlib only)
+- `rs_scene` — Scene graph, analytic primitives, immutable shared `TriangleMesh` (SAH BLAS + 4-wide SIMD BLAS4/`Tri4Block`) & `Texture` (LDR RGBA8 + HDR float32), camera math, BLAS-accelerated CPU ray picking, lock-free striped `Framebuffer`, undo stack
+- `rs_io` — Native `.scene.json` atomic persistence (`nlohmann/json`), `.obj`/`.mtl` (`tinyobjloader`) & `.gltf`/`.glb` (`cgltf`) model importers, image/HDRI decoding & atomic PNG export (`stb_image` / `stb_image_write`), persistent `RecentFiles` MRU store
 - `rs_render_api` / `rs_render_whitted` — Swappable `IRenderEngine` seam + `WhittedCpuEngine` (all platforms) + `WhittedMetalEngine` (macOS Metal compute)
-- `rs_gfx_api` / `rs_gfx_opengl` — Swappable `IViewportBackend` seam (OpenGL 4.1 Core across macOS/Windows/Linux; designed for future native Metal and Vulkan viewport backends)
-- `rs_editor` — Dear ImGui multi-viewport docking workspace, quad viewport, unified native `TransformGizmo`, standalone `Render Settings` & `Render Output` windows, scene hierarchy, inspector, native OS file dialogs & macOS menu bar
+- `rs_gfx_api` / `rs_gfx_opengl` — Swappable `IViewportBackend` seam (OpenGL 4.1 Core with dynamic Mesh VAO & Texture GPU caches across macOS/Windows/Linux; designed for future native Metal and Vulkan viewport backends)
+- `rs_editor` — Dear ImGui multi-viewport docking workspace, top studio icon toolbar, 8-mode quad viewport, live `ViewportPreview` (IPR), first-person Fly Mode, unified native `TransformGizmo`, standalone `Render Settings` & `Render Output` windows, scene hierarchy, inspector, native OS file dialogs & macOS menu bar
 - `raysplitter-cli` — Headless CLI batch renderer & stress benchmarker (zero SDL, ImGui, or OpenGL dependency)
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/OPTIMIZATION.md`](docs/OPTIMIZATION.md), [`docs/ENGINEERING-STANDARDS.md`](docs/ENGINEERING-STANDARDS.md), [`docs/EPIC-01-EDITOR.md`](docs/EPIC-01-EDITOR.md), and [`docs/EPIC-02-RAYTRACER.md`](docs/EPIC-02-RAYTRACER.md) for the full design, benchmarks, and roadmap.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/OPTIMIZATION.md`](docs/OPTIMIZATION.md), [`docs/ENGINEERING-STANDARDS.md`](docs/ENGINEERING-STANDARDS.md), [`docs/EPIC-01-EDITOR.md`](docs/EPIC-01-EDITOR.md), [`docs/EPIC-02-RAYTRACER.md`](docs/EPIC-02-RAYTRACER.md), and [`docs/EPIC-03-MESHES-AND-ASSETS.md`](docs/EPIC-03-MESHES-AND-ASSETS.md) for the full design, benchmarks, and roadmap.
 
 ## Building
 
-Requires CMake 3.24+, Ninja, and a C++20 compiler (Clang, GCC, or MSVC). All third-party libraries (`SDL3`, `Dear ImGui`, `glm`, `nlohmann/json`, `Catch2`) are fetched automatically via CMake `FetchContent` (or resolved from `-DRS_DEPS_PREFIX`), and `glad` + `stb_image_write.h` are vendored under `third_party/`.
+Requires CMake 3.24+, Ninja, and a C++20 compiler (Clang, GCC, or MSVC). All third-party libraries (`SDL3`, `Dear ImGui`, `glm`, `nlohmann/json`, `Catch2`) are fetched automatically via CMake `FetchContent` (or resolved from `-DRS_DEPS_PREFIX`), and `glad`, `stb_image.h`, `stb_image_write.h`, `tiny_obj_loader.h`, and `cgltf.h` are vendored under `third_party/`.
 
 ### macOS
 ```bash
@@ -72,10 +73,12 @@ build\windows-release\raysplitter.exe
 | Pan / translate viewport (all 4 views) | 1-finger click-drag (outside gizmo) or Middle-drag |
 | Orbit Perspective / Render Camera (pan Ortho) | 2-finger click-drag / Right-drag (or `Alt+Left-drag` in Perspective) |
 | Zoom (cursor-anchored in Ortho views) | 2-finger trackpad pinch or Scroll wheel |
+| Live in-viewport ray-traced preview (IPR) | Click green **`Render Preview`** beside `Render Camera` dropdown |
+| First-person **Fly Mode** (Render Camera & Perspective) | Click **`Fly Mode`** → `WASD` walk, `E`/`Space` up, `Q`/`C` down, `Shift` sprint, `Alt` slow, Scroll speed, 1-finger Trackpad/Mouse look, `Esc` exit |
 | Fit rendered image in `Render Output` | Double-click image or click `Fit` |
 | Undo / Redo | `Cmd+Z` / `Cmd+Shift+Z` (`Ctrl+Z` / `Ctrl+Y` on Windows/Linux) |
 | Duplicate / Delete selected | `Cmd+D` / `Delete` or `Backspace` |
-| New / Open / Save / Save As | `Cmd+N` / `Cmd+O` / `Cmd+S` / `Cmd+Shift+S` |
+| New / Open / Import Model / Save / Save As | `Cmd+N` / `Cmd+O` / `Cmd+I` / `Cmd+S` / `Cmd+Shift+S` |
 | Open Render Settings / Quick Render / Cancel | `Cmd+R` (`Ctrl+R`) / `F9` / `Esc` |
 
 ### Headless CLI Rendering & Benchmarking
@@ -83,6 +86,10 @@ build\windows-release\raysplitter.exe
 # Render default starter scene or a saved .scene.json on CPU (or Metal GPU on macOS)
 ./build/macos-release/raysplitter-cli [scene.scene.json] -o out.png \
   --engine whitted_metal_gpu --width 3456 --height 2234 --spp 16 --adaptive --filter mitchell
+
+# Import a .obj / .gltf / .glb model with a Radiance .hdr environment map
+./build/macos-release/raysplitter-cli --import model.glb --hdri studio.hdr \
+  --env-intensity 1.2 --env-rotation 25 --engine whitted_metal_gpu -o showcase.png
 
 # Run deterministic procedural N-object BVH stress benchmark
 ./build/macos-release/raysplitter-cli --benchmark-objects 2500 --width 1920 --height 1080 --spp 4 -o bench.png

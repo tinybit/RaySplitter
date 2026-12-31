@@ -2,6 +2,8 @@
 #include "render/render_engine.hpp"
 #include "scene/framebuffer.hpp"
 #include "scene/scene.hpp"
+#include "scene/texture.hpp"
+#include "scene/triangle_mesh.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1655,5 +1657,685 @@ TEST_CASE("WhittedMetalEngine matches WhittedCpuEngine on default scene, BVH, fi
     REQUIRE(fbGpuBvh.copyRgba8(rgbaBvh, w1, h1));
     REQUIRE(fbGpuLin.copyRgba8(rgbaLin, w2, h2));
     CHECK(rgbaBvh == rgbaLin);
+}
+#endif
+
+TEST_CASE("WhittedCpuEngine renders triangle mesh (icosphere + instanced transformed cubes) with "
+          "two-level BVH deterministically",
+          "[render][whitted][mesh][bvh]") {
+    using rs::core::MeshId;
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+    using rs::scene::TriangleMesh;
+
+    Scene scene;
+
+    Material groundMat;
+    groundMat.name = "Matte Ground";
+    groundMat.albedo = glm::vec3{0.85f, 0.85f, 0.85f};
+    groundMat.specular = glm::vec3{0.0f};
+    const auto groundMatId = scene.addMaterial(groundMat);
+
+    Material redMat;
+    redMat.name = "Mesh Red";
+    redMat.albedo = glm::vec3{0.92f, 0.14f, 0.14f};
+    redMat.specular = glm::vec3{0.3f};
+    redMat.shininess = 48.0f;
+    const auto redMatId = scene.addMaterial(redMat);
+
+    Material blueMat;
+    blueMat.name = "Cube Blue";
+    blueMat.albedo = glm::vec3{0.15f, 0.35f, 0.92f};
+    blueMat.specular = glm::vec3{0.3f};
+    blueMat.shininess = 48.0f;
+    const auto blueMatId = scene.addMaterial(blueMat);
+
+    // Matte ground plane at y = 0.
+    scene.addObject(
+        PrimitiveType::Plane, "Ground",
+        Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{20.0f, 1.0f, 20.0f}},
+        groundMatId);
+
+    // Mesh 1: smooth icosphere hovering above (0, 0, 0) to cast a crisp shadow directly on origin.
+    const auto icoMeshId = scene.addMesh(TriangleMesh::makeIcosphere(2));
+    scene.addMeshObject(
+        icoMeshId, "Hovering Icosphere",
+        Transform{glm::vec3{0.0f, 2.5f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.2f, 1.2f, 1.2f}},
+        redMatId);
+
+    // Mesh 2: single shared unit cube instanced 7 times with distinct transforms (9 total visible
+    // objects >= 8, exercising the full two-level TLAS BVH4 -> per-mesh BLAS4 + Tri4Block path).
+    const auto cubeMeshId = scene.addMesh(TriangleMesh::makeUnitCube());
+    const std::array<Transform, 7> cubeTransforms = {{
+        {glm::vec3{-2.6f, 0.55f, -1.6f}, glm::vec3{0.0f, 25.0f, 0.0f}, glm::vec3{1.1f, 1.1f, 1.1f}},
+        {glm::vec3{-3.8f, 0.65f, -2.8f}, glm::vec3{10.0f, 45.0f, 0.0f},
+         glm::vec3{0.9f, 1.3f, 0.9f}},
+        {glm::vec3{2.6f, 0.55f, -1.6f}, glm::vec3{0.0f, -30.0f, 0.0f}, glm::vec3{1.1f, 1.1f, 1.1f}},
+        {glm::vec3{3.8f, 0.65f, -2.8f}, glm::vec3{-8.0f, 60.0f, 0.0f}, glm::vec3{1.0f, 1.3f, 0.8f}},
+        {glm::vec3{-2.2f, 0.50f, 1.6f}, glm::vec3{0.0f, 15.0f, 0.0f}, glm::vec3{0.9f, 1.0f, 0.9f}},
+        {glm::vec3{2.2f, 0.50f, 1.6f}, glm::vec3{0.0f, -20.0f, 0.0f}, glm::vec3{0.9f, 1.0f, 0.9f}},
+        {glm::vec3{0.0f, 0.60f, -3.5f}, glm::vec3{0.0f, 45.0f, 0.0f}, glm::vec3{1.2f, 1.2f, 1.2f}},
+    }};
+    for (size_t i = 0; i < cubeTransforms.size(); ++i) {
+        scene.addMeshObject(cubeMeshId, "Cube Instance " + std::to_string(i), cubeTransforms[i],
+                            blueMatId);
+    }
+
+    // Add a dangling mesh reference to verify SceneSnapshot skips missing meshes cleanly.
+    scene.addMeshObject(MeshId{999999u}, "Missing Mesh", Transform{}, redMatId);
+
+    const auto keyId =
+        scene.addLight(LightType::Point, "Overhead Light",
+                       Transform{glm::vec3{0.0f, 6.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+    scene.findLight(keyId)->intensity = 8.0f;
+
+    // 1. Snapshot deduplication & missing-mesh skip verification.
+    const auto checkSnap = SceneSnapshot::buildFromScene(scene);
+    REQUIRE(checkSnap != nullptr);
+    CHECK(checkSnap->objects.size() == 9u);
+    CHECK(checkSnap->meshes.size() == 2u);
+
+    // 2. Hero view: non-black hits on icosphere + instanced cubes, 1T vs 4T determinism, and
+    // two-level BVH vs linear scan parity.
+    scene.renderCamera().position = glm::vec3{0.0f, 2.0f, 6.2f};
+    scene.renderCamera().target = glm::vec3{0.0f, 1.0f, 0.0f};
+    scene.renderCamera().fovYDeg = 50.0f;
+
+    RenderConfig cfg;
+    cfg.width = 64;
+    cfg.height = 48;
+    cfg.samplesPerPixel = 2;
+    cfg.maxDepth = 3;
+    cfg.tileSize = 16;
+    cfg.adaptiveSampling = false;
+    cfg.useSkyGradient = false;
+    cfg.backgroundColor = glm::vec3{0.0f};
+    cfg.ambientStrength = 0.08f;
+    cfg.acesToneMap = false;
+
+    cfg.threadCount = 1;
+    cfg.useBvh = true;
+    Framebuffer fb1;
+    const auto prog1 = renderBlocking(scene, cfg, fb1);
+    REQUIRE(prog1.state == RenderState::Completed);
+
+    cfg.threadCount = 4;
+    Framebuffer fb4;
+    const auto prog4 = renderBlocking(scene, cfg, fb4);
+    REQUIRE(prog4.state == RenderState::Completed);
+    CHECK(prog4.raysCast == prog1.raysCast);
+
+    cfg.useBvh = false;
+    Framebuffer fbLinear;
+    REQUIRE(renderBlocking(scene, cfg, fbLinear).state == RenderState::Completed);
+
+    std::vector<uint8_t> rgba1, rgba4, rgbaLin;
+    uint32_t w1 = 0, h1 = 0, w4 = 0, h4 = 0, wL = 0, hL = 0;
+    REQUIRE(fb1.copyRgba8(rgba1, w1, h1));
+    REQUIRE(fb4.copyRgba8(rgba4, w4, h4));
+    REQUIRE(fbLinear.copyRgba8(rgbaLin, wL, hL));
+    CHECK(rgba1 == rgba4);
+    CHECK(rgba1 == rgbaLin);
+
+    uint32_t redMeshPixels = 0u;
+    uint32_t blueCubePixels = 0u;
+    for (uint32_t y = 0; y < cfg.height; ++y) {
+        for (uint32_t x = 0; x < cfg.width; ++x) {
+            const auto px = fb4.sampleLinearPixel(x, y);
+            REQUIRE(px.has_value());
+            if (px->r > 0.12f && px->r > px->b * 2.0f) {
+                ++redMeshPixels;
+            }
+            if (px->b > 0.12f && px->b > px->r * 2.0f) {
+                ++blueCubePixels;
+            }
+        }
+    }
+    CHECK(redMeshPixels > 20u);
+    CHECK(blueCubePixels > 40u);
+
+    // 3. Shadow cast by triangle mesh onto ground plane.
+    scene.renderCamera().position = glm::vec3{0.0f, 1.5f, 5.0f};
+    scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+    scene.renderCamera().fovYDeg = 45.0f;
+
+    RenderConfig shadowCfg;
+    shadowCfg.width = 64;
+    shadowCfg.height = 64;
+    shadowCfg.samplesPerPixel = 1;
+    shadowCfg.maxDepth = 2;
+    shadowCfg.useSkyGradient = false;
+    shadowCfg.ambientStrength = 0.05f;
+    shadowCfg.enableShadows = true;
+    shadowCfg.acesToneMap = false;
+    shadowCfg.threadCount = 2;
+
+    Framebuffer fbShadowOn;
+    REQUIRE(renderBlocking(scene, shadowCfg, fbShadowOn).state == RenderState::Completed);
+    const auto shadowedPx = fbShadowOn.sampleLinearPixel(32, 32);
+    const auto litPx = fbShadowOn.sampleLinearPixel(52, 32);
+    REQUIRE(shadowedPx.has_value());
+    REQUIRE(litPx.has_value());
+    const float shadowedLum = luminance(*shadowedPx);
+    const float litLum = luminance(*litPx);
+    CHECK(litLum > 0.25f);
+    CHECK(shadowedLum < litLum * 0.35f);
+
+    shadowCfg.enableShadows = false;
+    Framebuffer fbShadowOff;
+    REQUIRE(renderBlocking(scene, shadowCfg, fbShadowOff).state == RenderState::Completed);
+    const auto unshadowedPx = fbShadowOff.sampleLinearPixel(32, 32);
+    REQUIRE(unshadowedPx.has_value());
+    CHECK(luminance(*unshadowedPx) > shadowedLum * 3.0f);
+
+    // 4. Mirror reflection of triangle mesh in a 100% reflective ground plane.
+    Scene mirrorScene;
+    Material mirrorMat;
+    mirrorMat.name = "Pure Mirror";
+    mirrorMat.albedo = glm::vec3{0.0f};
+    mirrorMat.specular = glm::vec3{0.0f};
+    mirrorMat.reflectivity = 1.0f;
+    const auto mirrorMatId = mirrorScene.addMaterial(mirrorMat);
+
+    Material redEmitter;
+    redEmitter.name = "Emissive Mesh Red";
+    redEmitter.albedo = glm::vec3{1.0f, 0.0f, 0.0f};
+    redEmitter.emission = glm::vec3{1.5f, 0.0f, 0.0f};
+    const auto redEmitterId = mirrorScene.addMaterial(redEmitter);
+
+    mirrorScene.addObject(
+        PrimitiveType::Plane, "Mirror Ground",
+        Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{16.0f, 1.0f, 16.0f}},
+        mirrorMatId);
+
+    const auto reflectIcoId = mirrorScene.addMesh(TriangleMesh::makeIcosphere(2));
+    mirrorScene.addMeshObject(
+        reflectIcoId, "Reflected Icosphere",
+        Transform{glm::vec3{0.0f, 2.0f, -4.0f}, glm::vec3{0.0f}, glm::vec3{2.0f, 2.0f, 2.0f}},
+        redEmitterId);
+
+    mirrorScene.renderCamera().position = glm::vec3{0.0f, 2.0f, 4.0f};
+    mirrorScene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+    mirrorScene.renderCamera().fovYDeg = 40.0f;
+
+    RenderConfig reflCfg;
+    reflCfg.width = 41;
+    reflCfg.height = 41;
+    reflCfg.samplesPerPixel = 1;
+    reflCfg.maxDepth = 3;
+    reflCfg.backgroundColor = glm::vec3{0.0f};
+    reflCfg.useSkyGradient = false;
+    reflCfg.enableReflections = true;
+    reflCfg.acesToneMap = false;
+    reflCfg.threadCount = 2;
+
+    Framebuffer fbRefl;
+    REQUIRE(renderBlocking(mirrorScene, reflCfg, fbRefl).state == RenderState::Completed);
+    const auto reflCenter = fbRefl.sampleLinearPixel(20, 20);
+    REQUIRE(reflCenter.has_value());
+    CHECK(reflCenter->r > 1.0f);
+    CHECK(reflCenter->g < 0.05f);
+    CHECK(reflCenter->b < 0.05f);
+}
+
+TEST_CASE("WhittedCpuEngine samples albedo texture and tangent-space normal map on textured mesh",
+          "[render][whitted][texture][normalmap]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::ProjectionType;
+    using rs::scene::Scene;
+    using rs::scene::Texture;
+    using rs::scene::TextureColorSpace;
+    using rs::scene::TriangleMesh;
+
+    // Part A: 2x2 checkerboard albedo texture on the +Z face of a unit cube.
+    {
+        Scene scene;
+        const auto checkerTexId = scene.addTexture(Texture::makeCheckerboard(64, 64, 32));
+
+        Material checkerMat;
+        checkerMat.name = "Checkerboard Matte";
+        checkerMat.albedo = glm::vec3{1.0f, 1.0f, 1.0f};
+        checkerMat.specular = glm::vec3{0.0f};
+        checkerMat.albedoTextureId = checkerTexId;
+        const auto checkerMatId = scene.addMaterial(checkerMat);
+
+        const auto cubeId = scene.addMesh(TriangleMesh::makeUnitCube());
+        scene.addMeshObject(
+            cubeId, "Textured Cube",
+            Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{2.0f, 2.0f, 2.0f}},
+            checkerMatId);
+
+        // Directional light shining directly along -Z (dirToLight = +Z onto front +Z cube face).
+        const auto lightId = scene.addLight(
+            LightType::Directional, "Front Light",
+            Transform{glm::vec3{0.0f}, glm::vec3{90.0f, 0.0f, 0.0f}, glm::vec3{1.0f}});
+        scene.findLight(lightId)->color = glm::vec3{1.0f};
+        scene.findLight(lightId)->intensity = 1.5f;
+
+        auto& cam = scene.renderCamera();
+        cam.projection = ProjectionType::Orthographic;
+        cam.position = glm::vec3{0.0f, 0.0f, 4.0f};
+        cam.target = glm::vec3{0.0f, 0.0f, 0.0f};
+        cam.orthoHalfHeight = 1.0f;
+
+        RenderConfig cfg;
+        cfg.width = 64;
+        cfg.height = 64;
+        cfg.samplesPerPixel = 1;
+        cfg.maxDepth = 1;
+        cfg.useSkyGradient = false;
+        cfg.backgroundColor = glm::vec3{0.0f};
+        cfg.ambientStrength = 0.0f;
+        cfg.acesToneMap = false;
+        cfg.threadCount = 2;
+
+        Framebuffer fb;
+        REQUIRE(renderBlocking(scene, cfg, fb).state == RenderState::Completed);
+
+        const auto topLeft = fb.sampleLinearPixel(16, 16);
+        const auto topRight = fb.sampleLinearPixel(48, 16);
+        const auto botLeft = fb.sampleLinearPixel(16, 48);
+        const auto botRight = fb.sampleLinearPixel(48, 48);
+        REQUIRE(topLeft.has_value());
+        REQUIRE(topRight.has_value());
+        REQUIRE(botLeft.has_value());
+        REQUIRE(botRight.has_value());
+
+        const float brightA = luminance(*topLeft);
+        const float brightB = luminance(*botRight);
+        const float darkA = luminance(*topRight);
+        const float darkB = luminance(*botLeft);
+
+        CHECK(brightA > 0.8f);
+        CHECK(brightB > 0.8f);
+        CHECK(darkA < 0.1f);
+        CHECK(darkB < 0.1f);
+        CHECK(brightA > darkA * 15.0f);
+        CHECK(brightB > darkB * 15.0f);
+    }
+
+    // Part B: tangent-space normal map tilting left half toward +X and right half toward -X.
+    {
+        Scene scene;
+
+        Texture normalMap;
+        normalMap.name = "Split Tangent Normal";
+        normalMap.colorSpace = TextureColorSpace::Linear;
+        normalMap.width = 16;
+        normalMap.height = 16;
+        normalMap.rgba8.resize(16u * 16u * 4u);
+        for (uint32_t y = 0; y < 16u; ++y) {
+            for (uint32_t x = 0; x < 16u; ++x) {
+                const size_t base = (static_cast<size_t>(y) * 16u + x) * 4u;
+                // Left half: tsN ~= (+0.8, 0, +0.6); Right half: tsN ~= (-0.8, 0, +0.6).
+                normalMap.rgba8[base + 0u] = (x < 8u) ? 230u : 26u;
+                normalMap.rgba8[base + 1u] = 128u;
+                normalMap.rgba8[base + 2u] = 204u;
+                normalMap.rgba8[base + 3u] = 255u;
+            }
+        }
+        const auto normalTexId = scene.addTexture(std::move(normalMap));
+
+        Material normalMat;
+        normalMat.name = "Normal Mapped Matte";
+        normalMat.albedo = glm::vec3{0.8f, 0.8f, 0.8f};
+        normalMat.specular = glm::vec3{0.0f};
+        normalMat.normalTextureId = normalTexId;
+        normalMat.normalStrength = 1.0f;
+        const auto normalMatId = scene.addMaterial(normalMat);
+
+        const auto cubeId = scene.addMesh(TriangleMesh::makeUnitCube());
+        scene.addMeshObject(
+            cubeId, "Normal Cube",
+            Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{2.0f, 2.0f, 2.0f}},
+            normalMatId);
+
+        // Directional light coming from (+0.866, 0, +0.5): strongly illuminates +X-tilted normals
+        // on the left half and turns away from -X-tilted normals on the right half.
+        const auto lightId = scene.addLight(
+            LightType::Directional, "Side Key",
+            Transform{glm::vec3{0.0f}, glm::vec3{90.0f, 60.0f, 0.0f}, glm::vec3{1.0f}});
+        scene.findLight(lightId)->color = glm::vec3{1.0f};
+        scene.findLight(lightId)->intensity = 1.0f;
+
+        auto& cam = scene.renderCamera();
+        cam.projection = ProjectionType::Orthographic;
+        cam.position = glm::vec3{0.0f, 0.0f, 4.0f};
+        cam.target = glm::vec3{0.0f, 0.0f, 0.0f};
+        cam.orthoHalfHeight = 1.0f;
+
+        RenderConfig cfg;
+        cfg.width = 64;
+        cfg.height = 64;
+        cfg.samplesPerPixel = 1;
+        cfg.maxDepth = 1;
+        cfg.useSkyGradient = false;
+        cfg.backgroundColor = glm::vec3{0.0f};
+        cfg.ambientStrength = 0.0f;
+        cfg.acesToneMap = false;
+        cfg.threadCount = 2;
+
+        Framebuffer fbNormal;
+        REQUIRE(renderBlocking(scene, cfg, fbNormal).state == RenderState::Completed);
+
+        const auto leftNormal = fbNormal.sampleLinearPixel(16, 32);
+        const auto rightNormal = fbNormal.sampleLinearPixel(48, 32);
+        REQUIRE(leftNormal.has_value());
+        REQUIRE(rightNormal.has_value());
+        CHECK(luminance(*leftNormal) > 0.65f);
+        CHECK(luminance(*rightNormal) < 0.05f);
+
+        // Setting normalStrength = 0 flattens the perturbation so both halves match equally.
+        scene.findMaterial(normalMatId)->normalStrength = 0.0f;
+        Framebuffer fbFlat;
+        REQUIRE(renderBlocking(scene, cfg, fbFlat).state == RenderState::Completed);
+        const auto leftFlat = fbFlat.sampleLinearPixel(16, 32);
+        const auto rightFlat = fbFlat.sampleLinearPixel(48, 32);
+        REQUIRE(leftFlat.has_value());
+        REQUIRE(rightFlat.has_value());
+        CHECK(luminance(*leftFlat) == Catch::Approx(0.4f).margin(0.05f));
+        CHECK(luminance(*rightFlat) == Catch::Approx(0.4f).margin(0.05f));
+    }
+}
+
+TEST_CASE("WhittedCpuEngine samples HDRI equirectangular environment map for sky backdrop and "
+          "reflections",
+          "[render][whitted][hdri][environment]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::scene::Framebuffer;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+    using rs::scene::Texture;
+    using rs::scene::TextureColorSpace;
+
+    // Build synthetic 64x32 HDR float equirectangular map: dim blue everywhere except a bright
+    // HDR directional patch (8.0, 4.0, 1.0) centered at u = 0.25, v = 0.5 (world dir (0, 0, -1)).
+    Texture hdri;
+    hdri.name = "Synthetic HDRI";
+    hdri.colorSpace = TextureColorSpace::HdrFloat;
+    hdri.width = 64;
+    hdri.height = 32;
+    hdri.rgbFloat.resize(64u * 32u * 3u);
+    for (uint32_t y = 0; y < 32u; ++y) {
+        for (uint32_t x = 0; x < 64u; ++x) {
+            const bool inPatch = (x >= 12u && x <= 20u && y >= 12u && y <= 20u);
+            const size_t base = (static_cast<size_t>(y) * 64u + x) * 3u;
+            hdri.rgbFloat[base + 0u] = inPatch ? 8.0f : 0.05f;
+            hdri.rgbFloat[base + 1u] = inPatch ? 4.0f : 0.08f;
+            hdri.rgbFloat[base + 2u] = inPatch ? 1.0f : 0.15f;
+        }
+    }
+
+    Scene scene;
+    const auto envTexId = scene.addTexture(std::move(hdri));
+    scene.renderSettings().environmentTextureId = envTexId;
+
+    // Part A: Sky backdrop directly samples HDR radiance, scales with intensity, and rotates.
+    scene.renderCamera().position = glm::vec3{0.0f, 0.0f, 0.0f};
+    scene.renderCamera().target = glm::vec3{0.0f, 0.0f, -1.0f};
+    scene.renderCamera().fovYDeg = 45.0f;
+
+    RenderConfig cfg;
+    cfg.width = 33;
+    cfg.height = 33;
+    cfg.samplesPerPixel = 1;
+    cfg.maxDepth = 3;
+    cfg.useSkyGradient = true;
+    cfg.environmentIntensity = 1.0f;
+    cfg.environmentRotationDeg = 0.0f;
+    cfg.acesToneMap = false;
+    cfg.threadCount = 2;
+
+    Framebuffer fbSky0;
+    REQUIRE(renderBlocking(scene, cfg, fbSky0).state == RenderState::Completed);
+    const auto skyCenter0 = fbSky0.sampleLinearPixel(16, 16);
+    REQUIRE(skyCenter0.has_value());
+    CHECK(skyCenter0->r == Catch::Approx(8.0f).margin(0.1f));
+    CHECK(skyCenter0->g == Catch::Approx(4.0f).margin(0.1f));
+    CHECK(skyCenter0->b == Catch::Approx(1.0f).margin(0.1f));
+
+    // Intensity multiplier scales linear HDR radiance proportionally.
+    cfg.environmentIntensity = 2.0f;
+    Framebuffer fbSky2x;
+    REQUIRE(renderBlocking(scene, cfg, fbSky2x).state == RenderState::Completed);
+    const auto skyCenter2x = fbSky2x.sampleLinearPixel(16, 16);
+    REQUIRE(skyCenter2x.has_value());
+    CHECK(skyCenter2x->r == Catch::Approx(16.0f).margin(0.2f));
+
+    // Rotating the HDRI by 180 degrees moves the bright patch behind the camera (+Z),
+    // leaving -Z showing the dim blue base radiance.
+    cfg.environmentIntensity = 1.0f;
+    cfg.environmentRotationDeg = 180.0f;
+    Framebuffer fbSky180;
+    REQUIRE(renderBlocking(scene, cfg, fbSky180).state == RenderState::Completed);
+    const auto skyCenter180 = fbSky180.sampleLinearPixel(16, 16);
+    REQUIRE(skyCenter180.has_value());
+    CHECK(skyCenter180->r < 0.2f);
+    CHECK(skyCenter180->b > skyCenter180->r);
+
+    // Part B: 100% reflective sphere reflects +Z back toward the rotated HDR patch.
+    Material mirrorMat;
+    mirrorMat.name = "Chrome Sphere";
+    mirrorMat.albedo = glm::vec3{0.0f};
+    mirrorMat.specular = glm::vec3{0.0f};
+    mirrorMat.reflectivity = 1.0f;
+    const auto mirrorId = scene.addMaterial(mirrorMat);
+    scene.addObject(
+        PrimitiveType::Sphere, "Mirror Ball",
+        Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{2.0f, 2.0f, 2.0f}},
+        mirrorId);
+
+    scene.renderCamera().position = glm::vec3{0.0f, 0.0f, 4.0f};
+    scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+
+    // At rotation = 0 deg, center reflection goes along +Z (u = 0.75 -> dim blue).
+    cfg.environmentRotationDeg = 0.0f;
+    Framebuffer fbMirror0;
+    REQUIRE(renderBlocking(scene, cfg, fbMirror0).state == RenderState::Completed);
+    const auto mirrorCenter0 = fbMirror0.sampleLinearPixel(16, 16);
+    REQUIRE(mirrorCenter0.has_value());
+    CHECK(mirrorCenter0->r < 0.2f);
+    CHECK(mirrorCenter0->b > mirrorCenter0->r);
+
+    // At rotation = 180 deg, center reflection along +Z hits the bright HDR patch (u = 0.25).
+    cfg.environmentRotationDeg = 180.0f;
+    Framebuffer fbMirror180;
+    REQUIRE(renderBlocking(scene, cfg, fbMirror180).state == RenderState::Completed);
+    const auto mirrorCenter180 = fbMirror180.sampleLinearPixel(16, 16);
+    REQUIRE(mirrorCenter180.has_value());
+    CHECK(mirrorCenter180->r == Catch::Approx(8.0f).margin(0.1f));
+    CHECK(mirrorCenter180->g == Catch::Approx(4.0f).margin(0.1f));
+    CHECK(mirrorCenter180->b == Catch::Approx(1.0f).margin(0.1f));
+}
+
+#if defined(__APPLE__)
+TEST_CASE("WhittedMetalEngine matches WhittedCpuEngine on triangle meshes, BLAS, textures, normal "
+          "maps, and HDRI",
+          "[render][whitted][metal][mesh][texture][hdri]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::ReconstructionFilter;
+    using rs::scene::Scene;
+    using rs::scene::Texture;
+    using rs::scene::TextureColorSpace;
+    using rs::scene::TriangleMesh;
+
+    const auto engines = rs::render::availableRenderEngines();
+    bool hasMetal = false;
+    for (const auto& info : engines) {
+        if (info.id == "whitted_metal_gpu") {
+            hasMetal = true;
+            break;
+        }
+    }
+    if (!hasMetal) {
+        SUCCEED("No Metal GPU available on this host; skipping GPU mesh/texture/HDRI parity");
+        return;
+    }
+
+    Scene scene;
+
+    // 1. Equirectangular float32 HDRI sky environment map
+    Texture hdri;
+    hdri.name = "Synthetic Studio HDRI";
+    hdri.colorSpace = TextureColorSpace::HdrFloat;
+    hdri.width = 32;
+    hdri.height = 16;
+    hdri.rgbFloat.resize(static_cast<size_t>(hdri.width) * hdri.height * 3u);
+    for (uint32_t y = 0; y < hdri.height; ++y) {
+        const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(hdri.height);
+        for (uint32_t x = 0; x < hdri.width; ++x) {
+            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(hdri.width);
+            const float sunSpot =
+                (std::abs(u - 0.35f) < 0.12f && std::abs(v - 0.30f) < 0.15f) ? 3.5f : 0.0f;
+            const size_t idx = (static_cast<size_t>(y) * hdri.width + x) * 3u;
+            hdri.rgbFloat[idx + 0u] = 0.12f + 0.25f * (1.0f - v) + sunSpot * 1.1f;
+            hdri.rgbFloat[idx + 1u] = 0.16f + 0.30f * (1.0f - v) + sunSpot * 0.85f;
+            hdri.rgbFloat[idx + 2u] = 0.24f + 0.45f * (1.0f - v) + sunSpot * 0.50f;
+        }
+    }
+    const auto hdriId = scene.addTexture(std::move(hdri));
+    scene.renderSettings().environmentTextureId = hdriId;
+    scene.renderSettings().environmentIntensity = 1.25f;
+    scene.renderSettings().environmentRotationDeg = 30.0f;
+
+    // 2. Checkerboard albedo + split tangent-space normal map + metallic-roughness map
+    const auto checkerId = scene.addTexture(Texture::makeCheckerboard(16, 16, 4));
+
+    Texture normalMap;
+    normalMap.name = "Tilted Normal";
+    normalMap.colorSpace = TextureColorSpace::Linear;
+    normalMap.width = 8;
+    normalMap.height = 8;
+    normalMap.rgba8.resize(static_cast<size_t>(normalMap.width) * normalMap.height * 4u);
+    for (uint32_t y = 0; y < normalMap.height; ++y) {
+        for (uint32_t x = 0; x < normalMap.width; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * normalMap.width + x) * 4u;
+            normalMap.rgba8[idx + 0u] = (x < 4u) ? 186u : 70u;
+            normalMap.rgba8[idx + 1u] = 128u;
+            normalMap.rgba8[idx + 2u] = 240u;
+            normalMap.rgba8[idx + 3u] = 255u;
+        }
+    }
+    const auto normalMapId = scene.addTexture(std::move(normalMap));
+
+    // 3. Textured cube mesh + smooth metallic icosphere mesh + glossy ground plane
+    const auto cubeMeshId = scene.addMesh(TriangleMesh::makeUnitCube());
+    const auto icoMeshId = scene.addMesh(TriangleMesh::makeIcosphere(2));
+
+    Material groundMat;
+    groundMat.name = "Reflective Ground";
+    groundMat.albedo = glm::vec3{0.35f, 0.38f, 0.42f};
+    groundMat.reflectivity = 0.40f;
+    const auto groundMatId = scene.addMaterial(groundMat);
+
+    Material texturedMat;
+    texturedMat.name = "Checker Normal Cube";
+    texturedMat.albedo = glm::vec3{1.0f};
+    texturedMat.specular = glm::vec3{0.8f};
+    texturedMat.shininess = 48.0f;
+    texturedMat.albedoTextureId = checkerId;
+    texturedMat.normalTextureId = normalMapId;
+    texturedMat.normalStrength = 0.85f;
+    const auto texturedMatId = scene.addMaterial(texturedMat);
+
+    Material chromeIcoMat;
+    chromeIcoMat.name = "Chrome Icosphere";
+    chromeIcoMat.albedo = glm::vec3{0.90f, 0.72f, 0.35f};
+    chromeIcoMat.specular = glm::vec3{1.0f, 0.9f, 0.7f};
+    chromeIcoMat.shininess = 128.0f;
+    chromeIcoMat.reflectivity = 0.65f;
+    chromeIcoMat.metallic = 0.85f;
+    const auto chromeIcoMatId = scene.addMaterial(chromeIcoMat);
+
+    scene.addObject(
+        PrimitiveType::Plane, "Ground",
+        Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{16.0f, 1.0f, 16.0f}},
+        groundMatId);
+    scene.addMeshObject(
+        cubeMeshId, "Textured Cube",
+        Transform{glm::vec3{-1.15f, 0.75f, 0.2f}, glm::vec3{0.0f, 22.0f, 0.0f}, glm::vec3{1.5f}},
+        texturedMatId);
+    scene.addMeshObject(icoMeshId, "Chrome Icosphere",
+                        Transform{glm::vec3{1.15f, 0.90f, -0.2f}, glm::vec3{0.0f}, glm::vec3{1.8f}},
+                        chromeIcoMatId);
+
+    scene.addLight(LightType::Point, "Key",
+                   Transform{glm::vec3{3.5f, 5.5f, 4.5f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+
+    scene.renderCamera().position = glm::vec3{0.0f, 2.2f, 5.4f};
+    scene.renderCamera().target = glm::vec3{0.0f, 0.8f, 0.0f};
+    scene.renderCamera().fovYDeg = 42.0f;
+
+    const auto snapshot = SceneSnapshot::buildFromScene(scene);
+    REQUIRE(snapshot->meshes.size() == 2u);
+    REQUIRE(snapshot->textures.size() == 3u);
+    REQUIRE(snapshot->environmentTexIndex >= 0);
+
+    RenderConfig cfg = RenderConfig::fromSceneSettings(scene.renderSettings());
+    cfg.width = 160;
+    cfg.height = 100;
+    cfg.samplesPerPixel = 4;
+    cfg.adaptiveSampling = false;
+    cfg.reconstructionFilter = ReconstructionFilter::Box;
+    cfg.maxDepth = 5;
+    cfg.threadCount = 4;
+
+    Framebuffer fbCpu;
+    Framebuffer fbGpu;
+    {
+        auto cpuRes = rs::render::createRenderEngine("whitted_cpu");
+        REQUIRE(cpuRes.isOk());
+        REQUIRE(cpuRes.value()->startRender(snapshot, cfg, fbCpu).isOk());
+        cpuRes.value()->wait();
+        REQUIRE(cpuRes.value()->progress().state == RenderState::Completed);
+    }
+    {
+        auto gpuRes = rs::render::createRenderEngine("whitted_metal_gpu");
+        REQUIRE(gpuRes.isOk());
+        REQUIRE(gpuRes.value()->startRender(snapshot, cfg, fbGpu).isOk());
+        gpuRes.value()->wait();
+        REQUIRE(gpuRes.value()->progress().state == RenderState::Completed);
+    }
+
+    std::vector<uint8_t> rgbaCpu;
+    std::vector<uint8_t> rgbaGpu;
+    uint32_t w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+    REQUIRE(fbCpu.copyRgba8(rgbaCpu, w1, h1));
+    REQUIRE(fbGpu.copyRgba8(rgbaGpu, w2, h2));
+    REQUIRE(w1 == w2);
+    REQUIRE(h1 == h2);
+
+    double totalAbsDiff = 0.0;
+    const size_t pixelCount = static_cast<size_t>(w1) * static_cast<size_t>(h1);
+    for (size_t i = 0; i < pixelCount; ++i) {
+        for (size_t c = 0; c < 3u; ++c) {
+            totalAbsDiff += std::abs(static_cast<double>(rgbaCpu[i * 4u + c]) -
+                                     static_cast<double>(rgbaGpu[i * 4u + c]));
+        }
+    }
+    const double mae = totalAbsDiff / static_cast<double>(pixelCount * 3u);
+    CHECK(mae < 2.0);
 }
 #endif

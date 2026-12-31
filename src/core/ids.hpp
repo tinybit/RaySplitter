@@ -20,11 +20,13 @@ struct ObjectIdTag {};
 struct MaterialIdTag {};
 struct LightIdTag {};
 struct MeshIdTag {};
+struct TextureIdTag {};
 
 using ObjectId = TypedId<ObjectIdTag>;
 using MaterialId = TypedId<MaterialIdTag>;
 using LightId = TypedId<LightIdTag>;
 using MeshId = TypedId<MeshIdTag>;
+using TextureId = TypedId<TextureIdTag>;
 
 } // namespace rs::core
 

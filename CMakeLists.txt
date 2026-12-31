@@ -206,6 +206,8 @@ add_library(rs_scene STATIC
     src/scene/bvh4.cpp
     src/scene/camera.cpp
     src/scene/primitive.cpp
+    src/scene/texture.cpp
+    src/scene/triangle_mesh.cpp
     src/scene/scene.cpp
     src/scene/picking.cpp
     src/scene/framebuffer.cpp
@@ -214,18 +216,30 @@ add_library(rs_scene STATIC
 target_link_libraries(rs_scene PUBLIC rs_core)
 rs_apply_warnings(rs_scene)
 
-# Header-only stb_image_write wrapper (SYSTEM include keeps third-party warnings silent)
+# Header-only vendored third-party wrappers (SYSTEM includes keep external warnings silent)
 add_library(rs_stb INTERFACE)
 target_include_directories(rs_stb SYSTEM INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
 )
 
+add_library(rs_tinyobj INTERFACE)
+target_include_directories(rs_tinyobj SYSTEM INTERFACE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/tinyobjloader
+)
+
+add_library(rs_cgltf INTERFACE)
+target_include_directories(rs_cgltf SYSTEM INTERFACE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/cgltf
+)
+
 # ------------------------------------------------------------------------------
-# Layer 3: rs_io (depends strictly on rs_scene + nlohmann_json + stb)
+# Layer 3: rs_io (depends strictly on rs_scene + nlohmann_json + stb/tinyobj/cgltf)
 # ------------------------------------------------------------------------------
 add_library(rs_io STATIC
     src/io/scene_json.cpp
     src/io/image_io.cpp
+    src/io/texture_io.cpp
+    src/io/mesh_import.cpp
     src/io/recent_files.cpp
 )
 target_link_libraries(rs_io
@@ -234,6 +248,8 @@ target_link_libraries(rs_io
     nlohmann_json::nlohmann_json
     PRIVATE
     rs_stb
+    rs_tinyobj
+    rs_cgltf
 )
 rs_apply_warnings(rs_io)
 
@@ -457,10 +473,12 @@ if(RS_BUILD_TESTS)
         tests/test_bvh.cpp
         tests/test_camera.cpp
         tests/test_primitives.cpp
+        tests/test_triangle_mesh.cpp
         tests/test_picking.cpp
         tests/test_undo_stack.cpp
         tests/test_scene_json.cpp
         tests/test_image_io.cpp
+        tests/test_mesh_import.cpp
         tests/test_recent_files.cpp
         tests/test_whitted_render.cpp
     )

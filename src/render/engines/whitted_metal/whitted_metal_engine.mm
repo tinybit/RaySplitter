@@ -8,6 +8,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <exception>
@@ -37,14 +38,19 @@ struct alignas(16) GpuObject {
     float normRow0[4];
     float normRow1[4];
     float normRow2[4];
+    float modelRow0[4];
+    float modelRow1[4];
+    float modelRow2[4];
     float aabbMin[4];
     float aabbMax[4];
     float albedoRefl[4];
     float specShininess[4];
     float emissionTrans[4];
-    float matParams[4];
+    float matParams[4];    // x = metallic, y = ior, z = roughness, w = normalStrength
+    int32_t meshAndTex0[4]; // x = meshIndex, y = albedoTex, z = normalTex, w = mrTex
+    int32_t primAndTex1[4]; // x = emissiveTex, y = primitiveType, z = 0, w = 0
 };
-static_assert(sizeof(GpuObject) == 192, "GpuObject must match Metal layout (192 bytes)");
+static_assert(sizeof(GpuObject) == 272, "GpuObject must match Metal layout (272 bytes)");
 
 struct alignas(16) GpuLight {
     float posOrDir[4];
@@ -57,6 +63,38 @@ struct alignas(16) GpuBvhNode {
     float boundsMaxAndCount[4];
 };
 static_assert(sizeof(GpuBvhNode) == 32, "GpuBvhNode must match Metal layout (32 bytes)");
+
+struct alignas(16) GpuMeshDesc {
+    uint32_t vertexOffset;
+    uint32_t indexOffset;
+    uint32_t triangleCount;
+    uint32_t blasNodeOffset;
+    uint32_t blasNodeCount;
+    uint32_t blasPrimOffset;
+    uint32_t flags; // bit 0 = hasTexCoords, bit 1 = hasTangents
+    uint32_t pad;
+};
+static_assert(sizeof(GpuMeshDesc) == 32, "GpuMeshDesc must match Metal layout (32 bytes)");
+
+struct alignas(16) GpuMeshVertex {
+    float posAndU[4];  // xyz = position, w = texCoord.x
+    float normAndV[4]; // xyz = normal, w = texCoord.y
+    float tangent[4];  // xyz = tangent, w = handedness
+};
+static_assert(sizeof(GpuMeshVertex) == 48, "GpuMeshVertex must match Metal layout (48 bytes)");
+
+struct alignas(16) GpuTextureDesc {
+    uint32_t width;
+    uint32_t height;
+    uint32_t pixelOffset; // Offset into texLdrPixels (uint32_t) or texHdrPixels (float4)
+    uint32_t format;      // 0 = Srgb RGBA8, 1 = Linear RGBA8, 2 = HdrFloat float4
+};
+static_assert(sizeof(GpuTextureDesc) == 16, "GpuTextureDesc must match Metal layout (16 bytes)");
+
+struct alignas(16) GpuHdrPixel {
+    float rgba[4];
+};
+static_assert(sizeof(GpuHdrPixel) == 16, "GpuHdrPixel must match Metal float4 layout (16 bytes)");
 
 struct alignas(16) GpuRenderParams {
     uint32_t width;
@@ -99,6 +137,16 @@ struct alignas(16) GpuRenderParams {
     uint32_t hasTransmissiveObjects;
     uint32_t directResolve;
 
+    int32_t environmentTexIndex;
+    float environmentIntensity;
+    float environmentRotationDeg;
+    uint32_t meshCount;
+
+    uint32_t textureCount;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+
     float backgroundColor[4];
     float fogColor[4];
     float camOrigin[4];
@@ -109,6 +157,10 @@ struct alignas(16) GpuRenderParams {
     float camStepU[4];
     float camStepV[4];
 };
+static_assert(offsetof(GpuRenderParams, backgroundColor) == 160,
+              "GpuRenderParams float4 block must start on a 16-byte boundary matching MSL");
+static_assert(sizeof(GpuRenderParams) == 304,
+              "GpuRenderParams must match Metal layout (304 bytes)");
 static_assert(sizeof(GpuRenderParams) % 16 == 0, "GpuRenderParams must be 16-byte aligned");
 
 struct GpuCounters {
@@ -134,6 +186,8 @@ struct GpuCounters {
         return 3u;
     case scene::PrimitiveType::Plane:
         return 4u;
+    case scene::PrimitiveType::Mesh:
+        return 5u;
     }
     return 0u;
 }
@@ -222,7 +276,8 @@ struct SharedMetalRuntime {
             }
 
             NSError* error = nil;
-            NSString* source = [NSString stringWithUTF8String:kWhittedMetalShaderSource];
+            const std::string shaderSrc = whittedMetalShaderSource();
+            NSString* source = [NSString stringWithUTF8String:shaderSrc.c_str()];
             MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
             if (@available(macOS 15.0, *)) {
                 opts.mathMode = MTLMathModeFast;
@@ -426,6 +481,21 @@ core::Result<void> WhittedMetalEngine::startRender(std::shared_ptr<const SceneSn
                     dst.normRow2[2] = src.normalMatrix[2][2];
                     dst.normRow2[3] = 0.0f;
 
+                    dst.modelRow0[0] = src.modelMatrix[0][0];
+                    dst.modelRow0[1] = src.modelMatrix[1][0];
+                    dst.modelRow0[2] = src.modelMatrix[2][0];
+                    dst.modelRow0[3] = 0.0f;
+
+                    dst.modelRow1[0] = src.modelMatrix[0][1];
+                    dst.modelRow1[1] = src.modelMatrix[1][1];
+                    dst.modelRow1[2] = src.modelMatrix[2][1];
+                    dst.modelRow1[3] = 0.0f;
+
+                    dst.modelRow2[0] = src.modelMatrix[0][2];
+                    dst.modelRow2[1] = src.modelMatrix[1][2];
+                    dst.modelRow2[2] = src.modelMatrix[2][2];
+                    dst.modelRow2[3] = 0.0f;
+
                     dst.aabbMin[0] = src.worldAabb.min.x;
                     dst.aabbMin[1] = src.worldAabb.min.y;
                     dst.aabbMin[2] = src.worldAabb.min.z;
@@ -451,10 +521,28 @@ core::Result<void> WhittedMetalEngine::startRender(std::shared_ptr<const SceneSn
                     dst.emissionTrans[2] = src.material.emission.b;
                     dst.emissionTrans[3] = src.material.transmission;
 
-                    dst.matParams[0] = src.material.metallic;
-                    dst.matParams[1] = src.material.ior;
-                    dst.matParams[2] = uintBitsToFloat(primitiveTypeToU32(src.primitive));
-                    dst.matParams[3] = 0.0f;
+                    dst.matParams[0] = std::isfinite(src.material.metallic)
+                                           ? std::clamp(src.material.metallic, 0.0f, 1.0f)
+                                           : 0.0f;
+                    dst.matParams[1] = std::isfinite(src.material.ior)
+                                           ? std::max(src.material.ior, 1.0001f)
+                                           : 1.5f;
+                    dst.matParams[2] = std::isfinite(src.material.roughness)
+                                           ? std::clamp(src.material.roughness, 0.0f, 1.0f)
+                                           : 0.5f;
+                    dst.matParams[3] = std::isfinite(src.material.normalStrength)
+                                           ? std::clamp(src.material.normalStrength, 0.0f, 4.0f)
+                                           : 1.0f;
+
+                    dst.meshAndTex0[0] = src.meshIndex;
+                    dst.meshAndTex0[1] = src.albedoTexIndex;
+                    dst.meshAndTex0[2] = src.normalTexIndex;
+                    dst.meshAndTex0[3] = src.metallicRoughnessTexIndex;
+
+                    dst.primAndTex1[0] = src.emissiveTexIndex;
+                    dst.primAndTex1[1] = static_cast<int32_t>(primitiveTypeToU32(src.primitive));
+                    dst.primAndTex1[2] = 0;
+                    dst.primAndTex1[3] = 0;
                 }
 
                 const size_t lightCount = snapshot->compiledLights.size();
@@ -530,6 +618,262 @@ core::Result<void> WhittedMetalEngine::startRender(std::shared_ptr<const SceneSn
                 } else {
                     std::memset(gpuNodes, 0, sizeof(GpuBvhNode));
                     std::memset(bvhPrimBuf.contents, 0, sizeof(uint32_t));
+                }
+
+                // 2b. Pack flat GPU Mesh & per-mesh BLAS buffers (always >= 1 dummy element).
+                const size_t meshCount = snapshot->meshes.size();
+                size_t totalMeshVerts = 0;
+                size_t totalMeshIndices = 0;
+                size_t totalBlasNodes = 0;
+                size_t totalBlasPrims = 0;
+                for (const auto& meshPtr : snapshot->meshes) {
+                    if (!meshPtr || meshPtr->empty()) {
+                        continue;
+                    }
+                    totalMeshVerts += meshPtr->positions.size();
+                    totalMeshIndices += static_cast<size_t>(meshPtr->triangleCount()) * 3u;
+                    totalBlasNodes += meshPtr->blas.nodes().size();
+                    totalBlasPrims += meshPtr->blas.primitiveIndices().size();
+                }
+
+                const size_t kMaxU32 = static_cast<size_t>(std::numeric_limits<uint32_t>::max());
+                if (meshCount > kMaxU32 || totalMeshVerts > kMaxU32 ||
+                    totalMeshIndices > kMaxU32 || totalBlasNodes > kMaxU32 ||
+                    totalBlasPrims > kMaxU32) {
+                    markFailed("Scene mesh data exceeds 32-bit Metal GPU buffer indexing limits");
+                    m_running.store(false, std::memory_order_release);
+                    return;
+                }
+
+                const size_t allocMeshDescs = std::max<size_t>(1u, meshCount);
+                const size_t allocMeshVerts = std::max<size_t>(1u, totalMeshVerts);
+                const size_t allocMeshIndices = std::max<size_t>(1u, totalMeshIndices);
+                const size_t allocBlasNodes = std::max<size_t>(1u, totalBlasNodes);
+                const size_t allocBlasPrims = std::max<size_t>(1u, totalBlasPrims);
+
+                MtlBuffer meshDescBuf =
+                    [device newBufferWithLength:allocMeshDescs * sizeof(GpuMeshDesc)
+                                        options:MTLResourceStorageModeShared];
+                MtlBuffer meshVertBuf =
+                    [device newBufferWithLength:allocMeshVerts * sizeof(GpuMeshVertex)
+                                        options:MTLResourceStorageModeShared];
+                MtlBuffer meshIdxBuf =
+                    [device newBufferWithLength:allocMeshIndices * sizeof(uint32_t)
+                                        options:MTLResourceStorageModeShared];
+                MtlBuffer blasNodeBuf =
+                    [device newBufferWithLength:allocBlasNodes * sizeof(GpuBvhNode)
+                                        options:MTLResourceStorageModeShared];
+                MtlBuffer blasPrimBuf =
+                    [device newBufferWithLength:allocBlasPrims * sizeof(uint32_t)
+                                        options:MTLResourceStorageModeShared];
+                if (meshDescBuf == nil || meshVertBuf == nil || meshIdxBuf == nil ||
+                    blasNodeBuf == nil || blasPrimBuf == nil) {
+                    markFailed("Metal failed to allocate mesh/BLAS buffers");
+                    m_running.store(false, std::memory_order_release);
+                    return;
+                }
+
+                auto* gpuMeshDescs = static_cast<GpuMeshDesc*>(meshDescBuf.contents);
+                auto* gpuMeshVerts = static_cast<GpuMeshVertex*>(meshVertBuf.contents);
+                auto* gpuMeshIndices = static_cast<uint32_t*>(meshIdxBuf.contents);
+                auto* gpuBlasNodes = static_cast<GpuBvhNode*>(blasNodeBuf.contents);
+                auto* gpuBlasPrims = static_cast<uint32_t*>(blasPrimBuf.contents);
+
+                if (meshCount == 0u) {
+                    std::memset(gpuMeshDescs, 0, sizeof(GpuMeshDesc));
+                }
+                if (totalMeshVerts == 0u) {
+                    std::memset(gpuMeshVerts, 0, sizeof(GpuMeshVertex));
+                }
+                if (totalMeshIndices == 0u) {
+                    std::memset(gpuMeshIndices, 0, sizeof(uint32_t));
+                }
+                if (totalBlasNodes == 0u) {
+                    std::memset(gpuBlasNodes, 0, sizeof(GpuBvhNode));
+                }
+                if (totalBlasPrims == 0u) {
+                    std::memset(gpuBlasPrims, 0, sizeof(uint32_t));
+                }
+
+                size_t vertCursor = 0;
+                size_t idxCursor = 0;
+                size_t blasNodeCursor = 0;
+                size_t blasPrimCursor = 0;
+                for (size_t i = 0; i < meshCount; ++i) {
+                    GpuMeshDesc& desc = gpuMeshDescs[i];
+                    desc = GpuMeshDesc{};
+                    const auto& meshPtr = snapshot->meshes[i];
+                    if (!meshPtr || meshPtr->empty()) {
+                        continue;
+                    }
+                    const scene::TriangleMesh& mesh = *meshPtr;
+                    const size_t vCount = mesh.positions.size();
+                    const uint32_t triCount = mesh.triangleCount();
+                    const size_t iCount = static_cast<size_t>(triCount) * 3u;
+                    const auto blasNodesSpan = mesh.blas.nodes();
+                    const auto blasPrimsSpan = mesh.blas.primitiveIndices();
+
+                    desc.vertexOffset = static_cast<uint32_t>(vertCursor);
+                    desc.indexOffset = static_cast<uint32_t>(idxCursor);
+                    desc.triangleCount = triCount;
+                    desc.blasNodeOffset = static_cast<uint32_t>(blasNodeCursor);
+                    desc.blasNodeCount = static_cast<uint32_t>(blasNodesSpan.size());
+                    desc.blasPrimOffset = static_cast<uint32_t>(blasPrimCursor);
+                    desc.flags = (mesh.hasTexCoords ? 1u : 0u) | (mesh.hasTangents ? 2u : 0u);
+                    desc.pad = 0u;
+
+                    const bool hasNormals = (mesh.normals.size() == vCount);
+                    const bool hasUvs = (mesh.texCoords.size() == vCount);
+                    const bool hasTans = (mesh.tangents.size() == vCount);
+                    for (size_t v = 0; v < vCount; ++v) {
+                        GpuMeshVertex& dstV = gpuMeshVerts[vertCursor + v];
+                        const glm::vec3& p = mesh.positions[v];
+                        const glm::vec3 n =
+                            hasNormals ? mesh.normals[v] : glm::vec3{0.0f, 1.0f, 0.0f};
+                        const glm::vec2 uv = hasUvs ? mesh.texCoords[v] : glm::vec2{0.0f, 0.0f};
+                        const glm::vec4 tan =
+                            hasTans ? mesh.tangents[v] : glm::vec4{1.0f, 0.0f, 0.0f, 1.0f};
+                        dstV.posAndU[0] = p.x;
+                        dstV.posAndU[1] = p.y;
+                        dstV.posAndU[2] = p.z;
+                        dstV.posAndU[3] = uv.x;
+                        dstV.normAndV[0] = n.x;
+                        dstV.normAndV[1] = n.y;
+                        dstV.normAndV[2] = n.z;
+                        dstV.normAndV[3] = uv.y;
+                        dstV.tangent[0] = tan.x;
+                        dstV.tangent[1] = tan.y;
+                        dstV.tangent[2] = tan.z;
+                        dstV.tangent[3] = tan.w;
+                    }
+
+                    if (iCount > 0u) {
+                        std::memcpy(gpuMeshIndices + idxCursor, mesh.indices.data(),
+                                    iCount * sizeof(uint32_t));
+                    }
+
+                    for (size_t n = 0; n < blasNodesSpan.size(); ++n) {
+                        const scene::BvhNode& srcN = blasNodesSpan[n];
+                        GpuBvhNode& dstN = gpuBlasNodes[blasNodeCursor + n];
+                        dstN.boundsMinAndChild[0] = srcN.boundsMin.x;
+                        dstN.boundsMinAndChild[1] = srcN.boundsMin.y;
+                        dstN.boundsMinAndChild[2] = srcN.boundsMin.z;
+                        dstN.boundsMinAndChild[3] = uintBitsToFloat(srcN.firstOrRightChild);
+                        dstN.boundsMaxAndCount[0] = srcN.boundsMax.x;
+                        dstN.boundsMaxAndCount[1] = srcN.boundsMax.y;
+                        dstN.boundsMaxAndCount[2] = srcN.boundsMax.z;
+                        dstN.boundsMaxAndCount[3] = uintBitsToFloat(srcN.primitiveCount);
+                    }
+
+                    if (!blasPrimsSpan.empty()) {
+                        std::memcpy(gpuBlasPrims + blasPrimCursor, blasPrimsSpan.data(),
+                                    blasPrimsSpan.size() * sizeof(uint32_t));
+                    }
+
+                    vertCursor += vCount;
+                    idxCursor += iCount;
+                    blasNodeCursor += blasNodesSpan.size();
+                    blasPrimCursor += blasPrimsSpan.size();
+                }
+
+                // 2c. Pack flat GPU Texture buffers (LDR RGBA8 + HDR float4, >= 1 dummy element).
+                const size_t texCount = snapshot->textures.size();
+                size_t totalLdrPixels = 0;
+                size_t totalHdrPixels = 0;
+                for (const auto& texPtr : snapshot->textures) {
+                    if (!texPtr || !texPtr->valid()) {
+                        continue;
+                    }
+                    const size_t pxCount =
+                        static_cast<size_t>(texPtr->width) * static_cast<size_t>(texPtr->height);
+                    if (texPtr->isHdr()) {
+                        totalHdrPixels += pxCount;
+                    } else {
+                        totalLdrPixels += pxCount;
+                    }
+                }
+
+                if (texCount > kMaxU32 || totalLdrPixels > kMaxU32 || totalHdrPixels > kMaxU32) {
+                    markFailed("Scene texture data exceeds 32-bit Metal GPU buffer indexing limits");
+                    m_running.store(false, std::memory_order_release);
+                    return;
+                }
+
+                const size_t allocTexDescs = std::max<size_t>(1u, texCount);
+                const size_t allocLdrPixels = std::max<size_t>(1u, totalLdrPixels);
+                const size_t allocHdrPixels = std::max<size_t>(1u, totalHdrPixels);
+
+                MtlBuffer texDescBuf =
+                    [device newBufferWithLength:allocTexDescs * sizeof(GpuTextureDesc)
+                                        options:MTLResourceStorageModeShared];
+                MtlBuffer texLdrBuf =
+                    [device newBufferWithLength:allocLdrPixels * sizeof(uint32_t)
+                                        options:MTLResourceStorageModeShared];
+                MtlBuffer texHdrBuf =
+                    [device newBufferWithLength:allocHdrPixels * sizeof(GpuHdrPixel)
+                                        options:MTLResourceStorageModeShared];
+                if (texDescBuf == nil || texLdrBuf == nil || texHdrBuf == nil) {
+                    markFailed("Metal failed to allocate texture buffers");
+                    m_running.store(false, std::memory_order_release);
+                    return;
+                }
+
+                auto* gpuTexDescs = static_cast<GpuTextureDesc*>(texDescBuf.contents);
+                auto* gpuTexLdr = static_cast<uint32_t*>(texLdrBuf.contents);
+                auto* gpuTexHdr = static_cast<GpuHdrPixel*>(texHdrBuf.contents);
+
+                if (texCount == 0u) {
+                    std::memset(gpuTexDescs, 0, sizeof(GpuTextureDesc));
+                }
+                if (totalLdrPixels == 0u) {
+                    std::memset(gpuTexLdr, 0, sizeof(uint32_t));
+                }
+                if (totalHdrPixels == 0u) {
+                    std::memset(gpuTexHdr, 0, sizeof(GpuHdrPixel));
+                }
+
+                size_t ldrCursor = 0;
+                size_t hdrCursor = 0;
+                for (size_t i = 0; i < texCount; ++i) {
+                    GpuTextureDesc& desc = gpuTexDescs[i];
+                    desc = GpuTextureDesc{};
+                    const auto& texPtr = snapshot->textures[i];
+                    if (!texPtr || !texPtr->valid()) {
+                        continue;
+                    }
+                    const scene::Texture& tex = *texPtr;
+                    const size_t pxCount =
+                        static_cast<size_t>(tex.width) * static_cast<size_t>(tex.height);
+                    desc.width = tex.width;
+                    desc.height = tex.height;
+
+                    if (tex.colorSpace == scene::TextureColorSpace::HdrFloat) {
+                        desc.pixelOffset = static_cast<uint32_t>(hdrCursor);
+                        desc.format = 2u;
+                        const float* srcRgb = tex.rgbFloat.data();
+                        for (size_t p = 0; p < pxCount; ++p) {
+                            GpuHdrPixel& dstP = gpuTexHdr[hdrCursor + p];
+                            dstP.rgba[0] = srcRgb[p * 3u + 0u];
+                            dstP.rgba[1] = srcRgb[p * 3u + 1u];
+                            dstP.rgba[2] = srcRgb[p * 3u + 2u];
+                            dstP.rgba[3] = 1.0f;
+                        }
+                        hdrCursor += pxCount;
+                    } else {
+                        desc.pixelOffset = static_cast<uint32_t>(ldrCursor);
+                        desc.format =
+                            (tex.colorSpace == scene::TextureColorSpace::Srgb) ? 0u : 1u;
+                        const uint8_t* srcRgba = tex.rgba8.data();
+                        for (size_t p = 0; p < pxCount; ++p) {
+                            const uint32_t r = static_cast<uint32_t>(srcRgba[p * 4u + 0u]);
+                            const uint32_t g = static_cast<uint32_t>(srcRgba[p * 4u + 1u]);
+                            const uint32_t b = static_cast<uint32_t>(srcRgba[p * 4u + 2u]);
+                            const uint32_t a = static_cast<uint32_t>(srcRgba[p * 4u + 3u]);
+                            gpuTexLdr[ldrCursor + p] =
+                                r | (g << 8u) | (b << 16u) | (a << 24u);
+                        }
+                        ldrCursor += pxCount;
+                    }
                 }
 
                 // 3. Allocate full-frame HDR accumulation buffer + strip staging buffers.
@@ -630,6 +974,26 @@ core::Result<void> WhittedMetalEngine::startRender(std::shared_ptr<const SceneSn
                 params.hasTransmissiveObjects = snapshot->hasTransmissiveObjects ? 1u : 0u;
                 params.directResolve = needsFilterPass ? 0u : 1u;
 
+                params.environmentTexIndex =
+                    (snapshot->environmentTexIndex >= 0 &&
+                     static_cast<size_t>(snapshot->environmentTexIndex) < texCount &&
+                     snapshot->textures[static_cast<size_t>(snapshot->environmentTexIndex)] &&
+                     snapshot->textures[static_cast<size_t>(snapshot->environmentTexIndex)]
+                         ->valid())
+                        ? snapshot->environmentTexIndex
+                        : -1;
+                params.environmentIntensity = std::isfinite(config.environmentIntensity)
+                                                  ? std::max(config.environmentIntensity, 0.0f)
+                                                  : 1.0f;
+                params.environmentRotationDeg = std::isfinite(config.environmentRotationDeg)
+                                                    ? config.environmentRotationDeg
+                                                    : 0.0f;
+                params.meshCount = static_cast<uint32_t>(meshCount);
+                params.textureCount = static_cast<uint32_t>(texCount);
+                params.pad0 = 0u;
+                params.pad1 = 0u;
+                params.pad2 = 0u;
+
                 params.backgroundColor[0] = config.backgroundColor.r;
                 params.backgroundColor[1] = config.backgroundColor.g;
                 params.backgroundColor[2] = config.backgroundColor.b;
@@ -729,6 +1093,14 @@ core::Result<void> WhittedMetalEngine::startRender(std::shared_ptr<const SceneSn
                     [enc setBuffer:stripLinearBuf offset:0 atIndex:6];
                     [enc setBuffer:stripRgbaBuf offset:0 atIndex:7];
                     [enc setBuffer:counterBuf offset:0 atIndex:8];
+                    [enc setBuffer:meshDescBuf offset:0 atIndex:9];
+                    [enc setBuffer:meshVertBuf offset:0 atIndex:10];
+                    [enc setBuffer:meshIdxBuf offset:0 atIndex:11];
+                    [enc setBuffer:blasNodeBuf offset:0 atIndex:12];
+                    [enc setBuffer:blasPrimBuf offset:0 atIndex:13];
+                    [enc setBuffer:texDescBuf offset:0 atIndex:14];
+                    [enc setBuffer:texLdrBuf offset:0 atIndex:15];
+                    [enc setBuffer:texHdrBuf offset:0 atIndex:16];
 
                     const MTLSize gridSize = MTLSizeMake(config.width, h, 1);
                     [enc dispatchThreads:gridSize threadsPerThreadgroup:tgSize];
