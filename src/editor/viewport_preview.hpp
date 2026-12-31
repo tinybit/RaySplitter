@@ -6,6 +6,7 @@
 #include "scene/scene.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -13,6 +14,63 @@
 #include <vector>
 
 namespace rs::editor {
+
+enum class PreviewQualityPreset {
+    Fast,
+    Balanced,
+    High,
+    Custom,
+};
+
+/// Detached compute budget for interactive Viewport Live Preview (IPR).
+/// Completely independent of Final Render Settings (samples, bounces, resolution, denoise) while
+/// sharing scene look settings (lighting, HDRI, exposure, ACES, DoF, fog) for WYSIWYG look-dev.
+struct ViewportPreviewSettings {
+    uint32_t samplesPerPixel = 16u;
+    uint32_t maxBounces = 5u;
+    float resolutionScale = 0.75f; // [0.25, 1.00] fraction of viewport frame pixels
+    bool enableDenoise = true;
+
+    [[nodiscard]] static constexpr ViewportPreviewSettings
+    fromPreset(PreviewQualityPreset preset) noexcept {
+        switch (preset) {
+        case PreviewQualityPreset::Fast:
+            return ViewportPreviewSettings{8u, 4u, 0.50f, false};
+        case PreviewQualityPreset::Balanced:
+            return ViewportPreviewSettings{16u, 5u, 0.75f, true};
+        case PreviewQualityPreset::High:
+            return ViewportPreviewSettings{48u, 6u, 1.00f, true};
+        case PreviewQualityPreset::Custom:
+            break;
+        }
+        return ViewportPreviewSettings{16u, 5u, 0.75f, true};
+    }
+
+    [[nodiscard]] PreviewQualityPreset matchingPreset() const noexcept {
+        auto matches = [&](PreviewQualityPreset p) noexcept {
+            const ViewportPreviewSettings ref = fromPreset(p);
+            return samplesPerPixel == ref.samplesPerPixel && maxBounces == ref.maxBounces &&
+                   enableDenoise == ref.enableDenoise &&
+                   std::abs(resolutionScale - ref.resolutionScale) < 0.01f;
+        };
+        if (matches(PreviewQualityPreset::Fast)) {
+            return PreviewQualityPreset::Fast;
+        }
+        if (matches(PreviewQualityPreset::Balanced)) {
+            return PreviewQualityPreset::Balanced;
+        }
+        if (matches(PreviewQualityPreset::High)) {
+            return PreviewQualityPreset::High;
+        }
+        return PreviewQualityPreset::Custom;
+    }
+
+    [[nodiscard]] bool operator==(const ViewportPreviewSettings& other) const noexcept {
+        return samplesPerPixel == other.samplesPerPixel && maxBounces == other.maxBounces &&
+               enableDenoise == other.enableDenoise &&
+               std::abs(resolutionScale - other.resolutionScale) < 1e-4f;
+    }
+};
 
 struct ViewportPreviewStatus {
     gfx::ViewportTexture texture{};
@@ -30,8 +88,9 @@ struct ViewportPreviewStatus {
 /// Asynchronous interactive ray-traced preview (IPR) controller for Render Camera viewport panes.
 /// Uses a dedicated IViewportBackend image slot (slot 1, separate from RenderPanel's slot 0) and
 /// automatically runs a fast interactive draft pass while dragging followed by a responsive refined
-/// pass once settled. Pauses automatically while detached Render Output is actively rendering, and
-/// circuit-breaks on engine failures so a failing pass can never spin in a retry loop.
+/// pass governed strictly by `ViewportPreviewSettings`. Pauses automatically while detached Render
+/// Output is actively rendering, and circuit-breaks on engine failures so a failing pass can never
+/// spin in a retry loop.
 class ViewportPreview {
 public:
     ViewportPreview() = default;
@@ -45,9 +104,10 @@ public:
     [[nodiscard]] ViewportPreviewStatus pollStatus(gfx::IViewportBackend& backend);
 
     /// Authoritative once-per-frame state machine advance using the exact current-frame viewport
-    /// pixel dimensions. Never blocks the UI thread on worker cancellation.
+    /// pixel dimensions and detached preview compute budget. Never blocks the UI thread.
     [[nodiscard]] ViewportPreviewStatus update(const scene::Scene& scene, uint64_t sceneVersion,
                                                std::string_view preferredEngineId,
+                                               const ViewportPreviewSettings& previewSettings,
                                                uint32_t framePixelWidth, uint32_t framePixelHeight,
                                                bool interacting, bool paused,
                                                gfx::IViewportBackend& backend);
@@ -62,12 +122,14 @@ public:
 private:
     void ensureEngine(std::string_view preferredEngineId);
     void syncCompletedOrProgressiveTexture(gfx::IViewportBackend& backend);
-    void launchRender(const scene::Scene& scene, uint64_t sceneVersion, uint32_t framePixelWidth,
+    void launchRender(const scene::Scene& scene, uint64_t sceneVersion,
+                      const ViewportPreviewSettings& previewSettings, uint32_t framePixelWidth,
                       uint32_t framePixelHeight, bool draft);
-    void recordFailure(std::string reason, uint64_t sceneVersion, uint32_t targetW,
-                       uint32_t targetH);
-    [[nodiscard]] bool matchesRecordedFailure(uint64_t sceneVersion, uint32_t targetW,
-                                              uint32_t targetH) const noexcept;
+    void recordFailure(std::string reason, uint64_t sceneVersion,
+                       const ViewportPreviewSettings& settings, uint32_t targetW, uint32_t targetH);
+    [[nodiscard]] bool matchesRecordedFailure(uint64_t sceneVersion,
+                                              const ViewportPreviewSettings& settings,
+                                              uint32_t targetW, uint32_t targetH) const noexcept;
     void clearFailure() noexcept;
     [[nodiscard]] ViewportPreviewStatus buildStatus(bool paused) const;
     [[nodiscard]] bool isGpuEngine() const noexcept;
@@ -91,20 +153,23 @@ private:
     bool m_inFlight = false;
     bool m_inFlightIsDraft = false;
     uint64_t m_inFlightSceneVersion = 0;
+    ViewportPreviewSettings m_inFlightSettings{};
     uint32_t m_inFlightTargetW = 0;
     uint32_t m_inFlightTargetH = 0;
 
     bool m_hasCompletedPass = false;
     bool m_completedIsDraft = false;
     uint64_t m_completedSceneVersion = 0;
+    ViewportPreviewSettings m_completedSettings{};
     uint32_t m_completedTargetW = 0;
     uint32_t m_completedTargetH = 0;
     double m_lastRenderMs = 0.0;
 
     // Circuit-breaker for failed renders so ViewportPreview NEVER retries a failing render in a
-    // tight loop until sceneVersion, viewport size, or engine changes (or user re-enables preview).
+    // tight loop until sceneVersion, previewSettings, viewport size, or engine changes.
     bool m_hasFailedPass = false;
     uint64_t m_failedSceneVersion = 0;
+    ViewportPreviewSettings m_failedSettings{};
     uint32_t m_failedTargetW = 0;
     uint32_t m_failedTargetH = 0;
     std::string m_failedEngineId;
