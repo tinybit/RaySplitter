@@ -63,6 +63,8 @@ private:
                                bool selected) const;
     void appendCameraFrustumLines(std::vector<LineVertex>& lines, const scene::Camera& renderCamera,
                                   float aspect, bool selected) const;
+    void appendSelectedObjectCageLines(std::vector<LineVertex>& lines,
+                                       const scene::SceneObject& obj) const;
     void drawLines(const glm::mat4& viewProj, const std::vector<LineVertex>& lines);
 
     SDL_Window* m_window = nullptr;

@@ -820,7 +820,10 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
     switch (request.shadingMode) {
     case ShadingMode::Shaded:
         glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(1.0f, 1.0f);
         drawSceneObjects(false, false);
+        glDisable(GL_POLYGON_OFFSET_FILL);
         break;
 
     case ShadingMode::Wireframe:
@@ -845,10 +848,17 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
     glFrontFace(GL_CCW);
     glUseProgram(0);
 
-    // Build and render editor overlay lines (grid, axes, light gizmos, render camera frustum).
+    // Build and render editor overlay lines (grid, selected object cage, light gizmos, frustum).
     m_lineScratch.clear();
     if (request.showGrid) {
         appendGridLines(m_lineScratch, request.gridPlane, request.camera);
+    }
+    if (request.shadingMode == ShadingMode::Shaded &&
+        request.selection.kind == scene::SelectionKind::Object) {
+        if (const auto* selectedObj = scene.findObject(core::ObjectId{request.selection.id});
+            selectedObj != nullptr && selectedObj->visible) {
+            appendSelectedObjectCageLines(m_lineScratch, *selectedObj);
+        }
     }
     if (request.showLightGizmos) {
         for (const scene::Light& light : scene.lights()) {
@@ -1220,6 +1230,140 @@ void OpenGLBackend::appendCameraFrustumLines(std::vector<LineVertex>& lines,
         pushLine(lines, triLeft, triRight, color);
         pushLine(lines, triRight, triApex, color);
         pushLine(lines, triApex, triLeft, color);
+    }
+}
+
+void OpenGLBackend::appendSelectedObjectCageLines(std::vector<LineVertex>& lines,
+                                                  const scene::SceneObject& obj) const {
+    const glm::mat4 model = obj.transform.modelMatrix();
+    const auto toWorld = [&](float x, float y, float z) noexcept -> glm::vec3 {
+        return glm::vec3{model * glm::vec4{x, y, z, 1.0f}};
+    };
+
+    // Crisp Maya / Cinema 4D style amber-orange parametric cage matching TransformGizmo highlight.
+    const glm::vec3 kPrimary{1.0f, 0.56f, 0.12f};
+    const glm::vec3 kSecondary{0.92f, 0.48f, 0.10f};
+
+    const auto pushLocalLine = [&](const glm::vec3& a, const glm::vec3& b, const glm::vec3& color) {
+        pushLine(lines, toWorld(a.x, a.y, a.z), toWorld(b.x, b.y, b.z), color);
+    };
+
+    const auto pushLocalCircle = [&](const glm::vec3& center, const glm::vec3& axisU,
+                                     const glm::vec3& axisV, float radius, int segments,
+                                     const glm::vec3& color) {
+        glm::vec3 prev = center + axisU * radius;
+        for (int s = 1; s <= segments; ++s) {
+            const float ang =
+                (2.0f * core::kPi * static_cast<float>(s)) / static_cast<float>(segments);
+            const glm::vec3 cur = center + (axisU * std::cos(ang) + axisV * std::sin(ang)) * radius;
+            pushLocalLine(prev, cur, color);
+            prev = cur;
+        }
+    };
+
+    switch (obj.primitive) {
+    case scene::PrimitiveType::Box: {
+        constexpr float h = 0.5015f;
+        const std::array<glm::vec3, 8> c = {{
+            {-h, -h, -h},
+            {h, -h, -h},
+            {h, -h, h},
+            {-h, -h, h},
+            {-h, h, -h},
+            {h, h, -h},
+            {h, h, h},
+            {-h, h, h},
+        }};
+        // Bottom, top, and vertical edges (pure 12-edge quad cube, zero diagonal slashes)
+        for (int i = 0; i < 4; ++i) {
+            const int next = (i + 1) % 4;
+            pushLocalLine(c[static_cast<size_t>(i)], c[static_cast<size_t>(next)], kPrimary);
+            pushLocalLine(c[static_cast<size_t>(i + 4)], c[static_cast<size_t>(next + 4)],
+                          kPrimary);
+            pushLocalLine(c[static_cast<size_t>(i)], c[static_cast<size_t>(i + 4)], kPrimary);
+        }
+        break;
+    }
+
+    case scene::PrimitiveType::Plane: {
+        constexpr float h = 0.5f;
+        // Crisp outer border + clean 6x6 internal quad grid (clearly visible even when zoomed in)
+        pushLocalLine({-h, 0.0f, -h}, {h, 0.0f, -h}, kPrimary);
+        pushLocalLine({h, 0.0f, -h}, {h, 0.0f, h}, kPrimary);
+        pushLocalLine({h, 0.0f, h}, {-h, 0.0f, h}, kPrimary);
+        pushLocalLine({-h, 0.0f, h}, {-h, 0.0f, -h}, kPrimary);
+
+        constexpr int kDivs = 6;
+        for (int i = 1; i < kDivs; ++i) {
+            const float t = -h + (static_cast<float>(i) / static_cast<float>(kDivs)) * (2.0f * h);
+            pushLocalLine({t, 0.0f, -h}, {t, 0.0f, h}, kSecondary);
+            pushLocalLine({-h, 0.0f, t}, {h, 0.0f, t}, kSecondary);
+        }
+        break;
+    }
+
+    case scene::PrimitiveType::Sphere: {
+        // Slight radial pad (0.502 vs 0.500) prevents 48-seg chords from dipping inside mesh.
+        constexpr float r = 0.502f;
+        constexpr int kSegs = 48;
+        // 3 primary orthogonal great circles (XY, YZ, XZ equator)
+        pushLocalCircle({0, 0, 0}, {1, 0, 0}, {0, 0, 1}, r, kSegs, kPrimary);
+        pushLocalCircle({0, 0, 0}, {1, 0, 0}, {0, 1, 0}, r, kSegs, kPrimary);
+        pushLocalCircle({0, 0, 0}, {0, 0, 1}, {0, 1, 0}, r, kSegs, kPrimary);
+        // 2 diagonal meridians + 2 mid-latitude parallels so rotation is obvious from every view
+        constexpr float kInvSqrt2 = 0.70710678f;
+        pushLocalCircle({0, 0, 0}, {kInvSqrt2, 0, kInvSqrt2}, {0, 1, 0}, r, kSegs, kSecondary);
+        pushLocalCircle({0, 0, 0}, {kInvSqrt2, 0, -kInvSqrt2}, {0, 1, 0}, r, kSegs, kSecondary);
+        constexpr float latY = 0.251f;
+        const float latR = std::sqrt(r * r - latY * latY);
+        pushLocalCircle({0, latY, 0}, {1, 0, 0}, {0, 0, 1}, latR, kSegs, kSecondary);
+        pushLocalCircle({0, -latY, 0}, {1, 0, 0}, {0, 0, 1}, latR, kSegs, kSecondary);
+        break;
+    }
+
+    case scene::PrimitiveType::Cylinder: {
+        constexpr float r = 0.502f;
+        constexpr float h = 0.5015f;
+        constexpr int kSegs = 48;
+        // Top, bottom, and equator circles
+        pushLocalCircle({0, h, 0}, {1, 0, 0}, {0, 0, 1}, r, kSegs, kPrimary);
+        pushLocalCircle({0, -h, 0}, {1, 0, 0}, {0, 0, 1}, r, kSegs, kPrimary);
+        pushLocalCircle({0, 0, 0}, {1, 0, 0}, {0, 0, 1}, r, kSegs, kSecondary);
+        // 8 clean vertical ribs
+        for (int i = 0; i < 8; ++i) {
+            const float ang = (2.0f * core::kPi * static_cast<float>(i)) / 8.0f;
+            const float x = std::cos(ang) * r;
+            const float z = std::sin(ang) * r;
+            pushLocalLine({x, -h, z}, {x, h, z}, (i % 2 == 0) ? kPrimary : kSecondary);
+        }
+        // Cap diameter crosshairs so Y-axis spin is unmistakable in Top orthographic view
+        pushLocalLine({-r, h, 0}, {r, h, 0}, kSecondary);
+        pushLocalLine({0, h, -r}, {0, h, r}, kSecondary);
+        pushLocalLine({-r, -h, 0}, {r, -h, 0}, kSecondary);
+        pushLocalLine({0, -h, -r}, {0, -h, r}, kSecondary);
+        break;
+    }
+
+    case scene::PrimitiveType::Cone: {
+        constexpr float r = 0.502f;
+        constexpr float h = 0.5015f;
+        constexpr int kSegs = 48;
+        const glm::vec3 apex{0.0f, h, 0.0f};
+        // Base circle + mid-height circle
+        pushLocalCircle({0, -h, 0}, {1, 0, 0}, {0, 0, 1}, r, kSegs, kPrimary);
+        pushLocalCircle({0, 0.0f, 0}, {1, 0, 0}, {0, 0, 1}, r * 0.5f, kSegs, kSecondary);
+        // 8 slant ribs from base to apex (clearly show spin in Top & side views)
+        for (int i = 0; i < 8; ++i) {
+            const float ang = (2.0f * core::kPi * static_cast<float>(i)) / 8.0f;
+            const float x = std::cos(ang) * r;
+            const float z = std::sin(ang) * r;
+            pushLocalLine({x, -h, z}, apex, (i % 2 == 0) ? kPrimary : kSecondary);
+        }
+        // Base crosshairs
+        pushLocalLine({-r, -h, 0}, {r, -h, 0}, kSecondary);
+        pushLocalLine({0, -h, -r}, {0, -h, r}, kSecondary);
+        break;
+    }
     }
 }
 

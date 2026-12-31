@@ -88,7 +88,8 @@ void drawShadowText(ImDrawList* drawList, ImVec2 pos, const char* text,
     return glm::length(p - (a + ab * t));
 }
 
-[[nodiscard]] bool pointInConvexQuad(glm::vec2 p, const std::array<ImVec2, 4>& q) noexcept {
+[[nodiscard]] bool pointInOrNearConvexQuad(glm::vec2 p, const std::array<ImVec2, 4>& q,
+                                           float borderPadPx = 3.0f) noexcept {
     int posCount = 0;
     int negCount = 0;
     for (int i = 0; i < 4; ++i) {
@@ -103,7 +104,18 @@ void drawShadowText(ImDrawList* drawList, ImVec2 pos, const char* text,
             ++negCount;
         }
     }
-    return posCount == 4 || negCount == 4;
+    if (posCount == 4 || negCount == 4) {
+        return true;
+    }
+    for (int i = 0; i < 4; ++i) {
+        const glm::vec2 a{q[static_cast<size_t>(i)].x, q[static_cast<size_t>(i)].y};
+        const glm::vec2 b{q[static_cast<size_t>((i + 1) % 4)].x,
+                          q[static_cast<size_t>((i + 1) % 4)].y};
+        if (pointToSegmentDist(p, a, b) <= borderPadPx) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Intersects a ray with plane `(P - planeOrigin) . planeNormal = 0`.
@@ -410,7 +422,7 @@ bool TransformGizmo::drawForPane(const GizmoPaneContext& ctx, const GizmoSetting
             if (hovered == HandleKind::None) {
                 for (int n = 0; n < 3; ++n) {
                     if (planes[static_cast<size_t>(n)].visible &&
-                        pointInConvexQuad(mousePos, planes[static_cast<size_t>(n)].corners)) {
+                        pointInOrNearConvexQuad(mousePos, planes[static_cast<size_t>(n)].corners)) {
                         hovered =
                             static_cast<HandleKind>(static_cast<int>(HandleKind::PlaneYZ) + n);
                         break;
@@ -438,9 +450,10 @@ bool TransformGizmo::drawForPane(const GizmoPaneContext& ctx, const GizmoSetting
 
         outHovered = ownsDrag || (hovered != HandleKind::None);
 
-        // Begin drag
-        if (hovered != HandleKind::None && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
-            !ImGui::IsAnyItemHovered() && !ImGui::IsAnyItemActive()) {
+        // Begin drag (`ctx.allowInteraction` already guarantees the viewport image canvas is the
+        // hovered ImGui target with no occluding widget/popup, so never block on previous-frame
+        // `HoveredIdPreviousFrame` or ImGui's window-background `MoveId`).
+        if (hovered != HandleKind::None && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             m_active = true;
             m_ownerSlot = ctx.slot;
             m_dragTool = settings.tool;
@@ -887,9 +900,8 @@ bool TransformGizmo::drawForPane(const GizmoPaneContext& ctx, const GizmoSetting
 
     outHovered = ownsDrag || (hovered != HandleKind::None);
 
-    // Begin rotation drag
-    if (hovered != HandleKind::None && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
-        !ImGui::IsAnyItemHovered() && !ImGui::IsAnyItemActive()) {
+    // Begin rotation drag (`ctx.allowInteraction` already guarantees clean viewport canvas hover).
+    if (hovered != HandleKind::None && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         m_active = true;
         m_ownerSlot = ctx.slot;
         m_dragTool = GizmoTool::Rotate;
@@ -1044,6 +1056,12 @@ bool TransformGizmo::drawForPane(const GizmoPaneContext& ctx, const GizmoSetting
         ImVec2 prevEdge{};
         bool hasFirst = false;
 
+        // Disable per-triangle AA fringes inside the fan so shared radial edges never double-blend
+        // into visible spokes; the anti-aliased ring and start/end spokes cap the perimeter
+        // cleanly.
+        const ImDrawListFlags savedFlags = drawList->Flags;
+        drawList->Flags &= ~ImDrawListFlags_AntiAliasedFill;
+
         if (m_rotUse3DPlane) {
             for (int s = 0; s <= kPieSegs; ++s) {
                 const float frac = static_cast<float>(s) / static_cast<float>(kPieSegs);
@@ -1080,6 +1098,8 @@ bool TransformGizmo::drawForPane(const GizmoPaneContext& ctx, const GizmoSetting
                 prevEdge = edge;
             }
         }
+
+        drawList->Flags = savedFlags;
 
         if (hasFirst) {
             drawList->AddLine(centerScreen, firstEdge, kHighlight, 1.8f);

@@ -603,9 +603,11 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
                                  canvasW, canvasH, imageHovered, leftPanForThisPane);
     }
 
-    // CPU ray-picking on clean short left-click release inside this viewport.
-    if (imageHovered && !io.KeyAlt && !gizmoOver && !gizmoUsing && !gizmoActiveBefore &&
-        !gizmoActiveAfter && !m_leftPanActive && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+    // CPU ray-picking on clean short left-click release that STARTED outside any gizmo handle in
+    // this viewport (`leftPanArmedForThisPane` guarantees gizmo clicks never fall through to pick).
+    if (leftPanArmedForThisPane && imageHovered && !io.KeyAlt && !gizmoOver && !gizmoUsing &&
+        !gizmoActiveBefore && !gizmoActiveAfter && !m_leftPanActive &&
+        ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
         const ImVec2 clickPos = io.MouseClickedPos[ImGuiMouseButton_Left];
         const bool clickedInside = clickPos.x >= imageMin.x && clickPos.x <= imageMin.x + canvasW &&
                                    clickPos.y >= imageMin.y && clickPos.y <= imageMin.y + canvasH;
