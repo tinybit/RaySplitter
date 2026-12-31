@@ -130,12 +130,23 @@ struct CompiledObject {
     scene::Material material{};
 };
 
+/// Precompiled light with cached direction/position and radiance so ray shading never recomputes
+/// Euler-to-quaternion trigonometry per hit.
+struct CompiledLight {
+    scene::LightType type = scene::LightType::Point;
+    glm::vec3 position{0.0f};
+    glm::vec3 dirToLight{0.0f, 1.0f, 0.0f}; // Normalized direction TOWARD a directional light
+    glm::vec3 radiance{0.0f};               // max(color, 0) * intensity
+};
+
 /// Immutable, self-contained render scene frozen when clicking Render.
 /// Safe to read concurrently across worker threads while the user continues browsing the editor.
 struct SceneSnapshot {
     scene::Camera camera{};
     std::vector<CompiledObject> objects;
+    std::vector<core::Aabb> worldAabbs; // Contiguous SoA copy of objects[i].worldAabb for L1 scans
     std::vector<scene::Light> lights;
+    std::vector<CompiledLight> compiledLights;
     scene::Bvh bvh{};
     bool hasTransmissiveObjects = false;
 

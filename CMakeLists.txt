@@ -67,7 +67,17 @@ function(rs_apply_warnings target_name)
     else()
         target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic)
     endif()
+    target_compile_definitions(${target_name} PRIVATE GLM_FORCE_INLINE)
 endfunction()
+
+# Enable Release LTO/IPO when supported so cross-library hot calls (e.g., intersectUnitPrimitive)
+# inline seamlessly across rs_core, rs_scene, and rs_render_whitted.
+include(CheckIPOSupported)
+check_ipo_supported(RESULT RS_IPO_SUPPORTED OUTPUT RS_IPO_ERROR)
+if(RS_IPO_SUPPORTED AND CMAKE_BUILD_TYPE STREQUAL "Release")
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+    message(STATUS "RaySplitter: enabling Release LTO / IPO")
+endif()
 
 # ------------------------------------------------------------------------------
 # Pinned Third-Party Dependencies

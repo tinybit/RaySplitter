@@ -1378,3 +1378,63 @@ TEST_CASE("WhittedCpuEngine Film-Tile Splatting eliminates Mitchell negative-lob
         }
     }
 }
+
+TEST_CASE("WhittedCpuEngine hybrid glass and mirror reflection is not pruned by tiny Fresnel",
+          "[render][whitted][reflection]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::scene::Framebuffer;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+
+    Scene scene;
+
+    // Bright emissive green wall behind the camera to be reflected by the hybrid surface.
+    Material emitter;
+    emitter.albedo = glm::vec3{0.0f};
+    emitter.emission = glm::vec3{0.0f, 2.0f, 0.0f};
+    const auto emitterId = scene.addMaterial(emitter);
+
+    // Hybrid material: IOR 1.01 gives normal-incidence Fresnel ~= 2.5e-5 (< 1e-3 throughput
+    // cutoff), while explicit mirrorWeight = 0.8 * (1 - 0.5) = 0.4 must still reflect the bright
+    // wall.
+    Material hybrid;
+    hybrid.albedo = glm::vec3{0.0f};
+    hybrid.transmission = 0.5f;
+    hybrid.ior = 1.01f;
+    hybrid.reflectivity = 0.8f;
+    const auto hybridId = scene.addMaterial(hybrid);
+
+    scene.addObject(
+        PrimitiveType::Box, "HybridMirror",
+        Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{4.0f, 4.0f, 0.5f}},
+        hybridId);
+    scene.addObject(
+        PrimitiveType::Box, "GreenBackdropBehindCamera",
+        Transform{glm::vec3{0.0f, 0.0f, 8.0f}, glm::vec3{0.0f}, glm::vec3{20.0f, 20.0f, 0.5f}},
+        emitterId);
+
+    auto& cam = scene.renderCamera();
+    cam.position = glm::vec3{0.0f, 0.0f, 3.0f};
+    cam.target = glm::vec3{0.0f, 0.0f, 0.0f};
+
+    RenderConfig cfg;
+    cfg.width = 16;
+    cfg.height = 16;
+    cfg.samplesPerPixel = 1;
+    cfg.maxDepth = 3;
+    cfg.backgroundColor = glm::vec3{0.0f};
+    cfg.useSkyGradient = false;
+    cfg.ambientStrength = 0.0f;
+    cfg.acesToneMap = false;
+    cfg.threadCount = 1;
+
+    Framebuffer fb;
+    REQUIRE(renderBlocking(scene, cfg, fb).state == RenderState::Completed);
+
+    const auto center = fb.sampleLinearPixel(8, 8);
+    REQUIRE(center.has_value());
+    CHECK(center->g > 0.5f);
+}

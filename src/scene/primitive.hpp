@@ -49,6 +49,13 @@ struct LocalHit {
 [[nodiscard]] LocalHit intersectUnitPrimitive(PrimitiveType type, const core::Ray& localRay,
                                               float tMin, float tMax) noexcept;
 
+/// Fast shadow-only intersection in canonical unit local space that skips computing normalized
+/// surface normals. Returns true on a valid hit in [tMin, tMax] and outputs `outT` and
+/// `outFrontFace` (for transmissive entry-face checks).
+[[nodiscard]] bool intersectUnitPrimitiveShadow(PrimitiveType type, const core::Ray& localRay,
+                                                float tMin, float tMax, float& outT,
+                                                bool& outFrontFace) noexcept;
+
 struct WorldHit {
     bool hit = false;
     float t = 0.0f;

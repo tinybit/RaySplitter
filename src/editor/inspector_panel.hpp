@@ -21,17 +21,18 @@ public:
 
 private:
     [[nodiscard]] glm::vec3 resolveCameraFocusTarget(const scene::Scene& scene) const noexcept;
-    bool drawTransformEditor(core::Transform& transform, const scene::Scene& scene,
+    bool drawTransformEditor(core::Transform& transform, scene::Scene& scene,
                              scene::UndoStack& undoStack, const char* undoLabel);
     bool drawObjectInspector(scene::Scene& scene, scene::SceneObject& obj,
                              scene::UndoStack& undoStack);
     bool drawLightInspector(scene::Scene& scene, scene::Light& light, scene::UndoStack& undoStack);
     bool drawCameraInspector(scene::Scene& scene, scene::UndoStack& undoStack);
 
-    /// Helper for ImGui widget edit-gesture coalescing (captures snapshot on activation, commits on
-    /// deactivation).
-    void trackWidgetUndo(const scene::Scene& sceneBeforeWidget, bool editedThisFrame,
-                         scene::UndoStack& undoStack, const char* label);
+    /// Lazy edit-gesture coalescing helper: captures a Scene snapshot ONLY when a widget is
+    /// activated or edited (zero per-frame Scene copies while idle).
+    template <typename T>
+    void trackLazyFieldUndo(scene::Scene& scene, T& field, const T& prevValue, bool editedThisFrame,
+                            scene::UndoStack& undoStack, const char* label);
 
     std::optional<scene::Scene> m_activeEditSnapshot;
     std::string m_activeEditLabel;

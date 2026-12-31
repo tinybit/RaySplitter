@@ -3,8 +3,8 @@
 #include <atomic>
 #include <cstdint>
 #include <glm/glm.hpp>
-#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <vector>
 
@@ -63,7 +63,7 @@ public:
     [[nodiscard]] std::span<const uint8_t> rgba8Pixels() const noexcept { return m_rgba8; }
 
 private:
-    mutable std::mutex m_mutex;
+    mutable std::shared_mutex m_mutex;
     uint32_t m_width = 0;
     uint32_t m_height = 0;
     std::vector<glm::vec3> m_linearRgb;

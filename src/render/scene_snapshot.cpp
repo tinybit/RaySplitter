@@ -1,5 +1,7 @@
 #include "render/render_engine.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <utility>
 
 namespace rs::render {
@@ -47,8 +49,7 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
 
     const auto& sceneObjects = scene.objects();
     snapshot->objects.reserve(sceneObjects.size());
-    std::vector<core::Aabb> worldBounds;
-    worldBounds.reserve(sceneObjects.size());
+    snapshot->worldAabbs.reserve(sceneObjects.size());
     for (const scene::SceneObject& obj : sceneObjects) {
         if (!obj.visible) {
             continue;
@@ -60,23 +61,50 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
         compiled.invModelMatrix = glm::inverse(compiled.modelMatrix);
         compiled.normalMatrix = glm::transpose(glm::inverse(glm::mat3{compiled.modelMatrix}));
         compiled.worldAabb = computeWorldAabb(obj.primitive, compiled.modelMatrix);
-        compiled.material = scene.resolveMaterial(obj.materialId);
+
+        scene::Material mat = scene.resolveMaterial(obj.materialId);
+        mat.albedo = glm::max(mat.albedo, glm::vec3{0.0f});
+        mat.specular = glm::max(mat.specular, glm::vec3{0.0f});
+        mat.emission = glm::max(mat.emission, glm::vec3{0.0f});
+        mat.shininess = std::clamp(mat.shininess, 2.0f, 512.0f);
+        mat.reflectivity = std::clamp(mat.reflectivity, 0.0f, 1.0f);
+        mat.transmission = std::clamp(mat.transmission, 0.0f, 1.0f);
+        mat.metallic = std::clamp(mat.metallic, 0.0f, 1.0f);
+        mat.ior = std::max(mat.ior, 1.0001f);
+        compiled.material = std::move(mat);
+
         if (compiled.material.transmission > 1e-4f) {
             snapshot->hasTransmissiveObjects = true;
         }
-        worldBounds.push_back(compiled.worldAabb);
+        snapshot->worldAabbs.push_back(compiled.worldAabb);
         snapshot->objects.push_back(std::move(compiled));
     }
 
-    snapshot->bvh.build(worldBounds);
+    // Object-level analytic primitives are far heavier than ray-box tests, so tighter leaves (<=2)
+    // and higher intersection cost produce significantly faster TLAS traversal on large scenes.
+    scene::BvhBuildOptions bvhOpts{};
+    bvhOpts.maxLeafPrimitives = 2;
+    bvhOpts.intersectionCost = 4.0f;
+    snapshot->bvh.build(snapshot->worldAabbs, bvhOpts);
 
     const auto& sceneLights = scene.lights();
     snapshot->lights.reserve(sceneLights.size());
+    snapshot->compiledLights.reserve(sceneLights.size());
     for (const scene::Light& light : sceneLights) {
         if (!light.enabled) {
             continue;
         }
         snapshot->lights.push_back(light);
+        if (std::isfinite(light.intensity) && light.intensity > 0.0f) {
+            CompiledLight cl{};
+            cl.type = light.type;
+            cl.position = light.transform.position;
+            cl.dirToLight = (light.type == scene::LightType::Directional)
+                                ? -light.worldDirection()
+                                : glm::vec3{0.0f, 1.0f, 0.0f};
+            cl.radiance = glm::max(light.color, glm::vec3{0.0f}) * light.intensity;
+            snapshot->compiledLights.push_back(cl);
+        }
     }
 
     return snapshot;

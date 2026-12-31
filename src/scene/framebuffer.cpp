@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstring>
 #include <mutex>
+#include <shared_mutex>
 
 namespace rs::scene {
 
@@ -179,7 +180,9 @@ void Framebuffer::writeTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uint32
         encodePixelToRgba8(&encodedRgba[i * 4u], linearTile[i], safeExposure, acesToneMap);
     }
 
-    std::scoped_lock lock(m_mutex);
+    // Workers write strictly disjoint tile rectangles, so shared_lock lets all worker threads
+    // commit tiles concurrently while exclusive locks serialize resize/clear/copyRgba8 snapshots.
+    std::shared_lock lock(m_mutex);
     if (m_width == 0 || m_height == 0 || x0 >= m_width || y0 >= m_height) {
         return;
     }
@@ -228,7 +231,9 @@ void Framebuffer::writeMaskedTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, 
         }
     }
 
-    std::scoped_lock lock(m_mutex);
+    // Workers write strictly disjoint tile rectangles, so shared_lock lets all worker threads
+    // commit tiles concurrently while exclusive locks serialize resize/clear/copyRgba8 snapshots.
+    std::shared_lock lock(m_mutex);
     if (m_width == 0 || m_height == 0 || x0 >= m_width || y0 >= m_height) {
         return;
     }

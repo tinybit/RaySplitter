@@ -48,6 +48,15 @@ TEST_CASE("Unit Sphere analytic intersection", "[primitives]") {
         CHECK_FALSE(hit.frontFace);
         checkVec3Near(hit.normal, glm::vec3{-1.0f, 0.0f, 0.0f});
     }
+
+    SECTION("Far-origin orthographic ray avoids float32 discriminant cancellation") {
+        const Ray farRay{{0.0f, 0.0f, 4096.0f}, {0.0f, 0.0f, -1.0f}};
+        const LocalHit hit = intersectUnitPrimitive(PrimitiveType::Sphere, farRay, kTMin, kTMax);
+        REQUIRE(hit.hit);
+        CHECK(hit.t == Catch::Approx(4095.5f).margin(1e-3f));
+        CHECK(hit.frontFace);
+        checkVec3Near(hit.normal, glm::vec3{0.0f, 0.0f, 1.0f});
+    }
 }
 
 TEST_CASE("Unit Box analytic intersection", "[primitives]") {
