@@ -81,6 +81,7 @@ private:
     scene::Scene m_scene;
     scene::Selection m_selection{};
     scene::UndoStack m_undoStack{};
+    uint64_t m_sceneVersion = 1;
     bool m_dirty = false;
     bool m_wasRendering = false;
     bool m_showScenePanel = true;

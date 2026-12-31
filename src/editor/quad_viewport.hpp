@@ -1,6 +1,7 @@
 #pragma once
 
 #include "editor/transform_gizmo.hpp"
+#include "editor/viewport_preview.hpp"
 #include "gfx/viewport_backend.hpp"
 #include "scene/camera.hpp"
 #include "scene/picking.hpp"
@@ -10,6 +11,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 namespace rs::editor {
 
@@ -31,6 +33,7 @@ struct ViewportPaneState {
     gfx::ShadingMode shadingMode = gfx::ShadingMode::Shaded;
     bool showGrid = true;
     bool lockToRenderCamera = false;
+    bool showRenderPreview = false;
     scene::Camera camera{};
 
     // Orbit angles for perspective view mode (degrees)
@@ -40,19 +43,29 @@ struct ViewportPaneState {
 };
 
 /// Manages the 2x2 Quad Viewport (Top, Front, Right ortho + Perspective/Render Camera),
-/// interactive navigation, CPU ray-picking, unified native TransformGizmo, and maximize toggle.
+/// interactive navigation, CPU ray-picking, unified native TransformGizmo, maximize toggle,
+/// and live in-viewport ray-traced Render Preview (IPR).
 class QuadViewport {
 public:
     QuadViewport();
+    ~QuadViewport();
+
+    QuadViewport(const QuadViewport&) = delete;
+    QuadViewport& operator=(const QuadViewport&) = delete;
 
     void resetCameras();
     void frameSelection(const scene::Scene& scene, const scene::Selection& selection,
                         bool allPanes);
 
+    /// Cancels any active viewport preview worker threads cleanly (call before GPU teardown).
+    void shutdown();
+
     /// Draws the central Quad Viewport panel (or single maximized viewport).
-    /// Returns true if the scene was mutated (e.g., via gizmo drag or camera view navigation).
+    /// Increments `sceneVersion` and returns true if the scene was mutated (e.g., via gizmo drag
+    /// or locked Render Camera navigation).
     bool draw(scene::Scene& scene, scene::Selection& selection, scene::UndoStack& undoStack,
-              gfx::IViewportBackend& backend);
+              gfx::IViewportBackend& backend, uint64_t& sceneVersion,
+              std::string_view preferredEngineId);
 
     void setTool(GizmoTool tool) noexcept { m_gizmoSettings.tool = tool; }
     [[nodiscard]] GizmoTool tool() const noexcept { return m_gizmoSettings.tool; }
@@ -87,12 +100,17 @@ public:
 private:
     void applyViewMode(ViewportPaneState& pane, ViewportViewMode mode, bool resetTarget) const;
     void syncPerspectiveOrbitCamera(ViewportPaneState& pane) const;
+    [[nodiscard]] bool hasAnyActivePreviewPane() const noexcept;
+    [[nodiscard]] bool isPreviewInteracting() const noexcept;
     bool drawSinglePane(uint32_t slot, float logicalWidth, float logicalHeight, scene::Scene& scene,
                         scene::Selection& selection, scene::UndoStack& undoStack,
-                        gfx::IViewportBackend& backend);
+                        gfx::IViewportBackend& backend, uint32_t& outPreviewFrameW,
+                        uint32_t& outPreviewFrameH);
     bool handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, scene::Scene& scene,
                               scene::UndoStack& undoStack, glm::vec2 imageMin, float logicalWidth,
-                              float logicalHeight, bool isHovered, bool leftPanActive);
+                              float logicalHeight, glm::vec2 frameMin, glm::vec2 frameSize,
+                              const scene::Camera& adjustedRenderCam, bool isHovered,
+                              bool leftPanActive);
 
     std::array<ViewportPaneState, 4> m_panes;
     uint32_t m_activeSlot = 3;
@@ -100,6 +118,12 @@ private:
 
     GizmoSettings m_gizmoSettings{};
     TransformGizmo m_gizmo{};
+
+    // Live in-viewport ray-traced Render Preview (IPR) shared across Render Camera panes
+    ViewportPreview m_viewportPreview{};
+    ViewportPreviewStatus m_previewStatus{};
+    uint32_t m_lastPreviewFrameW = 0;
+    uint32_t m_lastPreviewFrameH = 0;
 
     // 1-finger Left-drag viewport panning state (distinguishes quick click pick vs pan drag)
     std::optional<uint32_t> m_leftPanArmedSlot;

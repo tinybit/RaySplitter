@@ -162,9 +162,18 @@ bool drawPaneIconButton(const char* id, PaneIcon icon, bool active, const char* 
     return clicked;
 }
 
-void drawRenderCameraFramingGuides(ImDrawList* drawList, ImVec2 imageMin, float canvasW,
-                                   float canvasH, float viewportAspect,
-                                   const scene::RenderSettings& settings) {
+struct RenderCameraFrameRect {
+    ImVec2 min{0.0f, 0.0f};
+    ImVec2 max{0.0f, 0.0f};
+    float width = 1.0f;
+    float height = 1.0f;
+    float padX = 0.0f;
+    float padY = 0.0f;
+};
+
+[[nodiscard]] RenderCameraFrameRect
+computeRenderCameraFrameRect(ImVec2 imageMin, float canvasW, float canvasH, float viewportAspect,
+                             const scene::RenderSettings& settings) noexcept {
     const float targetAspect = std::max(0.01f, settings.aspectRatio());
     float frameW = canvasW;
     float frameH = canvasH;
@@ -173,36 +182,205 @@ void drawRenderCameraFramingGuides(ImDrawList* drawList, ImVec2 imageMin, float 
     } else {
         frameH = canvasW / targetAspect;
     }
-
     const float padX = (canvasW - frameW) * 0.5f;
     const float padY = (canvasH - frameH) * 0.5f;
     const ImVec2 frameMin(imageMin.x + padX, imageMin.y + padY);
     const ImVec2 frameMax(frameMin.x + frameW, frameMin.y + frameH);
+    return RenderCameraFrameRect{frameMin, frameMax, frameW, frameH, padX, padY};
+}
+
+/// Adjusts the Render Camera's vertical extent when the viewport is narrower than the render
+/// aspect ratio (`viewportAspect < targetAspect`) so the OpenGL projection, TransformGizmo, and
+/// CPU picking match the ray-traced image inside `[frameMin, frameMax]` pixel-for-pixel.
+[[nodiscard]] scene::Camera makeAspectMatchedRenderCamera(const scene::Camera& renderCam,
+                                                          float viewportAspect,
+                                                          float targetAspect) noexcept {
+    scene::Camera adjusted = renderCam;
+    const float safeTarget = std::max(0.01f, targetAspect);
+    if (viewportAspect > 1e-4f && viewportAspect < safeTarget) {
+        const float scale = safeTarget / viewportAspect;
+        if (adjusted.projection == scene::ProjectionType::Perspective) {
+            const float halfRad =
+                std::clamp(adjusted.fovYDeg, 1.0f, 179.0f) * 0.5f * core::kDegToRad;
+            const float adjustedHalfRad = std::atan(std::tan(halfRad) * scale);
+            adjusted.fovYDeg = std::clamp(adjustedHalfRad * 2.0f * core::kRadToDeg, 1.0f, 179.0f);
+        } else {
+            adjusted.orthoHalfHeight *= scale;
+        }
+    }
+    return adjusted;
+}
+
+[[nodiscard]] bool drawRenderPreviewToggleButton(bool active, bool isRendering, bool compact) {
+    const char* label = compact ? "Preview" : (active ? "Live Preview" : "Render Preview");
+    const ImVec2 textSz = ImGui::CalcTextSize(label);
+    constexpr float kPadLeft = 7.0f;
+    constexpr float kIconW = 10.0f;
+    constexpr float kIconGap = 5.0f;
+    constexpr float kPadRight = 8.0f;
+    const float btnW = kPadLeft + kIconW + kIconGap + textSz.x + kPadRight;
+    const float btnH = ImGui::GetFrameHeight();
+
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3.0f);
+    if (active) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.11f, 0.68f, 0.37f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.15f, 0.78f, 0.44f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.09f, 0.56f, 0.30f, 1.0f));
+    } else {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.10f, 0.58f, 0.32f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.14f, 0.70f, 0.39f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.08f, 0.48f, 0.26f, 1.0f));
+    }
+
+    const bool clicked = ImGui::Button("##PaneRenderPreview", ImVec2(btnW, btnH));
+
+    const ImVec2 bMin = ImGui::GetItemRectMin();
+    const ImVec2 bMax = ImGui::GetItemRectMax();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    if (active) {
+        dl->AddRect(bMin, bMax, IM_COL32(150, 255, 200, 230), 3.0f, 0, 1.25f);
+    } else {
+        dl->AddRect(bMin, bMax, IM_COL32(95, 235, 155, 145), 3.0f, 0, 1.0f);
+    }
+
+    const float iconCx = std::floor(bMin.x + kPadLeft + kIconW * 0.5f) + 0.5f;
+    const float iconCy = std::floor((bMin.y + bMax.y) * 0.5f) + 0.5f;
+    if (active) {
+        const ImU32 haloCol =
+            isRendering ? IM_COL32(255, 255, 255, 125) : IM_COL32(215, 255, 230, 85);
+        dl->AddCircleFilled(ImVec2(iconCx, iconCy), 4.6f, haloCol, 14);
+        dl->AddCircleFilled(ImVec2(iconCx, iconCy), 2.8f, IM_COL32(255, 255, 255, 250), 12);
+    } else {
+        // Crisp right-pointing play triangle
+        dl->AddTriangleFilled(ImVec2(iconCx - 2.6f, iconCy - 3.6f),
+                              ImVec2(iconCx - 2.6f, iconCy + 3.6f), ImVec2(iconCx + 3.6f, iconCy),
+                              IM_COL32(255, 255, 255, 248));
+    }
+
+    const float textX = bMin.x + kPadLeft + kIconW + kIconGap;
+    const float textY = std::floor((bMin.y + bMax.y - textSz.y) * 0.5f);
+    dl->AddText(ImVec2(textX, textY), IM_COL32(255, 255, 255, 252), label);
+
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar();
+
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+        ImGui::SetTooltip(
+            "%s", active ? "Live ray-traced preview active (click to return to OpenGL viewport)"
+                         : "Render live ray-traced preview directly over this viewport");
+    }
+    return clicked;
+}
+
+void drawRenderCameraFramingGuides(ImDrawList* drawList, ImVec2 imageMin, float canvasW,
+                                   float canvasH, const RenderCameraFrameRect& frame,
+                                   const scene::RenderSettings& settings, bool previewActive,
+                                   const ViewportPreviewStatus& previewStatus) {
     const ImVec2 imageMax(imageMin.x + canvasW, imageMin.y + canvasH);
 
     // Subtle letterbox/pillarbox dimming outside the WYSIWYG render frame.
-    const ImU32 maskCol = IM_COL32(0, 0, 0, 92);
-    if (padX > 1.0f) {
-        drawList->AddRectFilled(imageMin, ImVec2(frameMin.x, imageMax.y), maskCol);
-        drawList->AddRectFilled(ImVec2(frameMax.x, imageMin.y), imageMax, maskCol);
+    const ImU32 maskCol = IM_COL32(0, 0, 0, 96);
+    if (frame.padX > 1.0f) {
+        drawList->AddRectFilled(imageMin, ImVec2(frame.min.x, imageMax.y), maskCol);
+        drawList->AddRectFilled(ImVec2(frame.max.x, imageMin.y), imageMax, maskCol);
     }
-    if (padY > 1.0f) {
-        drawList->AddRectFilled(imageMin, ImVec2(imageMax.x, frameMin.y), maskCol);
-        drawList->AddRectFilled(ImVec2(frameMin.x, frameMax.y), imageMax, maskCol);
+    if (frame.padY > 1.0f) {
+        drawList->AddRectFilled(imageMin, ImVec2(imageMax.x, frame.min.y), maskCol);
+        drawList->AddRectFilled(ImVec2(frame.min.x, frame.max.y), imageMax, maskCol);
     }
 
-    drawList->AddRect(frameMin, frameMax, IM_COL32(250, 204, 72, 185), 0.0f, 0, 1.5f);
+    const ImU32 borderCol =
+        previewActive ? IM_COL32(46, 224, 128, 225) : IM_COL32(250, 204, 72, 185);
+    drawList->AddRect(frame.min, frame.max, borderCol, 0.0f, 0, 1.5f);
+
+    if (previewActive && previewStatus.isRendering && !previewStatus.isDraft &&
+        previewStatus.progress > 0.0f && previewStatus.progress < 0.999f) {
+        const float barW = std::clamp(previewStatus.progress, 0.0f, 1.0f) * frame.width;
+        drawList->AddRectFilled(ImVec2(frame.min.x, frame.min.y),
+                                ImVec2(frame.min.x + barW, frame.min.y + 2.5f),
+                                IM_COL32(46, 232, 134, 240));
+    }
 
     char resLabel[48]{};
     std::snprintf(resLabel, sizeof(resLabel), "%ux%u", settings.width, settings.height);
-    drawList->AddText(ImVec2(frameMin.x + 6.0f, frameMin.y + 4.0f), IM_COL32(250, 214, 102, 220),
-                      resLabel);
+    if (previewActive) {
+        const ImVec2 resSz = ImGui::CalcTextSize(resLabel);
+        const ImVec2 pMin(frame.min.x + 5.0f, frame.min.y + 4.0f);
+        const ImVec2 pMax(pMin.x + resSz.x + 10.0f, pMin.y + resSz.y + 4.0f);
+        drawList->AddRectFilled(pMin, pMax, IM_COL32(12, 16, 18, 175), 3.0f);
+        drawList->AddText(ImVec2(pMin.x + 5.0f, pMin.y + 2.0f), IM_COL32(250, 214, 102, 235),
+                          resLabel);
+
+        // Top-right live ray-trace telemetry pill
+        char liveBuf[96]{};
+        if (previewStatus.isRendering && !previewStatus.isDraft) {
+            const int pct =
+                std::clamp(static_cast<int>(std::lround(previewStatus.progress * 100.0f)), 0, 100);
+            std::snprintf(liveBuf, sizeof(liveBuf), "LIVE  %s  %d%%",
+                          previewStatus.engineShortName.c_str(), pct);
+        } else if (previewStatus.lastRenderMs > 0.0) {
+            std::snprintf(liveBuf, sizeof(liveBuf), "LIVE  %s  %.1f ms",
+                          previewStatus.engineShortName.c_str(), previewStatus.lastRenderMs);
+        } else {
+            std::snprintf(liveBuf, sizeof(liveBuf), "LIVE  %s",
+                          previewStatus.engineShortName.c_str());
+        }
+        const ImVec2 liveSz = ImGui::CalcTextSize(liveBuf);
+        constexpr float kDotR = 3.0f;
+        const float pillW = 8.0f + kDotR * 2.0f + 6.0f + liveSz.x + 7.0f;
+        const float pillH = liveSz.y + 4.0f;
+        const ImVec2 lpMax(frame.max.x - 5.0f, frame.min.y + 4.0f + pillH);
+        const ImVec2 lpMin(lpMax.x - pillW, frame.min.y + 4.0f);
+        if (lpMin.x > pMax.x + 8.0f) {
+            drawList->AddRectFilled(lpMin, lpMax, IM_COL32(10, 24, 17, 195), 3.0f);
+            drawList->AddRect(lpMin, lpMax, IM_COL32(46, 224, 128, 165), 3.0f, 0, 1.0f);
+            drawList->AddCircleFilled(ImVec2(lpMin.x + 8.0f + kDotR, (lpMin.y + lpMax.y) * 0.5f),
+                                      kDotR, IM_COL32(46, 236, 136, 250), 12);
+            drawList->AddText(ImVec2(lpMin.x + 8.0f + kDotR * 2.0f + 6.0f, lpMin.y + 2.0f),
+                              IM_COL32(215, 252, 230, 245), liveBuf);
+        }
+    } else {
+        drawList->AddText(ImVec2(frame.min.x + 6.0f, frame.min.y + 4.0f),
+                          IM_COL32(250, 214, 102, 220), resLabel);
+    }
 }
 
 } // namespace
 
 QuadViewport::QuadViewport() {
     resetCameras();
+}
+
+QuadViewport::~QuadViewport() {
+    shutdown();
+}
+
+void QuadViewport::shutdown() {
+    m_viewportPreview.shutdown();
+    m_previewStatus = {};
+    m_lastPreviewFrameW = 0;
+    m_lastPreviewFrameH = 0;
+}
+
+bool QuadViewport::hasAnyActivePreviewPane() const noexcept {
+    if (m_maximizedSlot.has_value() && *m_maximizedSlot < 4) {
+        const auto& pane = m_panes[*m_maximizedSlot];
+        return pane.lockToRenderCamera && pane.showRenderPreview;
+    }
+    for (const auto& pane : m_panes) {
+        if (pane.lockToRenderCamera && pane.showRenderPreview) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool QuadViewport::isPreviewInteracting() const noexcept {
+    return m_gizmo.isActive() || m_renderCamDragging || m_pinchActive ||
+           ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
+           ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
+           ImGui::IsMouseDown(ImGuiMouseButton_Middle);
 }
 
 void QuadViewport::applyViewMode(ViewportPaneState& pane, ViewportViewMode mode,
@@ -213,6 +391,9 @@ void QuadViewport::applyViewMode(ViewportPaneState& pane, ViewportViewMode mode,
 
     pane.viewMode = mode;
     pane.lockToRenderCamera = (mode == ViewportViewMode::RenderCamera);
+    if (!pane.lockToRenderCamera) {
+        pane.showRenderPreview = false;
+    }
 
     if (mode == ViewportViewMode::Perspective || mode == ViewportViewMode::RenderCamera) {
         pane.isOrtho = false;
@@ -403,7 +584,8 @@ void QuadViewport::syncPerspectiveOrbitCamera(ViewportPaneState& pane) const {
 }
 
 bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
-                        scene::UndoStack& undoStack, gfx::IViewportBackend& backend) {
+                        scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
+                        uint64_t& sceneVersion, std::string_view preferredEngineId) {
     // Permanently hide the Viewports dock tab bar (with no corner unhide triangle).
     ImGuiWindowClass viewportWindowClass{};
     viewportWindowClass.DockNodeFlagsOverrideSet = ImGuiDockNodeFlags_NoTabBar;
@@ -416,29 +598,53 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
     ImGui::PopStyleVar();
 
     if (!open) {
+        m_viewportPreview.deactivate();
         ImGui::End();
         return false;
     }
 
+    // Harvest any preview render that completed between frames so it displays with zero extra
+    // frame latency on this exact draw pass.
+    const bool hadPreviewAtTop =
+        hasAnyActivePreviewPane() && m_lastPreviewFrameW > 0 && m_lastPreviewFrameH > 0;
+    if (hadPreviewAtTop) {
+        m_previewStatus =
+            m_viewportPreview.update(scene, sceneVersion, preferredEngineId, m_lastPreviewFrameW,
+                                     m_lastPreviewFrameH, isPreviewInteracting(), backend);
+    }
+
     bool sceneMutated = false;
+    uint32_t maxPreviewFrameW = 0;
+    uint32_t maxPreviewFrameH = 0;
+    auto accumulatePreviewDim = [&](uint32_t w, uint32_t h) {
+        maxPreviewFrameW = std::max(maxPreviewFrameW, w);
+        maxPreviewFrameH = std::max(maxPreviewFrameH, h);
+    };
+
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     if (avail.x >= 8.0f && avail.y >= 8.0f) {
         if (m_maximizedSlot.has_value() && *m_maximizedSlot < 4) {
+            uint32_t pw = 0;
+            uint32_t ph = 0;
             sceneMutated |= drawSinglePane(*m_maximizedSlot, avail.x, avail.y, scene, selection,
-                                           undoStack, backend);
+                                           undoStack, backend, pw, ph);
+            accumulatePreviewDim(pw, ph);
         } else {
             constexpr float kGap = 4.0f;
             const float cellW = std::max(1.0f, (avail.x - kGap) * 0.5f);
             const float cellH = std::max(1.0f, (avail.y - kGap) * 0.5f);
 
             ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(kGap, kGap));
-            sceneMutated |= drawSinglePane(0, cellW, cellH, scene, selection, undoStack, backend);
-            ImGui::SameLine(0.0f, kGap);
-            sceneMutated |= drawSinglePane(1, cellW, cellH, scene, selection, undoStack, backend);
-
-            sceneMutated |= drawSinglePane(2, cellW, cellH, scene, selection, undoStack, backend);
-            ImGui::SameLine(0.0f, kGap);
-            sceneMutated |= drawSinglePane(3, cellW, cellH, scene, selection, undoStack, backend);
+            for (uint32_t slot = 0; slot < 4; ++slot) {
+                if (slot == 1 || slot == 3) {
+                    ImGui::SameLine(0.0f, kGap);
+                }
+                uint32_t pw = 0;
+                uint32_t ph = 0;
+                sceneMutated |= drawSinglePane(slot, cellW, cellH, scene, selection, undoStack,
+                                               backend, pw, ph);
+                accumulatePreviewDim(pw, ph);
+            }
             ImGui::PopStyleVar();
         }
     }
@@ -477,13 +683,35 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
     // Consume accumulated per-frame pinch scale cleanly so it never replays on the next frame.
     m_pendingPinchScale = 1.0f;
 
+    if (sceneMutated) {
+        ++sceneVersion;
+    }
+
+    m_lastPreviewFrameW = maxPreviewFrameW;
+    m_lastPreviewFrameH = maxPreviewFrameH;
+    const bool hasPreviewNow =
+        hasAnyActivePreviewPane() && maxPreviewFrameW > 0 && maxPreviewFrameH > 0;
+    if (!hasPreviewNow) {
+        m_viewportPreview.deactivate();
+        m_previewStatus = {};
+    } else if (!hadPreviewAtTop || sceneMutated) {
+        // Launch immediately on the same frame the user clicks Render Preview ON or moves a
+        // gizmo/camera so the GPU/CPU starts tracing with zero extra frame latency.
+        m_previewStatus =
+            m_viewportPreview.update(scene, sceneVersion, preferredEngineId, maxPreviewFrameW,
+                                     maxPreviewFrameH, isPreviewInteracting(), backend);
+    }
+
     ImGui::End();
     return sceneMutated;
 }
 
 bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logicalHeight,
                                   scene::Scene& scene, scene::Selection& selection,
-                                  scene::UndoStack& undoStack, gfx::IViewportBackend& backend) {
+                                  scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
+                                  uint32_t& outPreviewFrameW, uint32_t& outPreviewFrameH) {
+    outPreviewFrameW = 0;
+    outPreviewFrameH = 0;
     auto& pane = m_panes[slot];
     const bool isActive = (slot == m_activeSlot);
     const bool viewingRenderCam = pane.lockToRenderCamera;
@@ -567,6 +795,18 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
         const float groupW = static_cast<float>(kButtonCount) * kBtnW +
                              static_cast<float>(kButtonCount - 1) * kBtnGap;
         const float rightX = ImGui::GetWindowContentRegionMax().x - groupW;
+
+        if (pane.lockToRenderCamera) {
+            ImGui::SameLine(0.0f, 6.0f);
+            const float availForPreview = rightX - ImGui::GetCursorPosX() - 6.0f;
+            const bool compactBtn = (availForPreview < 126.0f);
+            if (drawRenderPreviewToggleButton(pane.showRenderPreview, m_previewStatus.isRendering,
+                                              compactBtn)) {
+                pane.showRenderPreview = !pane.showRenderPreview;
+                m_activeSlot = slot;
+            }
+        }
+
         if (rightX > ImGui::GetCursorPosX() + 6.0f) {
             ImGui::SameLine(rightX);
         } else {
@@ -609,6 +849,7 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
         ImGui::PopStyleVar(2);
     }
 
+    const bool isRenderCam = pane.lockToRenderCamera;
     const ImVec2 canvasAvail = ImGui::GetContentRegionAvail();
     const float canvasW = std::max(1.0f, canvasAvail.x);
     const float canvasH = std::max(1.0f, canvasAvail.y);
@@ -623,7 +864,19 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     const uint32_t pixelW = std::max(1u, static_cast<uint32_t>(std::lround(canvasW * fbScaleX)));
     const uint32_t pixelH = std::max(1u, static_cast<uint32_t>(std::lround(canvasH * fbScaleY)));
 
-    const scene::Camera& activeCam = viewingRenderCam ? scene.renderCamera() : pane.camera;
+    const ImVec2 imageMin = ImGui::GetCursorScreenPos();
+    const RenderCameraFrameRect renderFrame =
+        computeRenderCameraFrameRect(imageMin, canvasW, canvasH, aspect, scene.renderSettings());
+    const scene::Camera adjustedRenderCam = makeAspectMatchedRenderCamera(
+        scene.renderCamera(), aspect, scene.renderSettings().aspectRatio());
+    const scene::Camera& activeCam = isRenderCam ? adjustedRenderCam : pane.camera;
+
+    if (isRenderCam && pane.showRenderPreview) {
+        outPreviewFrameW =
+            std::max(1u, static_cast<uint32_t>(std::lround(renderFrame.width * fbScaleX)));
+        outPreviewFrameH =
+            std::max(1u, static_cast<uint32_t>(std::lround(renderFrame.height * fbScaleY)));
+    }
 
     gfx::ViewportRenderRequest req{};
     req.viewportSlot = slot;
@@ -633,14 +886,13 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     req.shadingMode = pane.shadingMode;
     req.showGrid = pane.showGrid;
     req.gridPlane = pane.gridPlane;
-    req.showRenderCameraFrustum = !viewingRenderCam;
+    req.showRenderCameraFrustum = !isRenderCam;
     req.showLightGizmos = true;
     req.renderCameraAspect = scene.renderSettings().aspectRatio();
     req.selection = selection;
     req.clearColor =
-        viewingRenderCam ? scene.renderSettings().backgroundColor : glm::vec3{0.13f, 0.14f, 0.16f};
+        isRenderCam ? scene.renderSettings().backgroundColor : glm::vec3{0.13f, 0.14f, 0.16f};
 
-    const ImVec2 imageMin = ImGui::GetCursorScreenPos();
     const gfx::ViewportTexture tex = backend.renderViewport(scene, req);
     if (tex.valid()) {
         ImGui::Image(tex.textureId, ImVec2(canvasW, canvasH), ImVec2(tex.uv0.x, tex.uv0.y),
@@ -656,9 +908,18 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
         m_activeSlot = slot;
     }
 
-    if (viewingRenderCam) {
-        drawRenderCameraFramingGuides(ImGui::GetWindowDrawList(), imageMin, canvasW, canvasH,
-                                      aspect, scene.renderSettings());
+    if (isRenderCam) {
+        ImDrawList* drawList = ImGui::GetWindowDrawList();
+        if (pane.showRenderPreview && m_previewStatus.hasTexture &&
+            m_previewStatus.texture.valid()) {
+            drawList->AddImage(
+                m_previewStatus.texture.textureId, renderFrame.min, renderFrame.max,
+                ImVec2(m_previewStatus.texture.uv0.x, m_previewStatus.texture.uv0.y),
+                ImVec2(m_previewStatus.texture.uv1.x, m_previewStatus.texture.uv1.y));
+        }
+        drawRenderCameraFramingGuides(drawList, imageMin, canvasW, canvasH, renderFrame,
+                                      scene.renderSettings(), pane.showRenderPreview,
+                                      m_previewStatus);
     }
 
     // Subtle bottom-left selected-entity HUD tag on the active viewport (so even when zoomed
@@ -746,7 +1007,9 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     if (!gizmoActiveBefore && !gizmoActiveAfter && !gizmoUsing && !leftPanOwnsOtherPane) {
         sceneMutated |=
             handlePaneNavigation(slot, pane, scene, undoStack, glm::vec2{imageMin.x, imageMin.y},
-                                 canvasW, canvasH, imageHovered, leftPanForThisPane);
+                                 canvasW, canvasH, glm::vec2{renderFrame.min.x, renderFrame.min.y},
+                                 glm::vec2{renderFrame.width, renderFrame.height},
+                                 adjustedRenderCam, imageHovered, leftPanForThisPane);
     }
 
     // CPU ray-picking on clean short left-click release that STARTED outside any gizmo handle in
@@ -769,7 +1032,7 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
                 const core::Ray ray = activeCam.screenPointToRay(uv01, aspect);
                 scene::PickOptions pickOpts{};
                 pickOpts.includeLights = true;
-                pickOpts.includeRenderCamera = !viewingRenderCam;
+                pickOpts.includeRenderCamera = !isRenderCam;
                 const scene::PickResult pick = scene::pickScene(scene, ray, pickOpts);
                 selection = pick.selection;
             }
@@ -782,8 +1045,9 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
 
 bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, scene::Scene& scene,
                                         scene::UndoStack& undoStack, glm::vec2 imageMin,
-                                        float logicalWidth, float logicalHeight, bool isHovered,
-                                        bool leftPanActive) {
+                                        float logicalWidth, float logicalHeight, glm::vec2 frameMin,
+                                        glm::vec2 frameSize, const scene::Camera& adjustedRenderCam,
+                                        bool isHovered, bool leftPanActive) {
     (void)slot;
     if (!isHovered && !leftPanActive) {
         return false;
@@ -866,7 +1130,7 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
         bool mutated = false;
         if (cam.projection == scene::ProjectionType::Orthographic) {
             if (panDrag && hasDragMotion) {
-                const float worldPerPixel = (2.0f * cam.orthoHalfHeight) / safeHeight;
+                const float worldPerPixel = (2.0f * adjustedRenderCam.orthoHalfHeight) / safeHeight;
                 const glm::vec3 move =
                     (-cam.right() * io.MouseDelta.x + cam.orthoUp() * io.MouseDelta.y) *
                     worldPerPixel;
@@ -898,8 +1162,15 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
             }
 
             if (hasZoom) {
-                cam.zoomOrthographicAt(zoomFactor, cursorUv, aspect, kOrthoMinHalfHeight,
-                                       kOrthoMaxHalfHeight);
+                const float safeFrameW = std::max(1.0f, frameSize.x);
+                const float safeFrameH = std::max(1.0f, frameSize.y);
+                const glm::vec2 frameUv{
+                    (io.MousePos.x - frameMin.x) / safeFrameW,
+                    (io.MousePos.y - frameMin.y) / safeFrameH,
+                };
+                cam.zoomOrthographicAt(zoomFactor, frameUv,
+                                       std::max(0.01f, scene.renderSettings().aspectRatio()),
+                                       kOrthoMinHalfHeight, kOrthoMaxHalfHeight);
                 mutated = true;
             }
         } else {
@@ -911,7 +1182,7 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
             }
 
             if (panDrag && hasDragMotion) {
-                const float clampedFov = std::clamp(cam.fovYDeg, 1.0f, 179.0f);
+                const float clampedFov = std::clamp(adjustedRenderCam.fovYDeg, 1.0f, 179.0f);
                 const float panScale =
                     (2.0f * dist * std::tan(clampedFov * 0.5f * core::kDegToRad)) / safeHeight;
                 const glm::vec3 move =
