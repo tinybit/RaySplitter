@@ -17,6 +17,7 @@ enum class FileDialogAction {
     OpenScene,
     SaveScene,
     SavePng,
+    ExportGlb,
     ImportModel,
     OpenTextureAlbedo,
     OpenTextureNormal,
@@ -43,6 +44,7 @@ public:
     void requestOpenScene(SDL_Window* window, const std::filesystem::path& defaultDir = {});
     void requestSaveScene(SDL_Window* window, const std::filesystem::path& defaultPath = {});
     void requestSavePng(SDL_Window* window, const std::filesystem::path& defaultPath = {});
+    void requestExportGlb(SDL_Window* window, const std::filesystem::path& defaultPath = {});
     void requestImportModel(SDL_Window* window, const std::filesystem::path& defaultDir = {});
     void requestOpenTexture(SDL_Window* window, FileDialogAction action,
                             core::MaterialId materialId,

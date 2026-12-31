@@ -1,8 +1,9 @@
 #include "editor/editor_app.hpp"
 
 #include "core/log.hpp"
+#include "io/gltf_export.hpp"
 #include "io/mesh_import.hpp"
-#include "io/scene_json.hpp"
+#include "io/scene_archive.hpp"
 #include "io/texture_io.hpp"
 #include "scene/light.hpp"
 #include "scene/primitive.hpp"
@@ -325,6 +326,19 @@ void drawToolbarDivider() {
     return hasExtensionInsensitive(path, ".png");
 }
 
+[[nodiscard]] bool hasGlbExtension(const std::filesystem::path& path) {
+    return hasExtensionInsensitive(path, ".glb");
+}
+
+[[nodiscard]] std::filesystem::path projectFileBaseStem(const std::filesystem::path& path) {
+    std::filesystem::path stem = path.stem();
+    // Strip the ".scene" suffix from "*.scene.json" so "demo.scene.json" -> "demo".
+    if (hasJsonExtension(path) && hasExtensionInsensitive(stem, ".scene") && !stem.stem().empty()) {
+        stem = stem.stem();
+    }
+    return stem;
+}
+
 [[nodiscard]] bool isSupportedModelExtension(const std::filesystem::path& path) {
     return hasExtensionInsensitive(path, ".obj") || hasExtensionInsensitive(path, ".gltf") ||
            hasExtensionInsensitive(path, ".glb");
@@ -333,8 +347,8 @@ void drawToolbarDivider() {
 [[nodiscard]] bool isErrorStatusMessage(std::string_view msg) noexcept {
     return msg.starts_with("Load failed") || msg.starts_with("Import failed") ||
            msg.starts_with("Save failed") || msg.starts_with("Dialog error") ||
-           msg.starts_with("PNG export failed") || msg.starts_with("Texture load failed") ||
-           msg.starts_with("Environment map load failed");
+           msg.starts_with("PNG export failed") || msg.starts_with("glTF export failed") ||
+           msg.starts_with("Texture load failed") || msg.starts_with("Environment map load failed");
 }
 
 [[nodiscard]] std::string makeUniqueGroupCopyName(const scene::Scene& scene,
@@ -666,6 +680,21 @@ void EditorApp::handleSdlEvent(const SDL_Event& event) {
     } else if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && m_window != nullptr &&
                event.window.windowID == mainWindowId) {
         m_running = false;
+    } else if (event.type == SDL_EVENT_DROP_FILE) {
+        if (event.drop.data != nullptr && event.drop.data[0] != '\0') {
+            if (m_quadViewport.isFlyModeActive()) {
+                m_quadViewport.exitFlyMode(m_scene, m_undoStack);
+                syncFlyMouseCapture();
+            }
+            const std::filesystem::path droppedPath = io::RecentFiles::utf8ToPath(event.drop.data);
+            if (io::hasRaySplitterArchiveExtension(droppedPath) || hasJsonExtension(droppedPath)) {
+                loadSceneFromDisk(droppedPath);
+            } else if (isSupportedModelExtension(droppedPath)) {
+                importModelFromDisk(droppedPath);
+            } else if (hasExtensionInsensitive(droppedPath, ".hdr")) {
+                loadEnvironmentMapFromDisk(droppedPath);
+            }
+        }
     } else if (event.type == SDL_EVENT_PINCH_BEGIN) {
         m_quadViewport.onPinchBegin();
     } else if (event.type == SDL_EVENT_PINCH_UPDATE) {
@@ -709,6 +738,9 @@ void EditorApp::processNativeMenuCommands() {
             break;
         case MenuCommand::FileSaveAs:
             actionSaveSceneAsDialog();
+            break;
+        case MenuCommand::FileExportGlb:
+            actionExportGlbDialog();
             break;
         case MenuCommand::FileQuit:
             m_running = false;
@@ -1017,6 +1049,10 @@ void EditorApp::drawMainMenuBar() {
         }
         if (ImGui::MenuItem("Save As...", mac ? "Shift+Cmd+S" : "Ctrl+Shift+S")) {
             actionSaveSceneAsDialog();
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Export glTF (.glb)...")) {
+            actionExportGlbDialog();
         }
         ImGui::Separator();
         if (ImGui::MenuItem("Quit", mac ? "Cmd+Q" : "Alt+F4")) {
@@ -1425,10 +1461,18 @@ void EditorApp::processCompletedFileDialogs() {
             break;
         case FileDialogAction::SaveScene: {
             std::filesystem::path savePath = dialogResult->path;
-            if (!hasJsonExtension(savePath)) {
-                savePath += ".scene.json";
+            if (!io::hasRaySplitterArchiveExtension(savePath) && !hasJsonExtension(savePath)) {
+                savePath += ".raysplitter";
             }
             saveSceneToDisk(savePath);
+            break;
+        }
+        case FileDialogAction::ExportGlb: {
+            std::filesystem::path glbPath = dialogResult->path;
+            if (!hasGlbExtension(glbPath)) {
+                glbPath += ".glb";
+            }
+            exportGlbToDisk(glbPath);
             break;
         }
         case FileDialogAction::SavePng: {
@@ -1629,20 +1673,30 @@ void EditorApp::actionSaveSceneAsDialog() {
         defaultPath = *m_currentFilePath;
     } else {
         const std::filesystem::path dir = defaultSceneDirectory();
-        defaultPath = dir.empty() ? std::filesystem::path("untitled.scene.json")
-                                  : (dir / "untitled.scene.json");
+        defaultPath = dir.empty() ? std::filesystem::path("untitled.raysplitter")
+                                  : (dir / "untitled.raysplitter");
     }
     m_fileDialogs.requestSaveScene(m_window, defaultPath);
+}
+
+void EditorApp::actionExportGlbDialog() {
+    std::filesystem::path glbName("scene.glb");
+    if (m_currentFilePath.has_value()) {
+        const std::filesystem::path stem = projectFileBaseStem(*m_currentFilePath);
+        if (!stem.empty()) {
+            glbName = stem;
+            glbName += ".glb";
+        }
+    }
+    const std::filesystem::path exportDir = defaultExportDirectory();
+    const std::filesystem::path defaultPath = exportDir.empty() ? glbName : (exportDir / glbName);
+    m_fileDialogs.requestExportGlb(m_window, defaultPath);
 }
 
 void EditorApp::actionSavePngDialog() {
     std::filesystem::path pngName("render.png");
     if (m_currentFilePath.has_value()) {
-        std::filesystem::path stem = m_currentFilePath->stem();
-        // Strip the ".scene" suffix from "*.scene.json" so "demo.scene.json" -> "demo.png".
-        if (hasExtensionInsensitive(stem, ".scene") && !stem.stem().empty()) {
-            stem = stem.stem();
-        }
+        const std::filesystem::path stem = projectFileBaseStem(*m_currentFilePath);
         if (!stem.empty()) {
             pngName = stem;
             pngName += ".png";
@@ -1975,10 +2029,11 @@ void EditorApp::actionClearRecentFiles() {
 }
 
 bool EditorApp::loadSceneFromDisk(const std::filesystem::path& path) {
-    auto loadResult = io::loadSceneFromFile(path);
+    auto loadResult = io::loadProjectFromFile(path);
     if (loadResult.isErr()) {
         core::logError("SceneIO", loadResult.error());
         m_statusMessage = "Load failed: " + loadResult.error();
+        showErrorDialog("Failed to Load Scene", loadResult.error());
         return false;
     }
 
@@ -2002,7 +2057,7 @@ bool EditorApp::loadSceneFromDisk(const std::filesystem::path& path) {
 }
 
 void EditorApp::saveSceneToDisk(const std::filesystem::path& path) {
-    auto saveResult = io::saveSceneToFile(m_scene, path);
+    auto saveResult = io::saveProjectToFile(m_scene, path);
     if (saveResult.isErr()) {
         core::logError("SceneIO", saveResult.error());
         m_statusMessage = "Save failed: " + saveResult.error();
@@ -2018,6 +2073,22 @@ void EditorApp::saveSceneToDisk(const std::filesystem::path& path) {
     recordRecentFile(path);
     m_statusMessage = "Saved " + pathToUtf8String(path.filename());
     updateWindowTitle();
+}
+
+void EditorApp::exportGlbToDisk(const std::filesystem::path& path) {
+    auto exportResult =
+        io::exportSceneToGlbFile(m_scene, path, io::GlbExportOptions{.skipHiddenObjects = true});
+    if (exportResult.isErr()) {
+        core::logError("GltfExport", exportResult.error());
+        m_statusMessage = "glTF export failed: " + exportResult.error();
+        showErrorDialog("Failed to Export glTF (.glb)", exportResult.error());
+        return;
+    }
+
+    if (!path.parent_path().empty()) {
+        m_lastExportDir = path.parent_path();
+    }
+    m_statusMessage = "Exported glTF: " + pathToUtf8String(path.filename());
 }
 
 bool EditorApp::openModelAsNewScene(const std::filesystem::path& path) {
@@ -2230,6 +2301,7 @@ void EditorApp::assignMaterialTextureFromDisk(core::MaterialId materialId,
     case FileDialogAction::OpenScene:
     case FileDialogAction::SaveScene:
     case FileDialogAction::SavePng:
+    case FileDialogAction::ExportGlb:
     case FileDialogAction::ImportModel:
     case FileDialogAction::OpenEnvironmentMap:
         return;
@@ -2266,6 +2338,7 @@ void EditorApp::assignMaterialTextureFromDisk(core::MaterialId materialId,
         case FileDialogAction::OpenScene:
         case FileDialogAction::SaveScene:
         case FileDialogAction::SavePng:
+        case FileDialogAction::ExportGlb:
         case FileDialogAction::ImportModel:
         case FileDialogAction::OpenEnvironmentMap:
             break;

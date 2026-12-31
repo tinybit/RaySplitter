@@ -158,6 +158,9 @@ bool NativeMenuBar::init() {
         [fileMenu addItem:makeCommandItem(@"Save As...", m_impl->target, MenuCommand::FileSaveAs,
                                           @"s",
                                           NSEventModifierFlagCommand | NSEventModifierFlagShift)];
+        [fileMenu addItem:[NSMenuItem separatorItem]];
+        [fileMenu addItem:makeCommandItem(@"Export glTF (.glb)...", m_impl->target,
+                                          MenuCommand::FileExportGlb)];
         fileMenuItem.submenu = fileMenu;
         [mainMenu addItem:fileMenuItem];
 
