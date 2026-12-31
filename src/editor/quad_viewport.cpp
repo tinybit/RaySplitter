@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <glm/gtc/matrix_transform.hpp>
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <string>
 #include <utility>
 
@@ -50,15 +51,113 @@ constexpr float kPickMaxDragDistanceSq = kLeftPanDragThresholdPx * kLeftPanDragT
     return gfx::ShadingMode::Shaded;
 }
 
-bool drawToggleButton(const char* label, bool active) {
+[[nodiscard]] const char* viewModeLabel(ViewportViewMode mode) noexcept {
+    switch (mode) {
+    case ViewportViewMode::Perspective:
+        return "Perspective";
+    case ViewportViewMode::RenderCamera:
+        return "Render Camera";
+    case ViewportViewMode::Top:
+        return "Top";
+    case ViewportViewMode::Bottom:
+        return "Bottom";
+    case ViewportViewMode::Front:
+        return "Front";
+    case ViewportViewMode::Back:
+        return "Back";
+    case ViewportViewMode::Right:
+        return "Right";
+    case ViewportViewMode::Left:
+        return "Left";
+    }
+    return "Perspective";
+}
+
+enum class PaneIcon {
+    Shaded,
+    Wireframe,
+    ShadedWireframe,
+    Grid,
+    Maximize,
+    Quad,
+};
+
+bool drawPaneIconButton(const char* id, PaneIcon icon, bool active, const char* tooltip) {
+    constexpr ImVec2 kBtnSize(22.0f, 18.0f);
     if (active) {
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.82f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.82f, 0.90f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.54f, 0.90f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.40f, 0.74f, 1.0f));
     }
-    const bool clicked = ImGui::Button(label);
+
+    const bool clicked = ImGui::Button(id, kBtnSize);
+    const ImVec2 rMin = ImGui::GetItemRectMin();
+    const ImVec2 rMax = ImGui::GetItemRectMax();
+    const float cx = std::floor((rMin.x + rMax.x) * 0.5f) + 0.5f;
+    const float cy = std::floor((rMin.y + rMax.y) * 0.5f) + 0.5f;
+
+    const ImU32 col = active ? IM_COL32(255, 255, 255, 255) : ImGui::GetColorU32(ImGuiCol_Text);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    switch (icon) {
+    case PaneIcon::Shaded: {
+        // Solid shaded sphere icon with subtle specular crescent
+        constexpr float kR = 4.6f;
+        dl->AddCircleFilled(ImVec2(cx, cy), kR, col, 20);
+        dl->AddCircleFilled(ImVec2(cx - 1.4f, cy - 1.4f), 1.4f, IM_COL32(40, 44, 52, 90), 12);
+        break;
+    }
+    case PaneIcon::Wireframe: {
+        // Wireframe sphere icon (circle + equator + vertical meridian)
+        constexpr float kR = 4.6f;
+        dl->AddCircle(ImVec2(cx, cy), kR, col, 20, 1.2f);
+        dl->AddLine(ImVec2(cx - kR, cy), ImVec2(cx + kR, cy), col, 1.0f);
+        dl->AddLine(ImVec2(cx, cy - kR), ImVec2(cx, cy + kR), col, 1.0f);
+        break;
+    }
+    case PaneIcon::ShadedWireframe: {
+        // Shaded + Wireframe sphere (soft translucent fill + crisp wireframe cross)
+        constexpr float kR = 4.6f;
+        dl->AddCircleFilled(ImVec2(cx, cy), kR, IM_COL32(220, 226, 236, 95), 20);
+        dl->AddCircle(ImVec2(cx, cy), kR, col, 20, 1.2f);
+        dl->AddLine(ImVec2(cx - kR, cy), ImVec2(cx + kR, cy), col, 1.0f);
+        dl->AddLine(ImVec2(cx, cy - kR), ImVec2(cx, cy + kR), col, 1.0f);
+        break;
+    }
+    case PaneIcon::Grid: {
+        // Crisp 3x3 grid icon
+        dl->AddRect(ImVec2(cx - 4.8f, cy - 4.2f), ImVec2(cx + 4.8f, cy + 4.2f), col, 0.5f, 0, 1.1f);
+        dl->AddLine(ImVec2(cx - 1.6f, cy - 4.2f), ImVec2(cx - 1.6f, cy + 4.2f), col, 1.0f);
+        dl->AddLine(ImVec2(cx + 1.6f, cy - 4.2f), ImVec2(cx + 1.6f, cy + 4.2f), col, 1.0f);
+        dl->AddLine(ImVec2(cx - 4.8f, cy - 1.4f), ImVec2(cx + 4.8f, cy - 1.4f), col, 1.0f);
+        dl->AddLine(ImVec2(cx - 4.8f, cy + 1.4f), ImVec2(cx + 4.8f, cy + 1.4f), col, 1.0f);
+        break;
+    }
+    case PaneIcon::Maximize: {
+        // Single full-frame expand icon
+        dl->AddRect(ImVec2(cx - 4.8f, cy - 4.0f), ImVec2(cx + 4.8f, cy + 4.0f), col, 0.5f, 0, 1.2f);
+        dl->AddLine(ImVec2(cx - 2.6f, cy - 1.8f), ImVec2(cx - 2.6f, cy - 0.1f), col, 1.1f);
+        dl->AddLine(ImVec2(cx - 2.6f, cy - 1.8f), ImVec2(cx - 0.9f, cy - 1.8f), col, 1.1f);
+        dl->AddLine(ImVec2(cx + 2.6f, cy + 1.8f), ImVec2(cx + 2.6f, cy + 0.1f), col, 1.1f);
+        dl->AddLine(ImVec2(cx + 2.6f, cy + 1.8f), ImVec2(cx + 0.9f, cy + 1.8f), col, 1.1f);
+        break;
+    }
+    case PaneIcon::Quad: {
+        // Crisp 2x2 quad-view icon
+        dl->AddRect(ImVec2(cx - 4.8f, cy - 4.0f), ImVec2(cx - 0.7f, cy - 0.6f), col, 0.5f, 0, 1.1f);
+        dl->AddRect(ImVec2(cx + 0.7f, cy - 4.0f), ImVec2(cx + 4.8f, cy - 0.6f), col, 0.5f, 0, 1.1f);
+        dl->AddRect(ImVec2(cx - 4.8f, cy + 0.6f), ImVec2(cx - 0.7f, cy + 4.0f), col, 0.5f, 0, 1.1f);
+        dl->AddRect(ImVec2(cx + 0.7f, cy + 0.6f), ImVec2(cx + 4.8f, cy + 4.0f), col, 0.5f, 0, 1.1f);
+        break;
+    }
+    }
+
     if (active) {
         ImGui::PopStyleColor(3);
+    }
+
+    if (tooltip != nullptr && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+        ImGui::SetTooltip("%s", tooltip);
     }
     return clicked;
 }
@@ -106,76 +205,91 @@ QuadViewport::QuadViewport() {
     resetCameras();
 }
 
-void QuadViewport::resetCameras() {
-    // Slot 0: Top ortho looking down -Y; up = (0, 0, -1) avoids collinearity with the view axis.
-    {
-        auto& pane = m_panes[0];
-        pane.label = "Top";
-        pane.isOrtho = true;
-        pane.gridPlane = gfx::GridPlane::XZ;
-        pane.shadingMode = gfx::ShadingMode::Shaded;
-        pane.showGrid = true;
-        pane.lockToRenderCamera = false;
-        pane.camera = scene::Camera{};
-        pane.camera.projection = scene::ProjectionType::Orthographic;
-        pane.camera.position = glm::vec3{0.0f, 50.0f, 0.0f};
-        pane.camera.target = glm::vec3{0.0f, 0.0f, 0.0f};
-        pane.camera.up = glm::vec3{0.0f, 0.0f, -1.0f};
-        pane.camera.orthoHalfHeight = 6.0f;
-    }
+void QuadViewport::applyViewMode(ViewportPaneState& pane, ViewportViewMode mode,
+                                 bool resetTarget) const {
+    const glm::vec3 savedTarget = pane.camera.target;
+    const float savedOrthoHalfH =
+        std::clamp(pane.camera.orthoHalfHeight, kOrthoMinHalfHeight, kOrthoMaxHalfHeight);
 
-    // Slot 1: Front ortho looking along -Z.
-    {
-        auto& pane = m_panes[1];
-        pane.label = "Front";
-        pane.isOrtho = true;
-        pane.gridPlane = gfx::GridPlane::XY;
-        pane.shadingMode = gfx::ShadingMode::Shaded;
-        pane.showGrid = true;
-        pane.lockToRenderCamera = false;
-        pane.camera = scene::Camera{};
-        pane.camera.projection = scene::ProjectionType::Orthographic;
-        pane.camera.position = glm::vec3{0.0f, 0.0f, 50.0f};
-        pane.camera.target = glm::vec3{0.0f, 0.0f, 0.0f};
-        pane.camera.up = glm::vec3{0.0f, 1.0f, 0.0f};
-        pane.camera.orthoHalfHeight = 6.0f;
-    }
+    pane.viewMode = mode;
+    pane.lockToRenderCamera = (mode == ViewportViewMode::RenderCamera);
 
-    // Slot 2: Right ortho looking along -X.
-    {
-        auto& pane = m_panes[2];
-        pane.label = "Right";
-        pane.isOrtho = true;
-        pane.gridPlane = gfx::GridPlane::YZ;
-        pane.shadingMode = gfx::ShadingMode::Shaded;
-        pane.showGrid = true;
-        pane.lockToRenderCamera = false;
-        pane.camera = scene::Camera{};
-        pane.camera.projection = scene::ProjectionType::Orthographic;
-        pane.camera.position = glm::vec3{50.0f, 0.0f, 0.0f};
-        pane.camera.target = glm::vec3{0.0f, 0.0f, 0.0f};
-        pane.camera.up = glm::vec3{0.0f, 1.0f, 0.0f};
-        pane.camera.orthoHalfHeight = 6.0f;
-    }
-
-    // Slot 3: Free Perspective (toggleable to locked Render Camera).
-    {
-        auto& pane = m_panes[3];
-        pane.label = "Perspective";
+    if (mode == ViewportViewMode::Perspective || mode == ViewportViewMode::RenderCamera) {
         pane.isOrtho = false;
         pane.gridPlane = gfx::GridPlane::XZ;
-        pane.shadingMode = gfx::ShadingMode::Shaded;
-        pane.showGrid = true;
-        pane.lockToRenderCamera = false;
-        pane.orbitYawDeg = 35.0f;
-        pane.orbitPitchDeg = 25.0f;
-        pane.orbitDistance = 9.5f;
         pane.camera = scene::Camera{};
         pane.camera.projection = scene::ProjectionType::Perspective;
-        pane.camera.target = glm::vec3{0.0f, 0.6f, 0.0f};
-        pane.camera.up = glm::vec3{0.0f, 1.0f, 0.0f};
         pane.camera.fovYDeg = 45.0f;
+        pane.camera.up = glm::vec3{0.0f, 1.0f, 0.0f};
+        if (resetTarget) {
+            pane.orbitYawDeg = 35.0f;
+            pane.orbitPitchDeg = 25.0f;
+            pane.orbitDistance = 9.5f;
+            pane.camera.target = glm::vec3{0.0f, 0.6f, 0.0f};
+        } else {
+            pane.camera.target = savedTarget;
+        }
         syncPerspectiveOrbitCamera(pane);
+        return;
+    }
+
+    // Canonical orthographic directions (preserve focus target & zoom when switching via dropdown).
+    pane.isOrtho = true;
+    pane.camera = scene::Camera{};
+    pane.camera.projection = scene::ProjectionType::Orthographic;
+    pane.camera.target = resetTarget ? glm::vec3{0.0f} : savedTarget;
+    pane.camera.orthoHalfHeight = resetTarget ? 6.0f : savedOrthoHalfH;
+
+    constexpr float kOrthoOffset = 50.0f;
+    switch (mode) {
+    case ViewportViewMode::Top:
+        pane.gridPlane = gfx::GridPlane::XZ;
+        pane.camera.position = pane.camera.target + glm::vec3{0.0f, kOrthoOffset, 0.0f};
+        pane.camera.up = glm::vec3{0.0f, 0.0f, -1.0f};
+        break;
+    case ViewportViewMode::Bottom:
+        pane.gridPlane = gfx::GridPlane::XZ;
+        pane.camera.position = pane.camera.target + glm::vec3{0.0f, -kOrthoOffset, 0.0f};
+        pane.camera.up = glm::vec3{0.0f, 0.0f, 1.0f};
+        break;
+    case ViewportViewMode::Front:
+        pane.gridPlane = gfx::GridPlane::XY;
+        pane.camera.position = pane.camera.target + glm::vec3{0.0f, 0.0f, kOrthoOffset};
+        pane.camera.up = glm::vec3{0.0f, 1.0f, 0.0f};
+        break;
+    case ViewportViewMode::Back:
+        pane.gridPlane = gfx::GridPlane::XY;
+        pane.camera.position = pane.camera.target + glm::vec3{0.0f, 0.0f, -kOrthoOffset};
+        pane.camera.up = glm::vec3{0.0f, 1.0f, 0.0f};
+        break;
+    case ViewportViewMode::Right:
+        pane.gridPlane = gfx::GridPlane::YZ;
+        pane.camera.position = pane.camera.target + glm::vec3{kOrthoOffset, 0.0f, 0.0f};
+        pane.camera.up = glm::vec3{0.0f, 1.0f, 0.0f};
+        break;
+    case ViewportViewMode::Left:
+        pane.gridPlane = gfx::GridPlane::YZ;
+        pane.camera.position = pane.camera.target + glm::vec3{-kOrthoOffset, 0.0f, 0.0f};
+        pane.camera.up = glm::vec3{0.0f, 1.0f, 0.0f};
+        break;
+    case ViewportViewMode::Perspective:
+    case ViewportViewMode::RenderCamera:
+        break;
+    }
+}
+
+void QuadViewport::resetCameras() {
+    constexpr std::array<ViewportViewMode, 4> kDefaultModes = {
+        ViewportViewMode::Top,
+        ViewportViewMode::Front,
+        ViewportViewMode::Right,
+        ViewportViewMode::Perspective,
+    };
+    for (uint32_t i = 0; i < 4; ++i) {
+        auto& pane = m_panes[i];
+        pane.shadingMode = gfx::ShadingMode::Shaded;
+        pane.showGrid = true;
+        applyViewMode(pane, kDefaultModes[i], true);
     }
 }
 
@@ -290,6 +404,11 @@ void QuadViewport::syncPerspectiveOrbitCamera(ViewportPaneState& pane) const {
 
 bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
                         scene::UndoStack& undoStack, gfx::IViewportBackend& backend) {
+    // Permanently hide the Viewports dock tab bar (with no corner unhide triangle).
+    ImGuiWindowClass viewportWindowClass{};
+    viewportWindowClass.DockNodeFlagsOverrideSet = ImGuiDockNodeFlags_NoTabBar;
+    ImGui::SetNextWindowClass(&viewportWindowClass);
+
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4.0f, 4.0f));
     constexpr ImGuiWindowFlags windowFlags =
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
@@ -300,53 +419,6 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
         ImGui::End();
         return false;
     }
-
-    // Compact top viewport toolbar
-    {
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 3.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 4.0f));
-
-        if (drawToggleButton("Select [Q]", m_gizmoSettings.tool == GizmoTool::Select)) {
-            m_gizmoSettings.tool = GizmoTool::Select;
-        }
-        ImGui::SameLine();
-        if (drawToggleButton("Move [W]", m_gizmoSettings.tool == GizmoTool::Translate)) {
-            m_gizmoSettings.tool = GizmoTool::Translate;
-        }
-        ImGui::SameLine();
-        if (drawToggleButton("Rotate [E]", m_gizmoSettings.tool == GizmoTool::Rotate)) {
-            m_gizmoSettings.tool = GizmoTool::Rotate;
-        }
-        ImGui::SameLine();
-        if (drawToggleButton("Scale [R]", m_gizmoSettings.tool == GizmoTool::Scale)) {
-            m_gizmoSettings.tool = GizmoTool::Scale;
-        }
-
-        ImGui::SameLine(0.0f, 10.0f);
-        const char* spaceLabel =
-            (m_gizmoSettings.space == GizmoSpace::World) ? "World [X]" : "Local [X]";
-        if (ImGui::Button(spaceLabel)) {
-            toggleSpace();
-        }
-
-        ImGui::SameLine(0.0f, 8.0f);
-        ImGui::Checkbox("Snap", &m_gizmoSettings.snapEnabled);
-
-        ImGui::SameLine(0.0f, 10.0f);
-        const char* maxLabel = m_maximizedSlot.has_value() ? "Quad [Alt+W]" : "Maximize [Alt+W]";
-        if (ImGui::Button(maxLabel)) {
-            toggleMaximizeActive();
-        }
-
-        ImGui::SameLine();
-        if (ImGui::Button("Reset Views")) {
-            resetCameras();
-        }
-
-        ImGui::PopStyleVar(2);
-    }
-
-    ImGui::Separator();
 
     bool sceneMutated = false;
     const ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -414,7 +486,7 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
                                   scene::UndoStack& undoStack, gfx::IViewportBackend& backend) {
     auto& pane = m_panes[slot];
     const bool isActive = (slot == m_activeSlot);
-    const bool viewingRenderCam = (slot == 3 && pane.lockToRenderCamera);
+    const bool viewingRenderCam = pane.lockToRenderCamera;
 
     char childId[32]{};
     std::snprintf(childId, sizeof(childId), "##ViewportPane%u", slot);
@@ -437,57 +509,95 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
         return false;
     }
 
-    // Sleek 1-line pane header bar
+    // Sleek 1-line pane header bar (view selector dropdown on left, vector icons tucked on right)
     {
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f, 1.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 2.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5.0f, 1.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3.0f, 2.0f));
 
+        // Compact view-mode selector dropdown (Perspective, Render Camera,
+        // Top/Bottom/Front/Back/Right/Left)
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.14f, 0.16f, 0.19f, 0.70f));
+        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.20f, 0.23f, 0.28f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.16f, 0.19f, 0.70f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.20f, 0.23f, 0.28f, 1.0f));
         if (viewingRenderCam) {
-            ImGui::TextColored(ImVec4(0.98f, 0.80f, 0.32f, 1.0f), "Render Camera");
-        } else if (pane.isOrtho) {
-            ImGui::Text("%s (Ortho)", pane.label);
-        } else {
-            ImGui::TextUnformatted(pane.label);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.80f, 0.32f, 1.0f));
+        }
+        const bool viewComboOpen = ImGui::BeginCombo("##PaneViewMode", viewModeLabel(pane.viewMode),
+                                                     ImGuiComboFlags_WidthFitPreview);
+        if (viewingRenderCam) {
+            ImGui::PopStyleColor();
+        }
+        ImGui::PopStyleColor(4);
+
+        if (viewComboOpen) {
+            constexpr std::array<ViewportViewMode, 2> kCameraModes = {
+                ViewportViewMode::Perspective,
+                ViewportViewMode::RenderCamera,
+            };
+            constexpr std::array<ViewportViewMode, 6> kOrthoModes = {
+                ViewportViewMode::Top,  ViewportViewMode::Bottom, ViewportViewMode::Front,
+                ViewportViewMode::Back, ViewportViewMode::Right,  ViewportViewMode::Left,
+            };
+            auto drawModeOption = [&](ViewportViewMode m) {
+                const bool selected = (pane.viewMode == m);
+                if (ImGui::Selectable(viewModeLabel(m), selected)) {
+                    m_activeSlot = slot;
+                    if (pane.viewMode != m) {
+                        applyViewMode(pane, m, false);
+                    }
+                }
+                if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            };
+            for (const auto m : kCameraModes) {
+                drawModeOption(m);
+            }
+            ImGui::Separator();
+            for (const auto m : kOrthoModes) {
+                drawModeOption(m);
+            }
+            ImGui::EndCombo();
         }
 
-        ImGui::SameLine(0.0f, 8.0f);
-        if (ImGui::SmallButton(shadingModeLabel(pane.shadingMode))) {
+        constexpr int kButtonCount = 3;
+        constexpr float kBtnW = 22.0f;
+        constexpr float kBtnGap = 3.0f;
+        const float groupW = static_cast<float>(kButtonCount) * kBtnW +
+                             static_cast<float>(kButtonCount - 1) * kBtnGap;
+        const float rightX = ImGui::GetWindowContentRegionMax().x - groupW;
+        if (rightX > ImGui::GetCursorPosX() + 6.0f) {
+            ImGui::SameLine(rightX);
+        } else {
+            ImGui::SameLine(0.0f, 6.0f);
+        }
+
+        const PaneIcon shadeIcon =
+            (pane.shadingMode == gfx::ShadingMode::Shaded)
+                ? PaneIcon::Shaded
+                : (pane.shadingMode == gfx::ShadingMode::Wireframe ? PaneIcon::Wireframe
+                                                                   : PaneIcon::ShadedWireframe);
+        char shadeTip[64]{};
+        std::snprintf(shadeTip, sizeof(shadeTip), "Shading: %s (click to cycle)",
+                      shadingModeLabel(pane.shadingMode));
+        if (drawPaneIconButton("##PaneShade", shadeIcon, false, shadeTip)) {
             pane.shadingMode = nextShadingMode(pane.shadingMode);
             m_activeSlot = slot;
         }
 
         ImGui::SameLine();
-        if (pane.showGrid) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.82f, 0.85f));
-        }
-        if (ImGui::SmallButton("Grid")) {
+        if (drawPaneIconButton("##PaneGrid", PaneIcon::Grid, pane.showGrid,
+                               pane.showGrid ? "Hide Grid" : "Show Grid")) {
             pane.showGrid = !pane.showGrid;
             m_activeSlot = slot;
-        }
-        if (pane.showGrid) {
-            ImGui::PopStyleColor();
-        }
-
-        if (slot == 3) {
-            ImGui::SameLine();
-            if (pane.lockToRenderCamera) {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.76f, 0.56f, 0.16f, 0.95f));
-            }
-            if (ImGui::SmallButton("Cam")) {
-                pane.lockToRenderCamera = !pane.lockToRenderCamera;
-                m_activeSlot = slot;
-            }
-            if (pane.lockToRenderCamera) {
-                ImGui::PopStyleColor();
-            }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Lock viewport to Scene Render Camera (WYSIWYG framing)");
-            }
         }
 
         ImGui::SameLine();
         const bool isPaneMax = m_maximizedSlot.has_value() && *m_maximizedSlot == slot;
-        if (ImGui::SmallButton(isPaneMax ? "Quad" : "Max")) {
+        if (drawPaneIconButton("##PaneMax", isPaneMax ? PaneIcon::Quad : PaneIcon::Maximize,
+                               isPaneMax,
+                               isPaneMax ? "Return to Quad View" : "Maximize Viewport")) {
             m_activeSlot = slot;
             if (isPaneMax) {
                 m_maximizedSlot.reset();
@@ -674,6 +784,7 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
                                         scene::UndoStack& undoStack, glm::vec2 imageMin,
                                         float logicalWidth, float logicalHeight, bool isHovered,
                                         bool leftPanActive) {
+    (void)slot;
     if (!isHovered && !leftPanActive) {
         return false;
     }
@@ -730,7 +841,7 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
     const bool orbitDrag = !panDrag && (rightDrag || altLeftDrag);
 
     // Locked Render Camera navigation mutates the scene directly (with undo coalescing).
-    if (slot == 3 && pane.lockToRenderCamera) {
+    if (pane.lockToRenderCamera) {
         scene::Camera& cam = scene.renderCamera();
         const bool hasDragMotion =
             (panDrag || orbitDrag) && (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f);

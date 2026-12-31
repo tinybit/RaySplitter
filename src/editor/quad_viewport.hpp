@@ -13,19 +13,30 @@
 
 namespace rs::editor {
 
+enum class ViewportViewMode {
+    Perspective,
+    RenderCamera,
+    Top,
+    Bottom,
+    Front,
+    Back,
+    Right,
+    Left,
+};
+
 struct ViewportPaneState {
-    const char* label = "";
+    ViewportViewMode viewMode = ViewportViewMode::Top;
     bool isOrtho = true;
     gfx::GridPlane gridPlane = gfx::GridPlane::XZ;
     gfx::ShadingMode shadingMode = gfx::ShadingMode::Shaded;
     bool showGrid = true;
-    bool lockToRenderCamera = false; // Valid on slot 3 (Perspective/Camera pane)
+    bool lockToRenderCamera = false;
     scene::Camera camera{};
 
-    // Orbit angles for perspective pane (degrees)
+    // Orbit angles for perspective view mode (degrees)
     float orbitYawDeg = 35.0f;
     float orbitPitchDeg = 25.0f;
-    float orbitDistance = 9.0f;
+    float orbitDistance = 9.5f;
 };
 
 /// Manages the 2x2 Quad Viewport (Top, Front, Right ortho + Perspective/Render Camera),
@@ -74,6 +85,7 @@ public:
     void onPinchEnd() noexcept;
 
 private:
+    void applyViewMode(ViewportPaneState& pane, ViewportViewMode mode, bool resetTarget) const;
     void syncPerspectiveOrbitCamera(ViewportPaneState& pane) const;
     bool drawSinglePane(uint32_t slot, float logicalWidth, float logicalHeight, scene::Scene& scene,
                         scene::Selection& selection, scene::UndoStack& undoStack,
