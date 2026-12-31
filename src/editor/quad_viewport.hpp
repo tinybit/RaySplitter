@@ -139,6 +139,7 @@ private:
 
     // Live in-viewport ray-traced Render Preview (IPR) shared across Render Camera panes
     ViewportPreview m_viewportPreview{};
+    ViewportPreviewSettings m_previewSettings{};
     ViewportPreviewStatus m_previewStatus{};
 
     // Left-drag marquee box selection state (distinguishes quick click pick vs box select)

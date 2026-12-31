@@ -280,6 +280,124 @@ computeRenderCameraFrameRect(ImVec2 imageMin, float canvasW, float canvasH, floa
     return clicked;
 }
 
+[[nodiscard]] bool drawPreviewSettingsGearButton(bool popupOpen, bool previewActive) {
+    const float btnH = ImGui::GetFrameHeight();
+    const float btnW = std::max(20.0f, btnH);
+
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3.0f);
+    if (popupOpen) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.56f, 0.34f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18f, 0.64f, 0.39f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.12f, 0.46f, 0.28f, 1.0f));
+    } else if (previewActive) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.10f, 0.44f, 0.26f, 0.95f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.14f, 0.58f, 0.34f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.08f, 0.38f, 0.22f, 1.0f));
+    } else {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.24f, 0.20f, 0.92f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.16f, 0.40f, 0.28f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.10f, 0.32f, 0.22f, 1.0f));
+    }
+
+    const bool clicked = ImGui::Button("##PanePreviewSettings", ImVec2(btnW, btnH));
+
+    const ImVec2 bMin = ImGui::GetItemRectMin();
+    const ImVec2 bMax = ImGui::GetItemRectMax();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    dl->AddRect(bMin, bMax, popupOpen ? IM_COL32(150, 255, 200, 235) : IM_COL32(95, 225, 155, 125),
+                3.0f, 0, 1.0f);
+
+    // Crisp 6-tooth studio gear vector glyph
+    const float cx = std::floor((bMin.x + bMax.x) * 0.5f) + 0.5f;
+    const float cy = std::floor((bMin.y + bMax.y) * 0.5f) + 0.5f;
+    const ImU32 col =
+        (popupOpen || previewActive) ? IM_COL32(250, 255, 252, 250) : IM_COL32(205, 236, 218, 235);
+    constexpr float kTwoPi = 6.28318530717958647692f;
+    dl->AddCircle(ImVec2(cx, cy), 3.1f, col, 14, 1.25f);
+    dl->AddCircleFilled(ImVec2(cx, cy), 1.15f, col, 10);
+    for (int i = 0; i < 6; ++i) {
+        const float a = static_cast<float>(i) * (kTwoPi / 6.0f);
+        const float ca = std::cos(a);
+        const float sa = std::sin(a);
+        dl->AddLine(ImVec2(cx + ca * 3.4f, cy + sa * 3.4f), ImVec2(cx + ca * 5.2f, cy + sa * 5.2f),
+                    col, 1.6f);
+    }
+
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar();
+
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+        ImGui::SetTooltip("Viewport Preview Quality (independent of Final Render Settings)");
+    }
+    return clicked;
+}
+
+void drawPreviewSettingsPopover(ViewportPreviewSettings& settings) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 9.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 6.0f));
+    if (ImGui::BeginPopup("##PanePreviewSettingsPopup")) {
+        ImGui::TextUnformatted("Viewport Preview Quality");
+        ImGui::TextDisabled("Independent of Final Render Settings");
+        ImGui::Separator();
+
+        const PreviewQualityPreset curPreset = settings.matchingPreset();
+        auto drawPresetBtn = [&](const char* label, PreviewQualityPreset preset, float btnW) {
+            const bool active = (curPreset == preset);
+            if (active) {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.11f, 0.64f, 0.36f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.15f, 0.74f, 0.42f, 1.0f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.09f, 0.54f, 0.30f, 1.0f));
+            }
+            if (ImGui::Button(label, ImVec2(btnW, 0.0f))) {
+                settings = ViewportPreviewSettings::fromPreset(preset);
+            }
+            if (active) {
+                ImGui::PopStyleColor(3);
+            }
+        };
+
+        constexpr float kPresetBtnW = 74.0f;
+        drawPresetBtn("Fast", PreviewQualityPreset::Fast, kPresetBtnW);
+        ImGui::SameLine(0.0f, 4.0f);
+        drawPresetBtn("Balanced", PreviewQualityPreset::Balanced, kPresetBtnW);
+        ImGui::SameLine(0.0f, 4.0f);
+        drawPresetBtn("High", PreviewQualityPreset::High, kPresetBtnW);
+
+        ImGui::Spacing();
+        ImGui::PushItemWidth(138.0f);
+
+        int spp = static_cast<int>(settings.samplesPerPixel);
+        if (ImGui::SliderInt("Samples", &spp, 1, 128)) {
+            settings.samplesPerPixel = static_cast<uint32_t>(std::clamp(spp, 1, 256));
+        }
+
+        int bounces = static_cast<int>(settings.maxBounces);
+        if (ImGui::SliderInt("Max Bounces", &bounces, 1, 12)) {
+            settings.maxBounces = static_cast<uint32_t>(std::clamp(bounces, 1, 16));
+        }
+
+        int resPct =
+            std::clamp(static_cast<int>(std::lround(settings.resolutionScale * 100.0f)), 25, 100);
+        if (ImGui::SliderInt("Resolution", &resPct, 25, 100, "%d%%")) {
+            resPct = std::clamp(((resPct + 2) / 5) * 5, 25, 100);
+            settings.resolutionScale = static_cast<float>(resPct) * 0.01f;
+        }
+
+        ImGui::PopItemWidth();
+
+        ImGui::Checkbox("Denoise Preview", &settings.enableDenoise);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+            ImGui::SetTooltip("3x3 firefly despeckler + edge-preserving bilateral pass on preview");
+        }
+
+        ImGui::Separator();
+        ImGui::TextDisabled("Draft while dragging: 1 spp | 3 bounces");
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleVar(2);
+}
+
 [[nodiscard]] bool drawFlyModeToggleButton(bool active, bool compact) {
     const char* label =
         active ? (compact ? "Esc" : "Flying (Esc)") : (compact ? "Fly" : "Fly Mode");
@@ -1068,10 +1186,10 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
         m_previewStatus = {};
     } else {
         // Single authoritative preview state-machine step per frame using the exact current-frame
-        // dimensions (prevents stale-size self-cancellation and pauses while Render Output runs).
-        m_previewStatus = m_viewportPreview.update(scene, sceneVersion, preferredEngineId,
-                                                   maxPreviewFrameW, maxPreviewFrameH,
-                                                   isPreviewInteracting(), pausePreview, backend);
+        // dimensions and detached preview compute budget.
+        m_previewStatus = m_viewportPreview.update(
+            scene, sceneVersion, preferredEngineId, m_previewSettings, maxPreviewFrameW,
+            maxPreviewFrameH, isPreviewInteracting(), pausePreview, backend);
     }
 
     ImGui::End();
@@ -1171,12 +1289,19 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
         if (pane.lockToRenderCamera) {
             ImGui::SameLine(0.0f, 6.0f);
             const float availForButtons = rightX - ImGui::GetCursorPosX() - 6.0f;
-            const bool compactPreview = (availForButtons < 224.0f);
+            const bool compactPreview = (availForButtons < 252.0f);
             if (drawRenderPreviewToggleButton(pane.showRenderPreview, m_previewStatus.isRendering,
                                               compactPreview)) {
                 pane.showRenderPreview = !pane.showRenderPreview;
                 m_activeSlot = slot;
             }
+            ImGui::SameLine(0.0f, 3.0f);
+            const bool settingsPopupOpen = ImGui::IsPopupOpen("##PanePreviewSettingsPopup");
+            if (drawPreviewSettingsGearButton(settingsPopupOpen, pane.showRenderPreview)) {
+                m_activeSlot = slot;
+                ImGui::OpenPopup("##PanePreviewSettingsPopup");
+            }
+            drawPreviewSettingsPopover(m_previewSettings);
         }
 
         const bool supportsFlyMode = !pane.isOrtho;
