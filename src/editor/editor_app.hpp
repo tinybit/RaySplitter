@@ -53,6 +53,7 @@ private:
     void drawStatusBar();
     void processCompletedFileDialogs();
     void updateWindowTitle();
+    void syncFlyMouseCapture() noexcept;
     [[nodiscard]] glm::uvec2 queryNativeDisplayResolution() const noexcept;
 
     void actionNewScene();
@@ -86,6 +87,7 @@ private:
     bool m_wasRendering = false;
     bool m_showScenePanel = true;
     bool m_showInspectorPanel = true;
+    bool m_relativeMouseCaptured = false;
     std::optional<std::filesystem::path> m_currentFilePath;
     std::string m_statusMessage = "Ready";
 

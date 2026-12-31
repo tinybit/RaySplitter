@@ -460,6 +460,7 @@ void EditorApp::renderFrame(bool isLiveResize) {
     drawMainMenuBar();
     drawTopToolbar();
     drawDockspaceAndPanels();
+    syncFlyMouseCapture();
     drawStatusBar();
     if (!isLiveResize) {
         syncNativeMenuState();
@@ -489,6 +490,8 @@ int EditorApp::run() {
 
 void EditorApp::shutdown() {
     m_running = false;
+    m_quadViewport.cancelActiveInteractions();
+    syncFlyMouseCapture();
     if (m_eventWatchRegistered) {
         SDL_RemoveEventWatch(&EditorApp::onSdlEventWatch, this);
         m_eventWatchRegistered = false;
@@ -512,7 +515,52 @@ void EditorApp::shutdown() {
     m_dockLayoutInitialized = false;
 }
 
+void EditorApp::syncFlyMouseCapture() noexcept {
+    const bool wantCapture = m_quadViewport.isFlyModeActive() && m_window != nullptr;
+    if (wantCapture == m_relativeMouseCaptured) {
+        return;
+    }
+    if (m_window != nullptr) {
+        SDL_SetWindowRelativeMouseMode(m_window, wantCapture);
+    }
+    if (ImGui::GetCurrentContext() != nullptr) {
+        ImGuiIO& io = ImGui::GetIO();
+        if (wantCapture) {
+            io.ConfigFlags |= (ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoMouseCursorChange);
+        } else {
+            io.ConfigFlags &= ~(ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoMouseCursorChange);
+        }
+    }
+    m_relativeMouseCaptured = wantCapture;
+}
+
 void EditorApp::handleSdlEvent(const SDL_Event& event) {
+    const SDL_WindowID mainWindowId = (m_window != nullptr) ? SDL_GetWindowID(m_window) : 0;
+
+    if (m_quadViewport.isFlyModeActive()) {
+        if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE && !event.key.repeat) {
+            m_quadViewport.exitFlyMode(m_scene, m_undoStack);
+            syncFlyMouseCapture();
+            return;
+        }
+        if ((event.type == SDL_EVENT_WINDOW_FOCUS_LOST ||
+             event.type == SDL_EVENT_WINDOW_MINIMIZED || event.type == SDL_EVENT_WINDOW_HIDDEN) &&
+            event.window.windowID == mainWindowId) {
+            m_quadViewport.exitFlyMode(m_scene, m_undoStack);
+            syncFlyMouseCapture();
+        } else if (event.type == SDL_EVENT_MOUSE_MOTION && event.motion.windowID == mainWindowId) {
+            m_quadViewport.onFlyMouseMotion(event.motion.xrel, event.motion.yrel);
+            return;
+        } else if (event.type == SDL_EVENT_MOUSE_WHEEL && event.wheel.windowID == mainWindowId) {
+            m_quadViewport.onFlyScroll(event.wheel.y);
+            return;
+        } else if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
+                    event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+                   event.button.windowID == mainWindowId) {
+            return;
+        }
+    }
+
     if (m_backend) {
         m_backend->processEvent(event);
     }
@@ -520,7 +568,7 @@ void EditorApp::handleSdlEvent(const SDL_Event& event) {
     if (event.type == SDL_EVENT_QUIT) {
         m_running = false;
     } else if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && m_window != nullptr &&
-               event.window.windowID == SDL_GetWindowID(m_window)) {
+               event.window.windowID == mainWindowId) {
         m_running = false;
     } else if (event.type == SDL_EVENT_PINCH_BEGIN) {
         m_quadViewport.onPinchBegin();
@@ -538,6 +586,10 @@ void EditorApp::processNativeMenuCommands() {
 
     const ImGuiIO& io = ImGui::GetIO();
     while (const auto cmd = m_nativeMenu.pollCommand()) {
+        if (m_quadViewport.isFlyModeActive()) {
+            m_quadViewport.exitFlyMode(m_scene, m_undoStack);
+            syncFlyMouseCapture();
+        }
         switch (*cmd) {
         case MenuCommand::FileNew:
             actionNewScene();
@@ -663,6 +715,26 @@ void EditorApp::handleGlobalShortcuts() {
     const bool primaryMod = io.ConfigMacOSXBehaviors ? io.KeySuper : io.KeyCtrl;
     const bool noMods = !primaryMod && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt && !io.KeyShift;
     const bool nativeOwnsMenuShortcuts = m_nativeMenu.isActive();
+
+    if (m_quadViewport.isFlyModeActive()) {
+        // Suppress all single-key editor shortcuts (WASD/QE/RFX/Delete/Esc) while walking/flying.
+        if (!nativeOwnsMenuShortcuts && primaryMod && !io.KeyAlt) {
+            if (!io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_S, false)) {
+                m_quadViewport.exitFlyMode(m_scene, m_undoStack);
+                syncFlyMouseCapture();
+                actionSaveScene();
+            } else if (ImGui::IsKeyPressed(ImGuiKey_Z, false)) {
+                m_quadViewport.exitFlyMode(m_scene, m_undoStack);
+                syncFlyMouseCapture();
+                if (io.KeyShift) {
+                    actionRedo();
+                } else {
+                    actionUndo();
+                }
+            }
+        }
+        return;
+    }
 
     // File, Edit & Render shortcuts (skipped when macOS NSMenu already handles Cmd+* directly)
     if (!nativeOwnsMenuShortcuts && primaryMod && !io.KeyAlt) {
@@ -1070,7 +1142,9 @@ void EditorApp::drawStatusBar() {
 
     if (ImGui::Begin("##StatusBar", nullptr, barFlags)) {
         const char* backendName = m_backend ? m_backend->name() : "None";
-        const char* toolName = gizmoToolName(m_quadViewport.tool());
+        const char* toolName = m_quadViewport.isFlyModeActive()
+                                   ? "Fly Mode [Esc]"
+                                   : gizmoToolName(m_quadViewport.tool());
         const char* spaceName = (m_quadViewport.space() == GizmoSpace::World) ? "World" : "Local";
         const char* snapText = m_quadViewport.snapEnabled() ? "ON" : "OFF";
 
