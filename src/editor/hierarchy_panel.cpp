@@ -109,7 +109,8 @@ bool drawHierarchyIconButton(const char* id, HierarchyIcon icon, const char* too
 
 bool HierarchyPanel::draw(scene::Scene& scene, scene::Selection& selection,
                           scene::UndoStack& undoStack) {
-    if (!ImGui::Begin("Scene Hierarchy")) {
+    // Display clean "Scene" tab label while preserving existing imgui.ini dock ID cleanly.
+    if (!ImGui::Begin("Scene###Scene Hierarchy")) {
         ImGui::End();
         return false;
     }

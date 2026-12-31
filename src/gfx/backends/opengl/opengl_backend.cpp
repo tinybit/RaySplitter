@@ -278,6 +278,7 @@ void applyStudioTheme(float uiScale) {
     style.ItemInnerSpacing = ImVec2(5.0f, 4.0f);
     style.ScrollbarSize = 12.0f;
     style.GrabMinSize = 10.0f;
+    style.WindowMenuButtonPosition = ImGuiDir_None;
 
     ImVec4* colors = style.Colors;
     colors[ImGuiCol_Text] = ImVec4(0.91f, 0.93f, 0.96f, 1.00f);

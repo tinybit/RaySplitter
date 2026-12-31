@@ -105,7 +105,7 @@ bool InspectorPanel::draw(scene::Scene& scene, scene::Selection& selection,
         ImGui::TextDisabled("Nothing selected");
         ImGui::Spacing();
         ImGui::TextWrapped(
-            "Select an object, light, or Render Camera in any viewport or Scene Hierarchy "
+            "Select an object, light, or Render Camera in any viewport or the Scene panel "
             "to inspect and edit its properties.");
         break;
     }
