@@ -30,8 +30,10 @@ constexpr uint32_t kMaxRrDepth = 16;
 constexpr float kMinFocusDistance = 0.05f;
 constexpr float kMaxAperture = 5.0f;
 constexpr uint64_t kMaxFramebufferBytes = 8ull * 1024ull * 1024ull * 1024ull;
-constexpr uint64_t kMaxPixelsPerSingleStrip = 16ull * 1024ull * 1024ull;
-constexpr uint64_t kTargetPathsPerDispatch = 36ull * 1024ull * 1024ull;
+// Keep each Metal command buffer well below macOS's ~2s GUI GPU watchdog even on complex meshes
+// and ensure < 50 ms cooperative cancellation responsiveness.
+constexpr uint64_t kMaxPixelsPerSingleStrip = 4ull * 1024ull * 1024ull;
+constexpr uint64_t kTargetPathsPerDispatch = 8ull * 1024ull * 1024ull;
 
 struct alignas(16) GpuPtObject {
     float invRow0[4];
@@ -230,7 +232,7 @@ struct GpuPtCounters {
 
     const uint64_t safePixels = std::max<uint64_t>(1ull, pixelsPerStrip);
     const uint32_t maxWatchdogBatch = static_cast<uint32_t>(
-        std::clamp<uint64_t>(kTargetPathsPerDispatch / safePixels, 1ull, 16ull));
+        std::clamp<uint64_t>(kTargetPathsPerDispatch / safePixels, 1ull, 8ull));
 
     if (totalSpp <= 4u && totalSpp <= maxWatchdogBatch) {
         schedule.push_back(totalSpp);

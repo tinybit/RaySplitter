@@ -935,9 +935,14 @@ void EditorApp::handleGlobalShortcuts() {
 
     if (ImGui::IsKeyPressed(ImGuiKey_F9, false)) {
         actionRenderScene();
-    } else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && m_renderPanel.isRendering()) {
-        m_renderPanel.cancelRender();
-        m_statusMessage = "Cancelling render...";
+    } else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        if (m_renderPanel.isRendering()) {
+            m_renderPanel.cancelRender();
+            m_statusMessage = "Cancelling render...";
+        } else if (m_quadViewport.isPreviewRendering()) {
+            m_quadViewport.stopAllPreviews();
+            m_statusMessage = "Stopped live viewport preview";
+        }
     } else if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) ||
                ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) {
         actionDeleteSelected();
@@ -1303,7 +1308,7 @@ void EditorApp::drawDockspaceAndPanels() {
         sceneMutated = true;
     }
     if (m_quadViewport.draw(m_scene, m_selection, m_undoStack, *m_backend, m_sceneVersion,
-                            m_renderPanel.selectedEngineId())) {
+                            m_renderPanel.selectedEngineId(), m_renderPanel.isRendering())) {
         sceneMutated = true;
     }
     if (m_showInspectorPanel &&

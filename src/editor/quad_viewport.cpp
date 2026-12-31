@@ -425,7 +425,13 @@ void drawRenderCameraFramingGuides(ImDrawList* drawList, ImVec2 imageMin, float 
 
         // Top-right live ray-trace telemetry pill
         char liveBuf[96]{};
-        if (previewStatus.isRendering && !previewStatus.isDraft) {
+        if (previewStatus.isPaused) {
+            std::snprintf(liveBuf, sizeof(liveBuf), "PAUSED  %s",
+                          previewStatus.engineShortName.c_str());
+        } else if (previewStatus.hasError) {
+            std::snprintf(liveBuf, sizeof(liveBuf), "ERROR  %s",
+                          previewStatus.engineShortName.c_str());
+        } else if (previewStatus.isRendering && !previewStatus.isDraft) {
             const int pct =
                 std::clamp(static_cast<int>(std::lround(previewStatus.progress * 100.0f)), 0, 100);
             std::snprintf(liveBuf, sizeof(liveBuf), "LIVE  %s  %d%%",
@@ -470,8 +476,14 @@ QuadViewport::~QuadViewport() {
 void QuadViewport::shutdown() {
     m_viewportPreview.shutdown();
     m_previewStatus = {};
-    m_lastPreviewFrameW = 0;
-    m_lastPreviewFrameH = 0;
+}
+
+void QuadViewport::stopAllPreviews() noexcept {
+    for (auto& pane : m_panes) {
+        pane.showRenderPreview = false;
+    }
+    m_viewportPreview.deactivate();
+    m_previewStatus = {};
 }
 
 bool QuadViewport::hasAnyActivePreviewPane() const noexcept {
@@ -925,7 +937,8 @@ void QuadViewport::syncPerspectiveOrbitCamera(ViewportPaneState& pane) const {
 
 bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
                         scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
-                        uint64_t& sceneVersion, std::string_view preferredEngineId) {
+                        uint64_t& sceneVersion, std::string_view preferredEngineId,
+                        bool pausePreview) {
     // Permanently hide the Viewports dock tab bar (with no corner unhide triangle).
     ImGuiWindowClass viewportWindowClass{};
     viewportWindowClass.DockNodeFlagsOverrideSet = ImGuiDockNodeFlags_NoTabBar;
@@ -959,14 +972,10 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
         }
     }
 
-    // Harvest any preview render that completed between frames so it displays with zero extra
-    // frame latency on this exact draw pass.
-    const bool hadPreviewAtTop =
-        hasAnyActivePreviewPane() && m_lastPreviewFrameW > 0 && m_lastPreviewFrameH > 0;
-    if (hadPreviewAtTop) {
-        m_previewStatus =
-            m_viewportPreview.update(scene, sceneVersion, preferredEngineId, m_lastPreviewFrameW,
-                                     m_lastPreviewFrameH, isPreviewInteracting(), backend);
+    // Harvest any preview texture that finished between frames (read-only poll: never launches or
+    // cancels with stale dimensions — the single authoritative update() runs once below).
+    if (hasAnyActivePreviewPane()) {
+        m_previewStatus = m_viewportPreview.pollStatus(backend);
     }
 
     bool paneMutated = false;
@@ -1052,19 +1061,17 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
         ++sceneVersion;
     }
 
-    m_lastPreviewFrameW = maxPreviewFrameW;
-    m_lastPreviewFrameH = maxPreviewFrameH;
     const bool hasPreviewNow =
         hasAnyActivePreviewPane() && maxPreviewFrameW > 0 && maxPreviewFrameH > 0;
     if (!hasPreviewNow) {
         m_viewportPreview.deactivate();
         m_previewStatus = {};
-    } else if (!hadPreviewAtTop || paneMutated) {
-        // Launch immediately on the same frame the user clicks Render Preview ON or moves a
-        // gizmo/camera so the GPU/CPU starts tracing with zero extra frame latency.
-        m_previewStatus =
-            m_viewportPreview.update(scene, sceneVersion, preferredEngineId, maxPreviewFrameW,
-                                     maxPreviewFrameH, isPreviewInteracting(), backend);
+    } else {
+        // Single authoritative preview state-machine step per frame using the exact current-frame
+        // dimensions (prevents stale-size self-cancellation and pauses while Render Output runs).
+        m_previewStatus = m_viewportPreview.update(scene, sceneVersion, preferredEngineId,
+                                                   maxPreviewFrameW, maxPreviewFrameH,
+                                                   isPreviewInteracting(), pausePreview, backend);
     }
 
     ImGui::End();

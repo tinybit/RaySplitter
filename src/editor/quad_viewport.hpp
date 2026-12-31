@@ -63,10 +63,16 @@ public:
 
     /// Draws the central Quad Viewport panel (or single maximized viewport).
     /// Increments `sceneVersion` and returns true if the scene was mutated (e.g., via gizmo drag
-    /// or locked Render Camera navigation).
+    /// or locked Render Camera navigation). Set `pausePreview = true` while Render Output is
+    /// actively rendering so two ray-tracing engines never contend on CPU/GPU.
     bool draw(scene::Scene& scene, scene::Selection& selection, scene::UndoStack& undoStack,
               gfx::IViewportBackend& backend, uint64_t& sceneVersion,
-              std::string_view preferredEngineId);
+              std::string_view preferredEngineId, bool pausePreview = false);
+
+    [[nodiscard]] bool isPreviewRendering() const noexcept { return m_previewStatus.isRendering; }
+
+    /// Stops and disables live viewport preview across all panes (e.g. on Escape).
+    void stopAllPreviews() noexcept;
 
     void setTool(GizmoTool tool) noexcept { m_gizmoSettings.tool = tool; }
     [[nodiscard]] GizmoTool tool() const noexcept { return m_gizmoSettings.tool; }
@@ -134,8 +140,6 @@ private:
     // Live in-viewport ray-traced Render Preview (IPR) shared across Render Camera panes
     ViewportPreview m_viewportPreview{};
     ViewportPreviewStatus m_previewStatus{};
-    uint32_t m_lastPreviewFrameW = 0;
-    uint32_t m_lastPreviewFrameH = 0;
 
     // Left-drag marquee box selection state (distinguishes quick click pick vs box select)
     std::optional<uint32_t> m_marqueeArmedSlot;
