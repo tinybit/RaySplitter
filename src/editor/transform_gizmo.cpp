@@ -241,7 +241,7 @@ bool TransformGizmo::drawForPane(const GizmoPaneContext& ctx, const GizmoSetting
         return false;
     }
     if (selection.kind == scene::SelectionKind::RenderCamera &&
-        ((ctx.slot == 3 && ctx.lockToRenderCamera) || settings.tool == GizmoTool::Scale)) {
+        (ctx.lockToRenderCamera || settings.tool == GizmoTool::Scale)) {
         return false;
     }
     if (ctx.imageSize.x < 4.0f || ctx.imageSize.y < 4.0f) {
