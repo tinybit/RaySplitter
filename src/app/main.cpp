@@ -15,9 +15,18 @@ namespace {
 void printUsage(std::string_view programName) {
     std::cout << "RaySplitter - 3D Scene Editor & Ray Tracer\n"
               << "Usage:\n"
-              << "  " << programName << " [options] [scene.scene.json]\n\n"
+              << "  " << programName
+              << " [options] [project.raysplitter | scene.scene.json | model]\n\n"
               << "Options:\n"
-              << "  --gfx=<backend>   Viewport graphics backend: opengl (default), metal, vulkan\n"
+              << "  --gfx=<backend>   Viewport graphics backend: metal"
+#if defined(__APPLE__)
+              << " (default on macOS)"
+#endif
+              << ", opengl"
+#if !defined(__APPLE__)
+              << " (default)"
+#endif
+              << ", vulkan\n"
               << "  -h, --help        Show this help message and exit\n";
 }
 

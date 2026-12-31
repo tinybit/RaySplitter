@@ -1,0 +1,696 @@
+#include "gfx/image_utils.hpp"
+#include "gfx/primitive_geometry.hpp"
+#include "gfx/viewport_draw_list.hpp"
+#include "scene/scene.hpp"
+#include "scene/texture.hpp"
+#include "scene/triangle_mesh.hpp"
+
+#include <algorithm>
+#include <array>
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace {
+
+void checkBoundsAndNormals(const rs::gfx::CpuMeshData& mesh, const glm::vec3& expectedMin,
+                           const glm::vec3& expectedMax) {
+    REQUIRE_FALSE(mesh.vertices.empty());
+    REQUIRE_FALSE(mesh.indices.empty());
+    REQUIRE(mesh.indices.size() % 3u == 0u);
+
+    glm::vec3 minPos{std::numeric_limits<float>::max()};
+    glm::vec3 maxPos{std::numeric_limits<float>::lowest()};
+
+    for (const rs::gfx::MeshVertex& v : mesh.vertices) {
+        CHECK(std::isfinite(v.position.x));
+        CHECK(std::isfinite(v.position.y));
+        CHECK(std::isfinite(v.position.z));
+        CHECK(glm::length(v.normal) == Catch::Approx(1.0f).margin(1e-4f));
+        minPos = glm::min(minPos, v.position);
+        maxPos = glm::max(maxPos, v.position);
+    }
+
+    for (const uint32_t idx : mesh.indices) {
+        CHECK(idx < mesh.vertices.size());
+    }
+
+    CHECK(minPos.x == Catch::Approx(expectedMin.x).margin(1e-4f));
+    CHECK(minPos.y == Catch::Approx(expectedMin.y).margin(1e-4f));
+    CHECK(minPos.z == Catch::Approx(expectedMin.z).margin(1e-4f));
+    CHECK(maxPos.x == Catch::Approx(expectedMax.x).margin(1e-4f));
+    CHECK(maxPos.y == Catch::Approx(expectedMax.y).margin(1e-4f));
+    CHECK(maxPos.z == Catch::Approx(expectedMax.z).margin(1e-4f));
+}
+
+} // namespace
+
+TEST_CASE("generateUnitPrimitiveMesh builds canonical unit geometry", "[gfx][primitive_geometry]") {
+    using rs::gfx::CpuMeshData;
+    using rs::gfx::generateUnitPrimitiveMesh;
+    using rs::scene::PrimitiveType;
+
+    SECTION("Sphere has radius 0.5 and unit radial normals") {
+        const CpuMeshData sphere = generateUnitPrimitiveMesh(PrimitiveType::Sphere);
+        checkBoundsAndNormals(sphere, glm::vec3{-0.5f}, glm::vec3{0.5f});
+        for (const auto& v : sphere.vertices) {
+            CHECK(glm::length(v.position) == Catch::Approx(0.5f).margin(1e-4f));
+            CHECK(glm::dot(glm::normalize(v.position), v.normal) ==
+                  Catch::Approx(1.0f).margin(1e-4f));
+        }
+    }
+
+    SECTION("Box spans [-0.5, 0.5]^3 with 24 vertices and 36 indices") {
+        const CpuMeshData box = generateUnitPrimitiveMesh(PrimitiveType::Box);
+        CHECK(box.vertices.size() == 24u);
+        CHECK(box.indices.size() == 36u);
+        checkBoundsAndNormals(box, glm::vec3{-0.5f}, glm::vec3{0.5f});
+    }
+
+    SECTION("Cylinder has radius 0.5 and height 1.0") {
+        const CpuMeshData cyl = generateUnitPrimitiveMesh(PrimitiveType::Cylinder);
+        checkBoundsAndNormals(cyl, glm::vec3{-0.5f}, glm::vec3{0.5f});
+        for (const auto& v : cyl.vertices) {
+            const float radial = std::hypot(v.position.x, v.position.z);
+            CHECK(radial <= 0.5f + 1e-4f);
+        }
+    }
+
+    SECTION("Cone has base radius 0.5 at y=-0.5 and apex at y=+0.5") {
+        const CpuMeshData cone = generateUnitPrimitiveMesh(PrimitiveType::Cone);
+        checkBoundsAndNormals(cone, glm::vec3{-0.5f}, glm::vec3{0.5f});
+        bool hasApex = false;
+        for (const auto& v : cone.vertices) {
+            if (v.position.y > 0.49f) {
+                hasApex = true;
+                CHECK(v.position.x == Catch::Approx(0.0f).margin(1e-4f));
+                CHECK(v.position.z == Catch::Approx(0.0f).margin(1e-4f));
+            }
+        }
+        CHECK(hasApex);
+    }
+
+    SECTION("Plane spans [-0.5, 0.5] in XZ at y=0 with +Y normals") {
+        const CpuMeshData plane = generateUnitPrimitiveMesh(PrimitiveType::Plane);
+        CHECK(plane.vertices.size() == 4u);
+        CHECK(plane.indices.size() == 6u);
+        checkBoundsAndNormals(plane, glm::vec3{-0.5f, 0.0f, -0.5f}, glm::vec3{0.5f, 0.0f, 0.5f});
+        for (const auto& v : plane.vertices) {
+            CHECK(v.normal.x == Catch::Approx(0.0f));
+            CHECK(v.normal.y == Catch::Approx(1.0f));
+            CHECK(v.normal.z == Catch::Approx(0.0f));
+        }
+    }
+
+    SECTION("Mesh primitive type returns empty CpuMeshData") {
+        const CpuMeshData empty = generateUnitPrimitiveMesh(PrimitiveType::Mesh);
+        CHECK(empty.vertices.empty());
+        CHECK(empty.indices.empty());
+    }
+}
+
+TEST_CASE("computeClampedTextureSize preserves aspect ratio and guards edge cases",
+          "[gfx][image_utils]") {
+    using rs::gfx::computeClampedTextureSize;
+    using rs::gfx::TextureDimensions;
+
+    SECTION("No-op when dimensions already fit within maxDim") {
+        const TextureDimensions fits = computeClampedTextureSize(1920u, 1080u, 4096u);
+        CHECK(fits.width == 1920u);
+        CHECK(fits.height == 1080u);
+
+        const TextureDimensions exact = computeClampedTextureSize(4096u, 4096u, 4096u);
+        CHECK(exact.width == 4096u);
+        CHECK(exact.height == 4096u);
+    }
+
+    SECTION("Aspect-preserving clamp for landscape, portrait, and extreme aspect ratios") {
+        const TextureDimensions landscape = computeClampedTextureSize(16384u, 8192u, 4096u);
+        CHECK(landscape.width == 4096u);
+        CHECK(landscape.height == 2048u);
+
+        const TextureDimensions portrait = computeClampedTextureSize(3000u, 9000u, 3000u);
+        CHECK(portrait.width == 1000u);
+        CHECK(portrait.height == 3000u);
+
+        const TextureDimensions strip = computeClampedTextureSize(10000u, 1u, 100u);
+        CHECK(strip.width == 100u);
+        CHECK(strip.height == 1u);
+    }
+
+    SECTION("Zero dimensions and zero maxDim are guarded safely") {
+        CHECK(computeClampedTextureSize(0u, 100u, 512u).width == 0u);
+        CHECK(computeClampedTextureSize(0u, 100u, 512u).height == 0u);
+        CHECK(computeClampedTextureSize(100u, 0u, 512u).width == 0u);
+        CHECK(computeClampedTextureSize(100u, 0u, 512u).height == 0u);
+
+        const TextureDimensions minClamp = computeClampedTextureSize(64u, 32u, 0u);
+        CHECK(minClamp.width == 1u);
+        CHECK(minClamp.height == 1u);
+    }
+}
+
+TEST_CASE("downsampleRgba8Area accurately box-filters and guards invalid inputs",
+          "[gfx][image_utils]") {
+    using rs::gfx::downsampleRgba8Area;
+
+    SECTION("Uniform color is preserved exactly across non-integer scale ratios") {
+        constexpr uint32_t kSrcW = 7u;
+        constexpr uint32_t kSrcH = 5u;
+        constexpr uint32_t kDstW = 3u;
+        constexpr uint32_t kDstH = 2u;
+
+        std::vector<uint8_t> src(kSrcW * kSrcH * 4u);
+        for (size_t i = 0; i < src.size(); i += 4u) {
+            src[i + 0u] = 42u;
+            src[i + 1u] = 137u;
+            src[i + 2u] = 211u;
+            src[i + 3u] = 180u;
+        }
+
+        const std::vector<uint8_t> dst = downsampleRgba8Area(src, kSrcW, kSrcH, kDstW, kDstH);
+        REQUIRE(dst.size() == static_cast<size_t>(kDstW) * static_cast<size_t>(kDstH) * 4u);
+        for (size_t i = 0; i < dst.size(); i += 4u) {
+            CHECK(dst[i + 0u] == 42u);
+            CHECK(dst[i + 1u] == 137u);
+            CHECK(dst[i + 2u] == 211u);
+            CHECK(dst[i + 3u] == 180u);
+        }
+    }
+
+    SECTION("2x2 black-and-white checkerboard averages to exact mid-gray") {
+        const std::array<uint8_t, 16u> checker = {
+            0u,   0u,   0u,   255u, // (0, 0) black
+            255u, 255u, 255u, 255u, // (1, 0) white
+            255u, 255u, 255u, 255u, // (0, 1) white
+            0u,   0u,   0u,   255u, // (1, 1) black
+        };
+
+        const std::vector<uint8_t> dst = downsampleRgba8Area(checker, 2u, 2u, 1u, 1u);
+        REQUIRE(dst.size() == 4u);
+        CHECK(dst[0] == 128u);
+        CHECK(dst[1] == 128u);
+        CHECK(dst[2] == 128u);
+        CHECK(dst[3] == 255u);
+    }
+
+    SECTION("Empty, zero-dimension, and undersized buffers return empty vector") {
+        const std::array<uint8_t, 8u> smallBuf = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u};
+        CHECK(downsampleRgba8Area({}, 2u, 2u, 1u, 1u).empty());
+        CHECK(downsampleRgba8Area(smallBuf, 0u, 2u, 1u, 1u).empty());
+        CHECK(downsampleRgba8Area(smallBuf, 2u, 0u, 1u, 1u).empty());
+        CHECK(downsampleRgba8Area(smallBuf, 2u, 1u, 0u, 1u).empty());
+        CHECK(downsampleRgba8Area(smallBuf, 2u, 1u, 1u, 0u).empty());
+        CHECK(downsampleRgba8Area(smallBuf, 2u, 2u, 1u, 1u).empty()); // Needs 16 bytes, only 8
+    }
+}
+
+TEST_CASE("buildViewportDrawList default scene, lights, and perspective vs ortho grids",
+          "[gfx][viewport_draw_list]") {
+    using rs::gfx::buildViewportDrawList;
+    using rs::gfx::GridPlane;
+    using rs::gfx::kMaxPreviewLights;
+    using rs::gfx::ShadingMode;
+    using rs::gfx::ViewportDrawList;
+    using rs::gfx::ViewportRenderRequest;
+    using rs::scene::LightType;
+    using rs::scene::ProjectionType;
+    using rs::scene::Scene;
+
+    Scene scene = Scene::createDefaultScene();
+
+    SECTION("Perspective viewport puts grid in overlayLines and populates visible meshItems") {
+        ViewportRenderRequest req{};
+        req.pixelWidth = 1280u;
+        req.pixelHeight = 720u;
+        req.camera.projection = ProjectionType::Perspective;
+        req.showGrid = true;
+        req.showLightGizmos = false;
+        req.showRenderCameraFrustum = false;
+        req.shadingMode = ShadingMode::Shaded;
+
+        ViewportDrawList list{};
+        buildViewportDrawList(scene, req, list);
+
+        CHECK(list.pixelWidth == 1280u);
+        CHECK(list.pixelHeight == 720u);
+        CHECK(list.aspect == Catch::Approx(1280.0f / 720.0f));
+        CHECK_FALSE(list.isOrtho);
+        CHECK(list.shadingMode == ShadingMode::Shaded);
+        CHECK(list.meshItems.size() == scene.objects().size());
+        CHECK(list.lightCount > 0u);
+        CHECK(list.lightCount <= kMaxPreviewLights);
+        CHECK(list.backgroundLines.empty());
+        CHECK_FALSE(list.overlayLines.empty());
+        CHECK(list.overlayLines.size() % 2u == 0u);
+        CHECK(list.selectionCageLines.empty());
+    }
+
+    SECTION("Orthographic viewport puts grid in backgroundLines on all 3 planes") {
+        for (const GridPlane plane : {GridPlane::XZ, GridPlane::XY, GridPlane::YZ}) {
+            ViewportRenderRequest req{};
+            req.pixelWidth = 0u; // Clamps safely to 1
+            req.pixelHeight = 0u;
+            req.camera.projection = ProjectionType::Orthographic;
+            req.gridPlane = plane;
+            req.showGrid = true;
+            req.showLightGizmos = false;
+            req.showRenderCameraFrustum = false;
+
+            ViewportDrawList list{};
+            buildViewportDrawList(scene, req, list);
+
+            CHECK(list.pixelWidth == 1u);
+            CHECK(list.pixelHeight == 1u);
+            CHECK(list.aspect == Catch::Approx(1.0f));
+            CHECK(list.isOrtho);
+            CHECK_FALSE(list.backgroundLines.empty());
+            CHECK(list.backgroundLines.size() % 2u == 0u);
+            CHECK(list.overlayLines.empty());
+
+            for (const auto& v : list.backgroundLines) {
+                if (plane == GridPlane::XZ) {
+                    CHECK(v.position.y == Catch::Approx(0.0f));
+                } else if (plane == GridPlane::XY) {
+                    CHECK(v.position.z == Catch::Approx(0.0f));
+                } else {
+                    CHECK(v.position.x == Catch::Approx(0.0f));
+                }
+            }
+        }
+    }
+
+    SECTION("Light collection skips disabled lights, clamps at 8, and distinguishes light types") {
+        Scene lightScene;
+        // 2 disabled lights should be skipped
+        const auto dis0 = lightScene.addLight(LightType::Point, "Disabled 0");
+        lightScene.findLight(dis0)->enabled = false;
+
+        // 1 directional light
+        const auto dirId = lightScene.addLight(LightType::Directional, "Sun");
+        auto* dirLight = lightScene.findLight(dirId);
+        dirLight->transform.rotationDeg = glm::vec3{35.0f, 20.0f, 0.0f};
+        dirLight->color = glm::vec3{1.0f, 0.5f, 0.25f};
+        dirLight->intensity = 3.0f;
+
+        // 1 area light with negative intensity (should clamp to 0)
+        const auto areaId = lightScene.addLight(LightType::Area, "Softbox");
+        auto* areaLight = lightScene.findLight(areaId);
+        areaLight->transform.position = glm::vec3{1.0f, 4.0f, -2.0f};
+        areaLight->intensity = -5.0f;
+
+        // 1 disabled light in the middle
+        const auto dis1 = lightScene.addLight(LightType::Area, "Disabled 1");
+        lightScene.findLight(dis1)->enabled = false;
+
+        // 8 more enabled point lights -> total 10 enabled, must clamp at 8
+        for (int i = 0; i < 8; ++i) {
+            const auto pid = lightScene.addLight(LightType::Point, "Pt");
+            auto* pt = lightScene.findLight(pid);
+            pt->transform.position = glm::vec3{static_cast<float>(i), 2.0f, 0.0f};
+            pt->color = glm::vec3{0.5f, 0.5f, 1.0f};
+            pt->intensity = 2.0f;
+        }
+
+        ViewportRenderRequest req{};
+        req.showGrid = false;
+        req.showLightGizmos = false;
+        req.showRenderCameraFrustum = false;
+
+        ViewportDrawList list{};
+        buildViewportDrawList(lightScene, req, list);
+
+        REQUIRE(list.lightCount == kMaxPreviewLights);
+        const auto* liveDirLight = lightScene.findLight(dirId);
+        REQUIRE(liveDirLight != nullptr);
+        CHECK(list.lights[0].isDirectional);
+        CHECK(glm::length(list.lights[0].positionOrDirection - liveDirLight->worldDirection()) ==
+              Catch::Approx(0.0f).margin(1e-5f));
+        CHECK(list.lights[0].colorIntensity.r == Catch::Approx(3.0f));
+        CHECK(list.lights[0].colorIntensity.g == Catch::Approx(1.5f));
+        CHECK(list.lights[0].colorIntensity.b == Catch::Approx(0.75f));
+
+        CHECK_FALSE(list.lights[1].isDirectional);
+        CHECK(list.lights[1].positionOrDirection.x == Catch::Approx(1.0f));
+        CHECK(list.lights[1].positionOrDirection.y == Catch::Approx(4.0f));
+        CHECK(list.lights[1].positionOrDirection.z == Catch::Approx(-2.0f));
+        CHECK(list.lights[1].colorIntensity.r == Catch::Approx(0.0f));
+        CHECK(list.lights[1].colorIntensity.g == Catch::Approx(0.0f));
+        CHECK(list.lights[1].colorIntensity.b == Catch::Approx(0.0f));
+
+        for (uint32_t i = 2u; i < list.lightCount; ++i) {
+            CHECK_FALSE(list.lights[i].isDirectional);
+            CHECK(list.lights[i].colorIntensity.b == Catch::Approx(2.0f));
+        }
+    }
+}
+
+TEST_CASE("buildViewportDrawList handles visibility, negative scale, and multi-selection cages",
+          "[gfx][viewport_draw_list]") {
+    using rs::core::ObjectId;
+    using rs::core::Transform;
+    using rs::gfx::buildViewportDrawList;
+    using rs::gfx::ShadingMode;
+    using rs::gfx::ViewportDrawList;
+    using rs::gfx::ViewportRenderRequest;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+    using rs::scene::Selection;
+    using rs::scene::TriangleMesh;
+
+    Scene scene;
+    const auto meshId = scene.addMesh(TriangleMesh::makeUnitCube());
+
+    // Green material to also exercise green-surface cyan cage contrast path.
+    Material greenMat;
+    greenMat.name = "Emerald";
+    greenMat.albedo = glm::vec3{0.1f, 0.85f, 0.2f};
+    greenMat.emission = glm::vec3{0.5f, 0.25f, 0.0f};
+    greenMat.emissiveStrength = 2.0f;
+    const auto greenMatId = scene.addMaterial(greenMat);
+
+    const ObjectId sphereId = scene.addObject(
+        PrimitiveType::Sphere, "Sphere",
+        Transform{glm::vec3{0.0f, 0.5f, 0.0f}, glm::vec3{0.0f}, glm::vec3{2.0f, 3.0f, 4.0f}},
+        greenMatId);
+    const ObjectId boxId = scene.addObject(
+        PrimitiveType::Box, "NegBox",
+        Transform{glm::vec3{2.0f, 0.5f, 0.0f}, glm::vec3{0.0f}, glm::vec3{-1.0f, 2.0f, 3.0f}});
+    const ObjectId cylId = scene.addObject(
+        PrimitiveType::Cylinder, "EvenNegCyl",
+        Transform{glm::vec3{4.0f, 0.5f, 0.0f}, glm::vec3{0.0f}, glm::vec3{-1.0f, -2.0f, 3.0f}});
+    const ObjectId coneId = scene.addObject(
+        PrimitiveType::Cone, "TripleNegCone",
+        Transform{glm::vec3{6.0f, 0.5f, 0.0f}, glm::vec3{0.0f}, glm::vec3{-1.0f, -2.0f, -3.0f}});
+    const ObjectId planeId = scene.addObject(
+        PrimitiveType::Plane, "Floor",
+        Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{14.0f, 1.0f, 14.0f}});
+    const ObjectId meshObjId = scene.addMeshObject(
+        meshId, "CubeMesh",
+        Transform{glm::vec3{-2.0f, 0.5f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+
+    // Missing/empty mesh object should be skipped cleanly.
+    scene.addMeshObject(rs::core::MeshId{99999u}, "MissingMesh");
+
+    const std::array<ObjectId, 6> allSix = {sphereId, boxId, cylId, coneId, planeId, meshObjId};
+
+    SECTION("Negative determinant parity and material emission scaling") {
+        ViewportRenderRequest req{};
+        req.showGrid = false;
+        req.showLightGizmos = false;
+        req.showRenderCameraFrustum = false;
+        req.selection.setSingleObject(sphereId);
+
+        ViewportDrawList list{};
+        buildViewportDrawList(scene, req, list);
+
+        REQUIRE(list.meshItems.size() == 6u);
+        CHECK_FALSE(list.meshItems[0].negativeDeterminant); // (+2, +3, +4)
+        CHECK(list.meshItems[0].selected);
+        CHECK(list.meshItems[0].emission.r == Catch::Approx(1.0f));
+        CHECK(list.meshItems[0].emission.g == Catch::Approx(0.5f));
+        CHECK(list.meshItems[0].wireframeColor.r == Catch::Approx(1.0f));
+        CHECK(list.meshItems[0].wireframeOverlayColor.r == Catch::Approx(1.0f));
+
+        CHECK(list.meshItems[1].negativeDeterminant); // (-1, +2, +3)
+        CHECK_FALSE(list.meshItems[1].selected);
+        CHECK(list.meshItems[1].wireframeOverlayColor.r == Catch::Approx(0.10f));
+        CHECK_FALSE(list.meshItems[2].negativeDeterminant); // (-1, -2, +3)
+        CHECK(list.meshItems[3].negativeDeterminant);       // (-1, -2, -3)
+        CHECK_FALSE(list.meshItems[4].negativeDeterminant);
+        CHECK_FALSE(list.meshItems[5].negativeDeterminant);
+        CHECK(list.meshItems[5].mesh != nullptr);
+    }
+
+    SECTION("Visibility toggle removes object from both meshItems and selectionCageLines") {
+        scene.findObject(boxId)->visible = false;
+
+        ViewportRenderRequest req{};
+        req.shadingMode = ShadingMode::Shaded;
+        req.showGrid = false;
+        req.showLightGizmos = false;
+        req.showRenderCameraFrustum = false;
+        req.selection.setSingleObject(boxId);
+
+        ViewportDrawList list{};
+        buildViewportDrawList(scene, req, list);
+
+        CHECK(list.meshItems.size() == 5u);
+        CHECK(list.selectionCageLines.empty());
+    }
+
+    SECTION("Multi-selection generates cages for all 6 primitive types only in Shaded mode") {
+        ViewportRenderRequest req{};
+        req.showGrid = false;
+        req.showLightGizmos = false;
+        req.showRenderCameraFrustum = false;
+
+        // Verify each primitive type individually produces non-empty cage lines in Shaded mode.
+        size_t sumIndividual = 0u;
+        for (const ObjectId oid : allSix) {
+            req.shadingMode = ShadingMode::Shaded;
+            req.selection.setSingleObject(oid);
+            ViewportDrawList singleList{};
+            buildViewportDrawList(scene, req, singleList);
+            CHECK_FALSE(singleList.selectionCageLines.empty());
+            CHECK(singleList.selectionCageLines.size() % 2u == 0u);
+            sumIndividual += singleList.selectionCageLines.size();
+
+            // Emerald sphere should switch cage accent color to cyan (b > g).
+            if (oid == sphereId) {
+                CHECK(singleList.selectionCageLines.front().color.b >
+                      singleList.selectionCageLines.front().color.g);
+            }
+        }
+
+        // Selecting all 6 simultaneously matches the exact sum of individual cages.
+        req.shadingMode = ShadingMode::Shaded;
+        req.selection.setObjects(allSix);
+        ViewportDrawList multiList{};
+        buildViewportDrawList(scene, req, multiList);
+        CHECK(multiList.selectionCageLines.size() == sumIndividual);
+
+        // Wireframe and ShadedWireframe modes produce empty selectionCageLines.
+        req.shadingMode = ShadingMode::Wireframe;
+        buildViewportDrawList(scene, req, multiList);
+        CHECK(multiList.selectionCageLines.empty());
+
+        req.shadingMode = ShadingMode::ShadedWireframe;
+        buildViewportDrawList(scene, req, multiList);
+        CHECK(multiList.selectionCageLines.empty());
+    }
+}
+
+TEST_CASE("buildViewportDrawList light gizmos and render camera frustum lines",
+          "[gfx][viewport_draw_list]") {
+    using rs::gfx::buildViewportDrawList;
+    using rs::gfx::ViewportDrawList;
+    using rs::gfx::ViewportRenderRequest;
+    using rs::scene::LightType;
+    using rs::scene::Scene;
+    using rs::scene::Selection;
+    using rs::scene::SelectionKind;
+
+    SECTION("Point, Directional, single-sided Area, and double-sided Area gizmos") {
+        auto buildSingleLightGizmo = [](LightType type, bool doubleSided, bool selected) {
+            Scene s;
+            const auto lid = s.addLight(type, "TestLight");
+            auto* l = s.findLight(lid);
+            l->doubleSided = doubleSided;
+            l->width = 3.0f;
+            l->height = 1.5f;
+
+            ViewportRenderRequest req{};
+            req.showGrid = false;
+            req.showLightGizmos = true;
+            req.showRenderCameraFrustum = false;
+            if (selected) {
+                req.selection = Selection{SelectionKind::Light, lid.value};
+            }
+
+            ViewportDrawList list{};
+            buildViewportDrawList(s, req, list);
+            return list.overlayLines;
+        };
+
+        const auto pointLines = buildSingleLightGizmo(LightType::Point, false, false);
+        CHECK(pointLines.size() == 36u); // 12 octahedron + 6 rays = 18 segments
+
+        const auto dirLines = buildSingleLightGizmo(LightType::Directional, false, false);
+        CHECK(dirLines.size() == 38u); // 12 octahedron + 5 arrow + 2 parallel rays = 19 segments
+
+        const auto areaSingle = buildSingleLightGizmo(LightType::Area, false, false);
+        CHECK(areaSingle.size() == 46u); // 4 frame + 2 cross + 12 octa + 5 arrow = 23 segments
+
+        const auto areaDouble = buildSingleLightGizmo(LightType::Area, true, true);
+        CHECK(areaDouble.size() == 56u); // +5 reverse arrow segments = 28 segments
+        CHECK(areaDouble.front().color.r == Catch::Approx(1.0f));
+        CHECK(areaDouble.front().color.g == Catch::Approx(0.80f));
+        CHECK(areaDouble.front().color.b == Catch::Approx(0.20f));
+    }
+
+    SECTION("Render camera frustum lines respect flag and selection color") {
+        Scene s;
+        ViewportRenderRequest req{};
+        req.showGrid = false;
+        req.showLightGizmos = false;
+        req.showRenderCameraFrustum = true;
+        req.renderCameraAspect = 16.0f / 9.0f;
+
+        ViewportDrawList list{};
+        buildViewportDrawList(s, req, list);
+        CHECK(list.overlayLines.size() == 62u); // 12 eye + 12 frustum + 4 rays + 3 up-tri = 31 segs
+        CHECK(list.overlayLines.front().color.b == Catch::Approx(0.95f));
+
+        req.selection = Selection{SelectionKind::RenderCamera, 0u};
+        buildViewportDrawList(s, req, list);
+        CHECK(list.overlayLines.size() == 62u);
+        CHECK(list.overlayLines.front().color.r == Catch::Approx(1.0f));
+        CHECK(list.overlayLines.front().color.g == Catch::Approx(0.82f));
+        CHECK(list.overlayLines.front().color.b == Catch::Approx(0.22f));
+
+        req.showRenderCameraFrustum = false;
+        buildViewportDrawList(s, req, list);
+        CHECK(list.overlayLines.empty());
+    }
+}
+
+TEST_CASE("buildViewportDrawList albedo texture resolution and draw list reuse",
+          "[gfx][viewport_draw_list]") {
+    using rs::gfx::buildViewportDrawList;
+    using rs::gfx::ViewportDrawList;
+    using rs::gfx::ViewportRenderRequest;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+    using rs::scene::Texture;
+    using rs::scene::TextureColorSpace;
+    using rs::scene::TriangleMesh;
+
+    Scene scene;
+
+    // 1. Valid sRGB LDR texture
+    Texture srgbTex = Texture::makeCheckerboard(8u, 8u, 4u);
+    srgbTex.colorSpace = TextureColorSpace::Srgb;
+    const auto srgbTexId = scene.addTexture(std::move(srgbTex));
+
+    // 2. Valid Linear LDR texture
+    Texture linearTex = Texture::makeCheckerboard(8u, 8u, 4u);
+    linearTex.colorSpace = TextureColorSpace::Linear;
+    const auto linearTexId = scene.addTexture(std::move(linearTex));
+
+    // 3. Valid HDR float texture (must be skipped for LDR viewport preview)
+    Texture hdrTex;
+    hdrTex.name = "EnvHDR";
+    hdrTex.colorSpace = TextureColorSpace::HdrFloat;
+    hdrTex.width = 4u;
+    hdrTex.height = 2u;
+    hdrTex.rgbFloat.assign(4u * 2u * 3u, 1.5f);
+    REQUIRE(hdrTex.valid());
+    REQUIRE(hdrTex.isHdr());
+    const auto hdrTexId = scene.addTexture(std::move(hdrTex));
+
+    // UV-mapped mesh vs non-UV mesh
+    const auto uvMeshId = scene.addMesh(TriangleMesh::makeUnitCube());
+
+    TriangleMesh noUvMesh;
+    noUvMesh.name = "NoUvTri";
+    noUvMesh.positions = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+    noUvMesh.indices = {0u, 1u, 2u};
+    noUvMesh.finalize();
+    REQUIRE_FALSE(noUvMesh.hasTexCoords);
+    const auto noUvMeshId = scene.addMesh(std::move(noUvMesh));
+
+    Material matSrgb;
+    matSrgb.albedoTextureId = srgbTexId;
+    const auto matSrgbId = scene.addMaterial(matSrgb);
+
+    Material matLinear;
+    matLinear.albedoTextureId = linearTexId;
+    const auto matLinearId = scene.addMaterial(matLinear);
+
+    Material matHdr;
+    matHdr.albedoTextureId = hdrTexId;
+    const auto matHdrId = scene.addMaterial(matHdr);
+
+    const auto uvSrgbObj = scene.addMeshObject(uvMeshId, "UvSrgb", {}, matSrgbId);
+    scene.addMeshObject(uvMeshId, "UvLinear", {}, matLinearId);
+    scene.addMeshObject(uvMeshId, "UvHdr", {}, matHdrId);
+    scene.addMeshObject(noUvMeshId, "NoUvSrgb", {}, matSrgbId);
+    scene.addObject(PrimitiveType::Sphere, "AnalyticSphere", {}, matSrgbId);
+
+    ViewportDrawList list{};
+    ViewportRenderRequest req{};
+    req.showGrid = true;
+    req.showLightGizmos = true;
+    req.showRenderCameraFrustum = true;
+    req.selection.setSingleObject(uvSrgbObj);
+    scene.addLight(rs::scene::LightType::Point, "Key");
+
+    buildViewportDrawList(scene, req, list);
+
+    REQUIRE(list.meshItems.size() == 5u);
+
+    // UV mesh + sRGB LDR texture
+    REQUIRE(list.meshItems[0].albedoTexture != nullptr);
+    CHECK(list.meshItems[0].albedoTexture->id == srgbTexId);
+    CHECK(list.meshItems[0].albedoTextureIsSrgb);
+
+    // UV mesh + Linear LDR texture
+    REQUIRE(list.meshItems[1].albedoTexture != nullptr);
+    CHECK(list.meshItems[1].albedoTexture->id == linearTexId);
+    CHECK_FALSE(list.meshItems[1].albedoTextureIsSrgb);
+
+    // UV mesh + HDR texture -> skipped
+    CHECK(list.meshItems[2].albedoTexture == nullptr);
+    CHECK_FALSE(list.meshItems[2].albedoTextureIsSrgb);
+
+    // Non-UV mesh + sRGB LDR texture -> skipped
+    CHECK(list.meshItems[3].albedoTexture == nullptr);
+    CHECK_FALSE(list.meshItems[3].albedoTextureIsSrgb);
+
+    // Analytic primitive + sRGB LDR texture -> skipped
+    CHECK(list.meshItems[4].albedoTexture == nullptr);
+    CHECK_FALSE(list.meshItems[4].albedoTextureIsSrgb);
+
+    // Populate backgroundLines too before testing reuse clearing.
+    req.camera.projection = rs::scene::ProjectionType::Orthographic;
+    buildViewportDrawList(scene, req, list);
+    REQUIRE_FALSE(list.backgroundLines.empty());
+    REQUIRE_FALSE(list.overlayLines.empty());
+    REQUIRE_FALSE(list.selectionCageLines.empty());
+    REQUIRE(list.lightCount == 1u);
+
+    const size_t meshCap = list.meshItems.capacity();
+    const size_t bgCap = list.backgroundLines.capacity();
+    const size_t overlayCap = list.overlayLines.capacity();
+    const size_t cageCap = list.selectionCageLines.capacity();
+
+    // Reuse draw list for an empty scene with all overlays disabled.
+    Scene emptyScene;
+    ViewportRenderRequest emptyReq{};
+    emptyReq.showGrid = false;
+    emptyReq.showLightGizmos = false;
+    emptyReq.showRenderCameraFrustum = false;
+
+    buildViewportDrawList(emptyScene, emptyReq, list);
+
+    CHECK(list.lightCount == 0u);
+    CHECK(list.meshItems.empty());
+    CHECK(list.backgroundLines.empty());
+    CHECK(list.overlayLines.empty());
+    CHECK(list.selectionCageLines.empty());
+
+    // Capacities are preserved across reuse for zero per-frame heap allocations.
+    CHECK(list.meshItems.capacity() >= meshCap);
+    CHECK(list.backgroundLines.capacity() >= bgCap);
+    CHECK(list.overlayLines.capacity() >= overlayCap);
+    CHECK(list.selectionCageLines.capacity() >= cageCap);
+}

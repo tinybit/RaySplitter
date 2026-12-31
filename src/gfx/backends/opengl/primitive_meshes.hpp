@@ -1,33 +1,16 @@
 #pragma once
 
 #include "gfx/backends/opengl/gl_resources.hpp"
-#include "scene/primitive.hpp"
-
-#include <cstdint>
-#include <glm/glm.hpp>
-#include <vector>
+#include "gfx/primitive_geometry.hpp"
 
 namespace rs::gfx::opengl {
-
-struct MeshVertex {
-    glm::vec3 position;
-    glm::vec3 normal;
-};
-
-struct CpuMeshData {
-    std::vector<MeshVertex> vertices;
-    std::vector<uint32_t> indices;
-};
-
-/// Generates canonical unit-space triangle mesh geometry matching rs::scene::primitive.hpp.
-[[nodiscard]] CpuMeshData generateUnitPrimitiveMesh(scene::PrimitiveType type);
 
 /// Move-only GPU mesh buffer triple (VAO + VBO + EBO).
 class GlMesh {
 public:
     GlMesh() = default;
 
-    void upload(const CpuMeshData& data);
+    void upload(const rs::gfx::CpuMeshData& data);
     void draw() const noexcept;
     void reset() noexcept;
 

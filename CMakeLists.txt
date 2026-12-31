@@ -353,20 +353,39 @@ endif()
 rs_apply_warnings(rs_render_whitted)
 
 # ------------------------------------------------------------------------------
-# Layer 4a: rs_gfx_api (Viewport backend interface — zero OpenGL/Metal/Vulkan)
+# Layer 4a Common: rs_gfx_common (Pure C++20 viewport prep — zero SDL/ImGui/GPU)
 # ------------------------------------------------------------------------------
-add_library(rs_gfx_api STATIC
+add_library(rs_gfx_common STATIC
+    src/gfx/primitive_geometry.cpp
+    src/gfx/image_utils.cpp
+    src/gfx/viewport_draw_list.cpp
+)
+target_link_libraries(rs_gfx_common PUBLIC rs_scene)
+rs_apply_warnings(rs_gfx_common)
+
+# Third-party ImGui SDL3 platform backend isolated in its own target so warnings stay quiet cleanly
+add_library(rs_imgui_sdl3 STATIC
     ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
 )
-target_link_libraries(rs_gfx_api PUBLIC
-    rs_scene
+target_link_libraries(rs_imgui_sdl3 PUBLIC
     rs_imgui
     SDL3::SDL3-static
 )
-# Silence warnings only on third-party imgui_impl_sdl3.cpp while keeping ours strict
 set_source_files_properties(${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
     PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>"
 )
+
+# ------------------------------------------------------------------------------
+# Layer 4a: rs_gfx_api (Viewport backend interface — zero OpenGL/Metal/Vulkan)
+# ------------------------------------------------------------------------------
+add_library(rs_gfx_api STATIC
+    src/gfx/imgui_setup.cpp
+)
+target_link_libraries(rs_gfx_api PUBLIC
+    rs_gfx_common
+    rs_imgui_sdl3
+)
+rs_apply_warnings(rs_gfx_api)
 
 # ------------------------------------------------------------------------------
 # Layer 4a Backend: rs_gfx_opengl (OpenGL 4.1 Core — macOS, Windows, Linux)
@@ -390,7 +409,6 @@ add_library(rs_gfx_opengl STATIC
     src/gfx/backends/opengl/gl_resources.cpp
     src/gfx/backends/opengl/primitive_meshes.cpp
     src/gfx/backends/opengl/opengl_backend.cpp
-    src/gfx/factory.cpp
     ${RS_GFX_OPENGL_PLATFORM_SOURCES}
 )
 target_link_libraries(rs_gfx_opengl PUBLIC
@@ -408,6 +426,79 @@ if(APPLE)
     target_compile_definitions(rs_gfx_opengl PRIVATE GL_SILENCE_DEPRECATION)
 endif()
 rs_apply_warnings(rs_gfx_opengl)
+
+# ------------------------------------------------------------------------------
+# Layer 4a Backend: rs_gfx_metal (Native Apple Metal — macOS)
+# ------------------------------------------------------------------------------
+if(APPLE)
+    add_library(rs_imgui_metal STATIC
+        ${imgui_SOURCE_DIR}/backends/imgui_impl_metal.mm
+    )
+    target_link_libraries(rs_imgui_metal PUBLIC
+        rs_imgui
+        PRIVATE
+        "-framework Metal"
+        "-framework QuartzCore"
+        "-framework Cocoa"
+    )
+    set_source_files_properties(${imgui_SOURCE_DIR}/backends/imgui_impl_metal.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc;-w"
+    )
+
+    set(RS_METAL_VIEWPORT_SHADER_IN
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/gfx/backends/metal/metal_viewport_shaders.metal")
+    set(RS_METAL_VIEWPORT_SHADER_OUT
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/metal_viewport_shaders_src.hpp")
+    add_custom_command(
+        OUTPUT "${RS_METAL_VIEWPORT_SHADER_OUT}"
+        COMMAND "${CMAKE_COMMAND}"
+                "-DINPUT_FILE=${RS_METAL_VIEWPORT_SHADER_IN}"
+                "-DOUTPUT_FILE=${RS_METAL_VIEWPORT_SHADER_OUT}"
+                "-DSHADER_NAMESPACE=rs::gfx::metal"
+                "-DSHADER_FUNC=metalViewportShaderSource"
+                "-DSHADER_CHUNKS_VAR=kMetalViewportShaderChunks"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_shader.cmake"
+        DEPENDS "${RS_METAL_VIEWPORT_SHADER_IN}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_shader.cmake"
+        COMMENT "Embedding Apple Metal viewport shaders"
+        VERBATIM
+    )
+
+    add_library(rs_gfx_metal STATIC
+        src/gfx/backends/metal/metal_backend.mm
+        "${RS_METAL_VIEWPORT_SHADER_OUT}"
+    )
+    target_include_directories(rs_gfx_metal PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    set_source_files_properties(src/gfx/backends/metal/metal_backend.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
+    )
+    target_link_libraries(rs_gfx_metal PUBLIC
+        rs_gfx_api
+        PRIVATE
+        rs_imgui_metal
+        "-framework Metal"
+        "-framework QuartzCore"
+        "-framework Cocoa"
+        "-framework Foundation"
+    )
+    rs_apply_warnings(rs_gfx_metal)
+endif()
+
+# ------------------------------------------------------------------------------
+# Layer 4a Factory: rs_gfx_factory (Wires compiled concrete viewport backends)
+# ------------------------------------------------------------------------------
+add_library(rs_gfx_factory STATIC
+    src/gfx/factory.cpp
+)
+target_link_libraries(rs_gfx_factory PUBLIC
+    rs_gfx_api
+    PRIVATE
+    rs_gfx_opengl
+)
+if(APPLE)
+    target_link_libraries(rs_gfx_factory PRIVATE rs_gfx_metal)
+    target_compile_definitions(rs_gfx_factory PRIVATE RS_HAS_METAL_VIEWPORT=1)
+endif()
+rs_apply_warnings(rs_gfx_factory)
 
 # ------------------------------------------------------------------------------
 # Layer 5: rs_editor (depends ONLY on scene, io, render_api, gfx_api, imgui, imguizmo)
@@ -485,7 +576,7 @@ endif()
 
 target_link_libraries(raysplitter PRIVATE
     rs_editor
-    rs_gfx_opengl
+    rs_gfx_factory
     rs_render_whitted
 )
 rs_apply_warnings(raysplitter)
@@ -522,9 +613,11 @@ if(RS_BUILD_TESTS)
         tests/test_recent_files.cpp
         tests/test_whitted_render.cpp
         tests/test_pathtracer.cpp
+        tests/test_viewport_draw_list.cpp
     )
     target_link_libraries(rs_tests PRIVATE
         rs_io
+        rs_gfx_common
         rs_render_whitted
         rs_cgltf
         rs_miniz

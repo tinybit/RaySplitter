@@ -22,7 +22,7 @@
 namespace rs::editor {
 
 struct AppLaunchOptions {
-    gfx::BackendType gfxBackend = gfx::BackendType::OpenGL;
+    gfx::BackendType gfxBackend = gfx::defaultViewportBackend();
     std::optional<std::filesystem::path> initialScenePath;
 };
 

@@ -1,8 +1,7 @@
 #pragma once
 
 #include "core/result.hpp"
-#include "scene/camera.hpp"
-#include "scene/picking.hpp"
+#include "gfx/viewport_types.hpp"
 #include "scene/scene.hpp"
 
 #include <cstdint>
@@ -11,39 +10,8 @@
 #include <memory>
 #include <SDL3/SDL.h>
 #include <span>
-#include <string_view>
 
 namespace rs::gfx {
-
-enum class BackendType {
-    OpenGL,
-    Metal,
-    Vulkan,
-};
-
-[[nodiscard]] constexpr std::string_view backendTypeName(BackendType type) noexcept {
-    switch (type) {
-    case BackendType::OpenGL:
-        return "OpenGL";
-    case BackendType::Metal:
-        return "Metal";
-    case BackendType::Vulkan:
-        return "Vulkan";
-    }
-    return "OpenGL";
-}
-
-enum class ShadingMode {
-    Shaded,
-    Wireframe,
-    ShadedWireframe,
-};
-
-enum class GridPlane {
-    XZ, // Top & Perspective views (ground plane y = 0)
-    XY, // Front view (z = 0)
-    YZ, // Right / Side view (x = 0)
-};
 
 /// Opaque viewport image descriptor returned by IViewportBackend for ImGui::Image().
 /// uv0/uv1 hide OpenGL bottom-left vs Metal/Vulkan top-left framebuffer origin differences.
@@ -53,21 +21,6 @@ struct ViewportTexture {
     glm::vec2 uv1{1.0f, 1.0f};
 
     [[nodiscard]] bool valid() const noexcept { return textureId != 0; }
-};
-
-struct ViewportRenderRequest {
-    uint32_t viewportSlot = 0; // 0..3 for quad viewports
-    uint32_t pixelWidth = 1;   // Physical pixel width (Retina / HiDPI aware)
-    uint32_t pixelHeight = 1;  // Physical pixel height
-    scene::Camera camera{};
-    ShadingMode shadingMode = ShadingMode::Shaded;
-    bool showGrid = true;
-    GridPlane gridPlane = GridPlane::XZ;
-    bool showRenderCameraFrustum = true;
-    bool showLightGizmos = true;
-    float renderCameraAspect = 16.0f / 9.0f;
-    scene::Selection selection{};
-    glm::vec3 clearColor{0.13f, 0.14f, 0.16f};
 };
 
 /// Pluggable interactive viewport & display backend boundary (Render-Delegate seam).
@@ -101,8 +54,7 @@ public:
     [[nodiscard]] virtual ViewportTexture renderViewport(const scene::Scene& scene,
                                                          const ViewportRenderRequest& request) = 0;
 
-    /// Uploads a CPU RGBA8 image buffer into a GPU texture slot (for Epic 2+ live ray-traced
-    /// output).
+    /// Uploads a CPU RGBA8 image buffer into a GPU texture slot (for live ray-traced output & IPR).
     [[nodiscard]] virtual ViewportTexture updateImageTexture(uint32_t imageSlot, uint32_t width,
                                                              uint32_t height,
                                                              std::span<const uint8_t> rgba8) = 0;
