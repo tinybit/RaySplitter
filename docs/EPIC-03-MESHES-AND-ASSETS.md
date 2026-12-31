@@ -1,6 +1,6 @@
 # Epic 3 — Triangle Meshes, Two-Level BVH, External Asset Importers & Textures / HDRI
 
-> **Status: Completed** (branch `epic-03/meshes-and-assets`)
+> **Status: Completed** (merged in PR #33; multi-part import auto-grouping & smart auto-scaling refined in PR #34)
 
 Building on Epic 1's 4-viewport editor and Epic 2's dual CPU/Metal GPU ray-tracing engines, **Epic 3** upgrades RaySplitter from analytic primitives to production 3D assets: **arbitrary triangle meshes** with a **two-level BVH (world TLAS + per-mesh SIMD BLAS)**, **`.obj`/`.mtl` and `.gltf`/`.glb` asset importers**, **2D PBR/surface textures (albedo, normal, metallic-roughness, emissive)**, and **`.hdr` equirectangular HDRI environment maps** — with full parity across OpenGL viewports, `Whitted (CPU)`, `Whitted (Metal GPU)`, live in-viewport Render Preview (IPR), and `raysplitter-cli`.
 
