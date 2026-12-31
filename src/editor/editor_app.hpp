@@ -81,6 +81,7 @@ private:
     scene::Selection m_selection{};
     scene::UndoStack m_undoStack{};
     bool m_dirty = false;
+    bool m_wasRendering = false;
     std::optional<std::filesystem::path> m_currentFilePath;
     std::string m_statusMessage = "Ready";
 

@@ -198,9 +198,11 @@ bool NativeMenuBar::init() {
         NSMenuItem* renderMenuItem = [[NSMenuItem alloc] init];
         NSMenu* renderMenu = [[NSMenu alloc] initWithTitle:@"Render"];
         renderMenu.autoenablesItems = NO;
-        [renderMenu addItem:makeCommandItem(@"Render Scene", m_impl->target,
-                                            MenuCommand::RenderStart, @"r",
+        [renderMenu addItem:makeCommandItem(@"Render Scene...", m_impl->target,
+                                            MenuCommand::RenderOpenSettings, @"r",
                                             NSEventModifierFlagCommand)];
+        [renderMenu addItem:makeCommandItem(@"Quick Render", m_impl->target,
+                                            MenuCommand::RenderStart)];
         [renderMenu addItem:makeCommandItem(@"Show Render Output", m_impl->target,
                                             MenuCommand::RenderOpenWindow)];
         [renderMenu addItem:[NSMenuItem separatorItem]];
