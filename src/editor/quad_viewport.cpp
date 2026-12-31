@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <glm/gtc/matrix_transform.hpp>
 #include <imgui.h>
+#include <string>
 #include <utility>
 
 namespace rs::editor {
@@ -548,6 +549,41 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     if (viewingRenderCam) {
         drawRenderCameraFramingGuides(ImGui::GetWindowDrawList(), imageMin, canvasW, canvasH,
                                       aspect, scene.renderSettings());
+    }
+
+    // Subtle bottom-left selected-entity HUD tag on the active viewport (so even when zoomed
+    // deep inside a large Ground Plane, the active selection is always crystal clear).
+    if (isActive && !selection.isEmpty()) {
+        std::string selName;
+        if (selection.kind == scene::SelectionKind::Object) {
+            if (const auto* obj = scene.findObject(core::ObjectId{selection.id})) {
+                selName = obj->name;
+            }
+        } else if (selection.kind == scene::SelectionKind::Light) {
+            if (const auto* light = scene.findLight(core::LightId{selection.id})) {
+                selName = light->name;
+            }
+        } else if (selection.kind == scene::SelectionKind::RenderCamera) {
+            selName = "Render Camera";
+        }
+        if (!selName.empty()) {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            const ImVec2 txtSz = ImGui::CalcTextSize(selName.c_str());
+            constexpr float kPadX = 8.0f;
+            constexpr float kPadY = 3.0f;
+            constexpr float kDotR = 3.5f;
+            constexpr float kDotGap = 6.0f;
+            const float pillW = kPadX * 2.0f + kDotR * 2.0f + kDotGap + txtSz.x;
+            const float pillH = txtSz.y + kPadY * 2.0f;
+            const ImVec2 pillMin(imageMin.x + 8.0f, imageMin.y + canvasH - pillH - 8.0f);
+            const ImVec2 pillMax(pillMin.x + pillW, pillMin.y + pillH);
+            dl->AddRectFilled(pillMin, pillMax, IM_COL32(16, 18, 22, 185), 4.0f);
+            dl->AddRect(pillMin, pillMax, IM_COL32(26, 220, 118, 120), 4.0f, 0, 1.0f);
+            dl->AddCircleFilled(ImVec2(pillMin.x + kPadX + kDotR, pillMin.y + pillH * 0.5f), kDotR,
+                                IM_COL32(26, 220, 118, 240), 12);
+            dl->AddText(ImVec2(pillMin.x + kPadX + kDotR * 2.0f + kDotGap, pillMin.y + kPadY),
+                        IM_COL32(232, 236, 242, 240), selName.c_str());
+        }
     }
 
     bool sceneMutated = false;

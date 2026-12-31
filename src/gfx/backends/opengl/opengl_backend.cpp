@@ -797,6 +797,20 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
     const glm::mat4 proj = request.camera.projectionMatrixGL(aspect);
     const glm::mat4 viewProj = proj * view;
 
+    const bool isOrtho = (request.camera.projection == scene::ProjectionType::Orthographic);
+
+    // In Orthographic views (Top, Front, Right), draw the reference grid behind all 3D geometry
+    // (like Blender / Maya / Cinema 4D) so grid lines never slice through shaded objects.
+    if (request.showGrid && isOrtho) {
+        m_lineScratch.clear();
+        appendGridLines(m_lineScratch, request.gridPlane, request.camera);
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        drawLines(viewProj, m_lineScratch);
+        glDepthMask(GL_TRUE);
+        glEnable(GL_DEPTH_TEST);
+    }
+
     // Collect up to 8 active scene lights for viewport preview shading.
     std::array<GLint, kMaxPreviewLights> lightTypes{};
     std::array<glm::vec3, kMaxPreviewLights> lightPosDirs{};
@@ -928,10 +942,10 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
     glFrontFace(GL_CCW);
     glUseProgram(0);
 
-    // Build and render editor overlay lines (grid, light gizmos, render camera frustum).
+    // Build and render editor overlay lines (Perspective 3D grid, light gizmos, camera frustum).
     m_lineScratch.clear();
     m_cageLineScratch.clear();
-    if (request.showGrid) {
+    if (request.showGrid && !isOrtho) {
         appendGridLines(m_lineScratch, request.gridPlane, request.camera);
     }
     if (request.showLightGizmos) {
@@ -948,7 +962,7 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
     }
     drawLines(viewProj, m_lineScratch);
 
-    // Draw high-contrast thicker parametric selection cage on the selected object in Shaded mode.
+    // Draw crisp Maya-style accent parametric selection cage on the selected object in Shaded mode.
     if (request.shadingMode == ShadingMode::Shaded &&
         request.selection.kind == scene::SelectionKind::Object) {
         if (const auto* selectedObj = scene.findObject(core::ObjectId{request.selection.id});
@@ -959,7 +973,7 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
             const float fbScale =
                 (io.DisplayFramebufferScale.x > 0.0f) ? io.DisplayFramebufferScale.x : 1.0f;
             drawThickLines(viewProj, m_cageLineScratch, target.width(), target.height(),
-                           2.0f * fbScale);
+                           1.45f * fbScale);
         }
     }
 
@@ -1330,15 +1344,16 @@ void OpenGLBackend::appendSelectedObjectCageLines(std::vector<LineVertex>& lines
         return glm::vec3{model * glm::vec4{x, y, z, 1.0f}};
     };
 
-    // High-contrast crisp black cage on light/mid-tone materials (flips to crisp light silver on
-    // very dark materials so the cage stays legible against every surface color).
-    const float albedoLuma =
-        glm::dot(glm::clamp(mat.albedo, 0.0f, 1.0f), glm::vec3{0.2126f, 0.7152f, 0.0722f});
-    const bool darkSurface = (albedoLuma < 0.08f);
+    // Classic Maya active-selection accent: crisp emerald green (switches cleanly to bright cyan
+    // when the object's own albedo is greenish so every material has unmistakable contrast and
+    // never clashes with the dark viewport grid).
+    const glm::vec3 clampedAlbedo = glm::clamp(mat.albedo, 0.0f, 1.0f);
+    const bool greenSurface =
+        (clampedAlbedo.g > clampedAlbedo.r + 0.08f) && (clampedAlbedo.g > clampedAlbedo.b + 0.04f);
     const glm::vec3 kPrimary =
-        darkSurface ? glm::vec3{0.92f, 0.94f, 0.98f} : glm::vec3{0.04f, 0.05f, 0.07f};
+        greenSurface ? glm::vec3{0.08f, 0.72f, 1.00f} : glm::vec3{0.10f, 0.86f, 0.46f};
     const glm::vec3 kSecondary =
-        darkSurface ? glm::vec3{0.76f, 0.80f, 0.86f} : glm::vec3{0.12f, 0.14f, 0.17f};
+        greenSurface ? glm::vec3{0.06f, 0.56f, 0.86f} : glm::vec3{0.08f, 0.68f, 0.36f};
 
     const auto pushLocalLine = [&](const glm::vec3& a, const glm::vec3& b, const glm::vec3& color) {
         pushLine(lines, toWorld(a.x, a.y, a.z), toWorld(b.x, b.y, b.z), color);
@@ -1402,18 +1417,14 @@ void OpenGLBackend::appendSelectedObjectCageLines(std::vector<LineVertex>& lines
 
     case scene::PrimitiveType::Plane: {
         constexpr float h = 0.5f;
-        // Crisp outer border + clean 6x6 internal quad grid (clearly visible even when zoomed in)
+        // Clean outer border + single subtle center cross (avoids double-grid clash with viewport
+        // grid while clearly marking orientation and center pivot).
         pushLocalLine({-h, 0.0f, -h}, {h, 0.0f, -h}, kPrimary);
         pushLocalLine({h, 0.0f, -h}, {h, 0.0f, h}, kPrimary);
         pushLocalLine({h, 0.0f, h}, {-h, 0.0f, h}, kPrimary);
         pushLocalLine({-h, 0.0f, h}, {-h, 0.0f, -h}, kPrimary);
-
-        constexpr int kDivs = 6;
-        for (int i = 1; i < kDivs; ++i) {
-            const float t = -h + (static_cast<float>(i) / static_cast<float>(kDivs)) * (2.0f * h);
-            pushLocalLine({t, 0.0f, -h}, {t, 0.0f, h}, kSecondary);
-            pushLocalLine({-h, 0.0f, t}, {h, 0.0f, t}, kSecondary);
-        }
+        pushLocalLine({0.0f, 0.0f, -h}, {0.0f, 0.0f, h}, kSecondary);
+        pushLocalLine({-h, 0.0f, 0.0f}, {h, 0.0f, 0.0f}, kSecondary);
         break;
     }
 
