@@ -32,6 +32,12 @@ struct Texture {
     // Populated for HdrFloat (size == width * height * 3, top-down linear RGB32F)
     std::vector<float> rgbFloat;
 
+    // Optional original compressed file payload (e.g., "image/jpeg", "image/png",
+    // "image/vnd.radiance") preserved on load so .raysplitter / .glb exports embed compact bytes
+    // in milliseconds without re-encoding 4K images. Excluded from logical equality comparisons.
+    std::vector<uint8_t> encodedBytes;
+    std::string encodedMimeType;
+
     [[nodiscard]] bool valid() const noexcept;
     [[nodiscard]] bool isHdr() const noexcept { return colorSpace == TextureColorSpace::HdrFloat; }
 
@@ -48,7 +54,11 @@ struct Texture {
     [[nodiscard]] static Texture makeCheckerboard(uint32_t width, uint32_t height,
                                                   uint32_t cellSize = 8);
 
-    [[nodiscard]] bool operator==(const Texture& other) const noexcept = default;
+    [[nodiscard]] bool operator==(const Texture& other) const noexcept {
+        return id == other.id && name == other.name && sourcePath == other.sourcePath &&
+               colorSpace == other.colorSpace && width == other.width && height == other.height &&
+               rgba8 == other.rgba8 && rgbFloat == other.rgbFloat;
+    }
 };
 
 } // namespace rs::scene

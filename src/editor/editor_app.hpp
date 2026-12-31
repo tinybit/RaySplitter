@@ -70,6 +70,7 @@ private:
     void actionOpenEnvironmentMapDialog();
     void actionSaveScene();
     void actionSaveSceneAsDialog();
+    void actionExportGlbDialog();
     void actionSavePngDialog();
     void actionRenderScene();
     void actionAddPrimitive(scene::PrimitiveType primitive);
@@ -87,6 +88,7 @@ private:
     bool loadSceneFromDisk(const std::filesystem::path& path);
     bool openModelAsNewScene(const std::filesystem::path& path);
     void saveSceneToDisk(const std::filesystem::path& path);
+    void exportGlbToDisk(const std::filesystem::path& path);
     bool importModelFromDisk(const std::filesystem::path& path);
     void assignMaterialTextureFromDisk(core::MaterialId materialId, FileDialogAction slotAction,
                                        const std::filesystem::path& path);

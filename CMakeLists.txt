@@ -232,14 +232,27 @@ target_include_directories(rs_cgltf SYSTEM INTERFACE
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/cgltf
 )
 
+# Vendored MIT miniz ZIP library (isolated target with warnings suppressed cleanly)
+add_library(rs_miniz STATIC
+    third_party/miniz/miniz.c
+)
+target_include_directories(rs_miniz SYSTEM PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/miniz
+)
+set_source_files_properties(third_party/miniz/miniz.c
+    PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>"
+)
+
 # ------------------------------------------------------------------------------
-# Layer 3: rs_io (depends strictly on rs_scene + nlohmann_json + stb/tinyobj/cgltf)
+# Layer 3: rs_io (depends strictly on rs_scene + nlohmann_json + stb/tinyobj/cgltf/miniz)
 # ------------------------------------------------------------------------------
 add_library(rs_io STATIC
     src/io/scene_json.cpp
     src/io/image_io.cpp
     src/io/texture_io.cpp
     src/io/mesh_import.cpp
+    src/io/gltf_export.cpp
+    src/io/scene_archive.cpp
     src/io/recent_files.cpp
 )
 target_link_libraries(rs_io
@@ -250,6 +263,7 @@ target_link_libraries(rs_io
     rs_stb
     rs_tinyobj
     rs_cgltf
+    rs_miniz
 )
 rs_apply_warnings(rs_io)
 
@@ -502,6 +516,7 @@ if(RS_BUILD_TESTS)
         tests/test_picking.cpp
         tests/test_undo_stack.cpp
         tests/test_scene_json.cpp
+        tests/test_scene_archive.cpp
         tests/test_image_io.cpp
         tests/test_mesh_import.cpp
         tests/test_recent_files.cpp
@@ -511,6 +526,8 @@ if(RS_BUILD_TESTS)
     target_link_libraries(rs_tests PRIVATE
         rs_io
         rs_render_whitted
+        rs_cgltf
+        rs_miniz
         Catch2::Catch2WithMain
     )
     rs_apply_warnings(rs_tests)

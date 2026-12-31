@@ -102,7 +102,8 @@ Locking these conventions from Day 1 prevents mismatches between the 4 editor vi
 | **Epic 2** | Ray Tracers (`IRenderEngine`), SIMD `Bvh4`, & Metal GPU Compute | **Completed** — `Whitted (CPU)` + `Whitted (Metal GPU)`, SAH `Bvh`/`Bvh4`, PBRT film-tile splatting, R2/Adaptive/DoF/5 filters, standalone Render windows, PNG export, `raysplitter-cli` (`docs/EPIC-02-RAYTRACER.md`, `docs/OPTIMIZATION.md`) |
 | **Epic 3** | External Scene & Asset Loading + Two-Level Mesh BLAS | **Completed** (PR #33) — Shared `TriangleMesh` (SAH BLAS + 4-wide SIMD BLAS4 + 4-wide SIMD Möller–Trumbore `Tri4Block`), `.obj`/`.mtl` (`tinyobjloader`) & `.gltf`/`.glb` (`cgltf`), 2D textures, normal maps & `.hdr` HDRI (`stb_image`), OpenGL GPU caches, full CPU + Metal GPU parity (`docs/EPIC-03-MESHES-AND-ASSETS.md`) |
 | **Epic 4** | Monte Carlo PBR Path Tracer (CPU + Apple Metal GPU) | **Completed** — `PathTracerCpuEngine` & `PathTracerMetalEngine` behind `IRenderEngine`: Heitz VNDF anisotropic GGX (`KHR_materials_anisotropy`), clearcoat (`KHR_materials_clearcoat`), dielectric glass/volume (`KHR_materials_transmission`/`ior`/`volume`), NEE + Power-Heuristic MIS, diffuse/glossy GI, Area Lights + soft Point/Sun emitters, 2D-CDF HDRI importance sampling, Russian Roulette, progressive accumulation, edge-preserving denoiser (`docs/EPIC-04-PATH-TRACER.md`) |
-| **Epic 5** | `.raysplitter` Archive Format & Native GPU Viewport Backends | **Planned** — Self-contained `.raysplitter` ZIP container (`scene.glb` + `environment.hdr` + tiny `studio.json`), `ViewportDrawList` extraction, plus `gfx_metal` (macOS) & `gfx_vulkan` (Windows/Linux) |
+| **Epic 5A** | Self-Contained `.raysplitter` Archive Format & `.glb` Export | **Completed** — Native `.raysplitter` ZIP container (`scene.glb` + `environment.hdr` + `studio.json` via vendored MIT `miniz`), standards-compliant glTF 2.0 `.glb` export (`KHR_materials_*` + `KHR_lights_punctual`), zero-reencode 4K texture caching, drag-and-drop (`SDL_EVENT_DROP_FILE`), macOS `Info.plist` document association (`docs/EPIC-05-RAYSPLITTER-ARCHIVE.md`) |
+| **Epic 5B** | Native GPU Viewport Backends & Path Tracer v2 | **Next** — `ViewportDrawList` extraction, native `gfx_metal` (macOS) & `gfx_vulkan` (Windows/Linux), G-Buffer albedo/normal denoiser, Apple Silicon Hardware RT (`MTLAccelerationStructure`) |
 
 ---
 
@@ -120,12 +121,15 @@ RaySplitter/
 │   ├── OPTIMIZATION.md            # CPU SIMD/BVH4, lock-free framebuffer, and Metal GPU optimization guide
 │   ├── EPIC-01-EDITOR.md          # Epic 1 implementation blueprint
 │   ├── EPIC-02-RAYTRACER.md       # Epic 2 implementation blueprint
-│   └── EPIC-03-MESHES-AND-ASSETS.md # Epic 3 triangle meshes, BLAS, OBJ/glTF, textures & HDRI
+│   ├── EPIC-03-MESHES-AND-ASSETS.md # Epic 3 triangle meshes, BLAS, OBJ/glTF, textures & HDRI
+│   ├── EPIC-04-PATH-TRACER.md     # Epic 4 Monte Carlo PBR Path Tracer (CPU + Metal GPU)
+│   └── EPIC-05-RAYSPLITTER-ARCHIVE.md # Epic 5A .raysplitter ZIP+GLB archive & .glb export
 ├── third_party/
 │   ├── glad/                      # Pre-generated OpenGL 4.1 Core C loader (no Python at build time)
 │   ├── stb/                       # Single-header stb_image.h & stb_image_write.h
 │   ├── tinyobjloader/             # Single-header Wavefront .obj/.mtl parser
-│   └── cgltf/                     # Single-header glTF 2.0 .gltf/.glb parser
+│   ├── cgltf/                     # Single-header glTF 2.0 .gltf/.glb parser
+│   └── miniz/                     # Vendored MIT ZIP compression library (v3.0.2)
 ├── src/
 │   ├── core/                      # Target: rs_core
 │   ├── scene/                     # Target: rs_scene

@@ -3,9 +3,11 @@
 #include "io/recent_files.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -14,6 +16,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -75,6 +78,50 @@ void ensureTopLeftOrigin() noexcept {
     const char* reason = stbi_failure_reason();
     return (reason != nullptr && reason[0] != '\0') ? std::string(reason)
                                                     : std::string("unknown image decode error");
+}
+
+[[nodiscard]] bool hasMagicPrefix(std::span<const uint8_t> bytes,
+                                  std::span<const uint8_t> magic) noexcept {
+    if (bytes.size() < magic.size()) {
+        return false;
+    }
+    return std::memcmp(bytes.data(), magic.data(), magic.size()) == 0;
+}
+
+[[nodiscard]] bool hasAsciiPrefix(std::span<const uint8_t> bytes,
+                                  std::string_view prefix) noexcept {
+    if (bytes.size() < prefix.size()) {
+        return false;
+    }
+    return std::memcmp(bytes.data(), prefix.data(), prefix.size()) == 0;
+}
+
+[[nodiscard]] std::string_view detectEncodedMimeType(std::span<const uint8_t> bytes,
+                                                     bool isHdrFile) noexcept {
+    static constexpr std::array<uint8_t, 8> kPngMagic = {
+        0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au,
+    };
+    static constexpr std::array<uint8_t, 3> kJpegMagic = {0xFFu, 0xD8u, 0xFFu};
+
+    if (hasMagicPrefix(bytes, kPngMagic)) {
+        return "image/png";
+    }
+    if (hasMagicPrefix(bytes, kJpegMagic)) {
+        return "image/jpeg";
+    }
+    if (hasAsciiPrefix(bytes, "#?RADIANCE") || hasAsciiPrefix(bytes, "#?RGBE") || isHdrFile) {
+        return "image/vnd.radiance";
+    }
+    return {};
+}
+
+void preserveEncodedBytesIfSupported(scene::Texture& texture, std::span<const uint8_t> bytes,
+                                     bool isHdrFile) {
+    const std::string_view mimeType = detectEncodedMimeType(bytes, isHdrFile);
+    if (!mimeType.empty()) {
+        texture.encodedBytes.assign(bytes.begin(), bytes.end());
+        texture.encodedMimeType = std::string(mimeType);
+    }
 }
 
 [[nodiscard]] core::Result<std::vector<uint8_t>> readFileBytes(const std::filesystem::path& path) {
@@ -187,6 +234,7 @@ core::Result<scene::Texture> loadTextureFromMemory(std::span<const uint8_t> byte
                 const float v = src[i];
                 texture.rgbFloat[i] = std::isfinite(v) ? std::max(0.0f, v) : 0.0f;
             }
+            preserveEncodedBytesIfSupported(texture, bytes, isHdrFile);
             return core::Result<scene::Texture>::ok(std::move(texture));
         }
 
@@ -213,6 +261,7 @@ core::Result<scene::Texture> loadTextureFromMemory(std::span<const uint8_t> byte
         texture.width = static_cast<uint32_t>(width);
         texture.height = static_cast<uint32_t>(height);
         texture.rgba8.assign(pixels.get(), pixels.get() + byteCount);
+        preserveEncodedBytesIfSupported(texture, bytes, isHdrFile);
         return core::Result<scene::Texture>::ok(std::move(texture));
     } catch (const std::exception& ex) {
         return core::Result<scene::Texture>::err(std::string("Failed to decode texture: ") +

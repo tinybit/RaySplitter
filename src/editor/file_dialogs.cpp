@@ -14,15 +14,18 @@ namespace {
 
 // Static storage keeps filter strings valid across asynchronous OS dialog execution.
 constexpr SDL_DialogFileFilter kOpenFilters[] = {
-    {"Scenes & 3D Models (*.json, *.obj, *.gltf, *.glb)", "json;obj;gltf;glb"},
-    {"RaySplitter Scene (*.json)", "json"},
+    {"RaySplitter Projects & Models (*.raysplitter, *.json, *.obj, *.gltf, *.glb)",
+     "raysplitter;json;obj;gltf;glb"},
+    {"RaySplitter Project (*.raysplitter)", "raysplitter"},
+    {"Legacy Scene JSON (*.json)", "json"},
     {"3D Models (*.obj, *.gltf, *.glb)", "obj;gltf;glb"},
     {"All Files", "*"},
 };
 constexpr int kOpenFilterCount = static_cast<int>(std::size(kOpenFilters));
 
 constexpr SDL_DialogFileFilter kSceneFilters[] = {
-    {"RaySplitter Scene", "json"},
+    {"RaySplitter Project (*.raysplitter)", "raysplitter"},
+    {"Legacy Scene JSON (*.scene.json)", "json"},
     {"All Files", "*"},
 };
 constexpr int kSceneFilterCount = static_cast<int>(std::size(kSceneFilters));
@@ -32,6 +35,12 @@ constexpr SDL_DialogFileFilter kPngFilters[] = {
     {"All Files", "*"},
 };
 constexpr int kPngFilterCount = static_cast<int>(std::size(kPngFilters));
+
+constexpr SDL_DialogFileFilter kGlbFilters[] = {
+    {"glTF 2.0 Binary (*.glb)", "glb"},
+    {"All Files", "*"},
+};
+constexpr int kGlbFilterCount = static_cast<int>(std::size(kGlbFilters));
 
 constexpr SDL_DialogFileFilter kModelFilters[] = {
     {"3D Models (*.obj, *.gltf, *.glb)", "obj;gltf;glb"},
@@ -89,12 +98,20 @@ constexpr int kEnvironmentFilterCount = static_cast<int>(std::size(kEnvironmentF
     return ext == expectedLowerExt;
 }
 
+[[nodiscard]] bool hasRaySplitterExtension(const std::filesystem::path& path) {
+    return hasExtensionInsensitive(path, ".raysplitter");
+}
+
 [[nodiscard]] bool hasJsonExtension(const std::filesystem::path& path) {
     return hasExtensionInsensitive(path, ".json");
 }
 
 [[nodiscard]] bool hasPngExtension(const std::filesystem::path& path) {
     return hasExtensionInsensitive(path, ".png");
+}
+
+[[nodiscard]] bool hasGlbExtension(const std::filesystem::path& path) {
+    return hasExtensionInsensitive(path, ".glb");
 }
 
 } // namespace
@@ -141,6 +158,20 @@ void FileDialogs::requestSavePng(SDL_Window* window, const std::filesystem::path
     // unique_ptr.
     SDL_ShowSaveFileDialog(&FileDialogs::onDialogComplete, ctx.release(), window, kPngFilters,
                            kPngFilterCount, defaultLocationPtr);
+}
+
+void FileDialogs::requestExportGlb(SDL_Window* window, const std::filesystem::path& defaultPath) {
+    auto ctx = std::make_unique<CallbackContext>();
+    ctx->state = m_state;
+    ctx->action = FileDialogAction::ExportGlb;
+
+    const std::string defaultLocation = pathToUtf8(defaultPath);
+    const char* defaultLocationPtr = defaultLocation.empty() ? nullptr : defaultLocation.c_str();
+
+    // Ownership transfers to onDialogComplete, which always reclaims CallbackContext via
+    // unique_ptr.
+    SDL_ShowSaveFileDialog(&FileDialogs::onDialogComplete, ctx.release(), window, kGlbFilters,
+                           kGlbFilterCount, defaultLocationPtr);
 }
 
 void FileDialogs::requestImportModel(SDL_Window* window, const std::filesystem::path& defaultDir) {
@@ -201,8 +232,6 @@ std::optional<FileDialogResult> FileDialogs::pollResult() {
 
 void SDLCALL FileDialogs::onDialogComplete(void* userData, const char* const* fileList,
                                            int filter) {
-    (void)filter;
-
     // Reclaim heap context immediately so it never leaks on cancel or error paths.
     std::unique_ptr<CallbackContext> ctx(static_cast<CallbackContext*>(userData));
     if (!ctx || !ctx->state) {
@@ -225,11 +254,14 @@ void SDLCALL FileDialogs::onDialogComplete(void* userData, const char* const* fi
     } else {
         result.path = utf8ToPath(fileList[0]);
         if (result.action == FileDialogAction::SaveScene && !result.path.empty() &&
-            !hasJsonExtension(result.path)) {
-            result.path += ".scene.json";
+            !hasRaySplitterExtension(result.path) && !hasJsonExtension(result.path)) {
+            result.path += (filter == 1) ? ".scene.json" : ".raysplitter";
         } else if (result.action == FileDialogAction::SavePng && !result.path.empty() &&
                    !hasPngExtension(result.path)) {
             result.path += ".png";
+        } else if (result.action == FileDialogAction::ExportGlb && !result.path.empty() &&
+                   !hasGlbExtension(result.path)) {
+            result.path += ".glb";
         }
         result.accepted = !result.path.empty();
     }

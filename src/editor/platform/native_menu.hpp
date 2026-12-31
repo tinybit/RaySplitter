@@ -15,6 +15,7 @@ enum class MenuCommand {
     FileImportModel,
     FileSave,
     FileSaveAs,
+    FileExportGlb,
     FileQuit,
     EditUndo,
     EditRedo,

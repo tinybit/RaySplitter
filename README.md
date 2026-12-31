@@ -16,17 +16,17 @@ Every major subsystem is an isolated CMake static library with strict one-way de
 
 - `rs_core` — Math, transforms, portable 4-wide SIMD (`NEON`/`SSE2`, `intersect4Aabbs`, `intersect4Triangles`), typed IDs, `Result<T>`, logging (`glm` + C++20 stdlib only)
 - `rs_scene` — Scene graph, analytic primitives, immutable shared `TriangleMesh` (SAH BLAS + 4-wide SIMD BLAS4/`Tri4Block`) & `Texture` (LDR RGBA8 + HDR float32), camera math, BLAS-accelerated CPU ray picking, lock-free striped `Framebuffer`, undo stack
-- `rs_io` — Native `.scene.json` atomic persistence (`nlohmann/json`), `.obj`/`.mtl` (`tinyobjloader`) & `.gltf`/`.glb` (`cgltf`) model importers, image/HDRI decoding & atomic PNG export (`stb_image` / `stb_image_write`), persistent `RecentFiles` MRU store
+- `rs_io` — Self-contained `.raysplitter` ZIP+GLB project archives (`miniz`), Khronos glTF 2.0 binary `.glb` export, `.scene.json` atomic persistence (`nlohmann/json`), `.obj`/`.mtl` (`tinyobjloader`) & `.gltf`/`.glb` (`cgltf`) model importers, image/HDRI decoding & atomic PNG export (`stb_image` / `stb_image_write`), persistent `RecentFiles` MRU store
 - `rs_render_api` / `rs_render_whitted` — Swappable `IRenderEngine` seam + `WhittedCpuEngine` (all platforms) + `WhittedMetalEngine` (macOS Metal compute)
 - `rs_gfx_api` / `rs_gfx_opengl` — Swappable `IViewportBackend` seam (OpenGL 4.1 Core with dynamic Mesh VAO & Texture GPU caches across macOS/Windows/Linux; designed for future native Metal and Vulkan viewport backends)
 - `rs_editor` — Dear ImGui multi-viewport docking workspace, top studio icon toolbar, 8-mode quad viewport, live `ViewportPreview` (IPR), first-person Fly Mode, unified native `TransformGizmo`, standalone `Render Settings` & `Render Output` windows, scene hierarchy, inspector, native OS file dialogs & macOS menu bar
 - `raysplitter-cli` — Headless CLI batch renderer & stress benchmarker (zero SDL, ImGui, or OpenGL dependency)
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/OPTIMIZATION.md`](docs/OPTIMIZATION.md), [`docs/ENGINEERING-STANDARDS.md`](docs/ENGINEERING-STANDARDS.md), [`docs/EPIC-01-EDITOR.md`](docs/EPIC-01-EDITOR.md), [`docs/EPIC-02-RAYTRACER.md`](docs/EPIC-02-RAYTRACER.md), [`docs/EPIC-03-MESHES-AND-ASSETS.md`](docs/EPIC-03-MESHES-AND-ASSETS.md), and [`docs/EPIC-04-PATH-TRACER.md`](docs/EPIC-04-PATH-TRACER.md) for the full design, benchmarks, and roadmap.
+See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/OPTIMIZATION.md`](docs/OPTIMIZATION.md), [`docs/ENGINEERING-STANDARDS.md`](docs/ENGINEERING-STANDARDS.md), [`docs/EPIC-01-EDITOR.md`](docs/EPIC-01-EDITOR.md), [`docs/EPIC-02-RAYTRACER.md`](docs/EPIC-02-RAYTRACER.md), [`docs/EPIC-03-MESHES-AND-ASSETS.md`](docs/EPIC-03-MESHES-AND-ASSETS.md), [`docs/EPIC-04-PATH-TRACER.md`](docs/EPIC-04-PATH-TRACER.md), and [`docs/EPIC-05-RAYSPLITTER-ARCHIVE.md`](docs/EPIC-05-RAYSPLITTER-ARCHIVE.md) for the full design, benchmarks, and roadmap.
 
 ## Building
 
-Requires CMake 3.24+, Ninja, and a C++20 compiler (Clang, GCC, or MSVC). All third-party libraries (`SDL3`, `Dear ImGui`, `glm`, `nlohmann/json`, `Catch2`) are fetched automatically via CMake `FetchContent` (or resolved from `-DRS_DEPS_PREFIX`), and `glad`, `stb_image.h`, `stb_image_write.h`, `tiny_obj_loader.h`, and `cgltf.h` are vendored under `third_party/`.
+Requires CMake 3.24+, Ninja, and a C++20 compiler (Clang, GCC, or MSVC). All third-party libraries (`SDL3`, `Dear ImGui`, `glm`, `nlohmann/json`, `Catch2`) are fetched automatically via CMake `FetchContent` (or resolved from `-DRS_DEPS_PREFIX`), and `glad`, `stb_image.h`, `stb_image_write.h`, `tiny_obj_loader.h`, `cgltf.h`, and `miniz` are vendored under `third_party/`.
 
 ### macOS
 ```bash

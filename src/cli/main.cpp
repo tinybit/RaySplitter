@@ -2,7 +2,7 @@
 #include "core/result.hpp"
 #include "io/image_io.hpp"
 #include "io/mesh_import.hpp"
-#include "io/scene_json.hpp"
+#include "io/scene_archive.hpp"
 #include "io/texture_io.hpp"
 #include "render/registry.hpp"
 #include "render/render_engine.hpp"
@@ -183,8 +183,9 @@ void printUsage(std::string_view programName) {
     std::cout
         << "RaySplitter Headless CLI Renderer\n\n"
         << "Usage:\n"
-        << "  " << programName << " [scene.scene.json] [options]\n\n"
-        << "If [scene.scene.json] is omitted, renders the built-in default starter scene.\n\n"
+        << "  " << programName << " [scene.raysplitter|scene.scene.json] [options]\n\n"
+        << "If [scene.raysplitter|scene.scene.json] is omitted, renders the built-in default "
+           "starter scene.\n\n"
         << "Options:\n"
         << "  -o, --output <file.png>      Output PNG file path (default: render.png)\n"
         << "      --engine <id>            Ray-tracing engine ID (default: whitted_cpu)\n"
@@ -846,7 +847,7 @@ int runCli(const std::vector<std::string>& args) {
                                          std::to_string(scene.objects().size()) + " objects, " +
                                          std::to_string(scene.lights().size()) + " lights)");
         } else if (opts.scenePath.has_value()) {
-            auto loaded = rs::io::loadSceneFromFile(*opts.scenePath);
+            auto loaded = rs::io::loadProjectFromFile(*opts.scenePath);
             if (!loaded) {
                 rs::core::logError("cli", loaded.error());
                 return 1;
