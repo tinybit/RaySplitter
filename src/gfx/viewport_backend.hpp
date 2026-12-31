@@ -106,6 +106,19 @@ public:
     [[nodiscard]] virtual ViewportTexture updateImageTexture(uint32_t imageSlot, uint32_t width,
                                                              uint32_t height,
                                                              std::span<const uint8_t> rgba8) = 0;
+
+    /// Uploads only a dirty sub-rectangle of an existing full-frame RGBA8 buffer into the GPU
+    /// texture slot (falls back to full upload if the slot size changed or downsampling is needed).
+    [[nodiscard]] virtual ViewportTexture
+    updateImageTextureRegion(uint32_t imageSlot, uint32_t fullWidth, uint32_t fullHeight,
+                             uint32_t dirtyX, uint32_t dirtyY, uint32_t dirtyW, uint32_t dirtyH,
+                             std::span<const uint8_t> fullRgba8) {
+        (void)dirtyX;
+        (void)dirtyY;
+        (void)dirtyW;
+        (void)dirtyH;
+        return updateImageTexture(imageSlot, fullWidth, fullHeight, fullRgba8);
+    }
 };
 
 /// Factory creating a concrete viewport backend (returns error if backend is not

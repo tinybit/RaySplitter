@@ -1438,3 +1438,42 @@ TEST_CASE("WhittedCpuEngine hybrid glass and mirror reflection is not pruned by 
     REQUIRE(center.has_value());
     CHECK(center->g > 0.5f);
 }
+
+TEST_CASE("Framebuffer resizeAndClear and copyDirtyRgba8 track exact dirty bounds",
+          "[scene][framebuffer]") {
+    using rs::scene::DirtyRect;
+    using rs::scene::Framebuffer;
+
+    Framebuffer fb;
+    fb.resizeAndClear(32, 24, glm::vec3{0.0f}, 1.0f, false);
+
+    std::vector<uint8_t> staging;
+    uint32_t w = 0, h = 0;
+    DirtyRect dirty{};
+    REQUIRE(fb.copyDirtyRgba8(staging, w, h, dirty));
+    CHECK(w == 32u);
+    CHECK(h == 24u);
+    CHECK(dirty.x0 == 0u);
+    CHECK(dirty.y0 == 0u);
+    CHECK(dirty.width == 32u);
+    CHECK(dirty.height == 24u);
+
+    // No writes since last copy => empty dirty rect.
+    REQUIRE(fb.copyDirtyRgba8(staging, w, h, dirty));
+    CHECK_FALSE(dirty.valid());
+
+    // Write a single 4x4 tile at (8, 12) => dirty rect covers exactly [8..12) x [12..16).
+    const std::vector<glm::vec3> tile(16, glm::vec3{1.0f, 0.0f, 0.0f});
+    fb.writeTile(8, 12, 4, 4, tile, 1.0f, false);
+    REQUIRE(fb.copyDirtyRgba8(staging, w, h, dirty));
+    CHECK(dirty.x0 == 8u);
+    CHECK(dirty.y0 == 12u);
+    CHECK(dirty.width == 4u);
+    CHECK(dirty.height == 4u);
+
+    const size_t redOffset = (12u * 32u + 8u) * 4u;
+    CHECK(staging[redOffset + 0u] == 255u);
+    CHECK(staging[redOffset + 1u] == 0u);
+    CHECK(staging[redOffset + 2u] == 0u);
+    CHECK(staging[0] == 0u);
+}

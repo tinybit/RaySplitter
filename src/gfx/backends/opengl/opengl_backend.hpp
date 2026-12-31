@@ -45,6 +45,11 @@ public:
                                                      uint32_t height,
                                                      std::span<const uint8_t> rgba8) override;
 
+    [[nodiscard]] ViewportTexture
+    updateImageTextureRegion(uint32_t imageSlot, uint32_t fullWidth, uint32_t fullHeight,
+                             uint32_t dirtyX, uint32_t dirtyY, uint32_t dirtyW, uint32_t dirtyH,
+                             std::span<const uint8_t> fullRgba8) override;
+
 private:
     struct CpuImageSlot {
         GlTexture2D texture;

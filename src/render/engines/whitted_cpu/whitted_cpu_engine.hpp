@@ -79,7 +79,9 @@ private:
     mutable std::mutex m_stateMutex;
     RenderState m_state = RenderState::Idle;
     std::chrono::steady_clock::time_point m_startTime{};
+    double m_setupTimeMs = 0.0;
     double m_finalElapsedMs = 0.0;
+    std::atomic<bool> m_finalizing{false};
     std::string m_errorMessage;
 };
 

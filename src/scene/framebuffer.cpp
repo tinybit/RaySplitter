@@ -100,6 +100,42 @@ Framebuffer::Framebuffer(uint32_t width, uint32_t height) {
     resize(width, height);
 }
 
+void Framebuffer::markDirtyRegion(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) noexcept {
+    if (x0 >= x1 || y0 >= y1) {
+        return;
+    }
+    uint32_t curMinX = m_dirtyMinX.load(std::memory_order_relaxed);
+    while (x0 < curMinX &&
+           !m_dirtyMinX.compare_exchange_weak(curMinX, x0, std::memory_order_relaxed)) {
+    }
+    uint32_t curMinY = m_dirtyMinY.load(std::memory_order_relaxed);
+    while (y0 < curMinY &&
+           !m_dirtyMinY.compare_exchange_weak(curMinY, y0, std::memory_order_relaxed)) {
+    }
+    uint32_t curMaxX = m_dirtyMaxX.load(std::memory_order_relaxed);
+    while (x1 > curMaxX &&
+           !m_dirtyMaxX.compare_exchange_weak(curMaxX, x1, std::memory_order_relaxed)) {
+    }
+    uint32_t curMaxY = m_dirtyMaxY.load(std::memory_order_relaxed);
+    while (y1 > curMaxY &&
+           !m_dirtyMaxY.compare_exchange_weak(curMaxY, y1, std::memory_order_relaxed)) {
+    }
+}
+
+void Framebuffer::markAllDirtyLocked() noexcept {
+    m_dirtyMinX.store(0u, std::memory_order_relaxed);
+    m_dirtyMinY.store(0u, std::memory_order_relaxed);
+    m_dirtyMaxX.store(m_width, std::memory_order_relaxed);
+    m_dirtyMaxY.store(m_height, std::memory_order_relaxed);
+}
+
+void Framebuffer::resetDirtyLocked() noexcept {
+    m_dirtyMinX.store(UINT32_MAX, std::memory_order_relaxed);
+    m_dirtyMinY.store(UINT32_MAX, std::memory_order_relaxed);
+    m_dirtyMaxX.store(0u, std::memory_order_relaxed);
+    m_dirtyMaxY.store(0u, std::memory_order_relaxed);
+}
+
 void Framebuffer::resize(uint32_t width, uint32_t height) {
     {
         std::scoped_lock lock(m_mutex);
@@ -126,6 +162,7 @@ void Framebuffer::resize(uint32_t width, uint32_t height) {
     m_height = height;
     m_linearRgb = std::move(newLinear);
     m_rgba8 = std::move(newRgba8);
+    markAllDirtyLocked();
     bumpRevision();
 }
 
@@ -143,6 +180,52 @@ void Framebuffer::clear(const glm::vec3& linearColor, float exposure, bool acesT
     for (size_t i = 0; i < pixelCount; ++i) {
         std::memcpy(dst + i * 4u, &packed, sizeof(packed));
     }
+    markAllDirtyLocked();
+    bumpRevision();
+}
+
+void Framebuffer::resizeAndClear(uint32_t width, uint32_t height, const glm::vec3& linearColor,
+                                 float exposure, bool acesToneMap) {
+    uint8_t bgPixel[4]{0, 0, 0, 255};
+    encodePixelToRgba8(bgPixel, linearColor, sanitizeExposure(exposure), acesToneMap);
+    uint32_t packed = 0;
+    std::memcpy(&packed, bgPixel, sizeof(packed));
+
+    {
+        std::scoped_lock lock(m_mutex);
+        if (width == m_width && height == m_height) {
+            std::fill(m_linearRgb.begin(), m_linearRgb.end(), linearColor);
+            const size_t pixelCount = m_linearRgb.size();
+            uint8_t* dst = m_rgba8.data();
+            for (size_t i = 0; i < pixelCount; ++i) {
+                std::memcpy(dst + i * 4u, &packed, sizeof(packed));
+            }
+            markAllDirtyLocked();
+            bumpRevision();
+            return;
+        }
+    }
+
+    const uint64_t pixelCount64 = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    if (pixelCount64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) / 4u) {
+        throw std::bad_alloc();
+    }
+    const size_t pixelCount = static_cast<size_t>(pixelCount64);
+
+    // Single-pass allocate + fill (avoids resize zero-fill followed by clear overwrite).
+    std::vector<glm::vec3> newLinear(pixelCount, linearColor);
+    std::vector<uint8_t> newRgba8(pixelCount * 4u);
+    uint8_t* dst = newRgba8.data();
+    for (size_t i = 0; i < pixelCount; ++i) {
+        std::memcpy(dst + i * 4u, &packed, sizeof(packed));
+    }
+
+    std::scoped_lock lock(m_mutex);
+    m_width = width;
+    m_height = height;
+    m_linearRgb = std::move(newLinear);
+    m_rgba8 = std::move(newRgba8);
+    markAllDirtyLocked();
     bumpRevision();
 }
 
@@ -160,6 +243,7 @@ void Framebuffer::setPixelLinear(uint32_t x, uint32_t y, const glm::vec3& linear
     m_rgba8[base + 1] = linearToSrgb8(linearRgb.g);
     m_rgba8[base + 2] = linearToSrgb8(linearRgb.b);
     m_rgba8[base + 3] = 255;
+    markDirtyRegion(x, y, x + 1u, y + 1u);
 }
 
 void Framebuffer::writeTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uint32_t tileHeight,
@@ -207,6 +291,7 @@ void Framebuffer::writeTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uint32
     }
 
     if (wroteAny) {
+        markDirtyRegion(x0, y0, x0 + copyWidth, y0 + copyHeight);
         bumpRevision();
     }
 }
@@ -249,6 +334,9 @@ void Framebuffer::writeMaskedTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, 
         }
         const size_t maxCols =
             std::min(static_cast<size_t>(copyWidth), encodeCount - tileRowOffset);
+        if (std::memchr(&writeMask[tileRowOffset], 1, maxCols) == nullptr) {
+            continue;
+        }
         const size_t fbRowOffset =
             static_cast<size_t>(y0 + ty) * static_cast<size_t>(m_width) + static_cast<size_t>(x0);
         for (size_t tx = 0; tx < maxCols; ++tx) {
@@ -264,6 +352,7 @@ void Framebuffer::writeMaskedTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, 
     }
 
     if (wroteAny) {
+        markDirtyRegion(x0, y0, x0 + copyWidth, y0 + copyHeight);
         bumpRevision();
     }
 }
@@ -275,6 +364,7 @@ void Framebuffer::resolveToRgba8(float exposure, bool acesToneMap) {
     for (size_t i = 0; i < pixelCount; ++i) {
         encodePixelToRgba8(&m_rgba8[i * 4], m_linearRgb[i], safeExposure, acesToneMap);
     }
+    markAllDirtyLocked();
     bumpRevision();
 }
 
@@ -290,6 +380,54 @@ bool Framebuffer::copyRgba8(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,
     outWidth = m_width;
     outHeight = m_height;
     outRgba8 = m_rgba8;
+    return true;
+}
+
+bool Framebuffer::copyDirtyRgba8(std::vector<uint8_t>& inOutRgba8, uint32_t& outWidth,
+                                 uint32_t& outHeight, DirtyRect& outDirtyRect) {
+    std::scoped_lock lock(m_mutex);
+    if (m_width == 0 || m_height == 0 || m_rgba8.empty()) {
+        outWidth = 0;
+        outHeight = 0;
+        outDirtyRect = {};
+        inOutRgba8.clear();
+        return false;
+    }
+
+    outWidth = m_width;
+    outHeight = m_height;
+    const size_t fullBytes = m_rgba8.size();
+
+    if (inOutRgba8.size() != fullBytes) {
+        inOutRgba8 = m_rgba8;
+        outDirtyRect = DirtyRect{0u, 0u, m_width, m_height};
+        resetDirtyLocked();
+        return true;
+    }
+
+    const uint32_t minX = m_dirtyMinX.load(std::memory_order_relaxed);
+    const uint32_t minY = m_dirtyMinY.load(std::memory_order_relaxed);
+    const uint32_t maxX = std::min(m_dirtyMaxX.load(std::memory_order_relaxed), m_width);
+    const uint32_t maxY = std::min(m_dirtyMaxY.load(std::memory_order_relaxed), m_height);
+    resetDirtyLocked();
+
+    if (minX >= maxX || minY >= maxY) {
+        outDirtyRect = {};
+        return true;
+    }
+
+    const uint32_t dirtyW = maxX - minX;
+    const uint32_t dirtyH = maxY - minY;
+    const size_t rowStrideBytes = static_cast<size_t>(m_width) * 4u;
+    const size_t copyRowBytes = static_cast<size_t>(dirtyW) * 4u;
+    const size_t xOffsetBytes = static_cast<size_t>(minX) * 4u;
+
+    for (uint32_t y = minY; y < maxY; ++y) {
+        const size_t byteOffset = static_cast<size_t>(y) * rowStrideBytes + xOffsetBytes;
+        std::memcpy(inOutRgba8.data() + byteOffset, m_rgba8.data() + byteOffset, copyRowBytes);
+    }
+
+    outDirtyRect = DirtyRect{minX, minY, dirtyW, dirtyH};
     return true;
 }
 

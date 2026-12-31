@@ -101,6 +101,8 @@ struct RenderProgress {
     uint64_t samplesEvaluated = 0;
     uint64_t pixelsCompleted = 0;
     double elapsedMs = 0.0;
+    double setupTimeMs = 0.0;
+    bool finalizing = false;
     std::string errorMessage;
 
     [[nodiscard]] float fraction() const noexcept {
@@ -119,12 +121,15 @@ struct RenderProgress {
     }
 };
 
-/// Precompiled renderable primitive with cached inverse/normal matrices, world AABB, and resolved
-/// material so ray traversal avoids per-ray matrix inversions and material lookups.
+/// Precompiled renderable primitive with cached compact 3x4 affine inverse, normal matrix,
+/// world AABB, and resolved material so ray traversal avoids per-ray matrix inversions and
+/// wasted 4th-row multiplies.
 struct CompiledObject {
     scene::PrimitiveType primitive = scene::PrimitiveType::Sphere;
     glm::mat4 modelMatrix{1.0f};
     glm::mat4 invModelMatrix{1.0f};
+    glm::mat3 invLinear{1.0f};      // Upper-left 3x3 of invModelMatrix (3x4 affine)
+    glm::vec3 invTranslation{0.0f}; // Translation column of invModelMatrix
     glm::mat3 normalMatrix{1.0f};
     core::Aabb worldAabb{};
     scene::Material material{};
