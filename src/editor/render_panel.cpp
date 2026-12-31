@@ -30,7 +30,7 @@ constexpr float kZoomStepBase = 1.15f;
 constexpr float kCanvasPaddingPx = 16.0f;
 constexpr float kMinVisibleImageMarginPx = 32.0f;
 constexpr float kPixelHighlightMinScale = 4.0f;
-constexpr int kMinRenderWindowWidth = 640;
+constexpr int kMinRenderWindowWidth = 680;
 constexpr int kMinRenderWindowHeight = 420;
 constexpr int kMinSettingsWindowWidth = 320;
 constexpr int kMinSettingsWindowHeight = 420;
@@ -357,12 +357,11 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
     }
 
     if (includeEngineSelector) {
-        if (beginPropertyTable("##EngineProps")) {
-            propertyRow("Engine");
+        if (ImGui::CollapsingHeader("Engine", ImGuiTreeNodeFlags_DefaultOpen)) {
+            ImGui::SetNextItemWidth(-FLT_MIN);
             drawEngineCombo(isRendering());
-            ImGui::EndTable();
+            ImGui::Spacing();
         }
-        ImGui::Spacing();
     }
 
     // --- 1. Output & Resolution ---
@@ -1281,7 +1280,7 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
     const render::RenderProgress prog = m_engine ? m_engine->progress() : render::RenderProgress{};
 
     // --- Top Control Toolbar ---
-    ImGui::SetNextItemWidth(200.0f);
+    ImGui::SetNextItemWidth(235.0f);
     drawEngineCombo(rendering);
 
     ImGui::SameLine();
