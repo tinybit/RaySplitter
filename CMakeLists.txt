@@ -226,6 +226,7 @@ target_include_directories(rs_stb SYSTEM INTERFACE
 add_library(rs_io STATIC
     src/io/scene_json.cpp
     src/io/image_io.cpp
+    src/io/recent_files.cpp
 )
 target_link_libraries(rs_io
     PUBLIC
@@ -460,6 +461,7 @@ if(RS_BUILD_TESTS)
         tests/test_undo_stack.cpp
         tests/test_scene_json.cpp
         tests/test_image_io.cpp
+        tests/test_recent_files.cpp
         tests/test_whitted_render.cpp
     )
     target_link_libraries(rs_tests PRIVATE

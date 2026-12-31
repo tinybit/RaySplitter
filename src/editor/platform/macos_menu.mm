@@ -6,16 +6,17 @@
 #include <string>
 
 @interface RsMenuTarget : NSObject {
-    std::queue<rs::editor::MenuCommand>* m_queue;
+    std::queue<rs::editor::MenuEvent>* m_queue;
 }
-- (instancetype)initWithQueue:(std::queue<rs::editor::MenuCommand>*)queue;
+- (instancetype)initWithQueue:(std::queue<rs::editor::MenuEvent>*)queue;
 - (void)detachQueue;
 - (void)onMenuItem:(id)sender;
+- (void)onRecentFileItem:(id)sender;
 @end
 
 @implementation RsMenuTarget
 
-- (instancetype)initWithQueue:(std::queue<rs::editor::MenuCommand>*)queue {
+- (instancetype)initWithQueue:(std::queue<rs::editor::MenuEvent>*)queue {
     self = [super init];
     if (self != nil) {
         m_queue = queue;
@@ -32,7 +33,23 @@
         return;
     }
     NSMenuItem* item = static_cast<NSMenuItem*>(sender);
-    m_queue->push(static_cast<rs::editor::MenuCommand>(item.tag));
+    m_queue->push(rs::editor::MenuEvent{static_cast<rs::editor::MenuCommand>(item.tag), {}});
+}
+
+- (void)onRecentFileItem:(id)sender {
+    if (m_queue == nullptr || ![sender isKindOfClass:[NSMenuItem class]]) {
+        return;
+    }
+    NSMenuItem* item = static_cast<NSMenuItem*>(sender);
+    if (![item.representedObject isKindOfClass:[NSString class]]) {
+        return;
+    }
+    NSString* nsPath = static_cast<NSString*>(item.representedObject);
+    const char* utf8 = [nsPath UTF8String];
+    if (utf8 != nullptr && utf8[0] != '\0') {
+        m_queue->push(rs::editor::MenuEvent{rs::editor::MenuCommand::FileOpenRecent,
+                                            std::string(utf8)});
+    }
 }
 
 @end
@@ -59,10 +76,11 @@ NSMenuItem* makeCommandItem(NSString* title, RsMenuTarget* target, MenuCommand c
 
 struct NativeMenuBar::Impl {
     bool active = false;
-    std::queue<MenuCommand> commands;
+    std::queue<MenuEvent> commands;
     RsMenuTarget* target = nil;
 
     // Dynamic items updated per frame when editor state changes
+    NSMenu* openRecentMenu = nil;
     NSMenuItem* undoItem = nil;
     NSMenuItem* redoItem = nil;
     NSMenuItem* duplicateItem = nil;
@@ -123,6 +141,13 @@ bool NativeMenuBar::init() {
                                           NSEventModifierFlagCommand)];
         [fileMenu addItem:makeCommandItem(@"Open...", m_impl->target, MenuCommand::FileOpen, @"o",
                                           NSEventModifierFlagCommand)];
+        NSMenuItem* openRecentItem = [[NSMenuItem alloc] initWithTitle:@"Open Recent"
+                                                                action:nil
+                                                         keyEquivalent:@""];
+        m_impl->openRecentMenu = [[NSMenu alloc] initWithTitle:@"Open Recent"];
+        m_impl->openRecentMenu.autoenablesItems = NO;
+        openRecentItem.submenu = m_impl->openRecentMenu;
+        [fileMenu addItem:openRecentItem];
         [fileMenu addItem:[NSMenuItem separatorItem]];
         [fileMenu addItem:makeCommandItem(@"Save", m_impl->target, MenuCommand::FileSave, @"s",
                                           NSEventModifierFlagCommand)];
@@ -256,6 +281,7 @@ void NativeMenuBar::shutdown() {
             [m_impl->target detachQueue];
             m_impl->target = nil;
         }
+        m_impl->openRecentMenu = nil;
         m_impl->undoItem = nil;
         m_impl->redoItem = nil;
         m_impl->duplicateItem = nil;
@@ -316,19 +342,49 @@ void NativeMenuBar::syncState(const NativeMenuState& state) {
         if (first || state.hasRenderImage != prev.hasRenderImage) {
             m_impl->savePngItem.enabled = state.hasRenderImage ? YES : NO;
         }
+
+        if (first || state.recentFiles != prev.recentFiles) {
+            [m_impl->openRecentMenu removeAllItems];
+            if (state.recentFiles.empty()) {
+                NSMenuItem* emptyItem = [[NSMenuItem alloc] initWithTitle:@"No Recent Scenes"
+                                                                   action:nil
+                                                            keyEquivalent:@""];
+                emptyItem.enabled = NO;
+                [m_impl->openRecentMenu addItem:emptyItem];
+            } else {
+                for (const auto& recent : state.recentFiles) {
+                    NSString* title = [NSString stringWithUTF8String:recent.label.c_str()];
+                    NSString* fullPath = [NSString stringWithUTF8String:recent.path.c_str()];
+                    if (title == nil || fullPath == nil) {
+                        continue;
+                    }
+                    NSMenuItem* item =
+                        [[NSMenuItem alloc] initWithTitle:title
+                                                   action:@selector(onRecentFileItem:)
+                                            keyEquivalent:@""];
+                    item.target = m_impl->target;
+                    item.representedObject = fullPath;
+                    item.toolTip = fullPath;
+                    [m_impl->openRecentMenu addItem:item];
+                }
+                [m_impl->openRecentMenu addItem:[NSMenuItem separatorItem]];
+                [m_impl->openRecentMenu addItem:makeCommandItem(@"Clear Menu", m_impl->target,
+                                                                MenuCommand::FileClearRecent)];
+            }
+        }
     }
 
     m_impl->lastState = state;
     m_impl->stateSyncedOnce = true;
 }
 
-std::optional<MenuCommand> NativeMenuBar::pollCommand() {
+std::optional<MenuEvent> NativeMenuBar::pollCommand() {
     if (!m_impl || m_impl->commands.empty()) {
         return std::nullopt;
     }
-    const MenuCommand cmd = m_impl->commands.front();
+    MenuEvent event = std::move(m_impl->commands.front());
     m_impl->commands.pop();
-    return cmd;
+    return event;
 }
 
 } // namespace rs::editor

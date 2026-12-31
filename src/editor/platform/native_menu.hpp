@@ -3,12 +3,15 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace rs::editor {
 
 enum class MenuCommand {
     FileNew,
     FileOpen,
+    FileOpenRecent,
+    FileClearRecent,
     FileSave,
     FileSaveAs,
     FileQuit,
@@ -35,6 +38,18 @@ enum class MenuCommand {
     RenderSavePng,
 };
 
+struct MenuEvent {
+    MenuCommand command = MenuCommand::FileNew;
+    std::string payload;
+};
+
+struct RecentFileMenuItem {
+    std::string label;
+    std::string path;
+
+    [[nodiscard]] bool operator==(const RecentFileMenuItem&) const noexcept = default;
+};
+
 struct NativeMenuState {
     bool canUndo = false;
     std::string undoLabel;
@@ -44,6 +59,7 @@ struct NativeMenuState {
     bool isMaximized = false;
     bool isRendering = false;
     bool hasRenderImage = false;
+    std::vector<RecentFileMenuItem> recentFiles;
 };
 
 /// Cross-platform bridge for native OS top-of-screen menu bars.
@@ -64,7 +80,7 @@ public:
 
     [[nodiscard]] bool isActive() const noexcept;
     void syncState(const NativeMenuState& state);
-    [[nodiscard]] std::optional<MenuCommand> pollCommand();
+    [[nodiscard]] std::optional<MenuEvent> pollCommand();
 
 private:
     struct Impl;
