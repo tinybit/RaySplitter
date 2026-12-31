@@ -59,7 +59,35 @@ jobs:
 
       - name: Show sccache stats
         shell: bash
-        run: sccache --show-stats
+        run: |
+          stats=$(sccache --show-stats)
+          echo "$stats"
+          get_val() {
+            echo "$stats" | awk -v k="$1" '$0 ~ "^" k "  +" { sub("^" k "  +", ""); print; exit }'
+          }
+          {
+            echo "## sccache stats"
+            echo ""
+            echo "| Metric | Value |"
+            echo "| --- | --- |"
+            echo "| **Cache hit %** | $(get_val 'Cache hits rate') |"
+            echo "| **Cache hits** | $(get_val 'Cache hits') |"
+            echo "| **Cache misses** | $(get_val 'Cache misses') |"
+            echo "| **Cache errors** | $(get_val 'Cache errors') |"
+            echo "| **Compile requests** | $(get_val 'Compile requests') |"
+            echo "| **Requests executed** | $(get_val 'Compile requests executed') |"
+            echo "| **Cache write errors** | $(get_val 'Cache write errors') |"
+            echo "| **Average cache write** | $(get_val 'Average cache write') |"
+            echo "| **Average cache read hit** | $(get_val 'Average cache read hit') |"
+            echo "| **Average compiler** | $(get_val 'Average compiler') |"
+            echo ""
+            echo "<details><summary>Full human-readable stats</summary>"
+            echo ""
+            echo '```'
+            echo "$stats"
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Run headless Catch2 tests
         run: ctest --preset linux-debug --output-on-failure
