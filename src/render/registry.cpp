@@ -1,7 +1,9 @@
 #include "render/registry.hpp"
 
+#include "render/engines/pathtracer_cpu/pathtracer_cpu_engine.hpp"
 #include "render/engines/whitted_cpu/whitted_cpu_engine.hpp"
 #if defined(RS_HAS_METAL_ENGINE)
+#include "render/engines/pathtracer_metal/pathtracer_metal_engine.hpp"
 #include "render/engines/whitted_metal/whitted_metal_engine.hpp"
 #endif
 
@@ -47,6 +49,19 @@ std::vector<RenderEngineInfo> availableRenderEngines() {
         engines.push_back(RenderEngineInfo{"whitted_metal_gpu", "Whitted (Metal GPU)", details});
     }
 #endif
+    engines.push_back(
+        RenderEngineInfo{"pathtracer_cpu", "Path Tracer (CPU)",
+                         "Monte Carlo PBR path tracer on CPU (GGX, GI, soft shadows, SIMD BVH4)"});
+#if defined(RS_HAS_METAL_ENGINE)
+    if (pathtracer_metal::PathTracerMetalEngine::isAvailable()) {
+        const std::string gpuName = pathtracer_metal::PathTracerMetalEngine::deviceName();
+        const std::string details =
+            gpuName.empty() ? std::string{"Monte Carlo PBR path tracer on Metal GPU"}
+                            : ("Monte Carlo PBR path tracer on " + gpuName + " (Metal Compute)");
+        engines.push_back(
+            RenderEngineInfo{"pathtracer_metal_gpu", "Path Tracer (Metal GPU)", details});
+    }
+#endif
     return engines;
 }
 
@@ -54,6 +69,10 @@ core::Result<std::unique_ptr<IRenderEngine>> createRenderEngine(std::string_view
     if (equalsIgnoreCaseAscii(engineId, "whitted_cpu")) {
         return core::Result<std::unique_ptr<IRenderEngine>>::ok(
             std::make_unique<whitted::WhittedCpuEngine>());
+    }
+    if (equalsIgnoreCaseAscii(engineId, "pathtracer_cpu")) {
+        return core::Result<std::unique_ptr<IRenderEngine>>::ok(
+            std::make_unique<pathtracer::PathTracerCpuEngine>());
     }
 #if defined(RS_HAS_METAL_ENGINE)
     if (equalsIgnoreCaseAscii(engineId, "whitted_metal_gpu")) {
@@ -64,12 +83,22 @@ core::Result<std::unique_ptr<IRenderEngine>> createRenderEngine(std::string_view
         return core::Result<std::unique_ptr<IRenderEngine>>::ok(
             std::make_unique<whitted_metal::WhittedMetalEngine>());
     }
+    if (equalsIgnoreCaseAscii(engineId, "pathtracer_metal_gpu")) {
+        if (!pathtracer_metal::PathTracerMetalEngine::isAvailable()) {
+            return core::Result<std::unique_ptr<IRenderEngine>>::err(
+                "Metal GPU path tracer requested, but no Metal device is available on this system");
+        }
+        return core::Result<std::unique_ptr<IRenderEngine>>::ok(
+            std::make_unique<pathtracer_metal::PathTracerMetalEngine>());
+    }
     return core::Result<std::unique_ptr<IRenderEngine>>::err(
         "Unknown render engine '" + std::string{engineId} +
-        "'. Available engines: whitted_cpu, whitted_metal_gpu");
+        "'. Available engines: whitted_cpu, whitted_metal_gpu, pathtracer_cpu, "
+        "pathtracer_metal_gpu");
 #else
     return core::Result<std::unique_ptr<IRenderEngine>>::err(
-        "Unknown render engine '" + std::string{engineId} + "'. Available engines: whitted_cpu");
+        "Unknown render engine '" + std::string{engineId} +
+        "'. Available engines: whitted_cpu, pathtracer_cpu");
 #endif
 }
 

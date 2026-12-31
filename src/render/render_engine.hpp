@@ -67,6 +67,14 @@ struct RenderConfig {
     bool acesToneMap = true;
     bool useBvh = true;
 
+    // Epic 4 Monte Carlo PBR Path Tracer parameters
+    uint32_t pathTracerBounces = 8;
+    uint32_t russianRouletteDepth = 3;
+    float fireflyClamp = 10.0f;
+    bool enableNextEventEstimation = true;
+    bool enableHdriImportanceSampling = true;
+    bool enableDenoise = false;
+
     [[nodiscard]] static RenderConfig fromSceneSettings(const scene::RenderSettings& s) noexcept {
         RenderConfig cfg{};
         cfg.width = s.width;
@@ -97,6 +105,12 @@ struct RenderConfig {
         cfg.fogColor = s.fogColor;
         cfg.exposure = s.exposure;
         cfg.acesToneMap = s.acesToneMap;
+        cfg.pathTracerBounces = s.pathTracerBounces;
+        cfg.russianRouletteDepth = s.russianRouletteDepth;
+        cfg.fireflyClamp = s.fireflyClamp;
+        cfg.enableNextEventEstimation = s.enableNextEventEstimation;
+        cfg.enableHdriImportanceSampling = s.enableHdriImportanceSampling;
+        cfg.enableDenoise = s.enableDenoise;
         return cfg;
     }
 };
@@ -154,8 +168,37 @@ struct CompiledObject {
 struct CompiledLight {
     scene::LightType type = scene::LightType::Point;
     glm::vec3 position{0.0f};
-    glm::vec3 dirToLight{0.0f, 1.0f, 0.0f}; // Normalized direction TOWARD a directional light
-    glm::vec3 radiance{0.0f};               // max(color, 0) * intensity
+    glm::vec3 dirToLight{0.0f, 1.0f, 0.0f};  // Normalized direction TOWARD a directional light
+    glm::vec3 emitNormal{0.0f, -1.0f, 0.0f}; // Normalized emission direction for Area lights
+    glm::vec3 axisU{1.0f, 0.0f, 0.0f};       // Unit local U axis for Area lights
+    glm::vec3 axisV{0.0f, 0.0f, 1.0f};       // Unit local V axis for Area lights
+    float width = 2.0f;
+    float height = 2.0f;
+    float area = 4.0f;
+    float radius = 0.0f;           // Point light soft sphere radius
+    float angularRadiusRad = 0.0f; // Directional light sun disk half-angle (radians)
+    bool doubleSided = false;      // Area light two-sided emission flag
+    glm::vec3 radiance{0.0f};      // max(color, 0) * intensity
+};
+
+/// Precomputed 2D piecewise-constant CDF over an equirectangular HDRI environment texture
+/// (weighted by luminance * sin(theta)) for low-variance Monte Carlo importance sampling + MIS.
+/// Shared identically by both PathTracerCpuEngine and PathTracerMetalEngine.
+struct HdriImportanceTable {
+    uint32_t width = 0;
+    uint32_t height = 0;
+    float totalWeight = 0.0f;
+    std::vector<float> marginalCdf;    // size == height + 1, monotonic in [0, 1]
+    std::vector<float> conditionalCdf; // size == height * (width + 1), per-row monotonic in [0, 1]
+    std::vector<float> pixelPdf;       // size == width * height, discrete p(x, y) = w(x,y)/totalW
+
+    [[nodiscard]] bool valid() const noexcept {
+        return width > 0u && height > 0u && totalWeight > 0.0f &&
+               marginalCdf.size() == static_cast<size_t>(height) + 1u &&
+               conditionalCdf.size() ==
+                   static_cast<size_t>(height) * (static_cast<size_t>(width) + 1u) &&
+               pixelPdf.size() == static_cast<size_t>(width) * static_cast<size_t>(height);
+    }
 };
 
 /// Immutable, self-contained render scene frozen when clicking Render.
@@ -165,7 +208,8 @@ struct SceneSnapshot {
     std::vector<CompiledObject> objects;
     std::vector<std::shared_ptr<const scene::TriangleMesh>> meshes;
     std::vector<std::shared_ptr<const scene::Texture>> textures;
-    int32_t environmentTexIndex = -1;           // Index into `textures` (-1 = procedural sky/bg)
+    int32_t environmentTexIndex = -1; // Index into `textures` (-1 = procedural sky/bg)
+    HdriImportanceTable hdriImportance{};
     std::vector<core::Aabb> worldAabbs;         // Contiguous copy of objects[i].worldAabb
     std::vector<core::simd::Aabb4Block> aabb4s; // 4-wide SoA AABB blocks for SIMD small-scene scan
     std::vector<scene::Light> lights;
@@ -173,6 +217,7 @@ struct SceneSnapshot {
     scene::Bvh bvh{};
     scene::Bvh4 bvh4{};
     bool hasTransmissiveObjects = false;
+    bool hasAreaLights = false;
 
     [[nodiscard]] static std::shared_ptr<const SceneSnapshot>
     buildFromScene(const scene::Scene& scene);

@@ -59,6 +59,13 @@ struct CliOptions {
     bool disableSky = false;
     bool disableBvh = false;
     std::optional<uint32_t> benchmarkObjects;
+
+    std::optional<uint32_t> pathTracerBounces;
+    std::optional<float> fireflyClamp;
+    bool enableDenoise = false;
+    bool disableNee = false;
+    bool addAreaLight = false;
+
     bool showHelp = false;
 };
 
@@ -189,6 +196,11 @@ void printUsage(std::string_view programName) {
         << "      --height <N>             Override output image height in pixels\n"
         << "      --spp <N>                Override samples per pixel\n"
         << "      --depth <N>              Override maximum ray recursion depth\n"
+        << "      --bounces <N>            Override path tracer max indirect bounces (>= 0)\n"
+        << "      --firefly-clamp <float>  Indirect bounce luminance clamp (0 = unclamped)\n"
+        << "      --denoise                Apply edge-preserving denoiser on completion\n"
+        << "      --no-nee                 Disable Next-Event Estimation (pure BSDF paths)\n"
+        << "      --area-light             Add a warm studio overhead Area softbox light\n"
         << "      --threads <N>            Override worker thread count (0 = auto)\n"
         << "      --pattern <name>         Sample pattern: r2|stratified|uniform_grid|random\n"
         << "      --filter <name>          Reconstruction filter:\n"
@@ -341,6 +353,21 @@ void printUsage(std::string_view programName) {
             continue;
         }
 
+        if (!positionalOnly && arg == "--denoise") {
+            opts.enableDenoise = true;
+            continue;
+        }
+
+        if (!positionalOnly && arg == "--no-nee") {
+            opts.disableNee = true;
+            continue;
+        }
+
+        if (!positionalOnly && arg == "--area-light") {
+            opts.addAreaLight = true;
+            continue;
+        }
+
         auto readValue =
             [&](std::string_view flag,
                 std::optional<std::string_view> inlineValue) -> rs::core::Result<std::string_view> {
@@ -488,6 +515,32 @@ void printUsage(std::string_view programName) {
                 return rs::core::Result<CliOptions>::err(parsed.error());
             }
             opts.maxDepth = parsed.value();
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--bounces") {
+            auto valRes = readValue(flag, inlineValue);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseUInt32Arg(flag, valRes.value(), 0);
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.pathTracerBounces = parsed.value();
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--firefly-clamp") {
+            auto valRes = readValue(flag, inlineValue);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseFloatArg(flag, valRes.value(), 0.0f, true);
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.fireflyClamp = parsed.value();
             continue;
         }
 
@@ -852,6 +905,22 @@ int runCli(const std::vector<std::string>& args) {
                                          (envHdr ? ", HDR float" : ", LDR sRGB") + ")");
         }
 
+        if (opts.addAreaLight) {
+            rs::core::Transform softboxTf;
+            softboxTf.position = glm::vec3{0.0f, 5.0f, 1.2f};
+            softboxTf.rotationDeg = glm::vec3{12.0f, 0.0f, 0.0f};
+            const auto softboxId =
+                scene.addLight(rs::scene::LightType::Area, "Studio Overhead Softbox", softboxTf);
+            if (auto* softbox = scene.findLight(softboxId)) {
+                softbox->color = glm::vec3{1.0f, 0.94f, 0.86f};
+                softbox->intensity = 12.0f;
+                softbox->width = 3.2f;
+                softbox->height = 2.4f;
+                softbox->doubleSided = false;
+            }
+            rs::core::logInfo("cli", "Added warm studio overhead Area softbox light (3.2m x 2.4m)");
+        }
+
         rs::render::RenderConfig config =
             rs::render::RenderConfig::fromSceneSettings(scene.renderSettings());
         if (opts.width.has_value()) {
@@ -914,6 +983,18 @@ int runCli(const std::vector<std::string>& args) {
         if (opts.envRotationDeg.has_value()) {
             config.environmentRotationDeg = *opts.envRotationDeg;
         }
+        if (opts.pathTracerBounces.has_value()) {
+            config.pathTracerBounces = *opts.pathTracerBounces;
+        }
+        if (opts.fireflyClamp.has_value()) {
+            config.fireflyClamp = *opts.fireflyClamp;
+        }
+        if (opts.enableDenoise) {
+            config.enableDenoise = true;
+        }
+        if (opts.disableNee) {
+            config.enableNextEventEstimation = false;
+        }
 
         if (config.width == 0 || config.height == 0 || config.width > 16384u ||
             config.height > 16384u) {
@@ -974,6 +1055,15 @@ int runCli(const std::vector<std::string>& args) {
             }
             if (config.showSampleHeatmap) {
                 startMsg << ", heatmap=on";
+            }
+            if (std::string_view(engine->id()).starts_with("pathtracer")) {
+                startMsg << ", bounces=" << config.pathTracerBounces;
+                if (!config.enableNextEventEstimation) {
+                    startMsg << ", nee=off";
+                }
+                if (config.enableDenoise) {
+                    startMsg << ", denoise=on";
+                }
             }
             startMsg << ")";
             rs::core::logInfo("cli", startMsg.str());

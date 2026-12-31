@@ -773,7 +773,9 @@ struct SkyLut {
     const scene::Material& mat = obj.material;
     glm::vec3 albedo = mat.albedo;
     const glm::vec3& specularColor = mat.specular;
-    glm::vec3 emission = mat.emission;
+    const float emissiveStrength =
+        std::isfinite(mat.emissiveStrength) ? std::max(mat.emissiveStrength, 0.0f) : 1.0f;
+    glm::vec3 emission = mat.emission * emissiveStrength;
     float shininess = mat.shininess;
     uint16_t intShininess = obj.intShininess;
     float reflectivity = mat.reflectivity;
@@ -890,18 +892,28 @@ struct SkyLut {
             float atten = 1.0f;
             float shadowMaxT = std::numeric_limits<float>::infinity();
 
-            if (light.type == scene::LightType::Point) {
+            bool validLight = true;
+            switch (light.type) {
+            case scene::LightType::Point:
+            case scene::LightType::Area: {
                 const glm::vec3 toLight = light.position - hit.position;
                 const float distSq = glm::dot(toLight, toLight);
                 if (distSq < 1e-10f) {
-                    continue;
+                    validLight = false;
+                    break;
                 }
                 const float dist = std::sqrt(distSq);
                 L = toLight / dist;
                 atten = 1.0f / (1.0f + 0.09f * dist + 0.032f * distSq);
                 shadowMaxT = dist - rayBias;
-            } else {
+                break;
+            }
+            case scene::LightType::Directional:
                 L = light.dirToLight;
+                break;
+            }
+            if (!validLight) {
+                continue;
             }
 
             const float ndotl = glm::dot(N, L);

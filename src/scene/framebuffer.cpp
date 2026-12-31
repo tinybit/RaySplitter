@@ -380,6 +380,100 @@ void Framebuffer::resolveToRgba8(float exposure, bool acesToneMap) {
     bumpRevision();
 }
 
+void Framebuffer::applyEdgePreservingDenoise(float exposure, bool acesToneMap,
+                                             uint32_t iterations) {
+    auto guard = m_gate.lockExclusive();
+    if (m_width == 0u || m_height == 0u || m_linearRgb.empty()) {
+        return;
+    }
+
+    const size_t width = static_cast<size_t>(m_width);
+    const size_t height = static_cast<size_t>(m_height);
+    const size_t pixelCount = width * height;
+    if (m_linearRgb.size() < pixelCount || m_rgba8.size() < pixelCount * 4u) {
+        return;
+    }
+
+    const uint32_t passCount = std::clamp(iterations, 1u, 5u);
+    constexpr std::array<float, 5> kB3Spline1D = {
+        1.0f / 16.0f, 1.0f / 4.0f, 3.0f / 8.0f, 1.0f / 4.0f, 1.0f / 16.0f,
+    };
+
+    std::vector<glm::vec3> src(pixelCount);
+    for (size_t i = 0; i < pixelCount; ++i) {
+        src[i] = sanitizeLinearRgb(m_linearRgb[i]);
+    }
+    std::vector<glm::vec3> dst(pixelCount);
+    std::vector<glm::vec3> mapped(pixelCount);
+
+    const int64_t maxX = static_cast<int64_t>(width) - 1;
+    const int64_t maxY = static_cast<int64_t>(height) - 1;
+
+    float sigmaC = 0.14f;
+    for (uint32_t pass = 0u; pass < passCount; ++pass) {
+        // Pre-map linear HDR colors into bounded [0, 1) Reinhard space once per pass so bright
+        // specular/emissive highlights do not overwhelm neighbors while sharp edges stay crisp.
+        for (size_t i = 0; i < pixelCount; ++i) {
+            const glm::vec3& c = src[i];
+            mapped[i] = c / (glm::vec3{1.0f} + c);
+        }
+
+        const int64_t step = int64_t{1} << static_cast<int>(pass);
+        const float invTwoSigmaSq = 1.0f / (2.0f * sigmaC * sigmaC);
+
+        for (size_t y = 0; y < height; ++y) {
+            const int64_t iy = static_cast<int64_t>(y);
+            std::array<size_t, 5> rowBases{};
+            for (int ky = -2; ky <= 2; ++ky) {
+                const int64_t ny =
+                    std::clamp<int64_t>(iy + static_cast<int64_t>(ky) * step, 0, maxY);
+                rowBases[static_cast<size_t>(ky + 2)] = static_cast<size_t>(ny) * width;
+            }
+
+            const size_t centerRowBase = y * width;
+            for (size_t x = 0; x < width; ++x) {
+                const int64_t ix = static_cast<int64_t>(x);
+                const size_t centerIdx = centerRowBase + x;
+                const glm::vec3 centerMapped = mapped[centerIdx];
+
+                glm::vec3 accum{0.0f};
+                float weightSum = 0.0f;
+
+                for (int ky = -2; ky <= 2; ++ky) {
+                    const float wy = kB3Spline1D[static_cast<size_t>(ky + 2)];
+                    const size_t rowBase = rowBases[static_cast<size_t>(ky + 2)];
+                    for (int kx = -2; kx <= 2; ++kx) {
+                        const int64_t nx =
+                            std::clamp<int64_t>(ix + static_cast<int64_t>(kx) * step, 0, maxX);
+                        const size_t nIdx = rowBase + static_cast<size_t>(nx);
+                        const glm::vec3 diff = mapped[nIdx] - centerMapped;
+                        const float colorDistSq = glm::dot(diff, diff);
+                        const float wSpatial = wy * kB3Spline1D[static_cast<size_t>(kx + 2)];
+                        const float w = wSpatial * std::exp(-colorDistSq * invTwoSigmaSq);
+                        accum += src[nIdx] * w;
+                        weightSum += w;
+                    }
+                }
+
+                dst[centerIdx] = (weightSum > 0.0f && std::isfinite(weightSum))
+                                     ? sanitizeLinearRgb(accum / weightSum)
+                                     : src[centerIdx];
+            }
+        }
+
+        std::swap(src, dst);
+        sigmaC *= 0.85f;
+    }
+
+    m_linearRgb = std::move(src);
+    const float safeExposure = sanitizeExposure(exposure);
+    for (size_t i = 0; i < pixelCount; ++i) {
+        encodePixelToRgba8(&m_rgba8[i * 4u], m_linearRgb[i], safeExposure, acesToneMap);
+    }
+    markAllDirtyLocked();
+    bumpRevision();
+}
+
 bool Framebuffer::copyRgba8(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,
                             uint32_t& outHeight) const {
     auto guard = m_gate.lockExclusive();

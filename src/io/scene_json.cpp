@@ -156,6 +156,8 @@ textureColorSpaceFromString(std::string_view text, std::string_view context) {
         return "point";
     case scene::LightType::Directional:
         return "directional";
+    case scene::LightType::Area:
+        return "area";
     }
     return "point";
 }
@@ -168,6 +170,9 @@ textureColorSpaceFromString(std::string_view text, std::string_view context) {
     }
     if (lower == "directional") {
         return core::Result<scene::LightType>::ok(scene::LightType::Directional);
+    }
+    if (lower == "area") {
+        return core::Result<scene::LightType>::ok(scene::LightType::Area);
     }
     return core::Result<scene::LightType>::err(std::string(context) + ": unknown light type '" +
                                                std::string(text) + "'");
@@ -368,6 +373,10 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     if (!exposureRes) {
         return core::Result<Json>::err(exposureRes.error());
     }
+    auto fireflyClampRes = finiteFloatToJson(settings.fireflyClamp, "renderSettings.fireflyClamp");
+    if (!fireflyClampRes) {
+        return core::Result<Json>::err(fireflyClampRes.error());
+    }
 
     Json out = Json::object();
     out["width"] = settings.width;
@@ -399,6 +408,12 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     out["exposure"] = exposureRes.value();
     out["acesToneMap"] = settings.acesToneMap;
     out["threadCount"] = settings.threadCount;
+    out["pathTracerBounces"] = settings.pathTracerBounces;
+    out["russianRouletteDepth"] = settings.russianRouletteDepth;
+    out["fireflyClamp"] = fireflyClampRes.value();
+    out["enableNextEventEstimation"] = settings.enableNextEventEstimation;
+    out["enableHdriImportanceSampling"] = settings.enableHdriImportanceSampling;
+    out["enableDenoise"] = settings.enableDenoise;
     return core::Result<Json>::ok(std::move(out));
 }
 
@@ -492,6 +507,39 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     if (!roughnessRes) {
         return core::Result<Json>::err(roughnessRes.error());
     }
+    auto emissiveStrengthRes =
+        finiteFloatToJson(material.emissiveStrength, joinContext(ctx, "emissiveStrength"));
+    if (!emissiveStrengthRes) {
+        return core::Result<Json>::err(emissiveStrengthRes.error());
+    }
+    auto anisotropyRes = finiteFloatToJson(material.anisotropy, joinContext(ctx, "anisotropy"));
+    if (!anisotropyRes) {
+        return core::Result<Json>::err(anisotropyRes.error());
+    }
+    auto anisotropyRotRes = finiteFloatToJson(material.anisotropyRotationDeg,
+                                              joinContext(ctx, "anisotropyRotationDeg"));
+    if (!anisotropyRotRes) {
+        return core::Result<Json>::err(anisotropyRotRes.error());
+    }
+    auto clearcoatRes = finiteFloatToJson(material.clearcoat, joinContext(ctx, "clearcoat"));
+    if (!clearcoatRes) {
+        return core::Result<Json>::err(clearcoatRes.error());
+    }
+    auto clearcoatRoughRes =
+        finiteFloatToJson(material.clearcoatRoughness, joinContext(ctx, "clearcoatRoughness"));
+    if (!clearcoatRoughRes) {
+        return core::Result<Json>::err(clearcoatRoughRes.error());
+    }
+    auto volColorRes =
+        vec3ToJson(material.volumeAttenuationColor, joinContext(ctx, "volumeAttenuationColor"));
+    if (!volColorRes) {
+        return volColorRes;
+    }
+    auto volDistRes = finiteFloatToJson(material.volumeAttenuationDistance,
+                                        joinContext(ctx, "volumeAttenuationDistance"));
+    if (!volDistRes) {
+        return core::Result<Json>::err(volDistRes.error());
+    }
     auto normalStrengthRes =
         finiteFloatToJson(material.normalStrength, joinContext(ctx, "normalStrength"));
     if (!normalStrengthRes) {
@@ -508,8 +556,15 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     out["transmission"] = transRes.value();
     out["ior"] = iorRes.value();
     out["emission"] = std::move(emissionRes).value();
+    out["emissiveStrength"] = emissiveStrengthRes.value();
     out["metallic"] = metallicRes.value();
     out["roughness"] = roughnessRes.value();
+    out["anisotropy"] = anisotropyRes.value();
+    out["anisotropyRotationDeg"] = anisotropyRotRes.value();
+    out["clearcoat"] = clearcoatRes.value();
+    out["clearcoatRoughness"] = clearcoatRoughRes.value();
+    out["volumeAttenuationColor"] = std::move(volColorRes).value();
+    out["volumeAttenuationDistance"] = volDistRes.value();
     out["albedoTextureId"] = material.albedoTextureId.value;
     out["normalTextureId"] = material.normalTextureId.value;
     out["metallicRoughnessTextureId"] = material.metallicRoughnessTextureId.value;
@@ -622,6 +677,23 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     if (!intensityRes) {
         return core::Result<Json>::err(intensityRes.error());
     }
+    auto radiusRes = finiteFloatToJson(light.radius, joinContext(ctx, "radius"));
+    if (!radiusRes) {
+        return core::Result<Json>::err(radiusRes.error());
+    }
+    auto angularRadiusRes =
+        finiteFloatToJson(light.angularRadiusDeg, joinContext(ctx, "angularRadiusDeg"));
+    if (!angularRadiusRes) {
+        return core::Result<Json>::err(angularRadiusRes.error());
+    }
+    auto widthRes = finiteFloatToJson(light.width, joinContext(ctx, "width"));
+    if (!widthRes) {
+        return core::Result<Json>::err(widthRes.error());
+    }
+    auto heightRes = finiteFloatToJson(light.height, joinContext(ctx, "height"));
+    if (!heightRes) {
+        return core::Result<Json>::err(heightRes.error());
+    }
     auto transformRes = transformToJson(light.transform, joinContext(ctx, "transform"));
     if (!transformRes) {
         return transformRes;
@@ -634,6 +706,11 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     out["enabled"] = light.enabled;
     out["color"] = std::move(colorRes).value();
     out["intensity"] = intensityRes.value();
+    out["radius"] = radiusRes.value();
+    out["angularRadiusDeg"] = angularRadiusRes.value();
+    out["width"] = widthRes.value();
+    out["height"] = heightRes.value();
+    out["doubleSided"] = light.doubleSided;
     out["transform"] = std::move(transformRes).value();
     return core::Result<Json>::ok(std::move(out));
 }
@@ -1170,6 +1247,31 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     if (auto res = readOptionalUInt32(obj, "threadCount", settings.threadCount, kCtx); !res) {
         return core::Result<scene::RenderSettings>::err(res.error());
     }
+    if (auto res = readOptionalUInt32(obj, "pathTracerBounces", settings.pathTracerBounces, kCtx);
+        !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res =
+            readOptionalUInt32(obj, "russianRouletteDepth", settings.russianRouletteDepth, kCtx);
+        !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalFloat(obj, "fireflyClamp", settings.fireflyClamp, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalBool(obj, "enableNextEventEstimation",
+                                    settings.enableNextEventEstimation, kCtx);
+        !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalBool(obj, "enableHdriImportanceSampling",
+                                    settings.enableHdriImportanceSampling, kCtx);
+        !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalBool(obj, "enableDenoise", settings.enableDenoise, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
     return core::Result<scene::RenderSettings>::ok(settings);
 }
 
@@ -1260,10 +1362,39 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     if (auto res = readOptionalVec3(obj, "emission", material.emission, ctx); !res) {
         return core::Result<scene::Material>::err(res.error());
     }
+    if (auto res = readOptionalFloat(obj, "emissiveStrength", material.emissiveStrength, ctx);
+        !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
     if (auto res = readOptionalFloat(obj, "metallic", material.metallic, ctx); !res) {
         return core::Result<scene::Material>::err(res.error());
     }
     if (auto res = readOptionalFloat(obj, "roughness", material.roughness, ctx); !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    if (auto res = readOptionalFloat(obj, "anisotropy", material.anisotropy, ctx); !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    if (auto res =
+            readOptionalFloat(obj, "anisotropyRotationDeg", material.anisotropyRotationDeg, ctx);
+        !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    if (auto res = readOptionalFloat(obj, "clearcoat", material.clearcoat, ctx); !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    if (auto res = readOptionalFloat(obj, "clearcoatRoughness", material.clearcoatRoughness, ctx);
+        !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    if (auto res =
+            readOptionalVec3(obj, "volumeAttenuationColor", material.volumeAttenuationColor, ctx);
+        !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    if (auto res = readOptionalFloat(obj, "volumeAttenuationDistance",
+                                     material.volumeAttenuationDistance, ctx);
+        !res) {
         return core::Result<scene::Material>::err(res.error());
     }
     if (auto res = readOptionalTextureId(obj, "albedoTextureId", material.albedoTextureId, ctx);
@@ -1616,6 +1747,21 @@ parseTexture(const Json& obj, size_t index, const std::filesystem::path& baseDir
         return core::Result<scene::Light>::err(res.error());
     }
     if (auto res = readOptionalFloat(obj, "intensity", light.intensity, ctx); !res) {
+        return core::Result<scene::Light>::err(res.error());
+    }
+    if (auto res = readOptionalFloat(obj, "radius", light.radius, ctx); !res) {
+        return core::Result<scene::Light>::err(res.error());
+    }
+    if (auto res = readOptionalFloat(obj, "angularRadiusDeg", light.angularRadiusDeg, ctx); !res) {
+        return core::Result<scene::Light>::err(res.error());
+    }
+    if (auto res = readOptionalFloat(obj, "width", light.width, ctx); !res) {
+        return core::Result<scene::Light>::err(res.error());
+    }
+    if (auto res = readOptionalFloat(obj, "height", light.height, ctx); !res) {
+        return core::Result<scene::Light>::err(res.error());
+    }
+    if (auto res = readOptionalBool(obj, "doubleSided", light.doubleSided, ctx); !res) {
         return core::Result<scene::Light>::err(res.error());
     }
 

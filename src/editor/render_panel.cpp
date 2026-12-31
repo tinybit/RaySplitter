@@ -117,13 +117,13 @@ bool drawAccentToggleButton(const char* label, bool active) {
     return clicked;
 }
 
-bool beginPropertyTable(const char* id) {
+bool beginPropertyTable(const char* id, float labelWidth = kPropertyLabelWidth) {
     constexpr ImGuiTableFlags kFlags =
         ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoBordersInBody;
     if (!ImGui::BeginTable(id, 2, kFlags)) {
         return false;
     }
-    ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, kPropertyLabelWidth);
+    ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, labelWidth);
     ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthStretch);
     return true;
 }
@@ -838,7 +838,130 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
         ImGui::Spacing();
     }
 
-    // --- 3. Depth of Field ---
+    // --- 3. Path Tracer (Monte Carlo GI) ---
+    const std::string_view activeEngineId = selectedEngineId();
+    const bool isPathTracer = activeEngineId.starts_with("pathtracer_");
+    {
+        ImGuiStorage* storage = ImGui::GetStateStorage();
+        const ImGuiID lastPtKey = ImGui::GetID("##LastWasPathTracer");
+        const int prevPtState = storage->GetInt(lastPtKey, -1);
+        const int curPtState = isPathTracer ? 1 : 0;
+        if (prevPtState != curPtState) {
+            ImGui::SetNextItemOpen(isPathTracer, ImGuiCond_Always);
+            storage->SetInt(lastPtKey, curPtState);
+        }
+    }
+    const ImGuiTreeNodeFlags ptFlags =
+        isPathTracer ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None;
+    if (ImGui::CollapsingHeader("Path Tracer (Monte Carlo GI)", ptFlags)) {
+        if (!isPathTracer) {
+            ImGui::TextDisabled("Select a Path Tracer engine to use Monte Carlo GI.");
+        }
+
+        const float ptLabelW = std::min(156.0f, ImGui::GetContentRegionAvail().x * 0.56f);
+        if (beginPropertyTable("##PathTracerProps", ptLabelW)) {
+            propertyRow("GI Max Bounces",
+                        "Maximum Monte Carlo path bounce depth for global illumination");
+            {
+                const uint32_t prevBounces = rs.pathTracerBounces;
+                int bounces = std::clamp(static_cast<int>(rs.pathTracerBounces), 1, 32);
+                const bool edited = ImGui::SliderInt("##PtBounces", &bounces, 1, 32);
+                if (edited) {
+                    rs.pathTracerBounces = static_cast<uint32_t>(std::clamp(bounces, 1, 32));
+                    mutated = true;
+                }
+                trackLazyOptionUndo(scene, edited, undoStack, "Edit GI Max Bounces",
+                                    [prevBounces](scene::Scene& snap) {
+                                        snap.renderSettings().pathTracerBounces = prevBounces;
+                                    });
+            }
+
+            propertyRow("Russian Roulette Depth",
+                        "Bounce depth at which unbiased Russian Roulette termination begins");
+            {
+                const uint32_t prevRr = rs.russianRouletteDepth;
+                int rrDepth = std::clamp(static_cast<int>(rs.russianRouletteDepth), 1, 16);
+                const bool edited = ImGui::SliderInt("##PtRrDepth", &rrDepth, 1, 16);
+                if (edited) {
+                    rs.russianRouletteDepth = static_cast<uint32_t>(std::clamp(rrDepth, 1, 16));
+                    mutated = true;
+                }
+                trackLazyOptionUndo(scene, edited, undoStack, "Edit Russian Roulette Depth",
+                                    [prevRr](scene::Scene& snap) {
+                                        snap.renderSettings().russianRouletteDepth = prevRr;
+                                    });
+            }
+
+            propertyRow(
+                "Firefly Clamp",
+                "Indirect-bounce radiance clamp to suppress bright fireflies (0 = Unclamped)");
+            {
+                const float prevClamp = rs.fireflyClamp;
+                const char* fmt = (rs.fireflyClamp <= 0.0f) ? "0 = Unclamped" : "%.1f";
+                const bool edited = ImGui::DragFloat("##PtFireflyClamp", &rs.fireflyClamp, 0.25f,
+                                                     0.0f, 100.0f, fmt);
+                if (edited) {
+                    rs.fireflyClamp = std::clamp(rs.fireflyClamp, 0.0f, 100.0f);
+                    mutated = true;
+                }
+                trackLazyOptionUndo(scene, edited, undoStack, "Edit Firefly Clamp",
+                                    [prevClamp](scene::Scene& snap) {
+                                        snap.renderSettings().fireflyClamp = prevClamp;
+                                    });
+            }
+
+            ImGui::EndTable();
+        }
+
+        {
+            bool nee = rs.enableNextEventEstimation;
+            if (ImGui::Checkbox("Next-Event Estimation (MIS)", &nee)) {
+                flushPendingUndo(scene, undoStack);
+                undoStack.pushUndoState(scene, nee ? "Enable Next-Event Estimation"
+                                                   : "Disable Next-Event Estimation");
+                rs.enableNextEventEstimation = nee;
+                mutated = true;
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip("Direct light sampling combined with BSDF sampling via "
+                                  "Multiple Importance Sampling");
+            }
+        }
+
+        {
+            bool hdriIs = rs.enableHdriImportanceSampling;
+            if (ImGui::Checkbox("HDRI Importance Sampling", &hdriIs)) {
+                flushPendingUndo(scene, undoStack);
+                undoStack.pushUndoState(scene, hdriIs ? "Enable HDRI Importance Sampling"
+                                                      : "Disable HDRI Importance Sampling");
+                rs.enableHdriImportanceSampling = hdriIs;
+                mutated = true;
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip(
+                    "2D luminance-weighted CDF sampling of equirectangular HDRI environment maps");
+            }
+        }
+
+        {
+            bool denoise = rs.enableDenoise;
+            if (ImGui::Checkbox("Edge-Preserving Denoise", &denoise)) {
+                flushPendingUndo(scene, undoStack);
+                undoStack.pushUndoState(scene, denoise ? "Enable Edge-Preserving Denoise"
+                                                       : "Disable Edge-Preserving Denoise");
+                rs.enableDenoise = denoise;
+                mutated = true;
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip(
+                    "Fast linear-HDR bilateral / A-Trous denoising pass on render completion");
+            }
+        }
+
+        ImGui::Spacing();
+    }
+
+    // --- 4. Depth of Field ---
     if (ImGui::CollapsingHeader("Depth of Field")) {
         if (beginPropertyTable("##DofProps")) {
             propertyRow("Enable DoF");
@@ -908,7 +1031,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
         ImGui::Spacing();
     }
 
-    // --- 4. Environment & Lighting ---
+    // --- 5. Environment & Lighting ---
     if (ImGui::CollapsingHeader("Environment & Lighting###Ray Tracing & Lighting")) {
         if (beginPropertyTable("##RayProps")) {
             propertyRow("Max Depth");
@@ -1092,7 +1215,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
         ImGui::Spacing();
     }
 
-    // --- 5. Atmosphere ---
+    // --- 6. Atmosphere ---
     if (ImGui::CollapsingHeader("Atmosphere")) {
         if (beginPropertyTable("##AtmoProps")) {
             propertyRow("Distance Fog");
@@ -1142,7 +1265,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
         ImGui::Spacing();
     }
 
-    // --- 6. Tone Mapping & Compute ---
+    // --- 7. Tone Mapping & Compute ---
     if (ImGui::CollapsingHeader("Tone Mapping & Compute")) {
         if (beginPropertyTable("##OutputProps")) {
             propertyRow("Exposure");
@@ -1172,8 +1295,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             }
 
             const bool isGpuEngine =
-                (!m_engines.empty() && m_selectedEngineIndex < m_engines.size() &&
-                 m_engines[m_selectedEngineIndex].id == "whitted_metal_gpu");
+                (activeEngineId == "whitted_metal_gpu" || activeEngineId == "pathtracer_metal_gpu");
             propertyRow("Threads",
                         isGpuEngine
                             ? "Compute threadgroups are scheduled automatically on Metal GPU"

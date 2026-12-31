@@ -866,6 +866,21 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
             }
 
             {
+                const float prev = mat->emissiveStrength;
+                const bool edited = ImGui::DragFloat("Emissive Strength", &mat->emissiveStrength,
+                                                     0.05f, 0.0f, 100.0f, "%.2f");
+                if (edited) {
+                    mat->emissiveStrength = std::clamp(mat->emissiveStrength, 0.0f, 100.0f);
+                    mutated = true;
+                }
+                trackLazyFieldUndo(scene, mat->emissiveStrength, prev, edited, undoStack,
+                                   "Edit Emissive Strength");
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                    ImGui::SetTooltip("HDR radiance multiplier for Emission / Emissive Map");
+                }
+            }
+
+            {
                 const float prev = mat->metallic;
                 const bool edited =
                     ImGui::SliderFloat("Metallic", &mat->metallic, 0.0f, 1.0f, "%.2f");
@@ -883,6 +898,104 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
                     mutated = true;
                 }
                 trackLazyFieldUndo(scene, mat->roughness, prev, edited, undoStack, "Edit Material");
+            }
+
+            ImGui::Spacing();
+            if (ImGui::TreeNodeEx("Advanced PBR (Path Tracer)",
+                                  ImGuiTreeNodeFlags_SpanAvailWidth)) {
+                {
+                    const float prev = mat->anisotropy;
+                    const bool edited =
+                        ImGui::SliderFloat("Anisotropy", &mat->anisotropy, 0.0f, 1.0f, "%.2f");
+                    if (edited) {
+                        mat->anisotropy = std::clamp(mat->anisotropy, 0.0f, 1.0f);
+                        mutated = true;
+                    }
+                    trackLazyFieldUndo(scene, mat->anisotropy, prev, edited, undoStack,
+                                       "Edit Material Anisotropy");
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("Directional microfacet stretch (e.g. brushed metal)");
+                    }
+                }
+
+                {
+                    const float prev = mat->anisotropyRotationDeg;
+                    const bool edited = ImGui::SliderFloat(
+                        "Anisotropy Angle", &mat->anisotropyRotationDeg, 0.0f, 360.0f, "%.1f deg");
+                    if (edited) {
+                        mat->anisotropyRotationDeg =
+                            std::clamp(mat->anisotropyRotationDeg, 0.0f, 360.0f);
+                        mutated = true;
+                    }
+                    trackLazyFieldUndo(scene, mat->anisotropyRotationDeg, prev, edited, undoStack,
+                                       "Edit Material Anisotropy Angle");
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("Tangent-plane rotation of anisotropic brush direction");
+                    }
+                }
+
+                {
+                    const float prev = mat->clearcoat;
+                    const bool edited =
+                        ImGui::SliderFloat("Clearcoat", &mat->clearcoat, 0.0f, 1.0f, "%.2f");
+                    if (edited) {
+                        mat->clearcoat = std::clamp(mat->clearcoat, 0.0f, 1.0f);
+                        mutated = true;
+                    }
+                    trackLazyFieldUndo(scene, mat->clearcoat, prev, edited, undoStack,
+                                       "Edit Material Clearcoat");
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip(
+                            "Dielectric IOR 1.5 top lacquer coat weight (car paint, varnish)");
+                    }
+                }
+
+                {
+                    const float prev = mat->clearcoatRoughness;
+                    const bool edited = ImGui::SliderFloat(
+                        "Clearcoat Roughness", &mat->clearcoatRoughness, 0.01f, 1.0f, "%.2f");
+                    if (edited) {
+                        mat->clearcoatRoughness = std::clamp(mat->clearcoatRoughness, 0.01f, 1.0f);
+                        mutated = true;
+                    }
+                    trackLazyFieldUndo(scene, mat->clearcoatRoughness, prev, edited, undoStack,
+                                       "Edit Clearcoat Roughness");
+                }
+
+                {
+                    const glm::vec3 prev = mat->volumeAttenuationColor;
+                    const bool edited = ImGui::ColorEdit3(
+                        "Glass Volume Color", glm::value_ptr(mat->volumeAttenuationColor));
+                    if (edited) {
+                        mutated = true;
+                    }
+                    trackLazyFieldUndo(scene, mat->volumeAttenuationColor, prev, edited, undoStack,
+                                       "Edit Glass Volume Color");
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip(
+                            "Beer-Lambert internal tint color for transmissive glass");
+                    }
+                }
+
+                {
+                    const float prev = mat->volumeAttenuationDistance;
+                    const bool edited =
+                        ImGui::DragFloat("Absorption Distance", &mat->volumeAttenuationDistance,
+                                         0.05f, 0.0f, 50.0f, "%.2f m");
+                    if (edited) {
+                        mat->volumeAttenuationDistance =
+                            std::clamp(mat->volumeAttenuationDistance, 0.0f, 50.0f);
+                        mutated = true;
+                    }
+                    trackLazyFieldUndo(scene, mat->volumeAttenuationDistance, prev, edited,
+                                       undoStack, "Edit Absorption Distance");
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip(
+                            "0 = clear; > 0 = Beer-Lambert tinted absorption distance in meters");
+                    }
+                }
+
+                ImGui::TreePop();
             }
 
             ImGui::Spacing();
@@ -1036,9 +1149,10 @@ bool InspectorPanel::drawLightInspector(scene::Scene& scene, scene::Light& light
     }
 
     {
-        constexpr std::array<scene::LightType, 2> kLightTypes = {
+        constexpr std::array<scene::LightType, 3> kLightTypes = {
             scene::LightType::Point,
             scene::LightType::Directional,
+            scene::LightType::Area,
         };
         const std::string_view currentType = scene::lightTypeName(light.type);
         if (ImGui::BeginCombo("Type", currentType.data())) {
@@ -1046,6 +1160,7 @@ bool InspectorPanel::drawLightInspector(scene::Scene& scene, scene::Light& light
                 const bool isSelected = (type == light.type);
                 if (ImGui::Selectable(scene::lightTypeName(type).data(), isSelected)) {
                     if (type != light.type) {
+                        flushPendingEdit(scene, undoStack);
                         undoStack.pushUndoState(scene, "Change Light Type");
                         light.type = type;
                         mutated = true;
@@ -1062,7 +1177,7 @@ bool InspectorPanel::drawLightInspector(scene::Scene& scene, scene::Light& light
     ImGui::Spacing();
     if (ImGui::CollapsingHeader("Transform", ImGuiTreeNodeFlags_DefaultOpen)) {
         mutated |= drawTransformEditor(light.transform, scene, undoStack, "Transform Light");
-        if (light.type == scene::LightType::Directional) {
+        if (light.type == scene::LightType::Directional || light.type == scene::LightType::Area) {
             const glm::vec3 dir = light.worldDirection();
             ImGui::TextDisabled("World Dir: (%.2f, %.2f, %.2f)", dir.x, dir.y, dir.z);
         }
@@ -1089,6 +1204,80 @@ bool InspectorPanel::drawLightInspector(scene::Scene& scene, scene::Light& light
             }
             trackLazyFieldUndo(scene, light.intensity, prev, edited, undoStack,
                                "Edit Light Intensity");
+        }
+
+        switch (light.type) {
+        case scene::LightType::Point: {
+            const float prev = light.radius;
+            const bool edited =
+                ImGui::DragFloat("Emitter Radius (m)", &light.radius, 0.01f, 0.0f, 5.0f, "%.3f");
+            if (edited) {
+                light.radius = std::clamp(light.radius, 0.0f, 5.0f);
+                mutated = true;
+            }
+            trackLazyFieldUndo(scene, light.radius, prev, edited, undoStack,
+                               "Edit Light Emitter Radius");
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip(
+                    "0 = sharp point light; > 0 = soft spherical shadows in Path Tracer");
+            }
+            break;
+        }
+        case scene::LightType::Directional: {
+            const float prev = light.angularRadiusDeg;
+            const bool edited = ImGui::DragFloat("Sun Angle (deg)", &light.angularRadiusDeg, 0.02f,
+                                                 0.0f, 15.0f, "%.2f");
+            if (edited) {
+                light.angularRadiusDeg = std::clamp(light.angularRadiusDeg, 0.0f, 15.0f);
+                mutated = true;
+            }
+            trackLazyFieldUndo(scene, light.angularRadiusDeg, prev, edited, undoStack,
+                               "Edit Light Sun Angle");
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip(
+                    "0 = crisp parallel rays; 0.53 deg = realistic solar disk soft shadows");
+            }
+            break;
+        }
+        case scene::LightType::Area: {
+            {
+                const float prev = light.width;
+                const bool edited =
+                    ImGui::DragFloat("Width (m)", &light.width, 0.05f, 0.05f, 50.0f, "%.2f");
+                if (edited) {
+                    light.width = std::clamp(light.width, 0.05f, 50.0f);
+                    mutated = true;
+                }
+                trackLazyFieldUndo(scene, light.width, prev, edited, undoStack,
+                                   "Edit Area Light Width");
+            }
+            {
+                const float prev = light.height;
+                const bool edited =
+                    ImGui::DragFloat("Height (m)", &light.height, 0.05f, 0.05f, 50.0f, "%.2f");
+                if (edited) {
+                    light.height = std::clamp(light.height, 0.05f, 50.0f);
+                    mutated = true;
+                }
+                trackLazyFieldUndo(scene, light.height, prev, edited, undoStack,
+                                   "Edit Area Light Height");
+            }
+            {
+                bool doubleSided = light.doubleSided;
+                if (ImGui::Checkbox("Double-Sided", &doubleSided)) {
+                    flushPendingEdit(scene, undoStack);
+                    undoStack.pushUndoState(scene, doubleSided ? "Enable Double-Sided Area Light"
+                                                               : "Disable Double-Sided Area Light");
+                    light.doubleSided = doubleSided;
+                    mutated = true;
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                    ImGui::SetTooltip(
+                        "Emit light from both front and back faces of the rectangular softbox");
+                }
+            }
+            break;
+        }
         }
     }
 

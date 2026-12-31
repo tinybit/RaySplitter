@@ -7,8 +7,9 @@
 
 namespace rs::scene {
 
-/// Forward-compatible material definition.
-/// Linear RGB colors throughout; supports Epic 2 Phong/Whitted and Epic 3-4 glTF PBR parameters.
+/// Forward-compatible physically-based material definition (linear RGB throughout).
+/// Supports Epic 2 Whitted/Blinn-Phong and Epic 3-4 glTF 2.0 PBR + KHR_materials_* extensions
+/// (metallic-roughness, anisotropy, clearcoat, transmission, IOR, Beer-Lambert volume, emissive).
 struct Material {
     core::MaterialId id{};
     std::string name = "Material";
@@ -18,15 +19,24 @@ struct Material {
     glm::vec3 specular{1.0f, 1.0f, 1.0f};
     float shininess = 32.0f;
 
-    // Whitted reflection / refraction
+    // Reflection / dielectric transmission / emission
     float reflectivity = 0.0f;
     float transmission = 0.0f;
     float ior = 1.5f;
     glm::vec3 emission{0.0f};
+    float emissiveStrength = 1.0f; // KHR_materials_emissive_strength (HDR radiance multiplier)
 
-    // PBR extensions preserved across serialization for Epic 3-4
+    // Core glTF 2.0 PBR metallic-roughness
     float metallic = 0.0f;
     float roughness = 0.5f;
+
+    // Epic 4 glTF 2.0 PBR extensions (KHR_materials_anisotropy, _clearcoat, _volume)
+    float anisotropy = 0.0f;            // [0, 1] brushed-metal / directional microfacet stretch
+    float anisotropyRotationDeg = 0.0f; // [0, 360] tangent-plane rotation in degrees
+    float clearcoat = 0.0f;             // [0, 1] dielectric IOR 1.5 top lacquer coat weight
+    float clearcoatRoughness = 0.05f;   // [0.01, 1] top coat microfacet roughness
+    glm::vec3 volumeAttenuationColor{1.0f, 1.0f, 1.0f}; // Beer-Lambert tint inside glass
+    float volumeAttenuationDistance = 0.0f; // <= 0 = clear (no absorption), > 0 = meters
 
     // Epic 3 surface texture asset slots (invalid TextureId = unset / constant factor only)
     core::TextureId albedoTextureId{};

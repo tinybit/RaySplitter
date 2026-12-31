@@ -200,6 +200,7 @@ bool NativeMenuBar::init() {
             addItem:makeCommandItem(@"Point Light", m_impl->target, MenuCommand::AddPointLight)];
         [addMenu addItem:makeCommandItem(@"Directional Light", m_impl->target,
                                          MenuCommand::AddDirectionalLight)];
+        [addMenu addItem:makeCommandItem(@"Area Light", m_impl->target, MenuCommand::AddAreaLight)];
         addMenuItem.submenu = addMenu;
         [mainMenu addItem:addMenuItem];
 

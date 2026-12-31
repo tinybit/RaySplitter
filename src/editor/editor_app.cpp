@@ -287,11 +287,18 @@ void drawToolbarDivider() {
 
 [[nodiscard]] core::Transform defaultTransformForLight(scene::LightType type) noexcept {
     core::Transform t{};
-    if (type == scene::LightType::Directional) {
+    switch (type) {
+    case scene::LightType::Directional:
         t.position = glm::vec3{0.0f, 4.0f, 0.0f};
         t.rotationDeg = glm::vec3{-45.0f, 35.0f, 0.0f};
-    } else {
+        break;
+    case scene::LightType::Area:
+        t.position = glm::vec3{0.0f, 4.2f, 1.5f};
+        t.rotationDeg = glm::vec3{20.0f, 0.0f, 0.0f};
+        break;
+    case scene::LightType::Point:
         t.position = glm::vec3{0.0f, 3.0f, 0.0f};
+        break;
     }
     return t;
 }
@@ -746,6 +753,9 @@ void EditorApp::processNativeMenuCommands() {
         case MenuCommand::AddDirectionalLight:
             actionAddLight(scene::LightType::Directional);
             break;
+        case MenuCommand::AddAreaLight:
+            actionAddLight(scene::LightType::Area);
+            break;
         case MenuCommand::ViewToggleMaximize:
             if (!io.WantTextInput && !m_quadViewport.isGizmoActive()) {
                 m_quadViewport.toggleMaximizeActive();
@@ -1078,6 +1088,9 @@ void EditorApp::drawMainMenuBar() {
         }
         if (ImGui::MenuItem("Directional Light")) {
             actionAddLight(scene::LightType::Directional);
+        }
+        if (ImGui::MenuItem("Area Light")) {
+            actionAddLight(scene::LightType::Area);
         }
         ImGui::EndMenu();
     }
@@ -1595,10 +1608,16 @@ void EditorApp::actionAddPrimitive(scene::PrimitiveType primitive) {
 }
 
 void EditorApp::actionAddLight(scene::LightType type) {
-    const std::string label =
-        (type == scene::LightType::Directional) ? "Directional Light" : "Point Light";
+    const std::string label = std::string(scene::lightTypeName(type)) + " Light";
     m_undoStack.pushUndoState(m_scene, "Add " + label);
     const core::LightId id = m_scene.addLight(type, {}, defaultTransformForLight(type));
+    if (type == scene::LightType::Area) {
+        if (auto* light = m_scene.findLight(id)) {
+            light->intensity = 8.0f;
+            light->width = 2.5f;
+            light->height = 2.0f;
+        }
+    }
     m_selection = scene::Selection{scene::SelectionKind::Light, id.value};
     ++m_sceneVersion;
     m_dirty = true;
