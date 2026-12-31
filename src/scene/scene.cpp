@@ -172,6 +172,7 @@ Scene Scene::createDefaultScene() {
     if (Light* keyLight = scene.findLight(keyId)) {
         keyLight->color = glm::vec3{1.0f, 0.97f, 0.92f};
         keyLight->intensity = 3.5f;
+        keyLight->radius = 0.75f; // Pleasant studio soft-shadow penumbra in Path Tracer
     }
 
     const core::LightId fillId = scene.addLight(LightType::Directional, "Fill Light",
@@ -183,6 +184,7 @@ Scene Scene::createDefaultScene() {
     if (Light* fillLight = scene.findLight(fillId)) {
         fillLight->color = glm::vec3{0.72f, 0.84f, 1.0f};
         fillLight->intensity = 0.85f;
+        fillLight->angularRadiusDeg = 6.0f; // Soft cool sky-fill shadow edge in Path Tracer
     }
 
     // Framed render camera looking at the hero cluster
