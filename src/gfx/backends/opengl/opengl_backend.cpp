@@ -185,6 +185,75 @@ void main() {
 }
 )GLSL";
 
+// Screen-space quad expansion geometry shader for true multi-pixel selection cage lines on
+// OpenGL 4.1 Core (where macOS clamps glLineWidth strictly to 1.0).
+constexpr std::string_view kThickLineGeomShader = R"GLSL(
+#version 410 core
+
+layout(lines) in;
+layout(triangle_strip, max_vertices = 4) out;
+
+in vec3 vColor[];
+out vec3 gColor;
+
+uniform vec2 uViewportSize;
+uniform float uLineWidthPx;
+
+void main() {
+    vec4 p0 = gl_in[0].gl_Position;
+    vec4 p1 = gl_in[1].gl_Position;
+
+    const float kEps = 1e-4;
+    if (p0.w <= kEps && p1.w <= kEps) {
+        return;
+    }
+    vec3 c0 = vColor[0];
+    vec3 c1 = vColor[1];
+    if (p0.w <= kEps) {
+        float t = (kEps - p0.w) / (p1.w - p0.w);
+        p0 = mix(p0, p1, t);
+        c0 = mix(c0, c1, t);
+    } else if (p1.w <= kEps) {
+        float t = (kEps - p1.w) / (p0.w - p1.w);
+        p1 = mix(p1, p0, t);
+        c1 = mix(c1, c0, t);
+    }
+
+    vec2 ndc0 = p0.xy / p0.w;
+    vec2 ndc1 = p1.xy / p1.w;
+    vec2 screenDir = (ndc1 - ndc0) * uViewportSize;
+    float segLen = length(screenDir);
+    if (segLen < 1e-4) {
+        return;
+    }
+    vec2 perpPx = vec2(-screenDir.y, screenDir.x) / segLen;
+    vec2 offsetNdc = (perpPx * uLineWidthPx) / uViewportSize;
+
+    gColor = c0;
+    gl_Position = vec4(p0.xy + offsetNdc * p0.w, p0.z, p0.w);
+    EmitVertex();
+    gl_Position = vec4(p0.xy - offsetNdc * p0.w, p0.z, p0.w);
+    EmitVertex();
+    gColor = c1;
+    gl_Position = vec4(p1.xy + offsetNdc * p1.w, p1.z, p1.w);
+    EmitVertex();
+    gl_Position = vec4(p1.xy - offsetNdc * p1.w, p1.z, p1.w);
+    EmitVertex();
+    EndPrimitive();
+}
+)GLSL";
+
+constexpr std::string_view kThickLineFragmentShader = R"GLSL(
+#version 410 core
+
+in vec3 gColor;
+out vec4 FragColor;
+
+void main() {
+    FragColor = vec4(gColor, 1.0);
+}
+)GLSL";
+
 void applyStudioTheme(float uiScale) {
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
@@ -545,6 +614,15 @@ core::Result<void> OpenGLBackend::init(SDL_Window* window) {
     }
     m_lineShader = std::move(lineShader).value();
 
+    auto thickLineShader =
+        GlShaderProgram::compile(kLineVertexShader, kThickLineFragmentShader, kThickLineGeomShader);
+    if (thickLineShader.isErr()) {
+        const std::string err = thickLineShader.error();
+        shutdown();
+        return core::Result<void>::err(err);
+    }
+    m_thickLineShader = std::move(thickLineShader).value();
+
     constexpr std::array<scene::PrimitiveType, 5> kPrimitives = {
         scene::PrimitiveType::Sphere, scene::PrimitiveType::Box,   scene::PrimitiveType::Cylinder,
         scene::PrimitiveType::Cone,   scene::PrimitiveType::Plane,
@@ -587,6 +665,7 @@ void OpenGLBackend::shutdown() {
 
         m_meshShader.reset();
         m_lineShader.reset();
+        m_thickLineShader.reset();
         for (auto& mesh : m_primitiveMeshes) {
             mesh.reset();
         }
@@ -598,6 +677,7 @@ void OpenGLBackend::shutdown() {
         m_lineBufferCapacity = 0;
         m_imageSlots.clear();
         m_lineScratch.clear();
+        m_cageLineScratch.clear();
     }
 
     if (ImGui::GetCurrentContext() != nullptr) {
@@ -848,17 +928,11 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
     glFrontFace(GL_CCW);
     glUseProgram(0);
 
-    // Build and render editor overlay lines (grid, selected object cage, light gizmos, frustum).
+    // Build and render editor overlay lines (grid, light gizmos, render camera frustum).
     m_lineScratch.clear();
+    m_cageLineScratch.clear();
     if (request.showGrid) {
         appendGridLines(m_lineScratch, request.gridPlane, request.camera);
-    }
-    if (request.shadingMode == ShadingMode::Shaded &&
-        request.selection.kind == scene::SelectionKind::Object) {
-        if (const auto* selectedObj = scene.findObject(core::ObjectId{request.selection.id});
-            selectedObj != nullptr && selectedObj->visible) {
-            appendSelectedObjectCageLines(m_lineScratch, *selectedObj);
-        }
     }
     if (request.showLightGizmos) {
         for (const scene::Light& light : scene.lights()) {
@@ -873,6 +947,21 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
                                  selected);
     }
     drawLines(viewProj, m_lineScratch);
+
+    // Draw high-contrast thicker parametric selection cage on the selected object in Shaded mode.
+    if (request.shadingMode == ShadingMode::Shaded &&
+        request.selection.kind == scene::SelectionKind::Object) {
+        if (const auto* selectedObj = scene.findObject(core::ObjectId{request.selection.id});
+            selectedObj != nullptr && selectedObj->visible) {
+            const scene::Material& mat = scene.resolveMaterial(selectedObj->materialId);
+            appendSelectedObjectCageLines(m_cageLineScratch, *selectedObj, mat);
+            const ImGuiIO& io = ImGui::GetIO();
+            const float fbScale =
+                (io.DisplayFramebufferScale.x > 0.0f) ? io.DisplayFramebufferScale.x : 1.0f;
+            drawThickLines(viewProj, m_cageLineScratch, target.width(), target.height(),
+                           2.2f * fbScale);
+        }
+    }
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     RS_GL_CHECK();
@@ -1234,15 +1323,22 @@ void OpenGLBackend::appendCameraFrustumLines(std::vector<LineVertex>& lines,
 }
 
 void OpenGLBackend::appendSelectedObjectCageLines(std::vector<LineVertex>& lines,
-                                                  const scene::SceneObject& obj) const {
+                                                  const scene::SceneObject& obj,
+                                                  const scene::Material& mat) const {
     const glm::mat4 model = obj.transform.modelMatrix();
     const auto toWorld = [&](float x, float y, float z) noexcept -> glm::vec3 {
         return glm::vec3{model * glm::vec4{x, y, z, 1.0f}};
     };
 
-    // Crisp Maya / Cinema 4D style amber-orange parametric cage matching TransformGizmo highlight.
-    const glm::vec3 kPrimary{1.0f, 0.56f, 0.12f};
-    const glm::vec3 kSecondary{0.92f, 0.48f, 0.10f};
+    // High-contrast crisp black cage on light/mid-tone materials (flips to crisp light silver on
+    // very dark materials so the cage stays legible against every surface color).
+    const float albedoLuma =
+        glm::dot(glm::clamp(mat.albedo, 0.0f, 1.0f), glm::vec3{0.2126f, 0.7152f, 0.0722f});
+    const bool darkSurface = (albedoLuma < 0.08f);
+    const glm::vec3 kPrimary =
+        darkSurface ? glm::vec3{0.92f, 0.94f, 0.98f} : glm::vec3{0.04f, 0.05f, 0.07f};
+    const glm::vec3 kSecondary =
+        darkSurface ? glm::vec3{0.76f, 0.80f, 0.86f} : glm::vec3{0.12f, 0.14f, 0.17f};
 
     const auto pushLocalLine = [&](const glm::vec3& a, const glm::vec3& b, const glm::vec3& color) {
         pushLine(lines, toWorld(a.x, a.y, a.z), toWorld(b.x, b.y, b.z), color);
@@ -1274,7 +1370,7 @@ void OpenGLBackend::appendSelectedObjectCageLines(std::vector<LineVertex>& lines
             {h, h, h},
             {-h, h, h},
         }};
-        // Bottom, top, and vertical edges (pure 12-edge quad cube, zero diagonal slashes)
+        // 12 crisp outer edges
         for (int i = 0; i < 4; ++i) {
             const int next = (i + 1) % 4;
             pushLocalLine(c[static_cast<size_t>(i)], c[static_cast<size_t>(next)], kPrimary);
@@ -1282,6 +1378,22 @@ void OpenGLBackend::appendSelectedObjectCageLines(std::vector<LineVertex>& lines
                           kPrimary);
             pushLocalLine(c[static_cast<size_t>(i)], c[static_cast<size_t>(i + 4)], kPrimary);
         }
+        // Clean 2x2 center crosshairs on all 6 faces (3 orthogonal loops: x=0, y=0, z=0) so Top,
+        // Front, Right, and Perspective views clearly show interior structure and rotation.
+        pushLocalLine({0, -h, -h}, {0, -h, h}, kSecondary);
+        pushLocalLine({0, h, -h}, {0, h, h}, kSecondary);
+        pushLocalLine({0, -h, -h}, {0, h, -h}, kSecondary);
+        pushLocalLine({0, -h, h}, {0, h, h}, kSecondary);
+
+        pushLocalLine({-h, 0, -h}, {h, 0, -h}, kSecondary);
+        pushLocalLine({h, 0, -h}, {h, 0, h}, kSecondary);
+        pushLocalLine({h, 0, h}, {-h, 0, h}, kSecondary);
+        pushLocalLine({-h, 0, h}, {-h, 0, -h}, kSecondary);
+
+        pushLocalLine({-h, -h, 0}, {h, -h, 0}, kSecondary);
+        pushLocalLine({-h, h, 0}, {h, h, 0}, kSecondary);
+        pushLocalLine({-h, -h, 0}, {-h, h, 0}, kSecondary);
+        pushLocalLine({h, -h, 0}, {h, h, 0}, kSecondary);
         break;
     }
 
@@ -1391,6 +1503,41 @@ void OpenGLBackend::drawLines(const glm::mat4& viewProj, const std::vector<LineV
     glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(lines.size()));
     glBindVertexArray(0);
     glUseProgram(0);
+}
+
+void OpenGLBackend::drawThickLines(const glm::mat4& viewProj, const std::vector<LineVertex>& lines,
+                                   uint32_t viewportWidth, uint32_t viewportHeight,
+                                   float lineWidthPx) {
+    if (lines.empty() || !m_thickLineShader.valid() || !m_lineVao.valid() || !m_lineVbo.valid() ||
+        viewportWidth == 0u || viewportHeight == 0u) {
+        return;
+    }
+
+    glBindBuffer(GL_ARRAY_BUFFER, m_lineVbo.id());
+    if (lines.size() > m_lineBufferCapacity) {
+        m_lineBufferCapacity = std::max(lines.size(), m_lineBufferCapacity * 2);
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(m_lineBufferCapacity * sizeof(LineVertex)), nullptr,
+                     GL_DYNAMIC_DRAW);
+    }
+    glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(lines.size() * sizeof(LineVertex)),
+                    lines.data());
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    glDisable(GL_CULL_FACE);
+    glDepthFunc(GL_LEQUAL);
+    glUseProgram(m_thickLineShader.id());
+    glUniformMatrix4fv(glGetUniformLocation(m_thickLineShader.id(), "uViewProj"), 1, GL_FALSE,
+                       glm::value_ptr(viewProj));
+    glUniform2f(glGetUniformLocation(m_thickLineShader.id(), "uViewportSize"),
+                static_cast<float>(viewportWidth), static_cast<float>(viewportHeight));
+    glUniform1f(glGetUniformLocation(m_thickLineShader.id(), "uLineWidthPx"), lineWidthPx);
+
+    glBindVertexArray(m_lineVao.id());
+    glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(lines.size()));
+    glBindVertexArray(0);
+    glUseProgram(0);
+    glDepthFunc(GL_LESS);
 }
 
 } // namespace rs::gfx::opengl

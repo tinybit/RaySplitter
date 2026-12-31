@@ -64,8 +64,11 @@ private:
     void appendCameraFrustumLines(std::vector<LineVertex>& lines, const scene::Camera& renderCamera,
                                   float aspect, bool selected) const;
     void appendSelectedObjectCageLines(std::vector<LineVertex>& lines,
-                                       const scene::SceneObject& obj) const;
+                                       const scene::SceneObject& obj,
+                                       const scene::Material& mat) const;
     void drawLines(const glm::mat4& viewProj, const std::vector<LineVertex>& lines);
+    void drawThickLines(const glm::mat4& viewProj, const std::vector<LineVertex>& lines,
+                        uint32_t viewportWidth, uint32_t viewportHeight, float lineWidthPx);
 
     SDL_Window* m_window = nullptr;
     SDL_GLContext m_glContext = nullptr;
@@ -74,6 +77,7 @@ private:
 
     GlShaderProgram m_meshShader;
     GlShaderProgram m_lineShader;
+    GlShaderProgram m_thickLineShader;
 
     std::array<GlMesh, 5> m_primitiveMeshes; // Indexed by static_cast<size_t>(PrimitiveType)
     std::array<GlOffscreenTarget, 4> m_viewportTargets;
@@ -84,6 +88,7 @@ private:
 
     std::unordered_map<uint32_t, CpuImageSlot> m_imageSlots;
     std::vector<LineVertex> m_lineScratch;
+    std::vector<LineVertex> m_cageLineScratch;
 };
 
 } // namespace rs::gfx::opengl

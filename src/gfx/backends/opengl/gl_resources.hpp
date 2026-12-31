@@ -82,8 +82,9 @@ public:
     GlShaderProgram(GlShaderProgram&& other) noexcept;
     GlShaderProgram& operator=(GlShaderProgram&& other) noexcept;
 
-    [[nodiscard]] static core::Result<GlShaderProgram> compile(std::string_view vertexSource,
-                                                               std::string_view fragmentSource);
+    [[nodiscard]] static core::Result<GlShaderProgram>
+    compile(std::string_view vertexSource, std::string_view fragmentSource,
+            std::string_view geometrySource = {});
 
     void reset() noexcept;
 
