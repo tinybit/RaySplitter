@@ -26,9 +26,7 @@ public:
     WhittedCpuEngine& operator=(const WhittedCpuEngine&) = delete;
 
     [[nodiscard]] const char* id() const noexcept override { return "whitted_cpu"; }
-    [[nodiscard]] const char* displayName() const noexcept override {
-        return "Whitted CPU (Blinn-Phong)";
-    }
+    [[nodiscard]] const char* displayName() const noexcept override { return "Whitted (CPU)"; }
 
     [[nodiscard]] core::Result<void> startRender(std::shared_ptr<const SceneSnapshot> snapshot,
                                                  const RenderConfig& config,

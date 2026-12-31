@@ -326,9 +326,9 @@ glm::vec3 RenderPanel::resolveFocusTarget(const scene::Scene& scene,
 
 void RenderPanel::drawEngineCombo(bool rendering) {
     ImGui::BeginDisabled(rendering || m_engines.empty());
-    const char* enginePreview = (!m_engines.empty() && m_selectedEngineIndex < m_engines.size())
-                                    ? m_engines[m_selectedEngineIndex].displayName.c_str()
-                                    : "No Render Engine";
+    const bool validIdx = !m_engines.empty() && m_selectedEngineIndex < m_engines.size();
+    const char* enginePreview =
+        validIdx ? m_engines[m_selectedEngineIndex].displayName.c_str() : "No Render Engine";
     if (ImGui::BeginCombo("##RenderEngine", enginePreview)) {
         for (size_t i = 0; i < m_engines.size(); ++i) {
             const bool selected = (i == m_selectedEngineIndex);
@@ -338,11 +338,19 @@ void RenderPanel::drawEngineCombo(bool rendering) {
                     ensureEngineSelected();
                 }
             }
+            if (!m_engines[i].details.empty() &&
+                ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip("%s", m_engines[i].details.c_str());
+            }
             if (selected) {
                 ImGui::SetItemDefaultFocus();
             }
         }
         ImGui::EndCombo();
+    }
+    if (validIdx && !m_engines[m_selectedEngineIndex].details.empty() &&
+        ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort)) {
+        ImGui::SetTooltip("%s", m_engines[m_selectedEngineIndex].details.c_str());
     }
     ImGui::EndDisabled();
 }
@@ -1466,7 +1474,13 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
     const render::RenderProgress prog = m_engine ? m_engine->progress() : render::RenderProgress{};
 
     // --- Top Control Toolbar ---
-    ImGui::SetNextItemWidth(235.0f);
+    float engineComboWidth = 185.0f;
+    for (const auto& info : m_engines) {
+        const float w =
+            ImGui::CalcTextSize(info.displayName.c_str()).x + ImGui::GetFrameHeight() + 24.0f;
+        engineComboWidth = std::max(engineComboWidth, w);
+    }
+    ImGui::SetNextItemWidth(engineComboWidth);
     drawEngineCombo(rendering);
 
     ImGui::SameLine();

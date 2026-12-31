@@ -32,7 +32,7 @@ public:
 
     [[nodiscard]] const char* id() const noexcept override { return "whitted_metal_gpu"; }
     [[nodiscard]] const char* displayName() const noexcept override {
-        return "Whitted GPU (Metal)";
+        return "Whitted (Metal GPU)";
     }
 
     [[nodiscard]] core::Result<void> startRender(std::shared_ptr<const SceneSnapshot> snapshot,

@@ -36,13 +36,15 @@ namespace {
 
 std::vector<RenderEngineInfo> availableRenderEngines() {
     std::vector<RenderEngineInfo> engines;
-    engines.push_back(RenderEngineInfo{"whitted_cpu", "Whitted CPU (Blinn-Phong)"});
+    engines.push_back(RenderEngineInfo{"whitted_cpu", "Whitted (CPU)",
+                                       "Blinn-Phong ray tracer on CPU (4-wide SIMD BVH4)"});
 #if defined(RS_HAS_METAL_ENGINE)
     if (whitted_metal::WhittedMetalEngine::isAvailable()) {
         const std::string gpuName = whitted_metal::WhittedMetalEngine::deviceName();
-        const std::string label = gpuName.empty() ? std::string{"Whitted GPU (Metal)"}
-                                                  : ("Whitted GPU (Metal - " + gpuName + ")");
-        engines.push_back(RenderEngineInfo{"whitted_metal_gpu", label});
+        const std::string details =
+            gpuName.empty() ? std::string{"Blinn-Phong ray tracer on Metal GPU"}
+                            : ("Blinn-Phong ray tracer on " + gpuName + " (Metal Compute)");
+        engines.push_back(RenderEngineInfo{"whitted_metal_gpu", "Whitted (Metal GPU)", details});
     }
 #endif
     return engines;
