@@ -1,6 +1,9 @@
 #include "render/registry.hpp"
 
 #include "render/engines/whitted_cpu/whitted_cpu_engine.hpp"
+#if defined(RS_HAS_METAL_ENGINE)
+#include "render/engines/whitted_metal/whitted_metal_engine.hpp"
+#endif
 
 #include <cstddef>
 #include <memory>
@@ -32,9 +35,17 @@ namespace {
 } // namespace
 
 std::vector<RenderEngineInfo> availableRenderEngines() {
-    return {
-        RenderEngineInfo{"whitted_cpu", "Whitted CPU (Blinn-Phong)"},
-    };
+    std::vector<RenderEngineInfo> engines;
+    engines.push_back(RenderEngineInfo{"whitted_cpu", "Whitted CPU (Blinn-Phong)"});
+#if defined(RS_HAS_METAL_ENGINE)
+    if (whitted_metal::WhittedMetalEngine::isAvailable()) {
+        const std::string gpuName = whitted_metal::WhittedMetalEngine::deviceName();
+        const std::string label = gpuName.empty() ? std::string{"Whitted GPU (Metal)"}
+                                                  : ("Whitted GPU (Metal - " + gpuName + ")");
+        engines.push_back(RenderEngineInfo{"whitted_metal_gpu", label});
+    }
+#endif
+    return engines;
 }
 
 core::Result<std::unique_ptr<IRenderEngine>> createRenderEngine(std::string_view engineId) {
@@ -42,8 +53,22 @@ core::Result<std::unique_ptr<IRenderEngine>> createRenderEngine(std::string_view
         return core::Result<std::unique_ptr<IRenderEngine>>::ok(
             std::make_unique<whitted::WhittedCpuEngine>());
     }
+#if defined(RS_HAS_METAL_ENGINE)
+    if (equalsIgnoreCaseAscii(engineId, "whitted_metal_gpu")) {
+        if (!whitted_metal::WhittedMetalEngine::isAvailable()) {
+            return core::Result<std::unique_ptr<IRenderEngine>>::err(
+                "Metal GPU engine requested, but no Metal device is available on this system");
+        }
+        return core::Result<std::unique_ptr<IRenderEngine>>::ok(
+            std::make_unique<whitted_metal::WhittedMetalEngine>());
+    }
+    return core::Result<std::unique_ptr<IRenderEngine>>::err(
+        "Unknown render engine '" + std::string{engineId} +
+        "'. Available engines: whitted_cpu, whitted_metal_gpu");
+#else
     return core::Result<std::unique_ptr<IRenderEngine>>::err(
         "Unknown render engine '" + std::string{engineId} + "'. Available engines: whitted_cpu");
+#endif
 }
 
 } // namespace rs::render

@@ -250,9 +250,35 @@ rs_apply_warnings(rs_render_api)
 # ------------------------------------------------------------------------------
 find_package(Threads REQUIRED)
 
-add_library(rs_render_whitted STATIC
+set(RS_RENDER_WHITTED_SOURCES
     src/render/engines/whitted_cpu/whitted_cpu_engine.cpp
     src/render/registry.cpp
+)
+
+if(APPLE)
+    set(RS_METAL_SHADER_IN
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/render/engines/whitted_metal/whitted_metal_shader.metal")
+    set(RS_METAL_SHADER_OUT
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/whitted_metal_shader_src.hpp")
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    add_custom_command(
+        OUTPUT "${RS_METAL_SHADER_OUT}"
+        COMMAND "${CMAKE_COMMAND}"
+                "-DINPUT_FILE=${RS_METAL_SHADER_IN}"
+                "-DOUTPUT_FILE=${RS_METAL_SHADER_OUT}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_shader.cmake"
+        DEPENDS "${RS_METAL_SHADER_IN}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_shader.cmake"
+        COMMENT "Embedding Whitted Metal compute shader"
+        VERBATIM
+    )
+    list(APPEND RS_RENDER_WHITTED_SOURCES
+        src/render/engines/whitted_metal/whitted_metal_engine.mm
+        "${RS_METAL_SHADER_OUT}"
+    )
+endif()
+
+add_library(rs_render_whitted STATIC
+    ${RS_RENDER_WHITTED_SOURCES}
 )
 target_link_libraries(rs_render_whitted
     PUBLIC
@@ -260,6 +286,14 @@ target_link_libraries(rs_render_whitted
     PRIVATE
     Threads::Threads
 )
+if(APPLE)
+    target_include_directories(rs_render_whitted PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_compile_definitions(rs_render_whitted PRIVATE RS_HAS_METAL_ENGINE=1)
+    set_source_files_properties(src/render/engines/whitted_metal/whitted_metal_engine.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
+    )
+    target_link_libraries(rs_render_whitted PRIVATE "-framework Metal" "-framework Foundation")
+endif()
 rs_apply_warnings(rs_render_whitted)
 
 # ------------------------------------------------------------------------------
