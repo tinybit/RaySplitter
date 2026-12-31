@@ -10,11 +10,6 @@ on:
       - '.cursor/**'
   pull_request:
     branches: [ main ]
-    paths-ignore:
-      - 'docs/**'
-      - 'README.md'
-      - 'AGENTS.md'
-      - '.cursor/**'
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -25,8 +20,40 @@ permissions:
   packages: read
 
 jobs:
+  detect-changes:
+    name: Detect Changes
+    runs-on: ubuntu-latest
+    outputs:
+      code_changed: ${{ steps.filter.outputs.code_changed }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check for non-doc changes
+        id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          HEAD_SHA="${{ github.event.pull_request.head.sha }}"
+          CHANGED=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+          echo "Changed files:"
+          echo "$CHANGED"
+          if echo "$CHANGED" | grep -qvE '^(docs/|README\.md$|AGENTS\.md$|\.cursor/)'; then
+            echo "code_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
   build-and-test-linux:
     name: Build & Test (Linux)
+    needs: detect-changes
+    if: needs.detect-changes.outputs.code_changed == 'true'
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/tinybit/raysplitter-ci-linux:latest
@@ -94,6 +121,8 @@ jobs:
 
   build-and-test-linux-release:
     name: Build & Test (Linux Release + LTO)
+    needs: detect-changes
+    if: needs.detect-changes.outputs.code_changed == 'true'
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/tinybit/raysplitter-ci-linux:latest
@@ -131,6 +160,8 @@ jobs:
         run: ./build/linux-release/raysplitter-cli --width 160 --height 100 --spp 4 --filter mitchell --adaptive -o /tmp/ci_smoke.png && test -s /tmp/ci_smoke.png
 
   build-and-test:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.code_changed == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -217,3 +248,38 @@ jobs:
 
       - name: Run headless Catch2 tests
         run: ctest --preset ${{ matrix.preset }} --output-on-failure
+
+  ci-gate:
+    name: CI Gate
+    runs-on: ubuntu-latest
+    needs:
+      - detect-changes
+      - build-and-test-linux
+      - build-and-test-linux-release
+      - build-and-test
+    if: always()
+    steps:
+      - name: Verify required checks
+        shell: bash
+        env:
+          CODE_CHANGED: ${{ needs.detect-changes.outputs.code_changed }}
+          RES_DETECT: ${{ needs.detect-changes.result }}
+          RES_LINUX: ${{ needs.build-and-test-linux.result }}
+          RES_LINUX_REL: ${{ needs.build-and-test-linux-release.result }}
+          RES_MATRIX: ${{ needs.build-and-test.result }}
+        run: |
+          if [ "$RES_DETECT" != "success" ]; then
+            echo "detect-changes did not succeed ($RES_DETECT)"
+            exit 1
+          fi
+          if [ "$CODE_CHANGED" != "true" ]; then
+            echo "Docs-only PR — skipping C++ platform builds cleanly."
+            exit 0
+          fi
+          for r in "$RES_LINUX" "$RES_LINUX_REL" "$RES_MATRIX"; do
+            if [ "$r" != "success" ]; then
+              echo "Required build/test job failed (linux=$RES_LINUX, linux_rel=$RES_LINUX_REL, macos_win=$RES_MATRIX)"
+              exit 1
+            fi
+          done
+          echo "All 4 platform builds & Catch2 suites passed."
