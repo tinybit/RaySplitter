@@ -8,6 +8,7 @@
 #include "editor/quad_viewport.hpp"
 #include "editor/render_panel.hpp"
 #include "gfx/viewport_backend.hpp"
+#include "io/recent_files.hpp"
 #include "scene/picking.hpp"
 #include "scene/scene.hpp"
 #include "scene/undo_stack.hpp"
@@ -58,6 +59,8 @@ private:
 
     void actionNewScene();
     void actionOpenSceneDialog();
+    void actionOpenRecentFile(const std::filesystem::path& path);
+    void actionClearRecentFiles();
     void actionSaveScene();
     void actionSaveSceneAsDialog();
     void actionSavePngDialog();
@@ -68,7 +71,10 @@ private:
     void actionDeleteSelected();
     void actionUndo();
     void actionRedo();
-    void loadSceneFromDisk(const std::filesystem::path& path);
+    void initRecentFiles();
+    void recordRecentFile(const std::filesystem::path& path);
+    void persistRecentFiles();
+    bool loadSceneFromDisk(const std::filesystem::path& path);
     void saveSceneToDisk(const std::filesystem::path& path);
 
     SDL_Window* m_window = nullptr;
@@ -89,6 +95,8 @@ private:
     bool m_showInspectorPanel = true;
     bool m_relativeMouseCaptured = false;
     std::optional<std::filesystem::path> m_currentFilePath;
+    std::filesystem::path m_recentFilesStorePath;
+    io::RecentFiles m_recentFiles;
     std::string m_statusMessage = "Ready";
 
     QuadViewport m_quadViewport;

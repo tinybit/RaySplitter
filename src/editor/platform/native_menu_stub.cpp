@@ -19,7 +19,7 @@ bool NativeMenuBar::isActive() const noexcept {
 
 void NativeMenuBar::syncState(const NativeMenuState& /*state*/) {}
 
-std::optional<MenuCommand> NativeMenuBar::pollCommand() {
+std::optional<MenuEvent> NativeMenuBar::pollCommand() {
     return std::nullopt;
 }
 
