@@ -5,6 +5,7 @@
 #include "render/registry.hpp"
 #include "render/render_engine.hpp"
 #include "scene/framebuffer.hpp"
+#include "scene/picking.hpp"
 #include "scene/scene.hpp"
 #include "scene/undo_stack.hpp"
 
@@ -63,15 +64,18 @@ public:
     /// Draws the Render Output window when open.
     /// Sets `outRequestSavePng = true` when the user clicks "Save PNG...".
     /// Returns true if scene render settings were mutated.
-    bool draw(scene::Scene& scene, scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
-              bool& outRequestSavePng);
+    bool draw(scene::Scene& scene, const scene::Selection& selection, scene::UndoStack& undoStack,
+              gfx::IViewportBackend& backend, bool& outRequestSavePng);
 
     [[nodiscard]] std::string statusSummary() const;
 
 private:
     void ensureEngineSelected();
     void syncTextureIfNeeded(gfx::IViewportBackend& backend);
-    bool drawQuickRenderOptions(scene::Scene& scene, scene::UndoStack& undoStack);
+    [[nodiscard]] glm::vec3 resolveFocusTarget(const scene::Scene& scene,
+                                               const scene::Selection& selection) const noexcept;
+    bool drawQuickRenderOptions(scene::Scene& scene, const scene::Selection& selection,
+                                scene::UndoStack& undoStack);
     void flushPendingUndo(const scene::Scene& currentScene, scene::UndoStack& undoStack);
     void trackOptionWidgetUndo(const scene::Scene& sceneBeforeWidget, bool editedThisFrame,
                                scene::UndoStack& undoStack, const char* label);

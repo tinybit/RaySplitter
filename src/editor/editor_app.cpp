@@ -120,7 +120,6 @@ core::Result<void> EditorApp::init(const AppLaunchOptions& options) {
 
     const glm::uvec2 nativeRes = queryNativeDisplayResolution();
     m_renderPanel.setNativeDisplaySize(nativeRes.x, nativeRes.y);
-    m_inspectorPanel.setNativeDisplaySize(nativeRes.x, nativeRes.y);
 
     auto initResult = m_backend->init(m_window);
     if (initResult.isErr()) {
@@ -683,17 +682,17 @@ void EditorApp::drawDockspaceAndPanels() {
     ImGui::End();
 
     // Refresh native display size each frame so moving the window across monitors immediately
-    // updates the Native Display preset in both Render Output and Inspector.
+    // updates the Native Display preset in Render Output.
     const glm::uvec2 nativeRes = queryNativeDisplayResolution();
     m_renderPanel.setNativeDisplaySize(nativeRes.x, nativeRes.y);
-    m_inspectorPanel.setNativeDisplaySize(nativeRes.x, nativeRes.y);
 
     bool sceneMutated = false;
     bool requestSavePng = false;
     sceneMutated |= m_hierarchyPanel.draw(m_scene, m_selection, m_undoStack);
     sceneMutated |= m_quadViewport.draw(m_scene, m_selection, m_undoStack, *m_backend);
     sceneMutated |= m_inspectorPanel.draw(m_scene, m_selection, m_undoStack);
-    sceneMutated |= m_renderPanel.draw(m_scene, m_undoStack, *m_backend, requestSavePng);
+    sceneMutated |=
+        m_renderPanel.draw(m_scene, m_selection, m_undoStack, *m_backend, requestSavePng);
 
     if (requestSavePng) {
         actionSavePngDialog();
@@ -847,7 +846,6 @@ void EditorApp::actionNewScene() {
     m_scene.renderSettings().width = nativeRes.x;
     m_scene.renderSettings().height = nativeRes.y;
     m_renderPanel.setNativeDisplaySize(nativeRes.x, nativeRes.y);
-    m_inspectorPanel.setNativeDisplaySize(nativeRes.x, nativeRes.y);
     m_selection = {};
     m_undoStack.clear();
     m_currentFilePath.reset();

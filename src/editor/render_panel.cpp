@@ -235,8 +235,35 @@ void RenderPanel::trackOptionWidgetUndo(const scene::Scene& sceneBeforeWidget, b
     }
 }
 
-bool RenderPanel::drawQuickRenderOptions(scene::Scene& scene, scene::UndoStack& undoStack) {
-    if (!ImGui::CollapsingHeader("Render Options")) {
+glm::vec3 RenderPanel::resolveFocusTarget(const scene::Scene& scene,
+                                          const scene::Selection& selection) const noexcept {
+    if (selection.kind == scene::SelectionKind::Object) {
+        if (const auto* obj = scene.findObject(core::ObjectId{selection.id})) {
+            return obj->transform.position;
+        }
+    } else if (selection.kind == scene::SelectionKind::Light) {
+        if (const auto* light = scene.findLight(core::LightId{selection.id})) {
+            return light->transform.position;
+        }
+    }
+
+    glm::vec3 sum{0.0f};
+    size_t visibleCount = 0;
+    for (const auto& obj : scene.objects()) {
+        if (obj.visible) {
+            sum += obj.transform.position;
+            ++visibleCount;
+        }
+    }
+    if (visibleCount > 0) {
+        return sum / static_cast<float>(visibleCount);
+    }
+    return glm::vec3{0.0f};
+}
+
+bool RenderPanel::drawQuickRenderOptions(scene::Scene& scene, const scene::Selection& selection,
+                                         scene::UndoStack& undoStack) {
+    if (!ImGui::CollapsingHeader("Render Settings")) {
         flushPendingUndo(scene, undoStack);
         return false;
     }
@@ -607,12 +634,29 @@ bool RenderPanel::drawQuickRenderOptions(scene::Scene& scene, scene::UndoStack& 
                 }
                 trackOptionWidgetUndo(before, edited, undoStack, "Edit DoF Focus Distance");
             }
+
+            if (ImGui::Button("Focus on Selected")) {
+                const float dist = glm::length(resolveFocusTarget(scene, selection) -
+                                               scene.renderCamera().position);
+                if (std::isfinite(dist)) {
+                    const float clampedDist = std::clamp(dist, 0.1f, 200.0f);
+                    if (clampedDist != rs.focusDistance) {
+                        flushPendingUndo(scene, undoStack);
+                        undoStack.pushUndoState(scene, "Focus DoF on Selected");
+                        rs.focusDistance = clampedDist;
+                        mutated = true;
+                    }
+                }
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Set focus distance to selected object/light (or scene center)");
+            }
             ImGui::Unindent();
         }
 
         ImGui::PopItemWidth();
 
-        // Right column: Ray depth, tone mapping, ray-tracing features, and distance fog
+        // Right column: Ray depth, environment, tone mapping, ray-tracing features, fog & threads
         ImGui::TableSetColumnIndex(1);
         ImGui::PushItemWidth(150.0f);
 
@@ -636,6 +680,40 @@ bool RenderPanel::drawQuickRenderOptions(scene::Scene& scene, scene::UndoStack& 
                 mutated = true;
             }
             trackOptionWidgetUndo(before, edited, undoStack, "Edit Exposure");
+        }
+
+        {
+            const scene::Scene before = scene;
+            const bool edited = ImGui::ColorEdit3("Background", glm::value_ptr(rs.backgroundColor));
+            if (edited) {
+                mutated = true;
+            }
+            trackOptionWidgetUndo(before, edited, undoStack, "Edit Background Color");
+        }
+
+        {
+            const scene::Scene before = scene;
+            const bool edited =
+                ImGui::SliderFloat("Ambient", &rs.ambientStrength, 0.0f, 1.0f, "%.2f");
+            if (edited) {
+                rs.ambientStrength = std::clamp(rs.ambientStrength, 0.0f, 1.0f);
+                mutated = true;
+            }
+            trackOptionWidgetUndo(before, edited, undoStack, "Edit Ambient Strength");
+        }
+
+        {
+            int threads = static_cast<int>(rs.threadCount);
+            const scene::Scene before = scene;
+            const bool edited = ImGui::DragInt("Threads (0=Auto)", &threads, 0.25f, 0, 256);
+            if (edited) {
+                rs.threadCount = static_cast<uint32_t>(std::clamp(threads, 0, 256));
+                mutated = true;
+            }
+            trackOptionWidgetUndo(before, edited, undoStack, "Edit Thread Count");
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Number of CPU worker threads (0 uses all available cores)");
+            }
         }
 
         ImGui::PopItemWidth();
@@ -908,8 +986,9 @@ std::string RenderPanel::statusSummary() const {
     }
 }
 
-bool RenderPanel::draw(scene::Scene& scene, scene::UndoStack& undoStack,
-                       gfx::IViewportBackend& backend, bool& outRequestSavePng) {
+bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
+                       scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
+                       bool& outRequestSavePng) {
     outRequestSavePng = false;
     if (!m_open) {
         m_configuredWindowId = 0;
@@ -1050,8 +1129,8 @@ bool RenderPanel::draw(scene::Scene& scene, scene::UndoStack& undoStack,
 
     ImGui::Separator();
 
-    // --- Compact Collapsible Quick Settings ---
-    mutated |= drawQuickRenderOptions(scene, undoStack);
+    // --- Compact Collapsible Render Settings ---
+    mutated |= drawQuickRenderOptions(scene, selection, undoStack);
 
     // --- Image Viewer Canvas ---
     const std::string& errorText = !m_lastError.empty() ? m_lastError : prog.errorMessage;
