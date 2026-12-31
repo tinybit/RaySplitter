@@ -185,6 +185,75 @@ void main() {
 }
 )GLSL";
 
+// Screen-space quad expansion geometry shader for true multi-pixel selection cage lines on
+// OpenGL 4.1 Core (where macOS clamps glLineWidth strictly to 1.0).
+constexpr std::string_view kThickLineGeomShader = R"GLSL(
+#version 410 core
+
+layout(lines) in;
+layout(triangle_strip, max_vertices = 4) out;
+
+in vec3 vColor[];
+out vec3 gColor;
+
+uniform vec2 uViewportSize;
+uniform float uLineWidthPx;
+
+void main() {
+    vec4 p0 = gl_in[0].gl_Position;
+    vec4 p1 = gl_in[1].gl_Position;
+
+    const float kEps = 1e-4;
+    if (p0.w <= kEps && p1.w <= kEps) {
+        return;
+    }
+    vec3 c0 = vColor[0];
+    vec3 c1 = vColor[1];
+    if (p0.w <= kEps) {
+        float t = (kEps - p0.w) / (p1.w - p0.w);
+        p0 = mix(p0, p1, t);
+        c0 = mix(c0, c1, t);
+    } else if (p1.w <= kEps) {
+        float t = (kEps - p1.w) / (p0.w - p1.w);
+        p1 = mix(p1, p0, t);
+        c1 = mix(c1, c0, t);
+    }
+
+    vec2 ndc0 = p0.xy / p0.w;
+    vec2 ndc1 = p1.xy / p1.w;
+    vec2 screenDir = (ndc1 - ndc0) * uViewportSize;
+    float segLen = length(screenDir);
+    if (segLen < 1e-4) {
+        return;
+    }
+    vec2 perpPx = vec2(-screenDir.y, screenDir.x) / segLen;
+    vec2 offsetNdc = (perpPx * uLineWidthPx) / uViewportSize;
+
+    gColor = c0;
+    gl_Position = vec4(p0.xy + offsetNdc * p0.w, p0.z, p0.w);
+    EmitVertex();
+    gl_Position = vec4(p0.xy - offsetNdc * p0.w, p0.z, p0.w);
+    EmitVertex();
+    gColor = c1;
+    gl_Position = vec4(p1.xy + offsetNdc * p1.w, p1.z, p1.w);
+    EmitVertex();
+    gl_Position = vec4(p1.xy - offsetNdc * p1.w, p1.z, p1.w);
+    EmitVertex();
+    EndPrimitive();
+}
+)GLSL";
+
+constexpr std::string_view kThickLineFragmentShader = R"GLSL(
+#version 410 core
+
+in vec3 gColor;
+out vec4 FragColor;
+
+void main() {
+    FragColor = vec4(gColor, 1.0);
+}
+)GLSL";
+
 void applyStudioTheme(float uiScale) {
     ImGui::StyleColorsDark();
     ImGuiStyle& style = ImGui::GetStyle();
@@ -545,6 +614,15 @@ core::Result<void> OpenGLBackend::init(SDL_Window* window) {
     }
     m_lineShader = std::move(lineShader).value();
 
+    auto thickLineShader =
+        GlShaderProgram::compile(kLineVertexShader, kThickLineFragmentShader, kThickLineGeomShader);
+    if (thickLineShader.isErr()) {
+        const std::string err = thickLineShader.error();
+        shutdown();
+        return core::Result<void>::err(err);
+    }
+    m_thickLineShader = std::move(thickLineShader).value();
+
     constexpr std::array<scene::PrimitiveType, 5> kPrimitives = {
         scene::PrimitiveType::Sphere, scene::PrimitiveType::Box,   scene::PrimitiveType::Cylinder,
         scene::PrimitiveType::Cone,   scene::PrimitiveType::Plane,
@@ -587,6 +665,7 @@ void OpenGLBackend::shutdown() {
 
         m_meshShader.reset();
         m_lineShader.reset();
+        m_thickLineShader.reset();
         for (auto& mesh : m_primitiveMeshes) {
             mesh.reset();
         }
@@ -598,6 +677,7 @@ void OpenGLBackend::shutdown() {
         m_lineBufferCapacity = 0;
         m_imageSlots.clear();
         m_lineScratch.clear();
+        m_cageLineScratch.clear();
     }
 
     if (ImGui::GetCurrentContext() != nullptr) {
@@ -717,6 +797,20 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
     const glm::mat4 proj = request.camera.projectionMatrixGL(aspect);
     const glm::mat4 viewProj = proj * view;
 
+    const bool isOrtho = (request.camera.projection == scene::ProjectionType::Orthographic);
+
+    // In Orthographic views (Top, Front, Right), draw the reference grid behind all 3D geometry
+    // (like Blender / Maya / Cinema 4D) so grid lines never slice through shaded objects.
+    if (request.showGrid && isOrtho) {
+        m_lineScratch.clear();
+        appendGridLines(m_lineScratch, request.gridPlane, request.camera);
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        drawLines(viewProj, m_lineScratch);
+        glDepthMask(GL_TRUE);
+        glEnable(GL_DEPTH_TEST);
+    }
+
     // Collect up to 8 active scene lights for viewport preview shading.
     std::array<GLint, kMaxPreviewLights> lightTypes{};
     std::array<glm::vec3, kMaxPreviewLights> lightPosDirs{};
@@ -820,7 +914,10 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
     switch (request.shadingMode) {
     case ShadingMode::Shaded:
         glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        glEnable(GL_POLYGON_OFFSET_FILL);
+        glPolygonOffset(1.0f, 1.0f);
         drawSceneObjects(false, false);
+        glDisable(GL_POLYGON_OFFSET_FILL);
         break;
 
     case ShadingMode::Wireframe:
@@ -845,9 +942,10 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
     glFrontFace(GL_CCW);
     glUseProgram(0);
 
-    // Build and render editor overlay lines (grid, axes, light gizmos, render camera frustum).
+    // Build and render editor overlay lines (Perspective 3D grid, light gizmos, camera frustum).
     m_lineScratch.clear();
-    if (request.showGrid) {
+    m_cageLineScratch.clear();
+    if (request.showGrid && !isOrtho) {
         appendGridLines(m_lineScratch, request.gridPlane, request.camera);
     }
     if (request.showLightGizmos) {
@@ -863,6 +961,21 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
                                  selected);
     }
     drawLines(viewProj, m_lineScratch);
+
+    // Draw crisp Maya-style accent parametric selection cage on the selected object in Shaded mode.
+    if (request.shadingMode == ShadingMode::Shaded &&
+        request.selection.kind == scene::SelectionKind::Object) {
+        if (const auto* selectedObj = scene.findObject(core::ObjectId{request.selection.id});
+            selectedObj != nullptr && selectedObj->visible) {
+            const scene::Material& mat = scene.resolveMaterial(selectedObj->materialId);
+            appendSelectedObjectCageLines(m_cageLineScratch, *selectedObj, mat, request.camera);
+            const ImGuiIO& io = ImGui::GetIO();
+            const float fbScale =
+                (io.DisplayFramebufferScale.x > 0.0f) ? io.DisplayFramebufferScale.x : 1.0f;
+            drawThickLines(viewProj, m_cageLineScratch, target.width(), target.height(),
+                           1.45f * fbScale);
+        }
+    }
 
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     RS_GL_CHECK();
@@ -1223,6 +1336,194 @@ void OpenGLBackend::appendCameraFrustumLines(std::vector<LineVertex>& lines,
     }
 }
 
+void OpenGLBackend::appendSelectedObjectCageLines(std::vector<LineVertex>& lines,
+                                                  const scene::SceneObject& obj,
+                                                  const scene::Material& mat,
+                                                  const scene::Camera& camera) const {
+    const glm::mat4 model = obj.transform.modelMatrix();
+    const auto toWorld = [&](float x, float y, float z) noexcept -> glm::vec3 {
+        return glm::vec3{model * glm::vec4{x, y, z, 1.0f}};
+    };
+
+    // Classic Maya active-selection accent: crisp emerald green (switches cleanly to bright cyan
+    // when the object's own albedo is greenish so every material has unmistakable contrast and
+    // never clashes with the dark viewport grid).
+    const glm::vec3 clampedAlbedo = glm::clamp(mat.albedo, 0.0f, 1.0f);
+    const bool greenSurface =
+        (clampedAlbedo.g > clampedAlbedo.r + 0.08f) && (clampedAlbedo.g > clampedAlbedo.b + 0.04f);
+    const glm::vec3 kPrimary =
+        greenSurface ? glm::vec3{0.08f, 0.72f, 1.00f} : glm::vec3{0.10f, 0.86f, 0.46f};
+    const glm::vec3 kSecondary =
+        greenSurface ? glm::vec3{0.06f, 0.56f, 0.86f} : glm::vec3{0.08f, 0.68f, 0.36f};
+
+    const auto pushLocalLine = [&](const glm::vec3& a, const glm::vec3& b, const glm::vec3& color) {
+        pushLine(lines, toWorld(a.x, a.y, a.z), toWorld(b.x, b.y, b.z), color);
+    };
+
+    const auto pushLocalCircle = [&](const glm::vec3& center, const glm::vec3& axisU,
+                                     const glm::vec3& axisV, float radius, int segments,
+                                     const glm::vec3& color) {
+        glm::vec3 prev = center + axisU * radius;
+        for (int s = 1; s <= segments; ++s) {
+            const float ang =
+                (2.0f * core::kPi * static_cast<float>(s)) / static_cast<float>(segments);
+            const glm::vec3 cur = center + (axisU * std::cos(ang) + axisV * std::sin(ang)) * radius;
+            pushLocalLine(prev, cur, color);
+            prev = cur;
+        }
+    };
+
+    switch (obj.primitive) {
+    case scene::PrimitiveType::Box: {
+        constexpr float h = 0.5015f;
+        // Keep bottom y flush at -0.4995 so a box resting on y=0 never clips beneath Ground Plane.
+        constexpr float yBot = -0.4995f;
+        constexpr float yTop = 0.5010f;
+        const std::array<glm::vec3, 8> c = {{
+            {-h, yBot, -h},
+            {h, yBot, -h},
+            {h, yBot, h},
+            {-h, yBot, h},
+            {-h, yTop, -h},
+            {h, yTop, -h},
+            {h, yTop, h},
+            {-h, yTop, h},
+        }};
+        // 12 crisp outer edges
+        for (int i = 0; i < 4; ++i) {
+            const int next = (i + 1) % 4;
+            pushLocalLine(c[static_cast<size_t>(i)], c[static_cast<size_t>(next)], kPrimary);
+            pushLocalLine(c[static_cast<size_t>(i + 4)], c[static_cast<size_t>(next + 4)],
+                          kPrimary);
+            pushLocalLine(c[static_cast<size_t>(i)], c[static_cast<size_t>(i + 4)], kPrimary);
+        }
+        // Clean 2x2 center crosshairs on all 6 faces (3 orthogonal loops: x=0, y=0, z=0) so Top,
+        // Front, Right, and Perspective views clearly show interior structure and rotation.
+        pushLocalLine({0, yBot, -h}, {0, yBot, h}, kSecondary);
+        pushLocalLine({0, yTop, -h}, {0, yTop, h}, kSecondary);
+        pushLocalLine({0, yBot, -h}, {0, yTop, -h}, kSecondary);
+        pushLocalLine({0, yBot, h}, {0, yTop, h}, kSecondary);
+
+        pushLocalLine({-h, 0, -h}, {h, 0, -h}, kSecondary);
+        pushLocalLine({h, 0, -h}, {h, 0, h}, kSecondary);
+        pushLocalLine({h, 0, h}, {-h, 0, h}, kSecondary);
+        pushLocalLine({-h, 0, h}, {-h, 0, -h}, kSecondary);
+
+        pushLocalLine({-h, yBot, 0}, {h, yBot, 0}, kSecondary);
+        pushLocalLine({-h, yTop, 0}, {h, yTop, 0}, kSecondary);
+        pushLocalLine({-h, yBot, 0}, {-h, yTop, 0}, kSecondary);
+        pushLocalLine({h, yBot, 0}, {h, yTop, 0}, kSecondary);
+        break;
+    }
+
+    case scene::PrimitiveType::Plane: {
+        constexpr float h = 0.5f;
+        // Offset a hair toward the camera along the plane's local Y normal so lines stay 100%
+        // unbroken across large maximized ortho planes without z-fighting.
+        const glm::vec3 planeNormalWorld = glm::normalize(glm::vec3{model[1]});
+        const glm::vec3 toCam = (camera.projection == scene::ProjectionType::Orthographic)
+                                    ? (-camera.forward())
+                                    : (camera.position - glm::vec3{model[3]});
+        const float yBias = (glm::dot(planeNormalWorld, toCam) >= 0.0f) ? 0.001f : -0.001f;
+
+        // Dynamic subdivision density scaled independently to X and Z world dimensions (~1 cell per
+        // 1.75 m, clamped to 2..16 divisions per axis) so small quads stay minimal, a 14m floor
+        // gets a crisp ~8x8 square grid, and non-uniform rectangles keep clean square cells.
+        const float worldSpanX = glm::length(glm::vec3{model[0]});
+        const float worldSpanZ = glm::length(glm::vec3{model[2]});
+        constexpr float kTargetCellMeters = 1.75f;
+        const int divsX =
+            std::clamp(static_cast<int>(std::lround(worldSpanX / kTargetCellMeters)), 2, 16);
+        const int divsZ =
+            std::clamp(static_cast<int>(std::lround(worldSpanZ / kTargetCellMeters)), 2, 16);
+
+        // Crisp outer border
+        pushLocalLine({-h, yBias, -h}, {h, yBias, -h}, kPrimary);
+        pushLocalLine({h, yBias, -h}, {h, yBias, h}, kPrimary);
+        pushLocalLine({h, yBias, h}, {-h, yBias, h}, kPrimary);
+        pushLocalLine({-h, yBias, h}, {-h, yBias, -h}, kPrimary);
+
+        // Dynamic interior quad lines
+        for (int ix = 1; ix < divsX; ++ix) {
+            const float x = -h + (static_cast<float>(ix) / static_cast<float>(divsX)) * (2.0f * h);
+            pushLocalLine({x, yBias, -h}, {x, yBias, h}, kSecondary);
+        }
+        for (int iz = 1; iz < divsZ; ++iz) {
+            const float z = -h + (static_cast<float>(iz) / static_cast<float>(divsZ)) * (2.0f * h);
+            pushLocalLine({-h, yBias, z}, {h, yBias, z}, kSecondary);
+        }
+        break;
+    }
+
+    case scene::PrimitiveType::Sphere: {
+        // Slight radial pad (0.502 vs 0.500) prevents 48-seg chords from dipping inside mesh.
+        constexpr float r = 0.502f;
+        constexpr int kSegs = 48;
+        // 3 primary orthogonal great circles (XY, YZ, XZ equator)
+        pushLocalCircle({0, 0, 0}, {1, 0, 0}, {0, 0, 1}, r, kSegs, kPrimary);
+        pushLocalCircle({0, 0, 0}, {1, 0, 0}, {0, 1, 0}, r, kSegs, kPrimary);
+        pushLocalCircle({0, 0, 0}, {0, 0, 1}, {0, 1, 0}, r, kSegs, kPrimary);
+        // 2 diagonal meridians + 2 mid-latitude parallels so rotation is obvious from every view
+        constexpr float kInvSqrt2 = 0.70710678f;
+        pushLocalCircle({0, 0, 0}, {kInvSqrt2, 0, kInvSqrt2}, {0, 1, 0}, r, kSegs, kSecondary);
+        pushLocalCircle({0, 0, 0}, {kInvSqrt2, 0, -kInvSqrt2}, {0, 1, 0}, r, kSegs, kSecondary);
+        constexpr float latY = 0.251f;
+        const float latR = std::sqrt(r * r - latY * latY);
+        pushLocalCircle({0, latY, 0}, {1, 0, 0}, {0, 0, 1}, latR, kSegs, kSecondary);
+        pushLocalCircle({0, -latY, 0}, {1, 0, 0}, {0, 0, 1}, latR, kSegs, kSecondary);
+        break;
+    }
+
+    case scene::PrimitiveType::Cylinder: {
+        constexpr float r = 0.503f;
+        constexpr float yBot = -0.4995f;
+        constexpr float yTop = 0.5010f;
+        constexpr int kSegs = 48;
+        // Top, bottom, and equator circles
+        pushLocalCircle({0, yTop, 0}, {1, 0, 0}, {0, 0, 1}, r, kSegs, kPrimary);
+        pushLocalCircle({0, yBot, 0}, {1, 0, 0}, {0, 0, 1}, r, kSegs, kPrimary);
+        pushLocalCircle({0, 0, 0}, {1, 0, 0}, {0, 0, 1}, r, kSegs, kSecondary);
+        // 8 clean vertical ribs
+        for (int i = 0; i < 8; ++i) {
+            const float ang = (2.0f * core::kPi * static_cast<float>(i)) / 8.0f;
+            const float x = std::cos(ang) * r;
+            const float z = std::sin(ang) * r;
+            pushLocalLine({x, yBot, z}, {x, yTop, z}, (i % 2 == 0) ? kPrimary : kSecondary);
+        }
+        // Cap diameter crosshairs so Y-axis spin is unmistakable in Top orthographic view
+        pushLocalLine({-r, yTop, 0}, {r, yTop, 0}, kSecondary);
+        pushLocalLine({0, yTop, -r}, {0, yTop, r}, kSecondary);
+        pushLocalLine({-r, yBot, 0}, {r, yBot, 0}, kSecondary);
+        pushLocalLine({0, yBot, -r}, {0, yBot, r}, kSecondary);
+        break;
+    }
+
+    case scene::PrimitiveType::Cone: {
+        constexpr float r = 0.504f;
+        // Keep base y slightly above -0.5 so a cone resting on Ground Plane (y=0) stays visible in
+        // Top and Perspective views instead of being depth-occluded beneath the floor.
+        constexpr float yBot = -0.499f;
+        constexpr float yTop = 0.502f;
+        constexpr int kSegs = 48;
+        const glm::vec3 apex{0.0f, yTop, 0.0f};
+        // Base circle + mid-height circle
+        pushLocalCircle({0, yBot, 0}, {1, 0, 0}, {0, 0, 1}, r, kSegs, kPrimary);
+        pushLocalCircle({0, 0.0f, 0}, {1, 0, 0}, {0, 0, 1}, r * 0.5f, kSegs, kSecondary);
+        // 8 slant ribs from base to apex (clearly show spin in Top & side views)
+        for (int i = 0; i < 8; ++i) {
+            const float ang = (2.0f * core::kPi * static_cast<float>(i)) / 8.0f;
+            const float x = std::cos(ang) * r;
+            const float z = std::sin(ang) * r;
+            pushLocalLine({x, yBot, z}, apex, (i % 2 == 0) ? kPrimary : kSecondary);
+        }
+        // Base crosshairs
+        pushLocalLine({-r, yBot, 0}, {r, yBot, 0}, kSecondary);
+        pushLocalLine({0, yBot, -r}, {0, yBot, r}, kSecondary);
+        break;
+    }
+    }
+}
+
 void OpenGLBackend::drawLines(const glm::mat4& viewProj, const std::vector<LineVertex>& lines) {
     if (lines.empty() || !m_lineShader.valid() || !m_lineVao.valid() || !m_lineVbo.valid()) {
         return;
@@ -1247,6 +1548,41 @@ void OpenGLBackend::drawLines(const glm::mat4& viewProj, const std::vector<LineV
     glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(lines.size()));
     glBindVertexArray(0);
     glUseProgram(0);
+}
+
+void OpenGLBackend::drawThickLines(const glm::mat4& viewProj, const std::vector<LineVertex>& lines,
+                                   uint32_t viewportWidth, uint32_t viewportHeight,
+                                   float lineWidthPx) {
+    if (lines.empty() || !m_thickLineShader.valid() || !m_lineVao.valid() || !m_lineVbo.valid() ||
+        viewportWidth == 0u || viewportHeight == 0u) {
+        return;
+    }
+
+    glBindBuffer(GL_ARRAY_BUFFER, m_lineVbo.id());
+    if (lines.size() > m_lineBufferCapacity) {
+        m_lineBufferCapacity = std::max(lines.size(), m_lineBufferCapacity * 2);
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(m_lineBufferCapacity * sizeof(LineVertex)), nullptr,
+                     GL_DYNAMIC_DRAW);
+    }
+    glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(lines.size() * sizeof(LineVertex)),
+                    lines.data());
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    glDisable(GL_CULL_FACE);
+    glDepthFunc(GL_LEQUAL);
+    glUseProgram(m_thickLineShader.id());
+    glUniformMatrix4fv(glGetUniformLocation(m_thickLineShader.id(), "uViewProj"), 1, GL_FALSE,
+                       glm::value_ptr(viewProj));
+    glUniform2f(glGetUniformLocation(m_thickLineShader.id(), "uViewportSize"),
+                static_cast<float>(viewportWidth), static_cast<float>(viewportHeight));
+    glUniform1f(glGetUniformLocation(m_thickLineShader.id(), "uLineWidthPx"), lineWidthPx);
+
+    glBindVertexArray(m_lineVao.id());
+    glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(lines.size()));
+    glBindVertexArray(0);
+    glUseProgram(0);
+    glDepthFunc(GL_LESS);
 }
 
 } // namespace rs::gfx::opengl

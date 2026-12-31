@@ -13,6 +13,7 @@ namespace {
 
 class GlShaderStage {
 public:
+    GlShaderStage() = default;
     explicit GlShaderStage(GLenum type) noexcept : m_id(glCreateShader(type)) {}
     ~GlShaderStage() { reset(); }
 
@@ -204,10 +205,21 @@ GlShaderProgram& GlShaderProgram::operator=(GlShaderProgram&& other) noexcept {
 }
 
 core::Result<GlShaderProgram> GlShaderProgram::compile(std::string_view vertexSource,
-                                                       std::string_view fragmentSource) {
+                                                       std::string_view fragmentSource,
+                                                       std::string_view geometrySource) {
     auto vertexStage = compileStage(GL_VERTEX_SHADER, "Vertex", vertexSource);
     if (vertexStage.isErr()) {
         return core::Result<GlShaderProgram>::err(vertexStage.error());
+    }
+
+    GlShaderStage geometryStage;
+    const bool hasGeometry = !geometrySource.empty();
+    if (hasGeometry) {
+        auto geomRes = compileStage(GL_GEOMETRY_SHADER, "Geometry", geometrySource);
+        if (geomRes.isErr()) {
+            return core::Result<GlShaderProgram>::err(geomRes.error());
+        }
+        geometryStage = std::move(geomRes).value();
     }
 
     auto fragmentStage = compileStage(GL_FRAGMENT_SHADER, "Fragment", fragmentSource);
@@ -222,9 +234,15 @@ core::Result<GlShaderProgram> GlShaderProgram::compile(std::string_view vertexSo
 
     GlShaderProgram program(programId);
     glAttachShader(program.id(), vertexStage.value().id());
+    if (hasGeometry) {
+        glAttachShader(program.id(), geometryStage.id());
+    }
     glAttachShader(program.id(), fragmentStage.value().id());
     glLinkProgram(program.id());
     glDetachShader(program.id(), vertexStage.value().id());
+    if (hasGeometry) {
+        glDetachShader(program.id(), geometryStage.id());
+    }
     glDetachShader(program.id(), fragmentStage.value().id());
 
     GLint linked = GL_FALSE;
