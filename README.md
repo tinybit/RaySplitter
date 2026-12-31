@@ -71,8 +71,8 @@ build\windows-release\raysplitter.exe
 | Frame selected object (active / all views) | `F` / `Shift+F` |
 | Pick object / light / Render Camera | Left-click in any viewport (`Shift` adds, `Cmd`/`Ctrl` toggles) |
 | Marquee box-select multiple objects | Left-click-drag in any viewport (`Shift` adds, `Cmd`/`Ctrl` toggles) |
-| Pan / translate viewport | Right-drag (Ortho), `Shift+Right-drag` (Perspective), Middle-drag, or `Space+Left-drag` (all views) |
-| Orbit Perspective / Render Camera | Right-drag (2-finger drag on trackpad) or `Alt+Left-drag` |
+| Pan / translate viewport (all views) | `Option` (`Alt`) + Left-drag (1-finger) or `Space` + Left-drag |
+| Orbit / rotate 3D views (Perspective & Render Camera) | Right-drag (2-finger click-drag) or Middle-drag *(Ortho stays flat)* |
 | Zoom (cursor-anchored in Ortho views) | 2-finger trackpad pinch or Scroll wheel |
 | Select All / Group / Ungroup | `Cmd+A` / `Cmd+G` / `Shift+Cmd+G` (`Ctrl+A` / `Ctrl+G` / `Ctrl+Shift+G` on Win/Linux) |
 | Live in-viewport ray-traced preview (IPR) | Click green **`Render Preview`** beside `Render Camera` dropdown |

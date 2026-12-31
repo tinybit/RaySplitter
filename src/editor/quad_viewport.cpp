@@ -1360,7 +1360,7 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     const bool navDragOwnsOtherPane = m_navDragSlot.has_value() && (*m_navDragSlot != slot);
     const bool allowGizmoInteraction =
         !m_marqueeActive && !m_spacePanSlot.has_value() && !m_navDragSlot.has_value() &&
-        (gizmoActiveBefore ? (slot == m_gizmo.ownerSlot()) : imageHovered);
+        (gizmoActiveBefore ? (slot == m_gizmo.ownerSlot()) : (imageHovered && !io.KeyAlt));
 
     bool gizmoOver = false;
     {
@@ -1398,18 +1398,21 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
         }
     }
 
-    // Arm Right / Middle / Alt+Left viewport navigation drag owner for this pane.
+    // Unified navigation drag ownership across all viewports:
+    // - Option (Alt) + Left-drag -> Pan / Translate (ALL views: Ortho & Perspective/Render Camera).
+    // - Plain Right-drag (2-finger click-drag) or Middle-drag -> Orbit / Rotate (3D views ONLY;
+    //   locked Ortho panes stay flat, and Option + Right-drag is ignored to prevent confusion).
     if (imageHovered && !gizmoActiveBefore && !gizmoActiveAfter && !gizmoUsing &&
         !m_marqueeActive && !m_spacePanSlot.has_value()) {
-        if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-            m_navDragSlot = slot;
-            m_navDragButton = ImGuiMouseButton_Right;
-        } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
-            m_navDragSlot = slot;
-            m_navDragButton = ImGuiMouseButton_Middle;
-        } else if (io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        if (io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             m_navDragSlot = slot;
             m_navDragButton = ImGuiMouseButton_Left;
+        } else if (!io.KeyAlt && !pane.isOrtho && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+            m_navDragSlot = slot;
+            m_navDragButton = ImGuiMouseButton_Right;
+        } else if (!io.KeyAlt && !pane.isOrtho && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
+            m_navDragSlot = slot;
+            m_navDragButton = ImGuiMouseButton_Middle;
         }
     }
 
@@ -1423,10 +1426,11 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     const bool spacePanForThisPane = m_spacePanSlot.has_value() && (*m_spacePanSlot == slot) &&
                                      ImGui::IsMouseDown(ImGuiMouseButton_Left);
     const bool navDragForThisPane = m_navDragSlot.has_value() && (*m_navDragSlot == slot);
+    const bool altPanForThisPane = navDragForThisPane && (m_navDragButton == ImGuiMouseButton_Left);
 
-    if (spacePanForThisPane ||
-        (imageHovered && ImGui::IsKeyDown(ImGuiKey_Space) && !io.WantTextInput && !gizmoOver &&
-         !gizmoUsing && !m_marqueeActive)) {
+    if (spacePanForThisPane || altPanForThisPane ||
+        (imageHovered && (io.KeyAlt || ImGui::IsKeyDown(ImGuiKey_Space)) && !io.WantTextInput &&
+         !gizmoOver && !gizmoUsing && !m_marqueeActive)) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
 
@@ -1555,14 +1559,14 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
         std::clamp((io.MousePos.y - imageMin.y) / safeHeight, 0.0f, 1.0f),
     };
 
-    // Orthographic panes (Top, Bottom, Front, Back, Right, Left): Right/Middle/Space+Left pan +
-    // cursor-anchored zoom (plain Left-drag is reserved for Marquee Box Selection).
+    // Unified Option (Alt) + Left-drag (or Space + Left-drag) Pan across ALL viewports.
+    const bool altLeftPanDrag = navDragActive && (m_navDragButton == ImGuiMouseButton_Left) &&
+                                ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f);
+
+    // Orthographic panes (Top, Bottom, Front, Back, Right, Left): Option+Left-drag pan +
+    // cursor-anchored zoom; Right/Middle-drag does nothing so locked Ortho stays flat.
     if (pane.isOrtho) {
-        const bool rightDrag =
-            navDragActive && ImGui::IsMouseDragging(ImGuiMouseButton_Right, 0.0f);
-        const bool middleDrag =
-            navDragActive && ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f);
-        const bool panDrag = spacePanActive || rightDrag || middleDrag;
+        const bool panDrag = spacePanActive || altLeftPanDrag;
         if (panDrag) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         }
@@ -1582,12 +1586,15 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
         return false;
     }
 
-    const bool altLeftDrag = navDragActive && (m_navDragButton == ImGuiMouseButton_Left) &&
-                             ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f);
-    const bool rightDrag = navDragActive && ImGui::IsMouseDragging(ImGuiMouseButton_Right, 0.0f);
-    const bool middleDrag = navDragActive && ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f);
-    const bool panDrag = spacePanActive || middleDrag || (io.KeyShift && rightDrag);
-    const bool orbitDrag = !panDrag && (rightDrag || altLeftDrag);
+    // 3D panes (Perspective & Render Camera):
+    // - Option (Alt) + Left-drag (or Space + Left-drag) -> Pan / Translate.
+    // - Plain Right-drag (2-finger click-drag) or Middle-drag -> Orbit / Rotate.
+    const bool rightOrbitDrag = navDragActive && (m_navDragButton == ImGuiMouseButton_Right) &&
+                                ImGui::IsMouseDragging(ImGuiMouseButton_Right, 0.0f);
+    const bool middleOrbitDrag = navDragActive && (m_navDragButton == ImGuiMouseButton_Middle) &&
+                                 ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f);
+    const bool panDrag = spacePanActive || altLeftPanDrag;
+    const bool orbitDrag = !panDrag && (rightOrbitDrag || middleOrbitDrag);
     if (panDrag) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
