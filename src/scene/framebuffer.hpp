@@ -32,6 +32,12 @@ public:
                    std::span<const glm::vec3> linearTile, float exposure = 1.0f,
                    bool acesToneMap = false);
 
+    /// Like writeTile(), but commits only pixels where `writeMask[i] != 0` (used by splatting
+    /// render engines to update tile cores and already-rendered neighbor filter seams cleanly).
+    void writeMaskedTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uint32_t tileHeight,
+                         std::span<const glm::vec3> linearTile, std::span<const uint8_t> writeMask,
+                         float exposure = 1.0f, bool acesToneMap = false);
+
     /// Converts all linear RGB pixels into sRGB RGBA8 (with optional exposure & ACES tone mapping)
     /// and bumps the revision counter.
     void resolveToRgba8(float exposure = 1.0f, bool acesToneMap = false);

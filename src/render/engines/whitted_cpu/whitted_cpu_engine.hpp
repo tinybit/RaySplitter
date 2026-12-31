@@ -49,8 +49,10 @@ private:
         uint32_t height = 0;
     };
 
+    struct FilmSplatBuffer;
+
     void workerLoop(std::shared_ptr<const SceneSnapshot> snapshot, RenderConfig config,
-                    scene::Framebuffer* framebuffer);
+                    scene::Framebuffer* framebuffer, std::shared_ptr<FilmSplatBuffer> splatBuffer);
     void joinWorkersLocked();
 
     std::mutex m_lifecycleMutex;
