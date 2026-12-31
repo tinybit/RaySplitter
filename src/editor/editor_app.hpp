@@ -83,6 +83,8 @@ private:
     scene::UndoStack m_undoStack{};
     bool m_dirty = false;
     bool m_wasRendering = false;
+    bool m_showScenePanel = true;
+    bool m_showInspectorPanel = true;
     std::optional<std::filesystem::path> m_currentFilePath;
     std::string m_statusMessage = "Ready";
 

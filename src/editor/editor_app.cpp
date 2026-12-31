@@ -37,6 +37,8 @@ enum class ToolbarIcon {
     Maximize,
     QuadView,
     ResetViews,
+    SidebarLeft,
+    SidebarRight,
 };
 
 bool drawToolbarIconButton(const char* id, ToolbarIcon icon, bool active, const char* tooltip) {
@@ -203,6 +205,32 @@ bool drawToolbarIconButton(const char* id, ToolbarIcon icon, bool active, const 
         }};
         dl->AddPolyline(walls.data(), 4, col, ImDrawFlags_None, 1.5f);
         dl->AddRect(ImVec2(cx - 1.4f, cy + 1.4f), ImVec2(cx + 1.4f, cy + 5.2f), col, 0.0f, 0, 1.2f);
+        break;
+    }
+    case ToolbarIcon::SidebarLeft: {
+        // Crisp macOS / Xcode / Grok Build style left-sidebar toggle icon
+        const ImVec2 bMin(cx - 6.5f, cy - 5.0f);
+        const ImVec2 bMax(cx + 6.5f, cy + 5.0f);
+        const float divX = cx - 2.0f;
+        if (active) {
+            dl->AddRectFilled(bMin, ImVec2(divX, bMax.y), IM_COL32(255, 255, 255, 115), 1.5f,
+                              ImDrawFlags_RoundCornersLeft);
+        }
+        dl->AddRect(bMin, bMax, col, 1.5f, 0, 1.4f);
+        dl->AddLine(ImVec2(divX, bMin.y), ImVec2(divX, bMax.y), col, 1.3f);
+        break;
+    }
+    case ToolbarIcon::SidebarRight: {
+        // Crisp macOS / Xcode / Grok Build style right-sidebar toggle icon
+        const ImVec2 bMin(cx - 6.5f, cy - 5.0f);
+        const ImVec2 bMax(cx + 6.5f, cy + 5.0f);
+        const float divX = cx + 2.0f;
+        if (active) {
+            dl->AddRectFilled(ImVec2(divX, bMin.y), bMax, IM_COL32(255, 255, 255, 115), 1.5f,
+                              ImDrawFlags_RoundCornersRight);
+        }
+        dl->AddRect(bMin, bMax, col, 1.5f, 0, 1.4f);
+        dl->AddLine(ImVec2(divX, bMin.y), ImVec2(divX, bMax.y), col, 1.3f);
         break;
     }
     }
@@ -913,6 +941,25 @@ void EditorApp::drawTopToolbar() {
                                   "Reset All Viewport Cameras")) {
             m_quadViewport.resetCameras();
         }
+
+        // Right-aligned panel visibility toggles (Scene left sidebar + Inspector right sidebar)
+        constexpr float kRightGroupW = 28.0f * 2.0f + 4.0f;
+        const float rightX = ImGui::GetWindowContentRegionMax().x - kRightGroupW;
+        if (rightX > ImGui::GetCursorPosX() + 12.0f) {
+            ImGui::SameLine(rightX);
+        } else {
+            drawToolbarDivider();
+        }
+        if (drawToolbarIconButton("##ToggleScenePanel", ToolbarIcon::SidebarLeft, m_showScenePanel,
+                                  m_showScenePanel ? "Hide Scene Panel" : "Show Scene Panel")) {
+            m_showScenePanel = !m_showScenePanel;
+        }
+        ImGui::SameLine();
+        if (drawToolbarIconButton(
+                "##ToggleInspectorPanel", ToolbarIcon::SidebarRight, m_showInspectorPanel,
+                m_showInspectorPanel ? "Hide Inspector Panel" : "Show Inspector Panel")) {
+            m_showInspectorPanel = !m_showInspectorPanel;
+        }
     }
     ImGui::End();
     ImGui::PopStyleVar(4);
@@ -974,9 +1021,13 @@ void EditorApp::drawDockspaceAndPanels() {
 
     bool sceneMutated = false;
     bool requestSavePng = false;
-    sceneMutated |= m_hierarchyPanel.draw(m_scene, m_selection, m_undoStack);
+    if (m_showScenePanel) {
+        sceneMutated |= m_hierarchyPanel.draw(m_scene, m_selection, m_undoStack);
+    }
     sceneMutated |= m_quadViewport.draw(m_scene, m_selection, m_undoStack, *m_backend);
-    sceneMutated |= m_inspectorPanel.draw(m_scene, m_selection, m_undoStack);
+    if (m_showInspectorPanel) {
+        sceneMutated |= m_inspectorPanel.draw(m_scene, m_selection, m_undoStack);
+    }
     sceneMutated |=
         m_renderPanel.draw(m_scene, m_selection, m_undoStack, *m_backend, requestSavePng);
 
