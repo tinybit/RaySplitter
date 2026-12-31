@@ -54,6 +54,12 @@ public:
                          std::span<const glm::vec3> linearTile, std::span<const uint8_t> writeMask,
                          float exposure = 1.0f, bool acesToneMap = false);
 
+    /// Commits a contiguous full-width horizontal strip that has already been tone-mapped and
+    /// sRGB-encoded (e.g., directly from a GPU compute buffer) using two contiguous memcpy calls.
+    void writePreResolvedStrip(uint32_t y0, uint32_t stripHeight,
+                               std::span<const glm::vec3> linearStrip,
+                               std::span<const uint8_t> rgba8Strip);
+
     /// Converts all linear RGB pixels into sRGB RGBA8 (with optional exposure & ACES tone mapping)
     /// and bumps the revision counter.
     void resolveToRgba8(float exposure = 1.0f, bool acesToneMap = false);

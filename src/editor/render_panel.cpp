@@ -1053,8 +1053,18 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                 }
             }
 
-            propertyRow("Threads", "Number of CPU worker threads (0 = all available cores)");
-            {
+            const bool isGpuEngine =
+                (!m_engines.empty() && m_selectedEngineIndex < m_engines.size() &&
+                 m_engines[m_selectedEngineIndex].id == "whitted_metal_gpu");
+            propertyRow("Threads",
+                        isGpuEngine
+                            ? "Compute threadgroups are scheduled automatically on Metal GPU"
+                            : "Number of CPU worker threads (0 = all available cores)");
+            if (isGpuEngine) {
+                ImGui::BeginDisabled();
+                ImGui::TextUnformatted("GPU Auto (Metal Compute)");
+                ImGui::EndDisabled();
+            } else {
                 const uint32_t prevThreads = rs.threadCount;
                 int threads = static_cast<int>(rs.threadCount);
                 const char* fmt = (threads == 0) ? "0 (Auto)" : "%d";
@@ -1079,6 +1089,14 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
 
 RenderPanel::RenderPanel() {
     m_engines = render::availableRenderEngines();
+    // Prefer hardware-accelerated Metal GPU by default on Apple Silicon / macOS when available;
+    // users can switch freely between Metal GPU and Whitted CPU in the Engine dropdown.
+    for (size_t i = 0; i < m_engines.size(); ++i) {
+        if (m_engines[i].id == "whitted_metal_gpu") {
+            m_selectedEngineIndex = i;
+            break;
+        }
+    }
     ensureEngineSelected();
 }
 

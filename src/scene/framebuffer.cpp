@@ -357,6 +357,33 @@ void Framebuffer::writeMaskedTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, 
     }
 }
 
+void Framebuffer::writePreResolvedStrip(uint32_t y0, uint32_t stripHeight,
+                                        std::span<const glm::vec3> linearStrip,
+                                        std::span<const uint8_t> rgba8Strip) {
+    if (stripHeight == 0u) {
+        return;
+    }
+
+    std::shared_lock lock(m_mutex);
+    if (m_width == 0u || m_height == 0u || y0 >= m_height) {
+        return;
+    }
+
+    const uint32_t copyRows = std::min(stripHeight, m_height - y0);
+    const size_t pixelCount = static_cast<size_t>(copyRows) * static_cast<size_t>(m_width);
+    if (linearStrip.size() < pixelCount || rgba8Strip.size() < pixelCount * 4u) {
+        return;
+    }
+
+    const size_t dstPixelOffset = static_cast<size_t>(y0) * static_cast<size_t>(m_width);
+    std::memcpy(m_linearRgb.data() + dstPixelOffset, linearStrip.data(),
+                pixelCount * sizeof(glm::vec3));
+    std::memcpy(m_rgba8.data() + dstPixelOffset * 4u, rgba8Strip.data(), pixelCount * 4u);
+
+    markDirtyRegion(0u, y0, m_width, y0 + copyRows);
+    bumpRevision();
+}
+
 void Framebuffer::resolveToRgba8(float exposure, bool acesToneMap) {
     std::scoped_lock lock(m_mutex);
     const float safeExposure = sanitizeExposure(exposure);

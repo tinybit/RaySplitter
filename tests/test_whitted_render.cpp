@@ -121,7 +121,7 @@ TEST_CASE("SceneSnapshot filters visibility/lights, resolves materials, and buil
 TEST_CASE("Render engine registry lists and instantiates whitted_cpu and rejects unknown IDs",
           "[render][registry]") {
     const auto engines = rs::render::availableRenderEngines();
-    REQUIRE(engines.size() == 1);
+    REQUIRE(engines.size() >= 1);
     CHECK(engines[0].id == "whitted_cpu");
     CHECK(engines[0].displayName == "Whitted CPU (Blinn-Phong)");
 
@@ -1477,3 +1477,140 @@ TEST_CASE("Framebuffer resizeAndClear and copyDirtyRgba8 track exact dirty bound
     CHECK(staging[redOffset + 2u] == 0u);
     CHECK(staging[0] == 0u);
 }
+
+#if defined(__APPLE__)
+TEST_CASE("WhittedMetalEngine matches WhittedCpuEngine on default scene, BVH, filters, and DoF",
+          "[render][whitted][metal]") {
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::ReconstructionFilter;
+    using rs::scene::Scene;
+
+    const auto engines = rs::render::availableRenderEngines();
+    bool hasMetal = false;
+    for (const auto& info : engines) {
+        if (info.id == "whitted_metal_gpu") {
+            hasMetal = true;
+            break;
+        }
+    }
+    if (!hasMetal) {
+        // Headless macOS CI VM without a virtual Metal GPU skips gracefully.
+        SUCCEED("No Metal GPU available on this host; skipping GPU parity assertions");
+        return;
+    }
+
+    const Scene scene = Scene::createDefaultScene();
+    const auto snapshot = SceneSnapshot::buildFromScene(scene);
+
+    RenderConfig cfg;
+    cfg.width = 160;
+    cfg.height = 100;
+    cfg.samplesPerPixel = 4;
+    cfg.adaptiveSampling = false;
+    cfg.reconstructionFilter = ReconstructionFilter::Box;
+    cfg.maxDepth = 5;
+    cfg.threadCount = 4;
+
+    Framebuffer fbCpu;
+    Framebuffer fbGpu;
+    {
+        auto cpuRes = rs::render::createRenderEngine("whitted_cpu");
+        REQUIRE(cpuRes.isOk());
+        REQUIRE(cpuRes.value()->startRender(snapshot, cfg, fbCpu).isOk());
+        cpuRes.value()->wait();
+        REQUIRE(cpuRes.value()->progress().state == RenderState::Completed);
+    }
+    {
+        auto gpuRes = rs::render::createRenderEngine("whitted_metal_gpu");
+        REQUIRE(gpuRes.isOk());
+        REQUIRE(gpuRes.value()->startRender(snapshot, cfg, fbGpu).isOk());
+        gpuRes.value()->wait();
+        const auto prog = gpuRes.value()->progress();
+        REQUIRE(prog.state == RenderState::Completed);
+        CHECK(prog.raysCast > 0u);
+        CHECK(prog.samplesEvaluated == static_cast<uint64_t>(cfg.width) * cfg.height * 4u);
+    }
+
+    std::vector<uint8_t> rgbaCpu;
+    std::vector<uint8_t> rgbaGpu;
+    uint32_t w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+    REQUIRE(fbCpu.copyRgba8(rgbaCpu, w1, h1));
+    REQUIRE(fbGpu.copyRgba8(rgbaGpu, w2, h2));
+    REQUIRE(w1 == w2);
+    REQUIRE(h1 == h2);
+
+    // Mean absolute channel error across all 16,000 pixels (all 5 primitives, glass, mirror,
+    // shadows, sky) must be tiny (< 1.5 sRGB levels out of 255).
+    double totalAbsDiff = 0.0;
+    const size_t pixelCount = static_cast<size_t>(w1) * static_cast<size_t>(h1);
+    for (size_t i = 0; i < pixelCount; ++i) {
+        for (size_t c = 0; c < 3u; ++c) {
+            totalAbsDiff += std::abs(static_cast<double>(rgbaCpu[i * 4u + c]) -
+                                     static_cast<double>(rgbaGpu[i * 4u + c]));
+        }
+    }
+    const double mae = totalAbsDiff / static_cast<double>(pixelCount * 3u);
+    CHECK(mae < 1.5);
+
+    // Verify Mitchell reconstruction filter + adaptive sampling + DoF + Fog all succeed cleanly.
+    RenderConfig fancyCfg = cfg;
+    fancyCfg.samplesPerPixel = 8;
+    fancyCfg.adaptiveSampling = true;
+    fancyCfg.reconstructionFilter = ReconstructionFilter::Mitchell;
+    fancyCfg.enableDof = true;
+    fancyCfg.aperture = 0.08f;
+    fancyCfg.focusDistance = 6.5f;
+    fancyCfg.enableFog = true;
+    fancyCfg.fogDensity = 0.04f;
+
+    Framebuffer fbFancy;
+    auto gpuRes = rs::render::createRenderEngine("whitted_metal_gpu");
+    REQUIRE(gpuRes.isOk());
+    REQUIRE(gpuRes.value()->startRender(snapshot, fancyCfg, fbFancy).isOk());
+    gpuRes.value()->wait();
+    CHECK(gpuRes.value()->progress().state == RenderState::Completed);
+    CHECK(gpuRes.value()->progress().samplesEvaluated > 0u);
+
+    // Verify GPU SAH BVH vs GPU linear scan match closely on a 64-object scene.
+    Scene bvhScene;
+    rs::scene::Material mat;
+    mat.albedo = glm::vec3{0.7f, 0.35f, 0.25f};
+    mat.reflectivity = 0.2f;
+    const auto matId = bvhScene.addMaterial(mat);
+    for (int i = 0; i < 64; ++i) {
+        const float gx = static_cast<float>(i % 8) * 1.3f - 4.5f;
+        const float gz = static_cast<float>(i / 8) * 1.3f - 4.5f;
+        bvhScene.addObject(
+            static_cast<rs::scene::PrimitiveType>(i % 4), "Obj" + std::to_string(i),
+            rs::core::Transform{glm::vec3{gx, 0.4f, gz}, glm::vec3{0.0f}, glm::vec3{0.7f}}, matId);
+    }
+    bvhScene.addLight(rs::scene::LightType::Directional, "Sun",
+                      rs::core::Transform{glm::vec3{5.0f, 10.0f, 5.0f},
+                                          glm::vec3{-45.0f, 35.0f, 0.0f}, glm::vec3{1.0f}});
+    bvhScene.renderCamera().position = glm::vec3{8.0f, 6.0f, 9.0f};
+    bvhScene.renderCamera().target = glm::vec3{0.0f, 0.4f, 0.0f};
+    const auto bvhSnap = SceneSnapshot::buildFromScene(bvhScene);
+
+    RenderConfig bvhCfg = cfg;
+    bvhCfg.samplesPerPixel = 1;
+    Framebuffer fbGpuBvh;
+    Framebuffer fbGpuLin;
+    bvhCfg.useBvh = true;
+    REQUIRE(gpuRes.value()->startRender(bvhSnap, bvhCfg, fbGpuBvh).isOk());
+    gpuRes.value()->wait();
+    REQUIRE(gpuRes.value()->progress().state == RenderState::Completed);
+
+    bvhCfg.useBvh = false;
+    REQUIRE(gpuRes.value()->startRender(bvhSnap, bvhCfg, fbGpuLin).isOk());
+    gpuRes.value()->wait();
+    REQUIRE(gpuRes.value()->progress().state == RenderState::Completed);
+
+    std::vector<uint8_t> rgbaBvh, rgbaLin;
+    REQUIRE(fbGpuBvh.copyRgba8(rgbaBvh, w1, h1));
+    REQUIRE(fbGpuLin.copyRgba8(rgbaLin, w2, h2));
+    CHECK(rgbaBvh == rgbaLin);
+}
+#endif
