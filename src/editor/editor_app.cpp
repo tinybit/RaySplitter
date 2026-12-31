@@ -1,7 +1,9 @@
 #include "editor/editor_app.hpp"
 
 #include "core/log.hpp"
+#include "io/mesh_import.hpp"
 #include "io/scene_json.hpp"
+#include "io/texture_io.hpp"
 #include "scene/light.hpp"
 #include "scene/primitive.hpp"
 
@@ -606,6 +608,9 @@ void EditorApp::processNativeMenuCommands() {
         case MenuCommand::FileClearRecent:
             actionClearRecentFiles();
             break;
+        case MenuCommand::FileImportModel:
+            actionImportModelDialog();
+            break;
         case MenuCommand::FileSave:
             actionSaveScene();
             break;
@@ -763,6 +768,10 @@ void EditorApp::handleGlobalShortcuts() {
             actionOpenSceneDialog();
             return;
         }
+        if (!io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_I, false)) {
+            actionImportModelDialog();
+            return;
+        }
         if (ImGui::IsKeyPressed(ImGuiKey_S, false)) {
             if (io.KeyShift) {
                 actionSaveSceneAsDialog();
@@ -879,6 +888,10 @@ void EditorApp::drawMainMenuBar() {
                 }
             }
             ImGui::EndMenu();
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Import Model...", mac ? "Cmd+I" : "Ctrl+I")) {
+            actionImportModelDialog();
         }
         ImGui::Separator();
         if (ImGui::MenuItem("Save", mac ? "Cmd+S" : "Ctrl+S")) {
@@ -1140,7 +1153,12 @@ void EditorApp::drawDockspaceAndPanels() {
 
     bool sceneMutated = false;
     bool requestSavePng = false;
-    if (m_showScenePanel && m_hierarchyPanel.draw(m_scene, m_selection, m_undoStack)) {
+    bool requestImportModel = false;
+    bool requestOpenHdri = false;
+    std::optional<TextureBrowseRequest> textureBrowseRequest;
+
+    if (m_showScenePanel &&
+        m_hierarchyPanel.draw(m_scene, m_selection, m_undoStack, &requestImportModel)) {
         ++m_sceneVersion;
         sceneMutated = true;
     }
@@ -1148,15 +1166,26 @@ void EditorApp::drawDockspaceAndPanels() {
                             m_renderPanel.selectedEngineId())) {
         sceneMutated = true;
     }
-    if (m_showInspectorPanel && m_inspectorPanel.draw(m_scene, m_selection, m_undoStack)) {
+    if (m_showInspectorPanel &&
+        m_inspectorPanel.draw(m_scene, m_selection, m_undoStack, &textureBrowseRequest)) {
         ++m_sceneVersion;
         sceneMutated = true;
     }
-    if (m_renderPanel.draw(m_scene, m_selection, m_undoStack, *m_backend, requestSavePng)) {
+    if (m_renderPanel.draw(m_scene, m_selection, m_undoStack, *m_backend, requestSavePng,
+                           &requestOpenHdri)) {
         ++m_sceneVersion;
         sceneMutated = true;
     }
 
+    if (requestImportModel) {
+        actionImportModelDialog();
+    }
+    if (textureBrowseRequest.has_value()) {
+        actionOpenTextureDialog(*textureBrowseRequest);
+    }
+    if (requestOpenHdri) {
+        actionOpenEnvironmentMapDialog();
+    }
     if (requestSavePng) {
         actionSavePngDialog();
     }
@@ -1236,15 +1265,19 @@ void EditorApp::processCompletedFileDialogs() {
             continue;
         }
 
-        if (dialogResult->action == FileDialogAction::OpenScene) {
+        switch (dialogResult->action) {
+        case FileDialogAction::OpenScene:
             loadSceneFromDisk(dialogResult->path);
-        } else if (dialogResult->action == FileDialogAction::SaveScene) {
+            break;
+        case FileDialogAction::SaveScene: {
             std::filesystem::path savePath = dialogResult->path;
             if (!hasJsonExtension(savePath)) {
                 savePath += ".scene.json";
             }
             saveSceneToDisk(savePath);
-        } else if (dialogResult->action == FileDialogAction::SavePng) {
+            break;
+        }
+        case FileDialogAction::SavePng: {
             std::filesystem::path pngPath = dialogResult->path;
             if (!hasPngExtension(pngPath)) {
                 pngPath += ".png";
@@ -1256,6 +1289,21 @@ void EditorApp::processCompletedFileDialogs() {
             } else {
                 m_statusMessage = "Saved PNG: " + pathToUtf8String(pngPath.filename());
             }
+            break;
+        }
+        case FileDialogAction::ImportModel:
+            importModelFromDisk(dialogResult->path);
+            break;
+        case FileDialogAction::OpenTextureAlbedo:
+        case FileDialogAction::OpenTextureNormal:
+        case FileDialogAction::OpenTextureMetallicRoughness:
+        case FileDialogAction::OpenTextureEmissive:
+            assignMaterialTextureFromDisk(core::MaterialId{dialogResult->targetId},
+                                          dialogResult->action, dialogResult->path);
+            break;
+        case FileDialogAction::OpenEnvironmentMap:
+            loadEnvironmentMapFromDisk(dialogResult->path);
+            break;
         }
     }
 }
@@ -1322,12 +1370,38 @@ void EditorApp::actionNewScene() {
     updateWindowTitle();
 }
 
+std::filesystem::path EditorApp::defaultAssetDirectory() const {
+    if (!m_lastAssetDir.empty()) {
+        return m_lastAssetDir;
+    }
+    if (m_currentFilePath.has_value()) {
+        return m_currentFilePath->parent_path();
+    }
+    return {};
+}
+
 void EditorApp::actionOpenSceneDialog() {
     std::filesystem::path defaultDir;
     if (m_currentFilePath.has_value()) {
         defaultDir = m_currentFilePath->parent_path();
     }
     m_fileDialogs.requestOpenScene(m_window, defaultDir);
+}
+
+void EditorApp::actionImportModelDialog() {
+    m_fileDialogs.requestImportModel(m_window, defaultAssetDirectory());
+}
+
+void EditorApp::actionOpenTextureDialog(const TextureBrowseRequest& request) {
+    if (!request.materialId.valid()) {
+        return;
+    }
+    m_fileDialogs.requestOpenTexture(m_window, request.slotAction, request.materialId,
+                                     defaultAssetDirectory());
+}
+
+void EditorApp::actionOpenEnvironmentMapDialog() {
+    m_fileDialogs.requestOpenEnvironmentMap(m_window, defaultAssetDirectory());
 }
 
 void EditorApp::actionSaveScene() {
@@ -1578,6 +1652,172 @@ void EditorApp::saveSceneToDisk(const std::filesystem::path& path) {
     m_dirty = false;
     recordRecentFile(path);
     m_statusMessage = "Saved " + pathToUtf8String(path.filename());
+    updateWindowTitle();
+}
+
+bool EditorApp::importModelFromDisk(const std::filesystem::path& path) {
+    m_quadViewport.cancelActiveInteractions();
+    syncFlyMouseCapture();
+    m_inspectorPanel.resetPendingEdit(false);
+    m_renderPanel.resetPendingEdit();
+
+    scene::Scene before = m_scene;
+
+    io::MeshImportOptions opts{};
+    opts.normalizeScale = false;
+    opts.placeOnGroundPlane = true;
+    opts.centerXZ = false;
+
+    auto importResult = io::importModelIntoScene(path, m_scene, opts);
+    if (importResult.isErr()) {
+        m_scene = std::move(before);
+        core::logError("MeshImport", importResult.error());
+        m_statusMessage = "Import failed: " + importResult.error();
+        return false;
+    }
+
+    const io::MeshImportSummary& summary = importResult.value();
+    for (const auto& warning : summary.warnings) {
+        core::logWarn("MeshImport", warning);
+    }
+
+    const std::string fileName = pathToUtf8String(path.filename());
+    if (summary.addedObjects.empty() && summary.addedMeshes.empty()) {
+        m_scene = std::move(before);
+        m_statusMessage = "No geometry found in " + fileName;
+        return false;
+    }
+
+    m_lastAssetDir = path.parent_path();
+    m_undoStack.pushUndoState(std::move(before), "Import " + fileName);
+
+    if (!summary.addedObjects.empty()) {
+        m_selection =
+            scene::Selection{scene::SelectionKind::Object, summary.addedObjects.front().value};
+    }
+
+    ++m_sceneVersion;
+    m_dirty = true;
+
+    char statusBuf[256]{};
+    const size_t meshCount = summary.addedMeshes.size();
+    std::snprintf(statusBuf, sizeof(statusBuf), "Imported %s (%zu %s, %u tris)", fileName.c_str(),
+                  meshCount, (meshCount == 1u) ? "mesh" : "meshes",
+                  static_cast<unsigned>(summary.totalTriangles));
+    m_statusMessage = statusBuf;
+
+    m_quadViewport.frameSelection(m_scene, m_selection, false);
+    updateWindowTitle();
+    return true;
+}
+
+void EditorApp::assignMaterialTextureFromDisk(core::MaterialId materialId,
+                                              FileDialogAction slotAction,
+                                              const std::filesystem::path& path) {
+    if (m_scene.findMaterial(materialId) == nullptr) {
+        m_statusMessage = "Texture assignment skipped: target material no longer exists";
+        return;
+    }
+
+    scene::TextureColorSpace colorSpace = scene::TextureColorSpace::Srgb;
+    const char* undoLabel = "Assign Texture";
+    switch (slotAction) {
+    case FileDialogAction::OpenTextureAlbedo:
+        colorSpace = scene::TextureColorSpace::Srgb;
+        undoLabel = "Assign Albedo Map";
+        break;
+    case FileDialogAction::OpenTextureNormal:
+        colorSpace = scene::TextureColorSpace::Linear;
+        undoLabel = "Assign Normal Map";
+        break;
+    case FileDialogAction::OpenTextureMetallicRoughness:
+        colorSpace = scene::TextureColorSpace::Linear;
+        undoLabel = "Assign Metal/Rough Map";
+        break;
+    case FileDialogAction::OpenTextureEmissive:
+        colorSpace = scene::TextureColorSpace::Srgb;
+        undoLabel = "Assign Emissive Map";
+        break;
+    case FileDialogAction::OpenScene:
+    case FileDialogAction::SaveScene:
+    case FileDialogAction::SavePng:
+    case FileDialogAction::ImportModel:
+    case FileDialogAction::OpenEnvironmentMap:
+        return;
+    }
+
+    auto texResult = io::loadTextureFromFile(path, colorSpace);
+    if (texResult.isErr()) {
+        core::logError("TextureIO", texResult.error());
+        m_statusMessage = "Texture load failed: " + texResult.error();
+        return;
+    }
+
+    m_inspectorPanel.resetPendingEdit(false);
+    m_renderPanel.resetPendingEdit();
+    m_lastAssetDir = path.parent_path();
+
+    m_undoStack.pushUndoState(m_scene, undoLabel);
+    const core::TextureId texId = m_scene.addTexture(std::move(texResult.value()));
+
+    if (scene::Material* mat = m_scene.findMaterial(materialId)) {
+        switch (slotAction) {
+        case FileDialogAction::OpenTextureAlbedo:
+            mat->albedoTextureId = texId;
+            break;
+        case FileDialogAction::OpenTextureNormal:
+            mat->normalTextureId = texId;
+            break;
+        case FileDialogAction::OpenTextureMetallicRoughness:
+            mat->metallicRoughnessTextureId = texId;
+            break;
+        case FileDialogAction::OpenTextureEmissive:
+            mat->emissiveTextureId = texId;
+            break;
+        case FileDialogAction::OpenScene:
+        case FileDialogAction::SaveScene:
+        case FileDialogAction::SavePng:
+        case FileDialogAction::ImportModel:
+        case FileDialogAction::OpenEnvironmentMap:
+            break;
+        }
+    }
+
+    ++m_sceneVersion;
+    m_dirty = true;
+    m_statusMessage = "Loaded texture: " + pathToUtf8String(path.filename());
+    updateWindowTitle();
+}
+
+void EditorApp::loadEnvironmentMapFromDisk(const std::filesystem::path& path) {
+    auto envResult = io::loadEnvironmentMapFromFile(path);
+    if (envResult.isErr()) {
+        core::logError("TextureIO", envResult.error());
+        m_statusMessage = "Environment map load failed: " + envResult.error();
+        return;
+    }
+
+    const uint32_t texW = envResult.value().width;
+    const uint32_t texH = envResult.value().height;
+    const bool isHdr = envResult.value().isHdr();
+
+    m_inspectorPanel.resetPendingEdit(false);
+    m_renderPanel.resetPendingEdit();
+    m_lastAssetDir = path.parent_path();
+
+    m_undoStack.pushUndoState(m_scene, "Set Environment Map");
+    const core::TextureId texId = m_scene.addTexture(std::move(envResult.value()));
+    m_scene.renderSettings().environmentTextureId = texId;
+
+    ++m_sceneVersion;
+    m_dirty = true;
+
+    const std::string fileName = pathToUtf8String(path.filename());
+    char statusBuf[256]{};
+    std::snprintf(statusBuf, sizeof(statusBuf), "Loaded %s: %s (%ux%u)",
+                  isHdr ? "HDRI" : "environment map", fileName.c_str(), static_cast<unsigned>(texW),
+                  static_cast<unsigned>(texH));
+    m_statusMessage = statusBuf;
     updateWindowTitle();
 }
 

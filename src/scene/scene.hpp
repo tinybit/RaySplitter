@@ -6,9 +6,12 @@
 #include "scene/light.hpp"
 #include "scene/material.hpp"
 #include "scene/primitive.hpp"
+#include "scene/texture.hpp"
+#include "scene/triangle_mesh.hpp"
 
 #include <cstdint>
 #include <glm/glm.hpp>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -18,6 +21,7 @@ struct SceneObject {
     core::ObjectId id{};
     std::string name = "Object";
     PrimitiveType primitive = PrimitiveType::Sphere;
+    core::MeshId meshId{}; // Valid when primitive == PrimitiveType::Mesh
     core::Transform transform{};
     core::MaterialId materialId{};
     bool visible = true;
@@ -63,6 +67,9 @@ struct RenderSettings {
 
     // Shading, environment, fog, and tone-mapping controls (persisted with safe v1 defaults)
     bool useSkyGradient = true;
+    core::TextureId environmentTextureId{}; // Optional equirectangular HDRI / environment map
+    float environmentIntensity = 1.0f;
+    float environmentRotationDeg = 0.0f;
     float ambientStrength = 0.12f;
     bool enableShadows = true;
     bool enableReflections = true;
@@ -94,6 +101,8 @@ public:
     // Object CRUD
     core::ObjectId addObject(PrimitiveType primitive, std::string name = {},
                              core::Transform transform = {}, core::MaterialId materialId = {});
+    core::ObjectId addMeshObject(core::MeshId meshId, std::string name = {},
+                                 core::Transform transform = {}, core::MaterialId materialId = {});
     core::ObjectId addObjectWithId(SceneObject object);
     bool removeObject(core::ObjectId id);
     core::ObjectId duplicateObject(core::ObjectId id);
@@ -102,6 +111,24 @@ public:
     [[nodiscard]] const SceneObject* findObject(core::ObjectId id) const noexcept;
     [[nodiscard]] const std::vector<SceneObject>& objects() const noexcept { return m_objects; }
     [[nodiscard]] std::vector<SceneObject>& objects() noexcept { return m_objects; }
+
+    // Mesh Asset CRUD (shared immutable assets for O(1) undo/instancing)
+    core::MeshId addMesh(TriangleMesh mesh);
+    core::MeshId addMeshWithId(std::shared_ptr<const TriangleMesh> mesh);
+    bool removeMesh(core::MeshId id);
+    [[nodiscard]] std::shared_ptr<const TriangleMesh> findMesh(core::MeshId id) const noexcept;
+    [[nodiscard]] const std::vector<std::shared_ptr<const TriangleMesh>>& meshes() const noexcept {
+        return m_meshes;
+    }
+
+    // Texture Asset CRUD (shared immutable LDR/HDR images)
+    core::TextureId addTexture(Texture texture);
+    core::TextureId addTextureWithId(std::shared_ptr<const Texture> texture);
+    bool removeTexture(core::TextureId id);
+    [[nodiscard]] std::shared_ptr<const Texture> findTexture(core::TextureId id) const noexcept;
+    [[nodiscard]] const std::vector<std::shared_ptr<const Texture>>& textures() const noexcept {
+        return m_textures;
+    }
 
     // Material CRUD
     core::MaterialId addMaterial(Material material);
@@ -141,12 +168,16 @@ private:
     std::vector<SceneObject> m_objects;
     std::vector<Material> m_materials;
     std::vector<Light> m_lights;
+    std::vector<std::shared_ptr<const TriangleMesh>> m_meshes;
+    std::vector<std::shared_ptr<const Texture>> m_textures;
     Camera m_renderCamera{};
     RenderSettings m_renderSettings{};
 
     uint64_t m_nextObjectId = 1;
     uint64_t m_nextMaterialId = 1;
     uint64_t m_nextLightId = 1;
+    uint64_t m_nextMeshId = 1;
+    uint64_t m_nextTextureId = 1;
 };
 
 } // namespace rs::scene

@@ -1,5 +1,8 @@
 #pragma once
 
+#include "core/ids.hpp"
+
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -14,6 +17,12 @@ enum class FileDialogAction {
     OpenScene,
     SaveScene,
     SavePng,
+    ImportModel,
+    OpenTextureAlbedo,
+    OpenTextureNormal,
+    OpenTextureMetallicRoughness,
+    OpenTextureEmissive,
+    OpenEnvironmentMap,
 };
 
 struct FileDialogResult {
@@ -21,6 +30,7 @@ struct FileDialogResult {
     bool accepted = false;
     std::filesystem::path path;
     std::string error;
+    uint64_t targetId = 0;
 };
 
 /// Thread-safe bridge over SDL3's async native Open/Save file dialogs.
@@ -33,6 +43,12 @@ public:
     void requestOpenScene(SDL_Window* window, const std::filesystem::path& defaultDir = {});
     void requestSaveScene(SDL_Window* window, const std::filesystem::path& defaultPath = {});
     void requestSavePng(SDL_Window* window, const std::filesystem::path& defaultPath = {});
+    void requestImportModel(SDL_Window* window, const std::filesystem::path& defaultDir = {});
+    void requestOpenTexture(SDL_Window* window, FileDialogAction action,
+                            core::MaterialId materialId,
+                            const std::filesystem::path& defaultDir = {});
+    void requestOpenEnvironmentMap(SDL_Window* window,
+                                   const std::filesystem::path& defaultDir = {});
 
     [[nodiscard]] std::optional<FileDialogResult> pollResult();
 
@@ -45,6 +61,7 @@ private:
     struct CallbackContext {
         std::shared_ptr<SharedState> state;
         FileDialogAction action = FileDialogAction::OpenScene;
+        uint64_t targetId = 0;
     };
 
     static void SDLCALL onDialogComplete(void* userData, const char* const* fileList, int filter);

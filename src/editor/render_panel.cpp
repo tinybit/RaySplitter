@@ -2,6 +2,7 @@
 
 #include "core/log.hpp"
 #include "io/image_io.hpp"
+#include "scene/texture.hpp"
 
 #include <algorithm>
 #include <array>
@@ -11,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <glm/gtc/type_ptr.hpp>
 #include <imgui.h>
 #include <optional>
@@ -136,6 +138,29 @@ void propertyRow(const char* label, const char* tooltip = nullptr) {
     }
     ImGui::TableSetColumnIndex(1);
     ImGui::SetNextItemWidth(-FLT_MIN);
+}
+
+[[nodiscard]] std::string utf8FilenameFromPath(std::string_view utf8Path) {
+    if (utf8Path.empty()) {
+        return {};
+    }
+    const std::filesystem::path p(
+        std::u8string_view(reinterpret_cast<const char8_t*>(utf8Path.data()), utf8Path.size()));
+    const std::u8string u8 = p.filename().u8string();
+    if (u8.empty()) {
+        return std::string(utf8Path);
+    }
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
+[[nodiscard]] std::string textureDisplayName(const scene::Texture& tex) {
+    if (!tex.sourcePath.empty()) {
+        return utf8FilenameFromPath(tex.sourcePath);
+    }
+    if (!tex.name.empty()) {
+        return tex.name;
+    }
+    return "Texture #" + std::to_string(tex.id.value);
 }
 
 void formatRayCount(uint64_t rays, char* buf, size_t bufSize) {
@@ -357,7 +382,7 @@ void RenderPanel::drawEngineCombo(bool rendering) {
 
 bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Selection& selection,
                                             scene::UndoStack& undoStack, bool includeEngineSelector,
-                                            bool showHeaderTitle) {
+                                            bool showHeaderTitle, bool* outRequestOpenHdri) {
     bool mutated = false;
     scene::RenderSettings& rs = scene.renderSettings();
     ImGui::PushID(includeEngineSelector ? "RenderSettingsWindow" : "RenderSettingsSidebar");
@@ -883,8 +908,8 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
         ImGui::Spacing();
     }
 
-    // --- 4. Ray Tracing & Lighting ---
-    if (ImGui::CollapsingHeader("Ray Tracing & Lighting")) {
+    // --- 4. Environment & Lighting ---
+    if (ImGui::CollapsingHeader("Environment & Lighting###Ray Tracing & Lighting")) {
         if (beginPropertyTable("##RayProps")) {
             propertyRow("Max Depth");
             {
@@ -949,6 +974,91 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                                     [prevAmb](scene::Scene& snap) {
                                         snap.renderSettings().ambientStrength = prevAmb;
                                     });
+            }
+
+            propertyRow("Env Map (HDRI)",
+                        "Equirectangular HDRI or LDR environment map (.hdr, .png, .jpg)");
+            {
+                const auto envTex = scene.findTexture(rs.environmentTextureId);
+                if (envTex != nullptr) {
+                    const std::string displayName = textureDisplayName(*envTex);
+                    const char* rangeTag = envTex->isHdr() ? "HDR" : "LDR";
+                    ImGui::TextWrapped("%s (%s, %ux%u)", displayName.c_str(), rangeTag,
+                                       static_cast<unsigned>(envTex->width),
+                                       static_cast<unsigned>(envTex->height));
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        if (!envTex->sourcePath.empty()) {
+                            ImGui::SetTooltip("%s (%s, %ux%u)\n%s", envTex->name.c_str(), rangeTag,
+                                              static_cast<unsigned>(envTex->width),
+                                              static_cast<unsigned>(envTex->height),
+                                              envTex->sourcePath.c_str());
+                        } else {
+                            ImGui::SetTooltip("%s (%s, %ux%u)", envTex->name.c_str(), rangeTag,
+                                              static_cast<unsigned>(envTex->width),
+                                              static_cast<unsigned>(envTex->height));
+                        }
+                    }
+                } else if (rs.environmentTextureId.valid()) {
+                    ImGui::TextColored(
+                        ImVec4(0.95f, 0.55f, 0.30f, 1.0f), "Missing (#%llu)",
+                        static_cast<unsigned long long>(rs.environmentTextureId.value));
+                } else {
+                    ImGui::TextDisabled("None (Sky Gradient)");
+                }
+
+                const bool canBrowseHdri = (outRequestOpenHdri != nullptr);
+                ImGui::BeginDisabled(!canBrowseHdri);
+                if (ImGui::Button("Browse...##BrowseHdri")) {
+                    if (outRequestOpenHdri != nullptr) {
+                        *outRequestOpenHdri = true;
+                    }
+                }
+                ImGui::EndDisabled();
+
+                ImGui::SameLine();
+                ImGui::BeginDisabled(!rs.environmentTextureId.valid());
+                if (ImGui::Button("Clear##ClearHdri")) {
+                    flushPendingUndo(scene, undoStack);
+                    undoStack.pushUndoState(scene, "Clear Environment Map");
+                    rs.environmentTextureId = core::TextureId{};
+                    mutated = true;
+                }
+                ImGui::EndDisabled();
+            }
+
+            if (rs.environmentTextureId.valid()) {
+                propertyRow("Env Intensity", "Brightness multiplier for the environment map");
+                {
+                    const float prevIntensity = rs.environmentIntensity;
+                    const bool edited = ImGui::DragFloat("##EnvIntensity", &rs.environmentIntensity,
+                                                         0.02f, 0.05f, 10.0f, "%.2f");
+                    if (edited) {
+                        rs.environmentIntensity = std::clamp(rs.environmentIntensity, 0.05f, 10.0f);
+                        mutated = true;
+                    }
+                    trackLazyOptionUndo(scene, edited, undoStack, "Edit Environment Intensity",
+                                        [prevIntensity](scene::Scene& snap) {
+                                            snap.renderSettings().environmentIntensity =
+                                                prevIntensity;
+                                        });
+                }
+
+                propertyRow("Env Rotation",
+                            "Horizontal yaw rotation of the environment map in degrees");
+                {
+                    const float prevRot = rs.environmentRotationDeg;
+                    const bool edited = ImGui::SliderFloat(
+                        "##EnvRotation", &rs.environmentRotationDeg, -180.0f, 180.0f, "%.1f deg");
+                    if (edited) {
+                        rs.environmentRotationDeg =
+                            std::clamp(rs.environmentRotationDeg, -180.0f, 180.0f);
+                        mutated = true;
+                    }
+                    trackLazyOptionUndo(scene, edited, undoStack, "Edit Environment Rotation",
+                                        [prevRot](scene::Scene& snap) {
+                                            snap.renderSettings().environmentRotationDeg = prevRot;
+                                        });
+                }
             }
 
             propertyRow("Sky Gradient");
@@ -1300,7 +1410,8 @@ std::string RenderPanel::statusSummary() const {
 }
 
 bool RenderPanel::drawSettingsWindow(scene::Scene& scene, const scene::Selection& selection,
-                                     scene::UndoStack& undoStack, gfx::IViewportBackend& backend) {
+                                     scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
+                                     bool* outRequestOpenHdri) {
     if (!m_settingsWindowOpen) {
         m_configuredSettingsWindowId = 0;
         return false;
@@ -1370,7 +1481,8 @@ bool RenderPanel::drawSettingsWindow(scene::Scene& scene, const scene::Selection
     ImGui::PopStyleColor();
 
     if (bodyVisible) {
-        mutated |= drawRenderSettingsContent(scene, selection, undoStack, true, false);
+        mutated |=
+            drawRenderSettingsContent(scene, selection, undoStack, true, false, outRequestOpenHdri);
     }
     ImGui::EndChild();
 
@@ -1400,13 +1512,16 @@ bool RenderPanel::drawSettingsWindow(scene::Scene& scene, const scene::Selection
 
 bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
                        scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
-                       bool& outRequestSavePng) {
+                       bool& outRequestSavePng, bool* outRequestOpenHdri) {
     outRequestSavePng = false;
+    if (outRequestOpenHdri != nullptr) {
+        *outRequestOpenHdri = false;
+    }
     bool mutated = false;
 
     // Draw the standalone Render Settings pre-flight window first so clicking Render opens and
     // starts Render Output on the exact same frame without a blank blink.
-    mutated |= drawSettingsWindow(scene, selection, undoStack, backend);
+    mutated |= drawSettingsWindow(scene, selection, undoStack, backend, outRequestOpenHdri);
 
     if (!m_open) {
         m_configuredWindowId = 0;
@@ -1811,7 +1926,8 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         ImGui::PopStyleColor();
 
         if (sidebarVisible) {
-            mutated |= drawRenderSettingsContent(scene, selection, undoStack, false, true);
+            mutated |= drawRenderSettingsContent(scene, selection, undoStack, false, true,
+                                                 outRequestOpenHdri);
         }
         ImGui::EndChild();
     } else if (!m_settingsWindowOpen) {

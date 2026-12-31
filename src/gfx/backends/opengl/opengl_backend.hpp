@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <unordered_map>
 #include <vector>
 
@@ -57,13 +58,35 @@ private:
         uint32_t height = 0;
     };
 
+    struct CachedGlMesh {
+        GlVertexArray vao;
+        GlBuffer vbo;
+        GlBuffer ebo;
+        GLsizei indexCount = 0;
+        const scene::TriangleMesh* sourcePtr = nullptr;
+        std::weak_ptr<const scene::TriangleMesh> sourceWeak;
+    };
+
+    struct CachedGlTexture {
+        GlTexture2D texture;
+        const scene::Texture* sourcePtr = nullptr;
+        std::weak_ptr<const scene::Texture> sourceWeak;
+    };
+
+    [[nodiscard]] const CachedGlMesh*
+    getOrUploadMesh(const std::shared_ptr<const scene::TriangleMesh>& mesh);
+    [[nodiscard]] const CachedGlTexture*
+    getOrUploadTexture(const std::shared_ptr<const scene::Texture>& texture);
+    void pruneMeshCache(const scene::Scene& scene);
+    void pruneTextureCache(const scene::Scene& scene);
+
     void appendGridLines(std::vector<LineVertex>& lines, GridPlane plane,
                          const scene::Camera& camera) const;
     void appendLightGizmoLines(std::vector<LineVertex>& lines, const scene::Light& light,
                                bool selected) const;
     void appendCameraFrustumLines(std::vector<LineVertex>& lines, const scene::Camera& renderCamera,
                                   float aspect, bool selected) const;
-    void appendSelectedObjectCageLines(std::vector<LineVertex>& lines,
+    void appendSelectedObjectCageLines(std::vector<LineVertex>& lines, const scene::Scene& scene,
                                        const scene::SceneObject& obj, const scene::Material& mat,
                                        const scene::Camera& camera) const;
     void drawLines(const glm::mat4& viewProj, const std::vector<LineVertex>& lines);
@@ -87,6 +110,8 @@ private:
     size_t m_lineBufferCapacity = 0;
 
     std::unordered_map<uint32_t, CpuImageSlot> m_imageSlots;
+    std::unordered_map<uint64_t, CachedGlMesh> m_meshCache;
+    std::unordered_map<uint64_t, CachedGlTexture> m_textureCache;
     std::vector<LineVertex> m_lineScratch;
     std::vector<LineVertex> m_cageLineScratch;
 };

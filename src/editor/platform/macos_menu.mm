@@ -149,6 +149,10 @@ bool NativeMenuBar::init() {
         openRecentItem.submenu = m_impl->openRecentMenu;
         [fileMenu addItem:openRecentItem];
         [fileMenu addItem:[NSMenuItem separatorItem]];
+        [fileMenu addItem:makeCommandItem(@"Import Model...", m_impl->target,
+                                          MenuCommand::FileImportModel, @"i",
+                                          NSEventModifierFlagCommand)];
+        [fileMenu addItem:[NSMenuItem separatorItem]];
         [fileMenu addItem:makeCommandItem(@"Save", m_impl->target, MenuCommand::FileSave, @"s",
                                           NSEventModifierFlagCommand)];
         [fileMenu addItem:makeCommandItem(@"Save As...", m_impl->target, MenuCommand::FileSaveAs,

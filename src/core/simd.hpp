@@ -44,6 +44,10 @@ struct Float4 {
     [[nodiscard]] inline Float4 operator*(Float4 rhs) const noexcept {
         return Float4{vmulq_f32(v, rhs.v)};
     }
+    [[nodiscard]] inline Float4 operator/(Float4 rhs) const noexcept {
+        return Float4{vdivq_f32(v, rhs.v)};
+    }
+    [[nodiscard]] static inline Float4 abs(Float4 a) noexcept { return Float4{vabsq_f32(a.v)}; }
     [[nodiscard]] static inline Float4 fma(Float4 a, Float4 b, Float4 c) noexcept {
         return Float4{vfmaq_f32(c.v, a.v, b.v)};
     }
@@ -58,6 +62,22 @@ struct Float4 {
         static constexpr uint32_t kBits[4] = {1u, 2u, 4u, 8u};
         const uint32x4_t masked = vandq_u32(cmp, vld1q_u32(kBits));
         return vaddvq_u32(masked);
+    }
+    [[nodiscard]] static inline uint32_t movemaskGe(Float4 a, Float4 b) noexcept {
+        const uint32x4_t cmp = vcgeq_f32(a.v, b.v);
+        static constexpr uint32_t kBits[4] = {1u, 2u, 4u, 8u};
+        const uint32x4_t masked = vandq_u32(cmp, vld1q_u32(kBits));
+        return vaddvq_u32(masked);
+    }
+    [[nodiscard]] static inline uint32_t movemaskGt(Float4 a, Float4 b) noexcept {
+        const uint32x4_t cmp = vcgtq_f32(a.v, b.v);
+        static constexpr uint32_t kBits[4] = {1u, 2u, 4u, 8u};
+        const uint32x4_t masked = vandq_u32(cmp, vld1q_u32(kBits));
+        return vaddvq_u32(masked);
+    }
+    [[nodiscard]] static inline Float4 selectGt(Float4 a, Float4 b, Float4 ifTrue,
+                                                Float4 ifFalse) noexcept {
+        return Float4{vbslq_f32(vcgtq_f32(a.v, b.v), ifTrue.v, ifFalse.v)};
     }
 
 #elif defined(RS_SIMD_SSE2)
@@ -81,6 +101,13 @@ struct Float4 {
     [[nodiscard]] inline Float4 operator*(Float4 rhs) const noexcept {
         return Float4{_mm_mul_ps(v, rhs.v)};
     }
+    [[nodiscard]] inline Float4 operator/(Float4 rhs) const noexcept {
+        return Float4{_mm_div_ps(v, rhs.v)};
+    }
+    [[nodiscard]] static inline Float4 abs(Float4 a) noexcept {
+        const __m128 signMask = _mm_set1_ps(-0.0f);
+        return Float4{_mm_andnot_ps(signMask, a.v)};
+    }
     [[nodiscard]] static inline Float4 fma(Float4 a, Float4 b, Float4 c) noexcept {
         return Float4{_mm_add_ps(_mm_mul_ps(a.v, b.v), c.v)};
     }
@@ -92,6 +119,17 @@ struct Float4 {
     }
     [[nodiscard]] static inline uint32_t movemaskLe(Float4 a, Float4 b) noexcept {
         return static_cast<uint32_t>(_mm_movemask_ps(_mm_cmple_ps(a.v, b.v)));
+    }
+    [[nodiscard]] static inline uint32_t movemaskGe(Float4 a, Float4 b) noexcept {
+        return static_cast<uint32_t>(_mm_movemask_ps(_mm_cmpge_ps(a.v, b.v)));
+    }
+    [[nodiscard]] static inline uint32_t movemaskGt(Float4 a, Float4 b) noexcept {
+        return static_cast<uint32_t>(_mm_movemask_ps(_mm_cmpgt_ps(a.v, b.v)));
+    }
+    [[nodiscard]] static inline Float4 selectGt(Float4 a, Float4 b, Float4 ifTrue,
+                                                Float4 ifFalse) noexcept {
+        const __m128 mask = _mm_cmpgt_ps(a.v, b.v);
+        return Float4{_mm_or_ps(_mm_and_ps(mask, ifTrue.v), _mm_andnot_ps(mask, ifFalse.v))};
     }
 
 #else
@@ -120,6 +158,12 @@ struct Float4 {
     [[nodiscard]] inline Float4 operator*(Float4 rhs) const noexcept {
         return Float4{{v[0] * rhs.v[0], v[1] * rhs.v[1], v[2] * rhs.v[2], v[3] * rhs.v[3]}};
     }
+    [[nodiscard]] inline Float4 operator/(Float4 rhs) const noexcept {
+        return Float4{{v[0] / rhs.v[0], v[1] / rhs.v[1], v[2] / rhs.v[2], v[3] / rhs.v[3]}};
+    }
+    [[nodiscard]] static inline Float4 abs(Float4 a) noexcept {
+        return Float4{{std::abs(a.v[0]), std::abs(a.v[1]), std::abs(a.v[2]), std::abs(a.v[3])}};
+    }
     [[nodiscard]] static inline Float4 fma(Float4 a, Float4 b, Float4 c) noexcept {
         return Float4{{a.v[0] * b.v[0] + c.v[0], a.v[1] * b.v[1] + c.v[1], a.v[2] * b.v[2] + c.v[2],
                        a.v[3] * b.v[3] + c.v[3]}};
@@ -140,6 +184,31 @@ struct Float4 {
             }
         }
         return mask;
+    }
+    [[nodiscard]] static inline uint32_t movemaskGe(Float4 a, Float4 b) noexcept {
+        uint32_t mask = 0u;
+        for (int i = 0; i < 4; ++i) {
+            if (a.v[i] >= b.v[i]) {
+                mask |= (1u << i);
+            }
+        }
+        return mask;
+    }
+    [[nodiscard]] static inline uint32_t movemaskGt(Float4 a, Float4 b) noexcept {
+        uint32_t mask = 0u;
+        for (int i = 0; i < 4; ++i) {
+            if (a.v[i] > b.v[i]) {
+                mask |= (1u << i);
+            }
+        }
+        return mask;
+    }
+    [[nodiscard]] static inline Float4 selectGt(Float4 a, Float4 b, Float4 ifTrue,
+                                                Float4 ifFalse) noexcept {
+        return Float4{{a.v[0] > b.v[0] ? ifTrue.v[0] : ifFalse.v[0],
+                       a.v[1] > b.v[1] ? ifTrue.v[1] : ifFalse.v[1],
+                       a.v[2] > b.v[2] ? ifTrue.v[2] : ifFalse.v[2],
+                       a.v[3] > b.v[3] ? ifTrue.v[3] : ifFalse.v[3]}};
     }
 #endif
 };
@@ -233,6 +302,101 @@ struct alignas(32) Aabb4Block {
             mask |= (1u << lane);
         }
     }
+    return mask;
+}
+
+/// Structure-of-Arrays packet of 4 triangles tested simultaneously via 4-wide SIMD Möller-Trumbore.
+/// Stores `v0`, `e1 = v1 - v0`, and `e2 = v2 - v0` precomputed for minimal register pressure.
+struct alignas(64) Tri4Block {
+    alignas(16) float v0x[4]{};
+    alignas(16) float v0y[4]{};
+    alignas(16) float v0z[4]{};
+    alignas(16) float e1x[4]{};
+    alignas(16) float e1y[4]{};
+    alignas(16) float e1z[4]{};
+    alignas(16) float e2x[4]{};
+    alignas(16) float e2y[4]{};
+    alignas(16) float e2z[4]{};
+    uint32_t triIndex[4]{};
+    uint32_t validMask = 0u;
+    uint32_t padding[3]{};
+};
+
+/// Intersects one ray (unnormalized direction allowed) against 4 SoA triangles simultaneously
+/// using 4-wide SIMD Möller-Trumbore (ARM64 NEON / x86-64 SSE2 / scalar fallback).
+/// Returns a 4-bit hit mask masked by `block.validMask` and writes `(outT, outU, outV)` per lane.
+[[nodiscard]] inline uint32_t intersect4Triangles(const glm::vec3& origin, const glm::vec3& dir,
+                                                  const Tri4Block& block, float tMin, float tMax,
+                                                  float outT[4], float outU[4],
+                                                  float outV[4]) noexcept {
+    constexpr float kDetEps = 1e-10f;
+    constexpr float kBaryEps = 1e-6f;
+
+    const Float4 ox = Float4::splat(origin.x);
+    const Float4 oy = Float4::splat(origin.y);
+    const Float4 oz = Float4::splat(origin.z);
+    const Float4 dx = Float4::splat(dir.x);
+    const Float4 dy = Float4::splat(dir.y);
+    const Float4 dz = Float4::splat(dir.z);
+
+    const Float4 e1x = Float4::load(block.e1x);
+    const Float4 e1y = Float4::load(block.e1y);
+    const Float4 e1z = Float4::load(block.e1z);
+    const Float4 e2x = Float4::load(block.e2x);
+    const Float4 e2y = Float4::load(block.e2y);
+    const Float4 e2z = Float4::load(block.e2z);
+
+    // pvec = cross(dir, e2)
+    const Float4 px = dy * e2z - dz * e2y;
+    const Float4 py = dz * e2x - dx * e2z;
+    const Float4 pz = dx * e2y - dy * e2x;
+
+    // det = dot(e1, pvec)
+    const Float4 det = Float4::fma(e1x, px, Float4::fma(e1y, py, e1z * pz));
+    const Float4 absDet = Float4::abs(det);
+    const Float4 detEps = Float4::splat(kDetEps);
+    uint32_t mask = block.validMask & Float4::movemaskGt(absDet, detEps);
+    if (mask == 0u) {
+        return 0u;
+    }
+
+    // Safe denominator prevents 0/0 NaNs in inactive/degenerate lanes.
+    const Float4 safeDet = Float4::selectGt(absDet, detEps, det, Float4::splat(1.0f));
+    const Float4 invDet = Float4::splat(1.0f) / safeDet;
+
+    // tvec = origin - v0
+    const Float4 tx = ox - Float4::load(block.v0x);
+    const Float4 ty = oy - Float4::load(block.v0y);
+    const Float4 tz = oz - Float4::load(block.v0z);
+
+    const Float4 u = Float4::fma(tx, px, Float4::fma(ty, py, tz * pz)) * invDet;
+    const Float4 negEps = Float4::splat(-kBaryEps);
+    const Float4 onePlusEps = Float4::splat(1.0f + kBaryEps);
+    mask &= Float4::movemaskGe(u, negEps) & Float4::movemaskLe(u, onePlusEps);
+    if (mask == 0u) {
+        return 0u;
+    }
+
+    // qvec = cross(tvec, e1)
+    const Float4 qx = ty * e1z - tz * e1y;
+    const Float4 qy = tz * e1x - tx * e1z;
+    const Float4 qz = tx * e1y - ty * e1x;
+
+    const Float4 v = Float4::fma(dx, qx, Float4::fma(dy, qy, dz * qz)) * invDet;
+    mask &= Float4::movemaskGe(v, negEps) & Float4::movemaskLe(u + v, onePlusEps);
+    if (mask == 0u) {
+        return 0u;
+    }
+
+    const Float4 t = Float4::fma(e2x, qx, Float4::fma(e2y, qy, e2z * qz)) * invDet;
+    mask &= Float4::movemaskGe(t, Float4::splat(tMin)) & Float4::movemaskLe(t, Float4::splat(tMax));
+    if (mask == 0u) {
+        return 0u;
+    }
+
+    t.store(outT);
+    u.store(outU);
+    v.store(outV);
     return mask;
 }
 

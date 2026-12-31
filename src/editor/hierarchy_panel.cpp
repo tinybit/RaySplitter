@@ -2,9 +2,12 @@
 
 #include "scene/light.hpp"
 #include "scene/primitive.hpp"
+#include "scene/triangle_mesh.hpp"
 
 #include <array>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <imgui.h>
 #include <optional>
@@ -15,6 +18,16 @@
 namespace rs::editor {
 
 namespace {
+
+void formatCompactCount(uint32_t count, char* buf, size_t bufSize) {
+    if (count >= 1'000'000u) {
+        std::snprintf(buf, bufSize, "%.1fM", static_cast<double>(count) / 1.0e6);
+    } else if (count >= 1'000u) {
+        std::snprintf(buf, bufSize, "%.1fk", static_cast<double>(count) / 1.0e3);
+    } else {
+        std::snprintf(buf, bufSize, "%u", static_cast<unsigned>(count));
+    }
+}
 
 [[nodiscard]] core::Transform defaultTransformForPrimitive(scene::PrimitiveType type) noexcept {
     core::Transform t{};
@@ -41,6 +54,7 @@ namespace {
 
 enum class HierarchyIcon {
     Add,
+    ImportModel,
     Duplicate,
     Delete,
 };
@@ -71,6 +85,20 @@ bool drawHierarchyIconButton(const char* id, HierarchyIcon icon, const char* too
         constexpr float kArm = 5.0f;
         dl->AddLine(ImVec2(cx - kArm, cy), ImVec2(cx + kArm, cy), col, 2.0f);
         dl->AddLine(ImVec2(cx, cy - kArm), ImVec2(cx, cy + kArm), col, 2.0f);
+        break;
+    }
+    case HierarchyIcon::ImportModel: {
+        // Crisp downward arrow into open tray
+        dl->AddLine(ImVec2(cx, cy - 5.5f), ImVec2(cx, cy + 1.0f), col, 1.6f);
+        dl->AddTriangleFilled(ImVec2(cx, cy + 2.5f), ImVec2(cx - 3.3f, cy - 1.2f),
+                              ImVec2(cx + 3.3f, cy - 1.2f), col);
+        const std::array<ImVec2, 4> tray = {{
+            {cx - 5.5f, cy + 1.5f},
+            {cx - 5.5f, cy + 5.2f},
+            {cx + 5.5f, cy + 5.2f},
+            {cx + 5.5f, cy + 1.5f},
+        }};
+        dl->AddPolyline(tray.data(), static_cast<int>(tray.size()), col, ImDrawFlags_None, 1.6f);
         break;
     }
     case HierarchyIcon::Duplicate: {
@@ -108,7 +136,11 @@ bool drawHierarchyIconButton(const char* id, HierarchyIcon icon, const char* too
 } // namespace
 
 bool HierarchyPanel::draw(scene::Scene& scene, scene::Selection& selection,
-                          scene::UndoStack& undoStack) {
+                          scene::UndoStack& undoStack, bool* outRequestImportModel) {
+    if (outRequestImportModel != nullptr) {
+        *outRequestImportModel = false;
+    }
+
     // Display clean "Scene" tab label while preserving existing imgui.ini dock ID cleanly.
     if (!ImGui::Begin("Scene###Scene Hierarchy")) {
         ImGui::End();
@@ -120,7 +152,7 @@ bool HierarchyPanel::draw(scene::Scene& scene, scene::Selection& selection,
     const bool canModifySelection = selection.kind == scene::SelectionKind::Object ||
                                     selection.kind == scene::SelectionKind::Light;
 
-    // Top icon action bar: Add, Duplicate, Delete
+    // Top icon action bar: Add, Import Model, Duplicate, Delete
     const bool mac = ImGui::GetIO().ConfigMacOSXBehaviors;
     if (drawHierarchyIconButton("##HierarchyAdd", HierarchyIcon::Add, "Add Primitive or Light",
                                 true)) {
@@ -166,6 +198,19 @@ bool HierarchyPanel::draw(scene::Scene& scene, scene::Selection& selection,
 
         ImGui::EndPopup();
     }
+
+    ImGui::SameLine(0.0f, 5.0f);
+    const bool canImport = (outRequestImportModel != nullptr);
+    ImGui::BeginDisabled(!canImport);
+    if (drawHierarchyIconButton("##HierarchyImportModel", HierarchyIcon::ImportModel,
+                                mac ? "Import 3D Model (.obj, .gltf, .glb) [Cmd+I]"
+                                    : "Import 3D Model (.obj, .gltf, .glb) [Ctrl+I]",
+                                canImport)) {
+        if (outRequestImportModel != nullptr) {
+            *outRequestImportModel = true;
+        }
+    }
+    ImGui::EndDisabled();
 
     ImGui::SameLine(0.0f, 5.0f);
     ImGui::BeginDisabled(!canModifySelection);
@@ -267,6 +312,20 @@ bool HierarchyPanel::draw(scene::Scene& scene, scene::Selection& selection,
                 }
                 if (!obj.visible) {
                     ImGui::PopStyleColor();
+                }
+
+                if (obj.primitive == scene::PrimitiveType::Mesh &&
+                    ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                    if (const auto mesh = scene.findMesh(obj.meshId)) {
+                        char triBuf[32]{};
+                        char vertBuf[32]{};
+                        formatCompactCount(mesh->triangleCount(), triBuf, sizeof(triBuf));
+                        formatCompactCount(mesh->vertexCount(), vertBuf, sizeof(vertBuf));
+                        ImGui::SetTooltip("Mesh: %s  (%s tris, %s verts)", mesh->name.c_str(),
+                                          triBuf, vertBuf);
+                    } else {
+                        ImGui::SetTooltip("Mesh (missing geometry asset)");
+                    }
                 }
 
                 if (ImGui::BeginPopupContextItem("ObjCtx")) {

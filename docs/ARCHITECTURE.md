@@ -100,8 +100,8 @@ Locking these conventions from Day 1 prevents mismatches between the 4 editor vi
 | --- | --- | --- |
 | **Epic 1** | Foundations, modular layered architecture, 4-View Scene Editor, Scene Persistence | **Completed** — Interactive quad-view macOS/Windows/Linux editor, unified native `TransformGizmo`, Maya-style selection cages, native macOS menu (`docs/EPIC-01-EDITOR.md`) |
 | **Epic 2** | Ray Tracers (`IRenderEngine`), SIMD `Bvh4`, & Metal GPU Compute | **Completed** — `Whitted (CPU)` + `Whitted (Metal GPU)`, SAH `Bvh`/`Bvh4`, PBRT film-tile splatting, R2/Adaptive/DoF/5 filters, standalone Render windows, PNG export, `raysplitter-cli` (`docs/EPIC-02-RAYTRACER.md`, `docs/OPTIMIZATION.md`) |
-| **Epic 3** | External Scene & Asset Loading + Two-Level Mesh BLAS | **Next** — Triangle meshes, per-mesh BLAS + 4-wide SIMD Möller–Trumbore, `.obj`/`.mtl` (`tinyobjloader`), `.gltf`/`.glb` (`fastgltf`), textures & `.hdr` (`stb_image`) |
-| **Epic 4** | Proper PBR Path Tracer & Native GPU Backends | **Planned** — `render_pathtrace` (Monte Carlo GI, GGX PBR, area lights, HDRI, ACES), `ViewportDrawList` extraction, plus `gfx_metal` (macOS) & `gfx_vulkan` (Windows/Linux) |
+| **Epic 3** | External Scene & Asset Loading + Two-Level Mesh BLAS | **Completed** — Shared `TriangleMesh` (SAH BLAS + 4-wide SIMD BLAS4 + 4-wide SIMD Möller–Trumbore `Tri4Block`), `.obj`/`.mtl` (`tinyobjloader`) & `.gltf`/`.glb` (`cgltf`), 2D textures, normal maps & `.hdr` HDRI (`stb_image`), OpenGL GPU caches, full CPU + Metal GPU parity (`docs/EPIC-03-MESHES-AND-ASSETS.md`) |
+| **Epic 4** | Proper PBR Path Tracer & Native GPU Backends | **Next** — `render_pathtrace` (Monte Carlo GI, GGX PBR, area lights, HDRI importance sampling, ACES), `ViewportDrawList` extraction, plus `gfx_metal` (macOS) & `gfx_vulkan` (Windows/Linux) |
 
 ---
 
@@ -118,9 +118,13 @@ RaySplitter/
 │   ├── ENGINEERING-STANDARDS.md   # C++20, RAII, commenting, testing, and workflow rules
 │   ├── OPTIMIZATION.md            # CPU SIMD/BVH4, lock-free framebuffer, and Metal GPU optimization guide
 │   ├── EPIC-01-EDITOR.md          # Epic 1 implementation blueprint
-│   └── EPIC-02-RAYTRACER.md       # Epic 2 implementation blueprint
+│   ├── EPIC-02-RAYTRACER.md       # Epic 2 implementation blueprint
+│   └── EPIC-03-MESHES-AND-ASSETS.md # Epic 3 triangle meshes, BLAS, OBJ/glTF, textures & HDRI
 ├── third_party/
-│   └── glad/                      # Pre-generated OpenGL 4.1 Core C loader (no Python at build time)
+│   ├── glad/                      # Pre-generated OpenGL 4.1 Core C loader (no Python at build time)
+│   ├── stb/                       # Single-header stb_image.h & stb_image_write.h
+│   ├── tinyobjloader/             # Single-header Wavefront .obj/.mtl parser
+│   └── cgltf/                     # Single-header glTF 2.0 .gltf/.glb parser
 ├── src/
 │   ├── core/                      # Target: rs_core
 │   ├── scene/                     # Target: rs_scene

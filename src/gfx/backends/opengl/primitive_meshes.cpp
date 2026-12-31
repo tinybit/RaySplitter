@@ -253,6 +253,8 @@ CpuMeshData generateUnitPrimitiveMesh(scene::PrimitiveType type) {
         return generateConeMesh();
     case scene::PrimitiveType::Plane:
         return generatePlaneMesh();
+    case scene::PrimitiveType::Mesh:
+        return CpuMeshData{};
     }
     return generateSphereMesh();
 }

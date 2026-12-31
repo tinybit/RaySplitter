@@ -11,6 +11,8 @@
 #include "scene/material.hpp"
 #include "scene/primitive.hpp"
 #include "scene/scene.hpp"
+#include "scene/texture.hpp"
+#include "scene/triangle_mesh.hpp"
 
 #include <cstdint>
 #include <glm/glm.hpp>
@@ -49,6 +51,8 @@ struct RenderConfig {
 
     glm::vec3 backgroundColor{0.08f, 0.09f, 0.11f};
     bool useSkyGradient = true;
+    float environmentIntensity = 1.0f;
+    float environmentRotationDeg = 0.0f;
     float ambientStrength = 0.12f;
 
     bool enableShadows = true;
@@ -82,6 +86,8 @@ struct RenderConfig {
         cfg.focusDistance = s.focusDistance;
         cfg.backgroundColor = s.backgroundColor;
         cfg.useSkyGradient = s.useSkyGradient;
+        cfg.environmentIntensity = s.environmentIntensity;
+        cfg.environmentRotationDeg = s.environmentRotationDeg;
         cfg.ambientStrength = s.ambientStrength;
         cfg.enableShadows = s.enableShadows;
         cfg.enableReflections = s.enableReflections;
@@ -128,6 +134,7 @@ struct RenderProgress {
 /// wasted 4th-row multiplies.
 struct CompiledObject {
     scene::PrimitiveType primitive = scene::PrimitiveType::Sphere;
+    int32_t meshIndex = -1; // Index into SceneSnapshot::meshes (-1 for analytic primitives)
     glm::mat4 modelMatrix{1.0f};
     glm::mat4 invModelMatrix{1.0f};
     glm::mat3 invLinear{1.0f};      // Upper-left 3x3 of invModelMatrix (3x4 affine)
@@ -135,6 +142,10 @@ struct CompiledObject {
     glm::mat3 normalMatrix{1.0f};
     core::Aabb worldAabb{};
     scene::Material material{};
+    int32_t albedoTexIndex = -1;            // Index into SceneSnapshot::textures (-1 = unset)
+    int32_t normalTexIndex = -1;            // Index into SceneSnapshot::textures (-1 = unset)
+    int32_t metallicRoughnessTexIndex = -1; // Index into SceneSnapshot::textures (-1 = unset)
+    int32_t emissiveTexIndex = -1;          // Index into SceneSnapshot::textures (-1 = unset)
     uint16_t intShininess = 0; // Non-zero when material.shininess is an exact integer in [2, 512]
 };
 
@@ -152,6 +163,9 @@ struct CompiledLight {
 struct SceneSnapshot {
     scene::Camera camera{};
     std::vector<CompiledObject> objects;
+    std::vector<std::shared_ptr<const scene::TriangleMesh>> meshes;
+    std::vector<std::shared_ptr<const scene::Texture>> textures;
+    int32_t environmentTexIndex = -1;           // Index into `textures` (-1 = procedural sky/bg)
     std::vector<core::Aabb> worldAabbs;         // Contiguous copy of objects[i].worldAabb
     std::vector<core::simd::Aabb4Block> aabb4s; // 4-wide SoA AABB blocks for SIMD small-scene scan
     std::vector<scene::Light> lights;

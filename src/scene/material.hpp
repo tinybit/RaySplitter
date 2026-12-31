@@ -28,6 +28,13 @@ struct Material {
     float metallic = 0.0f;
     float roughness = 0.5f;
 
+    // Epic 3 surface texture asset slots (invalid TextureId = unset / constant factor only)
+    core::TextureId albedoTextureId{};
+    core::TextureId normalTextureId{};
+    core::TextureId metallicRoughnessTextureId{};
+    core::TextureId emissiveTextureId{};
+    float normalStrength = 1.0f;
+
     [[nodiscard]] bool operator==(const Material&) const noexcept = default;
 };
 
