@@ -56,10 +56,8 @@ constexpr float kZeroNormalSqEps = 1e-12f;
         }
     }
 
-    const glm::vec3 p = ray.at(t);
-    const float pLenSq = glm::dot(p, p);
-    const glm::vec3 outward =
-        (pLenSq > kZeroNormalSqEps) ? (p / std::sqrt(pLenSq)) : glm::vec3{0.0f, 1.0f, 0.0f};
+    // Canonical unit sphere has radius 0.5 centered at origin => outward unit normal is p * 2.
+    const glm::vec3 outward = ray.at(t) * 2.0f;
     return makeFaceHit(ray, t, outward);
 }
 
@@ -244,14 +242,10 @@ constexpr float kZeroNormalSqEps = 1e-12f;
                 }
                 const float y = ray.origin.y + t * ray.dir.y;
                 if (y >= -kHalfExtent && y <= kHalfExtent) {
+                    // Canonical unit cylinder has radius 0.5 => radial unit normal is {2x, 0, 2z}.
                     const float px = ray.origin.x + t * ray.dir.x;
                     const float pz = ray.origin.z + t * ray.dir.z;
-                    const float radialLenSq = px * px + pz * pz;
-                    const glm::vec3 outward =
-                        (radialLenSq > kZeroNormalSqEps)
-                            ? (glm::vec3{px, 0.0f, pz} / std::sqrt(radialLenSq))
-                            : glm::vec3{1.0f, 0.0f, 0.0f};
-                    tryCandidate(t, outward);
+                    tryCandidate(t, glm::vec3{px * 2.0f, 0.0f, pz * 2.0f});
                 }
             }
         }
@@ -378,10 +372,15 @@ constexpr float kZeroNormalSqEps = 1e-12f;
         if (p.y < -kHalfExtent || p.y > kHalfExtent) {
             return;
         }
-        const float r = std::sqrt(p.x * p.x + p.z * p.z);
+        // On canonical cone (slope = 0.5), r = 0.5 * (0.5 - y) and |(px, 0.5*r, pz)| = r*sqrt(5)/2,
+        // so outward normal = (2 / (r * sqrt(5))) * (px, 0, pz) + (0, 1 / sqrt(5), 0) — zero sqrt!
+        constexpr float kConeNormalY = 0.4472135955f;     // 1 / sqrt(5)
+        constexpr float kConeRadialScale = 0.8944271910f; // 2 / sqrt(5)
+        const float r = kSlope * (kHalfExtent - p.y);
         glm::vec3 outward{0.0f, 1.0f, 0.0f};
-        if (r > 1e-7f) {
-            outward = glm::normalize(glm::vec3{p.x, kSlope * r, p.z});
+        if (r > 1e-6f) {
+            const float invRadial = kConeRadialScale / r;
+            outward = glm::vec3{p.x * invRadial, kConeNormalY, p.z * invRadial};
         }
         tryCandidate(t, outward);
     };

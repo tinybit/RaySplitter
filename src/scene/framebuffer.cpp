@@ -5,14 +5,16 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
-#include <mutex>
-#include <shared_mutex>
+#include <limits>
+#include <new>
 
 namespace rs::scene {
 
+static_assert(std::atomic<uint64_t>::is_always_lock_free,
+              "Framebuffer packed dirty box must be lock-free");
+
 namespace {
 
-/// Guards against NaN, Inf, and negative radiance before tone mapping / sRGB encoding.
 [[nodiscard]] float sanitizeNonNegative(float value) noexcept {
     if (!std::isfinite(value) || value <= 0.0f) {
         return 0.0f;
@@ -36,7 +38,6 @@ namespace {
     constexpr float kD = 0.59f;
     constexpr float kE = 0.14f;
 
-    // Cap huge finite radiance before squaring so numerator/denominator never overflow to Inf/Inf.
     const glm::vec3 safe = glm::min(x, glm::vec3{1e6f});
     const glm::vec3 numerator = safe * (kA * safe + kB);
     const glm::vec3 denominator = safe * (kC * safe + kD) + kE;
@@ -44,9 +45,6 @@ namespace {
 }
 
 /// Fast, exact IEC 61966-2-1 linear-to-sRGB8 transfer using a sqrt-indexed 4096-entry L1 LUT.
-/// Because x^(1/2.4) = (sqrt(x))^(1/1.2) is nearly linear in sqrt(x), linear interpolation error is
-/// < 5e-7 (< 0.00013 of 1 sRGB LSB) while avoiding ~23M expensive std::powf() calls per 7.7MP
-/// frame.
 [[nodiscard]] uint8_t linearToSrgb8(float linear) noexcept {
     if (!std::isfinite(linear) || linear <= 0.0f) {
         return 0;
@@ -74,15 +72,18 @@ namespace {
     const float pos = std::sqrt(linear) * static_cast<float>(kLutSize);
     const size_t idx = std::min(static_cast<size_t>(pos), kLutSize - 1u);
     const float frac = pos - static_cast<float>(idx);
-    const float val = kSrgbLut[idx] + frac * (kSrgbLut[idx + 1u] - kSrgbLut[idx]);
-    return static_cast<uint8_t>(std::clamp(static_cast<int>(val + 0.5f), 0, 255));
+    const float srgb = kSrgbLut[idx] + frac * (kSrgbLut[idx + 1u] - kSrgbLut[idx]);
+    return static_cast<uint8_t>(srgb + 0.5f);
 }
 
 [[nodiscard]] float sanitizeExposure(float exposure) noexcept {
-    return (std::isfinite(exposure) && exposure > 0.0f) ? exposure : 0.0f;
+    if (!std::isfinite(exposure) || exposure <= 0.0f) {
+        return 1.0f;
+    }
+    return exposure;
 }
 
-void encodePixelToRgba8(uint8_t* dst, const glm::vec3& linearRgb, float safeExposure,
+void encodePixelToRgba8(uint8_t dst[4], const glm::vec3& linearRgb, float safeExposure,
                         bool acesToneMap) noexcept {
     glm::vec3 mapped = sanitizeLinearRgb(linearRgb) * safeExposure;
     if (acesToneMap) {
@@ -92,6 +93,12 @@ void encodePixelToRgba8(uint8_t* dst, const glm::vec3& linearRgb, float safeExpo
     dst[1] = linearToSrgb8(mapped.g);
     dst[2] = linearToSrgb8(mapped.b);
     dst[3] = 255;
+}
+
+[[nodiscard]] uint64_t packDirtyBox(uint16_t minX, uint16_t minY, uint16_t maxX,
+                                    uint16_t maxY) noexcept {
+    return static_cast<uint64_t>(minX) | (static_cast<uint64_t>(minY) << 16u) |
+           (static_cast<uint64_t>(maxX) << 32u) | (static_cast<uint64_t>(maxY) << 48u);
 }
 
 } // namespace
@@ -104,70 +111,53 @@ void Framebuffer::markDirtyRegion(uint32_t x0, uint32_t y0, uint32_t x1, uint32_
     if (x0 >= x1 || y0 >= y1) {
         return;
     }
-    uint32_t curMinX = m_dirtyMinX.load(std::memory_order_relaxed);
-    while (x0 < curMinX &&
-           !m_dirtyMinX.compare_exchange_weak(curMinX, x0, std::memory_order_relaxed)) {
-    }
-    uint32_t curMinY = m_dirtyMinY.load(std::memory_order_relaxed);
-    while (y0 < curMinY &&
-           !m_dirtyMinY.compare_exchange_weak(curMinY, y0, std::memory_order_relaxed)) {
-    }
-    uint32_t curMaxX = m_dirtyMaxX.load(std::memory_order_relaxed);
-    while (x1 > curMaxX &&
-           !m_dirtyMaxX.compare_exchange_weak(curMaxX, x1, std::memory_order_relaxed)) {
-    }
-    uint32_t curMaxY = m_dirtyMaxY.load(std::memory_order_relaxed);
-    while (y1 > curMaxY &&
-           !m_dirtyMaxY.compare_exchange_weak(curMaxY, y1, std::memory_order_relaxed)) {
+    const uint16_t nx0 = static_cast<uint16_t>(std::min<uint32_t>(x0, 0xFFFFu));
+    const uint16_t ny0 = static_cast<uint16_t>(std::min<uint32_t>(y0, 0xFFFFu));
+    const uint16_t nx1 = static_cast<uint16_t>(std::min<uint32_t>(x1, 0xFFFFu));
+    const uint16_t ny1 = static_cast<uint16_t>(std::min<uint32_t>(y1, 0xFFFFu));
+
+    uint64_t cur = m_dirtyBox.load(std::memory_order_relaxed);
+    for (;;) {
+        const uint16_t curMinX = static_cast<uint16_t>(cur & 0xFFFFu);
+        const uint16_t curMinY = static_cast<uint16_t>((cur >> 16u) & 0xFFFFu);
+        const uint16_t curMaxX = static_cast<uint16_t>((cur >> 32u) & 0xFFFFu);
+        const uint16_t curMaxY = static_cast<uint16_t>((cur >> 48u) & 0xFFFFu);
+
+        const uint16_t mergedMinX = std::min(curMinX, nx0);
+        const uint16_t mergedMinY = std::min(curMinY, ny0);
+        const uint16_t mergedMaxX = std::max(curMaxX, nx1);
+        const uint16_t mergedMaxY = std::max(curMaxY, ny1);
+        const uint64_t desired = packDirtyBox(mergedMinX, mergedMinY, mergedMaxX, mergedMaxY);
+        if (desired == cur) {
+            return;
+        }
+        if (m_dirtyBox.compare_exchange_weak(cur, desired, std::memory_order_release,
+                                             std::memory_order_relaxed)) {
+            return;
+        }
     }
 }
 
 void Framebuffer::markAllDirtyLocked() noexcept {
-    m_dirtyMinX.store(0u, std::memory_order_relaxed);
-    m_dirtyMinY.store(0u, std::memory_order_relaxed);
-    m_dirtyMaxX.store(m_width, std::memory_order_relaxed);
-    m_dirtyMaxY.store(m_height, std::memory_order_relaxed);
+    if (m_width == 0u || m_height == 0u) {
+        resetDirtyAtomic();
+        return;
+    }
+    const uint16_t w = static_cast<uint16_t>(std::min<uint32_t>(m_width, 0xFFFFu));
+    const uint16_t h = static_cast<uint16_t>(std::min<uint32_t>(m_height, 0xFFFFu));
+    m_dirtyBox.store(packDirtyBox(0u, 0u, w, h), std::memory_order_release);
 }
 
-void Framebuffer::resetDirtyLocked() noexcept {
-    m_dirtyMinX.store(UINT32_MAX, std::memory_order_relaxed);
-    m_dirtyMinY.store(UINT32_MAX, std::memory_order_relaxed);
-    m_dirtyMaxX.store(0u, std::memory_order_relaxed);
-    m_dirtyMaxY.store(0u, std::memory_order_relaxed);
+void Framebuffer::resetDirtyAtomic() noexcept {
+    m_dirtyBox.store(kEmptyDirtyBox, std::memory_order_release);
 }
 
 void Framebuffer::resize(uint32_t width, uint32_t height) {
-    {
-        std::scoped_lock lock(m_mutex);
-        if (width == m_width && height == m_height) {
-            return;
-        }
-    }
-
-    const uint64_t pixelCount64 = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
-    if (pixelCount64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) / 4u) {
-        throw std::bad_alloc();
-    }
-    const size_t pixelCount = static_cast<size_t>(pixelCount64);
-
-    // Allocate into temporary buffers before taking m_mutex so OOM leaves existing state intact.
-    std::vector<glm::vec3> newLinear(pixelCount, glm::vec3{0.0f});
-    std::vector<uint8_t> newRgba8(pixelCount * 4u, 0);
-    for (size_t i = 0; i < pixelCount; ++i) {
-        newRgba8[i * 4u + 3u] = 255;
-    }
-
-    std::scoped_lock lock(m_mutex);
-    m_width = width;
-    m_height = height;
-    m_linearRgb = std::move(newLinear);
-    m_rgba8 = std::move(newRgba8);
-    markAllDirtyLocked();
-    bumpRevision();
+    resizeAndClear(width, height, glm::vec3{0.0f}, 1.0f, false);
 }
 
 void Framebuffer::clear(const glm::vec3& linearColor, float exposure, bool acesToneMap) {
-    std::scoped_lock lock(m_mutex);
+    auto guard = m_gate.lockExclusive();
     std::fill(m_linearRgb.begin(), m_linearRgb.end(), linearColor);
 
     uint8_t bgPixel[4]{0, 0, 0, 255};
@@ -192,7 +182,7 @@ void Framebuffer::resizeAndClear(uint32_t width, uint32_t height, const glm::vec
     std::memcpy(&packed, bgPixel, sizeof(packed));
 
     {
-        std::scoped_lock lock(m_mutex);
+        auto guard = m_gate.lockExclusive();
         if (width == m_width && height == m_height) {
             std::fill(m_linearRgb.begin(), m_linearRgb.end(), linearColor);
             const size_t pixelCount = m_linearRgb.size();
@@ -212,7 +202,7 @@ void Framebuffer::resizeAndClear(uint32_t width, uint32_t height, const glm::vec
     }
     const size_t pixelCount = static_cast<size_t>(pixelCount64);
 
-    // Single-pass allocate + fill (avoids resize zero-fill followed by clear overwrite).
+    // Single-pass allocate + fill outside lock so OOM leaves existing state intact.
     std::vector<glm::vec3> newLinear(pixelCount, linearColor);
     std::vector<uint8_t> newRgba8(pixelCount * 4u);
     uint8_t* dst = newRgba8.data();
@@ -220,7 +210,7 @@ void Framebuffer::resizeAndClear(uint32_t width, uint32_t height, const glm::vec
         std::memcpy(dst + i * 4u, &packed, sizeof(packed));
     }
 
-    std::scoped_lock lock(m_mutex);
+    auto guard = m_gate.lockExclusive();
     m_width = width;
     m_height = height;
     m_linearRgb = std::move(newLinear);
@@ -230,7 +220,7 @@ void Framebuffer::resizeAndClear(uint32_t width, uint32_t height, const glm::vec
 }
 
 void Framebuffer::setPixelLinear(uint32_t x, uint32_t y, const glm::vec3& linearRgb) {
-    std::scoped_lock lock(m_mutex);
+    auto guard = m_gate.lockExclusive();
     if (x >= m_width || y >= m_height) {
         return;
     }
@@ -253,8 +243,6 @@ void Framebuffer::writeTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uint32
         return;
     }
 
-    // Perform tone mapping and sRGB encoding in parallel on the calling worker thread BEFORE
-    // acquiring m_mutex so workers never serialize on color conversion.
     const size_t encodeCount = std::min(linearTile.size(), static_cast<size_t>(tileWidth) *
                                                                static_cast<size_t>(tileHeight));
     const float safeExposure = sanitizeExposure(exposure);
@@ -264,9 +252,8 @@ void Framebuffer::writeTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uint32
         encodePixelToRgba8(&encodedRgba[i * 4u], linearTile[i], safeExposure, acesToneMap);
     }
 
-    // Workers write strictly disjoint tile rectangles, so shared_lock lets all worker threads
-    // commit tiles concurrently while exclusive locks serialize resize/clear/copyRgba8 snapshots.
-    std::shared_lock lock(m_mutex);
+    // Lock-free thread-local striped shared gate + full SIMD memcpy per row.
+    auto guard = m_gate.lockShared();
     if (m_width == 0 || m_height == 0 || x0 >= m_width || y0 >= m_height) {
         return;
     }
@@ -316,9 +303,7 @@ void Framebuffer::writeMaskedTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, 
         }
     }
 
-    // Workers write strictly disjoint tile rectangles, so shared_lock lets all worker threads
-    // commit tiles concurrently while exclusive locks serialize resize/clear/copyRgba8 snapshots.
-    std::shared_lock lock(m_mutex);
+    auto guard = m_gate.lockShared();
     if (m_width == 0 || m_height == 0 || x0 >= m_width || y0 >= m_height) {
         return;
     }
@@ -364,7 +349,7 @@ void Framebuffer::writePreResolvedStrip(uint32_t y0, uint32_t stripHeight,
         return;
     }
 
-    std::shared_lock lock(m_mutex);
+    auto guard = m_gate.lockShared();
     if (m_width == 0u || m_height == 0u || y0 >= m_height) {
         return;
     }
@@ -385,7 +370,7 @@ void Framebuffer::writePreResolvedStrip(uint32_t y0, uint32_t stripHeight,
 }
 
 void Framebuffer::resolveToRgba8(float exposure, bool acesToneMap) {
-    std::scoped_lock lock(m_mutex);
+    auto guard = m_gate.lockExclusive();
     const float safeExposure = sanitizeExposure(exposure);
     const size_t pixelCount = m_linearRgb.size();
     for (size_t i = 0; i < pixelCount; ++i) {
@@ -397,7 +382,7 @@ void Framebuffer::resolveToRgba8(float exposure, bool acesToneMap) {
 
 bool Framebuffer::copyRgba8(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,
                             uint32_t& outHeight) const {
-    std::scoped_lock lock(m_mutex);
+    auto guard = m_gate.lockExclusive();
     if (m_width == 0 || m_height == 0 || m_rgba8.empty()) {
         outWidth = 0;
         outHeight = 0;
@@ -412,7 +397,7 @@ bool Framebuffer::copyRgba8(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,
 
 bool Framebuffer::copyDirtyRgba8(std::vector<uint8_t>& inOutRgba8, uint32_t& outWidth,
                                  uint32_t& outHeight, DirtyRect& outDirtyRect) {
-    std::scoped_lock lock(m_mutex);
+    auto guard = m_gate.lockExclusive();
     if (m_width == 0 || m_height == 0 || m_rgba8.empty()) {
         outWidth = 0;
         outHeight = 0;
@@ -424,19 +409,18 @@ bool Framebuffer::copyDirtyRgba8(std::vector<uint8_t>& inOutRgba8, uint32_t& out
     outWidth = m_width;
     outHeight = m_height;
     const size_t fullBytes = m_rgba8.size();
+    const uint64_t claimed = m_dirtyBox.exchange(kEmptyDirtyBox, std::memory_order_acq_rel);
 
     if (inOutRgba8.size() != fullBytes) {
         inOutRgba8 = m_rgba8;
         outDirtyRect = DirtyRect{0u, 0u, m_width, m_height};
-        resetDirtyLocked();
         return true;
     }
 
-    const uint32_t minX = m_dirtyMinX.load(std::memory_order_relaxed);
-    const uint32_t minY = m_dirtyMinY.load(std::memory_order_relaxed);
-    const uint32_t maxX = std::min(m_dirtyMaxX.load(std::memory_order_relaxed), m_width);
-    const uint32_t maxY = std::min(m_dirtyMaxY.load(std::memory_order_relaxed), m_height);
-    resetDirtyLocked();
+    const uint32_t minX = static_cast<uint32_t>(claimed & 0xFFFFu);
+    const uint32_t minY = static_cast<uint32_t>((claimed >> 16u) & 0xFFFFu);
+    const uint32_t maxX = std::min(static_cast<uint32_t>((claimed >> 32u) & 0xFFFFu), m_width);
+    const uint32_t maxY = std::min(static_cast<uint32_t>((claimed >> 48u) & 0xFFFFu), m_height);
 
     if (minX >= maxX || minY >= maxY) {
         outDirtyRect = {};
@@ -459,7 +443,7 @@ bool Framebuffer::copyDirtyRgba8(std::vector<uint8_t>& inOutRgba8, uint32_t& out
 }
 
 std::optional<glm::vec3> Framebuffer::sampleLinearPixel(uint32_t x, uint32_t y) const {
-    std::scoped_lock lock(m_mutex);
+    auto guard = m_gate.lockExclusive();
     if (x >= m_width || y >= m_height) {
         return std::nullopt;
     }

@@ -1,4 +1,5 @@
 #include "core/math.hpp"
+#include "core/simd.hpp"
 
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -203,4 +204,46 @@ TEST_CASE("Aabb expansion, center, extents, and invalid handling", "[math]") {
     checkVec3Near(box.min, glm::vec3{-4.0f, 1.0f, -1.5f});
     checkVec3Near(box.max, glm::vec3{3.0f, 8.0f, 3.0f});
     checkVec3Near(box.extents(), glm::vec3{7.0f, 7.0f, 4.5f});
+}
+
+TEST_CASE("SIMD fastInvSqrt, powInt, fastPowUnit, and fastExpNeg match stdlib tightly",
+          "[math][simd]") {
+    using namespace rs::core::simd;
+
+    // 1. Hardware fastInvSqrt across 12 orders of magnitude
+    for (const float x : {1e-6f, 0.01f, 0.25f, 0.5f, 1.0f, 2.0f, 3.14159f, 42.0f, 1e4f, 1e6f}) {
+        const float exact = 1.0f / std::sqrt(x);
+        const float approx = fastInvSqrt(x);
+        const float relErr = std::abs(approx - exact) / exact;
+        CHECK(relErr < 5e-5f);
+    }
+
+    // 2. Exact integer binary exponentiation powInt vs std::pow
+    for (const uint32_t n : {2u, 3u, 8u, 32u, 64u, 96u, 128u, 180u, 256u, 512u}) {
+        for (int i = 0; i <= 20; ++i) {
+            const float x = static_cast<float>(i) / 20.0f;
+            const float exact = std::pow(x, static_cast<float>(n));
+            const float fast = powInt(x, n);
+            CHECK(fast == Catch::Approx(exact).margin(1e-5f));
+        }
+    }
+
+    // 3. Branchless IEEE-754 fastPowUnit for fractional exponents in [2, 512]
+    for (const float p : {2.5f, 17.3f, 42.7f, 99.9f, 312.4f}) {
+        CHECK(fastPowUnit(0.0f, p) == 0.0f);
+        CHECK(fastPowUnit(1.0f, p) == 1.0f);
+        for (int i = 1; i < 40; ++i) {
+            const float x = static_cast<float>(i) / 40.0f;
+            const float exact = std::pow(x, p);
+            const float fast = fastPowUnit(x, p);
+            CHECK(fast == Catch::Approx(exact).margin(2e-4f));
+        }
+    }
+
+    // 4. Branchless fastExpNeg for exponential distance fog
+    for (const float x : {0.0f, 0.01f, 0.1f, 0.5f, 1.0f, 2.5f, 5.0f, 10.0f, 20.0f, 50.0f}) {
+        const float exact = std::exp(-x);
+        const float fast = fastExpNeg(x);
+        CHECK(fast == Catch::Approx(exact).margin(2e-5f));
+    }
 }

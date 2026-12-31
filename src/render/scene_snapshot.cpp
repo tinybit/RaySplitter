@@ -74,6 +74,10 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
         mat.transmission = std::clamp(mat.transmission, 0.0f, 1.0f);
         mat.metallic = std::clamp(mat.metallic, 0.0f, 1.0f);
         mat.ior = std::max(mat.ior, 1.0001f);
+        const float roundedShininess = std::round(mat.shininess);
+        compiled.intShininess = (std::abs(mat.shininess - roundedShininess) < 1e-5f)
+                                    ? static_cast<uint16_t>(roundedShininess)
+                                    : 0u;
         compiled.material = std::move(mat);
 
         if (compiled.material.transmission > 1e-4f) {
