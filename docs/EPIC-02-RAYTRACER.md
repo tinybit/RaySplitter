@@ -1,6 +1,9 @@
 # Epic 2 — Basic Multithreaded CPU Ray Tracer
 
-This document is the implementation blueprint for **Epic 2** of **RaySplitter**. Building directly on Epic 1's modular layered architecture, we introduce the second swappable backend seam (**`rs::render::IRenderEngine`**), implement a fast, deterministic, multithreaded **Whitted / Blinn-Phong CPU ray tracer (`WhittedCpuEngine`)**, add atomic **PNG export (`rs_io`)**, wire a live progressive **Render Output** panel into the editor, and ship a zero-GPU headless CLI renderer (**`raysplitter-cli`**).
+> **Status: Completed & Heavily Extended** (core Epic 2 merged in PR #10; sampling, multi-window UX, SIMD BVH4, lock-free framebuffer, and native Metal GPU engine landed in PRs #11–#23).
+> See [`docs/OPTIMIZATION.md`](OPTIMIZATION.md) for the complete technical breakdown and Apple M5 Max benchmarks covering Binned-SAH `Bvh` & 4-wide NEON/SSE2 `Bvh4`, PBRT-style film-tile splatting, R2/adaptive sampling + 5 reconstruction filters + thin-lens DoF, lock-free `StripedRwGate` framebuffer, fast math, and the native Apple Metal GPU compute engine (`whitted_metal_gpu`, up to `6.47 GRays/s`).
+
+This document is the original implementation blueprint for **Epic 2** of **RaySplitter**. Building directly on Epic 1's modular layered architecture, we introduce the second swappable backend seam (**`rs::render::IRenderEngine`**), implement a fast, deterministic, multithreaded **Whitted / Blinn-Phong CPU ray tracer (`WhittedCpuEngine`)**, add atomic **PNG export (`rs_io`)**, wire a live progressive **Render Output** panel into the editor, and ship a zero-GPU headless CLI renderer (**`raysplitter-cli`**).
 
 ---
 
