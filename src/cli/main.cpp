@@ -813,7 +813,7 @@ int runCli(const std::vector<std::string>& args) {
             return 1;
         }
 
-        if (config.useBvh && !snapshot->bvh.empty() && snapshot->objects.size() >= 10u) {
+        if (config.useBvh && !snapshot->bvh.empty() && snapshot->objects.size() >= 8u) {
             const auto& bs = snapshot->bvh.stats();
             std::ostringstream bvhMsg;
             bvhMsg << std::fixed << std::setprecision(2) << "Using SAH BVH (" << bs.primitiveCount

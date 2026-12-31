@@ -18,7 +18,7 @@ constexpr float kBaseRayBias = 1e-4f;
 constexpr float kZeroNormalSqEps = 1e-12f;
 constexpr uint32_t kMinTileSize = 8;
 constexpr uint32_t kMaxTileSize = 128;
-constexpr size_t kMinObjectsForBvh = 10;
+constexpr size_t kMinObjectsForBvh = 8;
 constexpr uint32_t kMaxSamplesPerPixel = 1024;
 constexpr uint32_t kHardMaxDepth = 32;
 constexpr int kMaxGlassShadowInterfaces = 4;
@@ -421,65 +421,40 @@ struct SkyLut {
     return glm::mix(kGold, kCrimson, (t - 0.70f) / 0.30f);
 }
 
-/// Intersects a single compiled object in local canonical unit space without computing world
-/// normals (deferred to the winning hit only).
+/// Intersects a single compiled object in local canonical unit space using a compact 3x4 affine
+/// transform and unnormalized local ray direction (preserving exact world-space t with zero
+/// per-candidate sqrt or divide). World normals are deferred strictly to the winning hit.
 [[nodiscard]] inline bool intersectCompiledObject(const CompiledObject& obj,
                                                   const core::Ray& worldRay, float tMin, float tMax,
                                                   float& outWorldT, glm::vec3& outLocalNormal,
                                                   bool& outFrontFace) noexcept {
-    const glm::vec3 localOrigin = glm::vec3{obj.invModelMatrix * glm::vec4{worldRay.origin, 1.0f}};
-    const glm::vec3 localDirUnnorm = glm::vec3{obj.invModelMatrix * glm::vec4{worldRay.dir, 0.0f}};
-    const float localDirLen = glm::length(localDirUnnorm);
-    if (!std::isfinite(localDirLen) || localDirLen <= 0.0f) {
-        return false;
-    }
-
-    const core::Ray localRay{localOrigin, localDirUnnorm / localDirLen};
-    // Pad localTMin/localTMax by 1 ULP margin so float multiplication rounding cannot reject a
-    // hit whose rescaled worldT = localHit.t / localDirLen lies inside [tMin, tMax].
-    const float localTMin = std::isfinite(tMin) ? (tMin * localDirLen * 0.999999f) : tMin;
-    const float localTMax = std::isfinite(tMax) ? (tMax * localDirLen * 1.000001f) : tMax;
+    const core::Ray localRay{obj.invLinear * worldRay.origin + obj.invTranslation,
+                             obj.invLinear * worldRay.dir};
 
     const scene::LocalHit localHit =
-        scene::intersectUnitPrimitive(obj.primitive, localRay, localTMin, localTMax);
-    if (!localHit.hit) {
+        scene::intersectUnitPrimitive(obj.primitive, localRay, tMin, tMax);
+    if (!localHit.hit || localHit.t < tMin || localHit.t > tMax) {
         return false;
     }
 
-    const float worldT = localHit.t / localDirLen;
-    if (worldT < tMin || worldT > tMax) {
-        return false;
-    }
-
-    outWorldT = worldT;
+    outWorldT = localHit.t;
     outLocalNormal = localHit.normal;
     outFrontFace = localHit.frontFace;
     return true;
 }
 
-/// Fast shadow-only intersection skipping local normal calculation.
+/// Fast shadow-only intersection using compact 3x4 affine + unnormalized local ray direction,
+/// skipping local surface normal calculation.
 [[nodiscard]] inline bool intersectCompiledObjectShadow(const CompiledObject& obj,
                                                         const core::Ray& worldRay, float tMin,
                                                         float tMax, bool& outFrontFace) noexcept {
-    const glm::vec3 localOrigin = glm::vec3{obj.invModelMatrix * glm::vec4{worldRay.origin, 1.0f}};
-    const glm::vec3 localDirUnnorm = glm::vec3{obj.invModelMatrix * glm::vec4{worldRay.dir, 0.0f}};
-    const float localDirLen = glm::length(localDirUnnorm);
-    if (!std::isfinite(localDirLen) || localDirLen <= 0.0f) {
-        return false;
-    }
+    const core::Ray localRay{obj.invLinear * worldRay.origin + obj.invTranslation,
+                             obj.invLinear * worldRay.dir};
 
-    const core::Ray localRay{localOrigin, localDirUnnorm / localDirLen};
-    const float localTMin = std::isfinite(tMin) ? (tMin * localDirLen * 0.999999f) : tMin;
-    const float localTMax = std::isfinite(tMax) ? (tMax * localDirLen * 1.000001f) : tMax;
-
-    float localT = 0.0f;
-    if (!scene::intersectUnitPrimitiveShadow(obj.primitive, localRay, localTMin, localTMax, localT,
-                                             outFrontFace)) {
-        return false;
-    }
-
-    const float worldT = localT / localDirLen;
-    return worldT >= tMin && worldT <= tMax;
+    float hitT = 0.0f;
+    return scene::intersectUnitPrimitiveShadow(obj.primitive, localRay, tMin, tMax, hitT,
+                                               outFrontFace) &&
+           hitT >= tMin && hitT <= tMax;
 }
 
 /// Finds the closest hit using front-to-back Binned-SAH BVH traversal (or precomputed-slab linear
@@ -881,9 +856,79 @@ struct PixelResult {
     bool aborted = false;
 };
 
+struct StreamSplatTarget {
+    const FilterLut* filterLut = nullptr;
+    int minXBound = 0;
+    int maxXBound = 0;
+    int minYBound = 0;
+    int maxYBound = 0;
+    uint32_t regW = 0;
+    float sampleScale = 1.0f;
+    std::vector<LocalSplatPixel>* localSplat = nullptr;
+};
+
+inline void splatSingleSample(float sx, float sy, const glm::vec3& color, float sampleScale,
+                              const FilterLut& filterLut, int minXBound, int maxXBound,
+                              int minYBound, int maxYBound, uint32_t regW,
+                              std::vector<LocalSplatPixel>& localSplat) noexcept {
+    constexpr size_t kMaxFilterTaps = 8;
+    const float filterRadius = filterLut.radius;
+    const int qxMin =
+        std::clamp(static_cast<int>(std::ceil(sx - 0.5f - filterRadius)), minXBound, maxXBound);
+    const int qxMax =
+        std::clamp(static_cast<int>(std::floor(sx - 0.5f + filterRadius)), minXBound, maxXBound);
+    const int qyMin =
+        std::clamp(static_cast<int>(std::ceil(sy - 0.5f - filterRadius)), minYBound, maxYBound);
+    const int qyMax =
+        std::clamp(static_cast<int>(std::floor(sy - 0.5f + filterRadius)), minYBound, maxYBound);
+    if (qxMin > qxMax || qyMin > qyMax) {
+        return;
+    }
+
+    const size_t countX = std::min(kMaxFilterTaps, static_cast<size_t>(qxMax - qxMin + 1));
+    const size_t countY = std::min(kMaxFilterTaps, static_cast<size_t>(qyMax - qyMin + 1));
+
+    std::array<float, kMaxFilterTaps> wxBuf{};
+    std::array<float, kMaxFilterTaps> wyBuf{};
+    for (size_t ix = 0; ix < countX; ++ix) {
+        const float dx = sx - (static_cast<float>(qxMin + static_cast<int>(ix)) + 0.5f);
+        wxBuf[ix] = filterLut.eval(dx);
+    }
+    for (size_t iy = 0; iy < countY; ++iy) {
+        const float dy = sy - (static_cast<float>(qyMin + static_cast<int>(iy)) + 0.5f);
+        wyBuf[iy] = filterLut.eval(dy);
+    }
+
+    const float sr = color.r;
+    const float sg = color.g;
+    const float sb = color.b;
+
+    for (size_t iy = 0; iy < countY; ++iy) {
+        const float wyScaled = wyBuf[iy] * sampleScale;
+        if (wyScaled == 0.0f) {
+            continue;
+        }
+        const size_t rowBase = static_cast<size_t>(qyMin + static_cast<int>(iy) - minYBound) *
+                               static_cast<size_t>(regW);
+        const size_t colStart = static_cast<size_t>(qxMin - minXBound);
+
+        for (size_t ix = 0; ix < countX; ++ix) {
+            const float w = wyScaled * wxBuf[ix];
+            if (w == 0.0f) {
+                continue;
+            }
+            LocalSplatPixel& acc = localSplat[rowBase + colStart + ix];
+            acc.r += w * sr;
+            acc.g += w * sg;
+            acc.b += w * sb;
+            acc.w += w;
+        }
+    }
+}
+
 [[nodiscard]] PixelResult renderPixel(const PixelRenderContext& ctx, uint32_t px, uint32_t py,
-                                      uint64_t& rayCount,
-                                      std::vector<FilmSample>* outSamples) noexcept {
+                                      uint64_t& rayCount, std::vector<FilmSample>* outSamples,
+                                      const StreamSplatTarget* streamSplat) noexcept {
     PixelResult out{};
     if (outSamples != nullptr) {
         outSamples->clear();
@@ -943,7 +988,12 @@ struct PixelResult {
                 std::isfinite(sampleColor.b)) {
                 const glm::vec3 clampedColor =
                     glm::clamp(sampleColor, glm::vec3{0.0f}, glm::vec3{kMaxSampleRadiance});
-                if (outSamples != nullptr) {
+                if (streamSplat != nullptr) {
+                    splatSingleSample(
+                        sx, sy, clampedColor, streamSplat->sampleScale, *streamSplat->filterLut,
+                        streamSplat->minXBound, streamSplat->maxXBound, streamSplat->minYBound,
+                        streamSplat->maxYBound, streamSplat->regW, *streamSplat->localSplat);
+                } else if (outSamples != nullptr) {
                     outSamples->push_back(FilmSample{sx, sy, clampedColor});
                 } else {
                     colorSum += glm::dvec3{clampedColor};
@@ -975,7 +1025,7 @@ struct PixelResult {
             }
         }
 
-        if (outSamples == nullptr && validSamples > 0u) {
+        if (streamSplat == nullptr && outSamples == nullptr && validSamples > 0u) {
             const double invValid = 1.0 / static_cast<double>(validSamples);
             out.color = glm::vec3{colorSum * invValid};
         }
@@ -989,77 +1039,23 @@ struct PixelResult {
     return out;
 }
 
-/// Splats all valid samples from one source pixel into the padded local tile accumulator using
-/// the precomputed 1D FilterLut and 16-byte float4 accumulators, normalizing each sample by
-/// `1 / samples.size()` so variable Adaptive AA sample counts stay unbiased.
+/// Splats all valid samples from one adaptive source pixel into the padded local tile accumulator,
+/// normalizing each sample by `1 / samples.size()` so variable Adaptive AA sample counts stay
+/// unbiased.
 void splatPixelSamples(const std::vector<FilmSample>& samples, const FilterLut& filterLut,
                        uint32_t rx0, uint32_t ry0, uint32_t rx1, uint32_t ry1, uint32_t regW,
                        std::vector<LocalSplatPixel>& localSplat) noexcept {
     if (samples.empty() || rx0 >= rx1 || ry0 >= ry1) {
         return;
     }
-
-    constexpr size_t kMaxFilterTaps = 8;
     const float invSampleCount = 1.0f / static_cast<float>(samples.size());
-    const float filterRadius = filterLut.radius;
     const int minXBound = static_cast<int>(rx0);
     const int maxXBound = static_cast<int>(rx1) - 1;
     const int minYBound = static_cast<int>(ry0);
     const int maxYBound = static_cast<int>(ry1) - 1;
-
-    std::array<float, kMaxFilterTaps> wxBuf{};
-    std::array<float, kMaxFilterTaps> wyBuf{};
-
     for (const FilmSample& sample : samples) {
-        const int qxMin = std::clamp(static_cast<int>(std::ceil(sample.sx - 0.5f - filterRadius)),
-                                     minXBound, maxXBound);
-        const int qxMax = std::clamp(static_cast<int>(std::floor(sample.sx - 0.5f + filterRadius)),
-                                     minXBound, maxXBound);
-        const int qyMin = std::clamp(static_cast<int>(std::ceil(sample.sy - 0.5f - filterRadius)),
-                                     minYBound, maxYBound);
-        const int qyMax = std::clamp(static_cast<int>(std::floor(sample.sy - 0.5f + filterRadius)),
-                                     minYBound, maxYBound);
-        if (qxMin > qxMax || qyMin > qyMax) {
-            continue;
-        }
-
-        const size_t countX = std::min(kMaxFilterTaps, static_cast<size_t>(qxMax - qxMin + 1));
-        const size_t countY = std::min(kMaxFilterTaps, static_cast<size_t>(qyMax - qyMin + 1));
-
-        for (size_t ix = 0; ix < countX; ++ix) {
-            const float dx = sample.sx - (static_cast<float>(qxMin + static_cast<int>(ix)) + 0.5f);
-            wxBuf[ix] = filterLut.eval(dx);
-        }
-        for (size_t iy = 0; iy < countY; ++iy) {
-            const float dy = sample.sy - (static_cast<float>(qyMin + static_cast<int>(iy)) + 0.5f);
-            wyBuf[iy] = filterLut.eval(dy);
-        }
-
-        const float sr = sample.color.r;
-        const float sg = sample.color.g;
-        const float sb = sample.color.b;
-
-        for (size_t iy = 0; iy < countY; ++iy) {
-            const float wyScaled = wyBuf[iy] * invSampleCount;
-            if (wyScaled == 0.0f) {
-                continue;
-            }
-            const size_t rowBase = static_cast<size_t>(qyMin + static_cast<int>(iy) - minYBound) *
-                                   static_cast<size_t>(regW);
-            const size_t colStart = static_cast<size_t>(qxMin - minXBound);
-
-            for (size_t ix = 0; ix < countX; ++ix) {
-                const float w = wyScaled * wxBuf[ix];
-                if (w == 0.0f) {
-                    continue;
-                }
-                LocalSplatPixel& acc = localSplat[rowBase + colStart + ix];
-                acc.r += w * sr;
-                acc.g += w * sg;
-                acc.b += w * sb;
-                acc.w += w;
-            }
-        }
+        splatSingleSample(sample.sx, sample.sy, sample.color, invSampleCount, filterLut, minXBound,
+                          maxXBound, minYBound, maxYBound, regW, localSplat);
     }
 }
 
@@ -1598,6 +1594,19 @@ void WhittedCpuEngine::workerLoop(std::shared_ptr<const SceneSnapshot> snapshot,
             uint64_t tilePixels = 0;
             bool aborted = false;
 
+            const bool streamFixedSplat = useSplatting && !pixelCtx.adaptiveActive;
+            StreamSplatTarget streamTarget{};
+            if (streamFixedSplat) {
+                streamTarget.filterLut = &filterLut;
+                streamTarget.minXBound = static_cast<int>(rx0);
+                streamTarget.maxXBound = static_cast<int>(rx1) - 1;
+                streamTarget.minYBound = static_cast<int>(ry0);
+                streamTarget.maxYBound = static_cast<int>(ry1) - 1;
+                streamTarget.regW = regW;
+                streamTarget.sampleScale = 1.0f / static_cast<float>(pixelCtx.spp);
+                streamTarget.localSplat = &localSplat;
+            }
+
             for (uint32_t ty = 0; ty < tile.height; ++ty) {
                 if (m_cancelRequested.load(std::memory_order_acquire)) {
                     aborted = true;
@@ -1609,15 +1618,19 @@ void WhittedCpuEngine::workerLoop(std::shared_ptr<const SceneSnapshot> snapshot,
 
                 for (uint32_t tx = 0; tx < tile.width; ++tx) {
                     const uint32_t px = tile.x0 + tx;
-                    const PixelResult pxResult = renderPixel(
-                        pixelCtx, px, py, tileRays, useSplatting ? &pixelSamples : nullptr);
+                    const PixelResult pxResult =
+                        renderPixel(pixelCtx, px, py, tileRays,
+                                    (useSplatting && !streamFixedSplat) ? &pixelSamples : nullptr,
+                                    streamFixedSplat ? &streamTarget : nullptr);
                     if (pxResult.aborted) {
                         aborted = true;
                         break;
                     }
                     if (useSplatting) {
-                        splatPixelSamples(pixelSamples, filterLut, rx0, ry0, rx1, ry1, regW,
-                                          localSplat);
+                        if (!streamFixedSplat) {
+                            splatPixelSamples(pixelSamples, filterLut, rx0, ry0, rx1, ry1, regW,
+                                              localSplat);
+                        }
                     } else {
                         tileLinear[rowOffset + tx] = pxResult.color;
                     }

@@ -56,6 +56,20 @@ TEST_CASE("Unit Sphere analytic intersection", "[primitives]") {
         CHECK(hit.t == Catch::Approx(4095.5f).margin(1e-3f));
         CHECK(hit.frontFace);
         checkVec3Near(hit.normal, glm::vec3{0.0f, 0.0f, 1.0f});
+
+        // Verify Cylinder and Cone also remain numerically exact at far orthographic origins.
+        const LocalHit cylHit =
+            intersectUnitPrimitive(PrimitiveType::Cylinder, farRay, kTMin, kTMax);
+        REQUIRE(cylHit.hit);
+        CHECK(cylHit.t == Catch::Approx(4095.5f).margin(1e-3f));
+        CHECK(cylHit.frontFace);
+        checkVec3Near(cylHit.normal, glm::vec3{0.0f, 0.0f, 1.0f});
+
+        const LocalHit coneHit = intersectUnitPrimitive(PrimitiveType::Cone, farRay, kTMin, kTMax);
+        REQUIRE(coneHit.hit);
+        // At y = 0 (halfway between apex y=+0.5 and base y=-0.5), unit cone radius is 0.25.
+        CHECK(coneHit.t == Catch::Approx(4095.75f).margin(1e-3f));
+        CHECK(coneHit.frontFace);
     }
 }
 

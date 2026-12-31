@@ -59,6 +59,8 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
         compiled.primitive = obj.primitive;
         compiled.modelMatrix = obj.transform.modelMatrix();
         compiled.invModelMatrix = glm::inverse(compiled.modelMatrix);
+        compiled.invLinear = glm::mat3{compiled.invModelMatrix};
+        compiled.invTranslation = glm::vec3{compiled.invModelMatrix[3]};
         compiled.normalMatrix = glm::transpose(glm::inverse(glm::mat3{compiled.modelMatrix}));
         compiled.worldAabb = computeWorldAabb(obj.primitive, compiled.modelMatrix);
 
@@ -80,11 +82,11 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
         snapshot->objects.push_back(std::move(compiled));
     }
 
-    // Object-level analytic primitives are far heavier than ray-box tests, so tighter leaves (<=2)
-    // and higher intersection cost produce significantly faster TLAS traversal on large scenes.
+    // Object-level analytic primitives are much heavier than ray-box tests: single-object leaves
+    // ensure every BVH leaf box IS that exact object's tight AABB (zero wasted sibling transforms).
     scene::BvhBuildOptions bvhOpts{};
-    bvhOpts.maxLeafPrimitives = 2;
-    bvhOpts.intersectionCost = 4.0f;
+    bvhOpts.maxLeafPrimitives = 1;
+    bvhOpts.intersectionCost = 6.0f;
     snapshot->bvh.build(snapshot->worldAabbs, bvhOpts);
 
     const auto& sceneLights = scene.lights();

@@ -249,6 +249,9 @@ void Framebuffer::writeMaskedTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, 
         }
         const size_t maxCols =
             std::min(static_cast<size_t>(copyWidth), encodeCount - tileRowOffset);
+        if (std::memchr(&writeMask[tileRowOffset], 1, maxCols) == nullptr) {
+            continue;
+        }
         const size_t fbRowOffset =
             static_cast<size_t>(y0 + ty) * static_cast<size_t>(m_width) + static_cast<size_t>(x0);
         for (size_t tx = 0; tx < maxCols; ++tx) {
