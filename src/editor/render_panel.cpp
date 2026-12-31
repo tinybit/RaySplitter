@@ -776,6 +776,7 @@ void RenderPanel::ensureEngineSelected() {
 
 void RenderPanel::startRender(const scene::Scene& scene) {
     m_open = true;
+    m_requestFocus = true;
     ensureEngineSelected();
 
     if (!m_engine) {
@@ -910,8 +911,31 @@ bool RenderPanel::draw(scene::Scene& scene, scene::UndoStack& undoStack,
         return false;
     }
 
-    ImGui::SetNextWindowSize(ImVec2(980.0f, 680.0f), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Render Output", &m_open)) {
+    // Force Render Output to always live in its own real native OS window (never trapped inside
+    // the main editor viewport), with a genuine OS title bar (native traffic lights / resize /
+    // multi-monitor drag) and no duplicate ImGui title bar underneath.
+    const bool multiViewport = (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0;
+    ImGuiWindowFlags windowFlags = ImGuiWindowFlags_NoDocking;
+    if (multiViewport) {
+        ImGuiWindowClass renderWindowClass{};
+        renderWindowClass.ViewportFlagsOverrideSet = ImGuiViewportFlags_NoAutoMerge;
+        renderWindowClass.ViewportFlagsOverrideClear =
+            ImGuiViewportFlags_NoDecoration | ImGuiViewportFlags_NoTaskBarIcon;
+        ImGui::SetNextWindowClass(&renderWindowClass);
+        windowFlags |= ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse;
+
+        const ImGuiViewport* mainVp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(ImVec2(mainVp->Pos.x + 70.0f, mainVp->Pos.y + 55.0f),
+                                ImGuiCond_FirstUseEver);
+    }
+
+    if (m_requestFocus) {
+        ImGui::SetNextWindowFocus();
+        m_requestFocus = false;
+    }
+
+    ImGui::SetNextWindowSize(ImVec2(1040.0f, 720.0f), ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Render Output", &m_open, windowFlags)) {
         ImGui::End();
         if (!m_open) {
             flushPendingUndo(scene, undoStack);

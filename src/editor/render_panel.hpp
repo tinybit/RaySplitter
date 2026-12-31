@@ -29,7 +29,10 @@ public:
     RenderPanel(const RenderPanel&) = delete;
     RenderPanel& operator=(const RenderPanel&) = delete;
 
-    void open() noexcept { m_open = true; }
+    void open() noexcept {
+        m_open = true;
+        m_requestFocus = true;
+    }
     [[nodiscard]] bool isOpen() const noexcept { return m_open; }
     [[nodiscard]] bool isRendering() const noexcept;
     [[nodiscard]] bool hasImage() const noexcept {
@@ -74,6 +77,7 @@ private:
                                scene::UndoStack& undoStack, const char* label);
 
     bool m_open = false;
+    bool m_requestFocus = false;
     std::vector<render::RenderEngineInfo> m_engines;
     size_t m_selectedEngineIndex = 0;
 

@@ -6,10 +6,18 @@ if(POLICY CMP0141)
 endif()
 
 project(RaySplitter VERSION 0.1.0 LANGUAGES C CXX)
+if(APPLE)
+    enable_language(OBJCXX)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+if(APPLE)
+    set(CMAKE_OBJCXX_STANDARD 20)
+    set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+    set(CMAKE_OBJCXX_EXTENSIONS OFF)
+endif()
 
 option(RS_BUILD_TESTS "Build RaySplitter headless Catch2 unit tests" ON)
 option(RS_USE_COMPILER_CACHE "Automatically use sccache or ccache when available" ON)
@@ -23,6 +31,9 @@ if(RS_USE_COMPILER_CACHE AND NOT CMAKE_C_COMPILER_LAUNCHER AND NOT CMAKE_CXX_COM
         message(STATUS "RaySplitter: enabling compiler cache: ${RS_COMPILER_CACHE_PROGRAM}")
         set(CMAKE_C_COMPILER_LAUNCHER "${RS_COMPILER_CACHE_PROGRAM}")
         set(CMAKE_CXX_COMPILER_LAUNCHER "${RS_COMPILER_CACHE_PROGRAM}")
+        if(APPLE)
+            set(CMAKE_OBJCXX_COMPILER_LAUNCHER "${RS_COMPILER_CACHE_PROGRAM}")
+        endif()
         # Disable PCH (e.g. SDL3's cmake_pch.h) so every third-party .c/.cpp unit hits cache cleanly.
         set(CMAKE_DISABLE_PRECOMPILE_HEADERS ON CACHE BOOL "" FORCE)
         if(MSVC AND NOT CMAKE_MSVC_DEBUG_INFORMATION_FORMAT)
@@ -287,6 +298,13 @@ rs_apply_warnings(rs_gfx_opengl)
 # ------------------------------------------------------------------------------
 # Layer 5: rs_editor (depends ONLY on scene, io, render_api, gfx_api, imgui, imguizmo)
 # ------------------------------------------------------------------------------
+set(RS_EDITOR_PLATFORM_SOURCES)
+if(APPLE)
+    list(APPEND RS_EDITOR_PLATFORM_SOURCES src/editor/platform/macos_menu.mm)
+else()
+    list(APPEND RS_EDITOR_PLATFORM_SOURCES src/editor/platform/native_menu_stub.cpp)
+endif()
+
 add_library(rs_editor STATIC
     src/editor/file_dialogs.cpp
     src/editor/quad_viewport.cpp
@@ -294,7 +312,14 @@ add_library(rs_editor STATIC
     src/editor/inspector_panel.cpp
     src/editor/render_panel.cpp
     src/editor/editor_app.cpp
+    ${RS_EDITOR_PLATFORM_SOURCES}
 )
+if(APPLE)
+    set_source_files_properties(src/editor/platform/macos_menu.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
+    )
+    target_link_libraries(rs_editor PRIVATE "-framework Cocoa")
+endif()
 target_link_libraries(rs_editor PUBLIC
     rs_scene
     rs_io

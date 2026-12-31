@@ -4,6 +4,7 @@
 #include "editor/file_dialogs.hpp"
 #include "editor/hierarchy_panel.hpp"
 #include "editor/inspector_panel.hpp"
+#include "editor/platform/native_menu.hpp"
 #include "editor/quad_viewport.hpp"
 #include "editor/render_panel.hpp"
 #include "gfx/viewport_backend.hpp"
@@ -41,6 +42,8 @@ public:
 private:
     void handleSdlEvent(const SDL_Event& event);
     void handleGlobalShortcuts();
+    void processNativeMenuCommands();
+    void syncNativeMenuState();
     void drawMainMenuBar();
     void drawDockspaceAndPanels();
     void drawStatusBar();
@@ -54,6 +57,8 @@ private:
     void actionSaveSceneAsDialog();
     void actionSavePngDialog();
     void actionRenderScene();
+    void actionAddPrimitive(scene::PrimitiveType primitive);
+    void actionAddLight(scene::LightType type);
     void actionDuplicateSelected();
     void actionDeleteSelected();
     void actionUndo();
@@ -78,6 +83,7 @@ private:
     HierarchyPanel m_hierarchyPanel;
     InspectorPanel m_inspectorPanel;
     RenderPanel m_renderPanel;
+    NativeMenuBar m_nativeMenu;
     FileDialogs m_fileDialogs;
 };
 

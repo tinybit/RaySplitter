@@ -153,6 +153,12 @@ core::Result<void> EditorApp::init(const AppLaunchOptions& options) {
     }
 
     updateWindowTitle();
+
+    // Install native OS top menu bar after SDL_Init / SDL_CreateWindow (active on macOS).
+    if (m_nativeMenu.init()) {
+        syncNativeMenuState();
+    }
+
     m_running = true;
 
     core::logInfo("Editor",
@@ -173,18 +179,21 @@ int EditorApp::run() {
 
         processCompletedFileDialogs();
 
-        // Pause rendering while minimized to avoid zero-sized swapchain work.
-        if ((SDL_GetWindowFlags(m_window) & SDL_WINDOW_MINIMIZED) != 0) {
+        // Pause rendering only when the main window is minimized and no separate Render Output
+        // window is open (so minimizing the editor never freezes a detached Render Output window).
+        if ((SDL_GetWindowFlags(m_window) & SDL_WINDOW_MINIMIZED) != 0 && !m_renderPanel.isOpen()) {
             SDL_Delay(16);
             continue;
         }
 
         m_backend->beginFrame();
 
+        processNativeMenuCommands();
         handleGlobalShortcuts();
         drawMainMenuBar();
         drawDockspaceAndPanels();
         drawStatusBar();
+        syncNativeMenuState();
 
         m_backend->endFrame();
     }
@@ -194,6 +203,7 @@ int EditorApp::run() {
 
 void EditorApp::shutdown() {
     m_running = false;
+    m_nativeMenu.shutdown();
     // Stop and join ray-tracer worker threads before tearing down the viewport backend / GPU.
     m_renderPanel.shutdown();
     if (m_backend) {
@@ -230,6 +240,126 @@ void EditorApp::handleSdlEvent(const SDL_Event& event) {
     }
 }
 
+void EditorApp::processNativeMenuCommands() {
+    if (!m_nativeMenu.isActive()) {
+        return;
+    }
+
+    const ImGuiIO& io = ImGui::GetIO();
+    while (const auto cmd = m_nativeMenu.pollCommand()) {
+        switch (*cmd) {
+        case MenuCommand::FileNew:
+            actionNewScene();
+            break;
+        case MenuCommand::FileOpen:
+            actionOpenSceneDialog();
+            break;
+        case MenuCommand::FileSave:
+            actionSaveScene();
+            break;
+        case MenuCommand::FileSaveAs:
+            actionSaveSceneAsDialog();
+            break;
+        case MenuCommand::FileQuit:
+            m_running = false;
+            break;
+        case MenuCommand::EditUndo:
+            if (!io.WantTextInput) {
+                actionUndo();
+            }
+            break;
+        case MenuCommand::EditRedo:
+            if (!io.WantTextInput) {
+                actionRedo();
+            }
+            break;
+        case MenuCommand::EditDuplicate:
+            if (!io.WantTextInput) {
+                actionDuplicateSelected();
+            }
+            break;
+        case MenuCommand::EditDelete:
+            if (!io.WantTextInput) {
+                actionDeleteSelected();
+            }
+            break;
+        case MenuCommand::AddSphere:
+            actionAddPrimitive(scene::PrimitiveType::Sphere);
+            break;
+        case MenuCommand::AddBox:
+            actionAddPrimitive(scene::PrimitiveType::Box);
+            break;
+        case MenuCommand::AddCylinder:
+            actionAddPrimitive(scene::PrimitiveType::Cylinder);
+            break;
+        case MenuCommand::AddCone:
+            actionAddPrimitive(scene::PrimitiveType::Cone);
+            break;
+        case MenuCommand::AddPlane:
+            actionAddPrimitive(scene::PrimitiveType::Plane);
+            break;
+        case MenuCommand::AddPointLight:
+            actionAddLight(scene::LightType::Point);
+            break;
+        case MenuCommand::AddDirectionalLight:
+            actionAddLight(scene::LightType::Directional);
+            break;
+        case MenuCommand::ViewToggleMaximize:
+            if (!io.WantTextInput && !m_quadViewport.isGizmoActive()) {
+                m_quadViewport.toggleMaximizeActive();
+            }
+            break;
+        case MenuCommand::ViewToggleGrids:
+            m_quadViewport.toggleAllGrids();
+            break;
+        case MenuCommand::ViewFrameSelected:
+            m_quadViewport.frameSelection(m_scene, m_selection, false);
+            break;
+        case MenuCommand::ViewFrameAll:
+            m_quadViewport.frameSelection(m_scene, m_selection, true);
+            break;
+        case MenuCommand::ViewResetCameras:
+            m_quadViewport.resetCameras();
+            break;
+        case MenuCommand::RenderStart:
+            actionRenderScene();
+            break;
+        case MenuCommand::RenderOpenWindow:
+            m_renderPanel.open();
+            break;
+        case MenuCommand::RenderCancel:
+            if (m_renderPanel.isRendering()) {
+                m_renderPanel.cancelRender();
+                m_statusMessage = "Cancelling render...";
+            }
+            break;
+        case MenuCommand::RenderSavePng:
+            if (m_renderPanel.hasImage()) {
+                actionSavePngDialog();
+            }
+            break;
+        }
+    }
+}
+
+void EditorApp::syncNativeMenuState() {
+    if (!m_nativeMenu.isActive()) {
+        return;
+    }
+
+    NativeMenuState state{};
+    state.canUndo = m_undoStack.canUndo();
+    state.undoLabel = state.canUndo ? m_undoStack.nextUndoLabel() : std::string{};
+    state.canRedo = m_undoStack.canRedo();
+    state.redoLabel = state.canRedo ? m_undoStack.nextRedoLabel() : std::string{};
+    state.canDuplicateOrDelete = (m_selection.kind == scene::SelectionKind::Object ||
+                                  m_selection.kind == scene::SelectionKind::Light);
+    state.isMaximized = m_quadViewport.isMaximized();
+    state.isRendering = m_renderPanel.isRendering();
+    state.hasRenderImage = m_renderPanel.hasImage();
+    m_nativeMenu.syncState(state);
+}
+
 void EditorApp::handleGlobalShortcuts() {
     const ImGuiIO& io = ImGui::GetIO();
     if (io.WantTextInput || m_quadViewport.isGizmoActive()) {
@@ -238,9 +368,10 @@ void EditorApp::handleGlobalShortcuts() {
 
     const bool primaryMod = io.ConfigMacOSXBehaviors ? io.KeySuper : io.KeyCtrl;
     const bool noMods = !primaryMod && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt && !io.KeyShift;
+    const bool nativeOwnsMenuShortcuts = m_nativeMenu.isActive();
 
-    // File, Edit & Render shortcuts (Cmd on macOS, Ctrl on Windows/Linux)
-    if (primaryMod && !io.KeyAlt) {
+    // File, Edit & Render shortcuts (skipped when macOS NSMenu already handles Cmd+* directly)
+    if (!nativeOwnsMenuShortcuts && primaryMod && !io.KeyAlt) {
         if (!io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_N, false)) {
             actionNewScene();
             return;
@@ -279,9 +410,9 @@ void EditorApp::handleGlobalShortcuts() {
         }
     }
 
-    // Viewport maximize / quad toggle: Alt+W
-    if (io.KeyAlt && !primaryMod && !io.KeyCtrl && !io.KeySuper && !io.KeyShift &&
-        ImGui::IsKeyPressed(ImGuiKey_W, false)) {
+    // Viewport maximize / quad toggle: Alt+W (handled by NSMenu on macOS)
+    if (!nativeOwnsMenuShortcuts && io.KeyAlt && !primaryMod && !io.KeyCtrl && !io.KeySuper &&
+        !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_W, false)) {
         m_quadViewport.toggleMaximizeActive();
         return;
     }
@@ -319,6 +450,11 @@ void EditorApp::handleGlobalShortcuts() {
 }
 
 void EditorApp::drawMainMenuBar() {
+    // On macOS, the native top-of-screen AppKit NSMenu replaces the in-window ImGui menu bar.
+    if (m_nativeMenu.isActive()) {
+        return;
+    }
+
     if (!ImGui::BeginMainMenuBar()) {
         return;
     }
@@ -382,34 +518,15 @@ void EditorApp::drawMainMenuBar() {
         for (const auto prim : kPrimitives) {
             const std::string_view name = scene::primitiveTypeName(prim);
             if (ImGui::MenuItem(name.data())) {
-                m_undoStack.pushUndoState(m_scene, "Add " + std::string(name));
-                const core::ObjectId id =
-                    m_scene.addObject(prim, {}, defaultTransformForPrimitive(prim));
-                m_selection = scene::Selection{scene::SelectionKind::Object, id.value};
-                m_dirty = true;
-                m_statusMessage = "Added " + std::string(name);
-                updateWindowTitle();
+                actionAddPrimitive(prim);
             }
         }
         ImGui::Separator();
         if (ImGui::MenuItem("Point Light")) {
-            m_undoStack.pushUndoState(m_scene, "Add Point Light");
-            const core::LightId id = m_scene.addLight(
-                scene::LightType::Point, {}, defaultTransformForLight(scene::LightType::Point));
-            m_selection = scene::Selection{scene::SelectionKind::Light, id.value};
-            m_dirty = true;
-            m_statusMessage = "Added Point Light";
-            updateWindowTitle();
+            actionAddLight(scene::LightType::Point);
         }
         if (ImGui::MenuItem("Directional Light")) {
-            m_undoStack.pushUndoState(m_scene, "Add Directional Light");
-            const core::LightId id =
-                m_scene.addLight(scene::LightType::Directional, {},
-                                 defaultTransformForLight(scene::LightType::Directional));
-            m_selection = scene::Selection{scene::SelectionKind::Light, id.value};
-            m_dirty = true;
-            m_statusMessage = "Added Directional Light";
-            updateWindowTitle();
+            actionAddLight(scene::LightType::Directional);
         }
         ImGui::EndMenu();
     }
@@ -729,6 +846,28 @@ void EditorApp::actionRenderScene() {
     } else {
         m_statusMessage = m_renderPanel.statusSummary();
     }
+}
+
+void EditorApp::actionAddPrimitive(scene::PrimitiveType primitive) {
+    const std::string_view name = scene::primitiveTypeName(primitive);
+    m_undoStack.pushUndoState(m_scene, "Add " + std::string(name));
+    const core::ObjectId id =
+        m_scene.addObject(primitive, {}, defaultTransformForPrimitive(primitive));
+    m_selection = scene::Selection{scene::SelectionKind::Object, id.value};
+    m_dirty = true;
+    m_statusMessage = "Added " + std::string(name);
+    updateWindowTitle();
+}
+
+void EditorApp::actionAddLight(scene::LightType type) {
+    const std::string label =
+        (type == scene::LightType::Directional) ? "Directional Light" : "Point Light";
+    m_undoStack.pushUndoState(m_scene, "Add " + label);
+    const core::LightId id = m_scene.addLight(type, {}, defaultTransformForLight(type));
+    m_selection = scene::Selection{scene::SelectionKind::Light, id.value};
+    m_dirty = true;
+    m_statusMessage = "Added " + label;
+    updateWindowTitle();
 }
 
 void EditorApp::actionDuplicateSelected() {
