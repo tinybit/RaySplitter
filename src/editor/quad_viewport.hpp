@@ -72,7 +72,9 @@ public:
 
     void toggleAllGrids() noexcept;
 
-    [[nodiscard]] bool isGizmoActive() const noexcept { return m_gizmoWasUsing; }
+    [[nodiscard]] bool isGizmoActive() const noexcept {
+        return m_gizmoWasUsing || m_orthoRotDragging;
+    }
 
     /// Cancels any active ImGuizmo or locked-camera drag and discards pending pre-drag snapshots.
     /// Must be called on document replacement (New/Open), Undo/Redo, or destructive selection loss.
@@ -94,7 +96,13 @@ private:
     bool drawGizmoForPane(uint32_t slot, const ViewportPaneState& pane,
                           const scene::Camera& activeCam, glm::vec2 imageMin, glm::vec2 imageSize,
                           scene::Scene& scene, const scene::Selection& selection,
-                          scene::UndoStack& undoStack, bool allowInteraction);
+                          scene::UndoStack& undoStack, bool allowInteraction,
+                          bool& outGizmoHovered);
+    bool drawOrthoRotationGizmo(uint32_t slot, const ViewportPaneState& pane,
+                                const scene::Camera& activeCam, glm::vec2 imageMin,
+                                glm::vec2 imageSize, scene::Scene& scene,
+                                const scene::Selection& selection, scene::UndoStack& undoStack,
+                                bool allowInteraction, bool& outGizmoHovered);
 
     std::array<ViewportPaneState, 4> m_panes;
     uint32_t m_activeSlot = 3;
@@ -120,6 +128,20 @@ private:
     bool m_gizmoWasUsing = false;
     uint32_t m_gizmoOwnerSlot = 0;
     std::optional<scene::Scene> m_preDragSnapshot;
+
+    // Native 2D in-plane orthographic rotation ring state (exact drawn == hit ring in
+    // Top/Front/Right)
+    bool m_orthoRotDragging = false;
+    uint32_t m_orthoRotOwnerSlot = 0;
+    glm::vec2 m_orthoRotCenterScreen{0.0f};
+    float m_orthoRotStartMouseAngle = 0.0f;
+    float m_orthoRotPrevMouseAngle = 0.0f;
+    float m_orthoRotAccumRad = 0.0f;
+    glm::quat m_orthoRotStartQuat{1.0f, 0.0f, 0.0f, 0.0f};
+    glm::vec3 m_orthoRotStartEulerDeg{0.0f};
+    glm::vec3 m_orthoRotStartCamForward{0.0f, 0.0f, -1.0f};
+    float m_orthoRotCamDist = 5.0f;
+
     bool m_renderCamDragging = false;
     std::optional<scene::Scene> m_renderCamDragSnapshot;
 };
