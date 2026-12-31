@@ -365,6 +365,7 @@ endif()
 
 add_library(rs_editor STATIC
     src/editor/file_dialogs.cpp
+    src/editor/transform_gizmo.cpp
     src/editor/quad_viewport.cpp
     src/editor/hierarchy_panel.cpp
     src/editor/inspector_panel.cpp
@@ -383,7 +384,6 @@ target_link_libraries(rs_editor PUBLIC
     rs_io
     rs_render_api
     rs_gfx_api
-    rs_imguizmo
 )
 rs_apply_warnings(rs_editor)
 
