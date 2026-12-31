@@ -370,6 +370,7 @@ add_library(rs_editor STATIC
     src/editor/hierarchy_panel.cpp
     src/editor/inspector_panel.cpp
     src/editor/render_panel.cpp
+    src/editor/viewport_preview.cpp
     src/editor/editor_app.cpp
     ${RS_EDITOR_PLATFORM_SOURCES}
 )

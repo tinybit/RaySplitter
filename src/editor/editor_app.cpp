@@ -495,6 +495,7 @@ void EditorApp::shutdown() {
     }
     m_nativeMenu.shutdown();
     // Stop and join ray-tracer worker threads before tearing down the viewport backend / GPU.
+    m_quadViewport.shutdown();
     m_renderPanel.shutdown();
     if (m_backend) {
         m_backend->shutdown();
@@ -1021,15 +1022,22 @@ void EditorApp::drawDockspaceAndPanels() {
 
     bool sceneMutated = false;
     bool requestSavePng = false;
-    if (m_showScenePanel) {
-        sceneMutated |= m_hierarchyPanel.draw(m_scene, m_selection, m_undoStack);
+    if (m_showScenePanel && m_hierarchyPanel.draw(m_scene, m_selection, m_undoStack)) {
+        ++m_sceneVersion;
+        sceneMutated = true;
     }
-    sceneMutated |= m_quadViewport.draw(m_scene, m_selection, m_undoStack, *m_backend);
-    if (m_showInspectorPanel) {
-        sceneMutated |= m_inspectorPanel.draw(m_scene, m_selection, m_undoStack);
+    if (m_quadViewport.draw(m_scene, m_selection, m_undoStack, *m_backend, m_sceneVersion,
+                            m_renderPanel.selectedEngineId())) {
+        sceneMutated = true;
     }
-    sceneMutated |=
-        m_renderPanel.draw(m_scene, m_selection, m_undoStack, *m_backend, requestSavePng);
+    if (m_showInspectorPanel && m_inspectorPanel.draw(m_scene, m_selection, m_undoStack)) {
+        ++m_sceneVersion;
+        sceneMutated = true;
+    }
+    if (m_renderPanel.draw(m_scene, m_selection, m_undoStack, *m_backend, requestSavePng)) {
+        ++m_sceneVersion;
+        sceneMutated = true;
+    }
 
     if (requestSavePng) {
         actionSavePngDialog();
@@ -1187,6 +1195,7 @@ void EditorApp::actionNewScene() {
     m_selection = {};
     m_undoStack.clear();
     m_currentFilePath.reset();
+    ++m_sceneVersion;
     m_dirty = false;
     m_quadViewport.resetCameras();
     m_statusMessage = "Created new default scene";
@@ -1250,6 +1259,7 @@ void EditorApp::actionAddPrimitive(scene::PrimitiveType primitive) {
     const core::ObjectId id =
         m_scene.addObject(primitive, {}, defaultTransformForPrimitive(primitive));
     m_selection = scene::Selection{scene::SelectionKind::Object, id.value};
+    ++m_sceneVersion;
     m_dirty = true;
     m_statusMessage = "Added " + std::string(name);
     updateWindowTitle();
@@ -1261,6 +1271,7 @@ void EditorApp::actionAddLight(scene::LightType type) {
     m_undoStack.pushUndoState(m_scene, "Add " + label);
     const core::LightId id = m_scene.addLight(type, {}, defaultTransformForLight(type));
     m_selection = scene::Selection{scene::SelectionKind::Light, id.value};
+    ++m_sceneVersion;
     m_dirty = true;
     m_statusMessage = "Added " + label;
     updateWindowTitle();
@@ -1273,6 +1284,7 @@ void EditorApp::actionDuplicateSelected() {
         if (newId.valid()) {
             m_undoStack.pushUndoState(std::move(before), "Duplicate Object");
             m_selection = scene::Selection{scene::SelectionKind::Object, newId.value};
+            ++m_sceneVersion;
             m_dirty = true;
             m_statusMessage = "Duplicated object";
             updateWindowTitle();
@@ -1283,6 +1295,7 @@ void EditorApp::actionDuplicateSelected() {
         if (newId.valid()) {
             m_undoStack.pushUndoState(std::move(before), "Duplicate Light");
             m_selection = scene::Selection{scene::SelectionKind::Light, newId.value};
+            ++m_sceneVersion;
             m_dirty = true;
             m_statusMessage = "Duplicated light";
             updateWindowTitle();
@@ -1299,6 +1312,7 @@ void EditorApp::actionDeleteSelected() {
         if (m_scene.removeObject(core::ObjectId{m_selection.id})) {
             m_undoStack.pushUndoState(std::move(before), "Delete Object");
             m_selection = {};
+            ++m_sceneVersion;
             m_dirty = true;
             m_statusMessage = "Deleted object";
             updateWindowTitle();
@@ -1308,6 +1322,7 @@ void EditorApp::actionDeleteSelected() {
         if (m_scene.removeLight(core::LightId{m_selection.id})) {
             m_undoStack.pushUndoState(std::move(before), "Delete Light");
             m_selection = {};
+            ++m_sceneVersion;
             m_dirty = true;
             m_statusMessage = "Deleted light";
             updateWindowTitle();
@@ -1331,6 +1346,7 @@ void EditorApp::actionUndo() {
                    m_scene.findLight(core::LightId{m_selection.id}) == nullptr) {
             m_selection = {};
         }
+        ++m_sceneVersion;
         m_dirty = true;
         m_statusMessage = label.empty() ? "Undid change" : ("Undid " + label);
         updateWindowTitle();
@@ -1353,6 +1369,7 @@ void EditorApp::actionRedo() {
                    m_scene.findLight(core::LightId{m_selection.id}) == nullptr) {
             m_selection = {};
         }
+        ++m_sceneVersion;
         m_dirty = true;
         m_statusMessage = label.empty() ? "Redid change" : ("Redid " + label);
         updateWindowTitle();
@@ -1372,6 +1389,7 @@ void EditorApp::loadSceneFromDisk(const std::filesystem::path& path) {
     m_renderPanel.resetPendingEdit();
     m_scene = std::move(loadResult.value());
     m_selection = {};
+    ++m_sceneVersion;
     m_undoStack.clear();
     m_currentFilePath = path;
     m_dirty = false;

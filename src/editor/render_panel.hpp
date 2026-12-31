@@ -15,6 +15,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace rs::editor {
@@ -44,6 +45,12 @@ public:
     [[nodiscard]] bool isRendering() const noexcept;
     [[nodiscard]] bool hasImage() const noexcept {
         return m_framebuffer.width() > 0 && m_framebuffer.height() > 0;
+    }
+    [[nodiscard]] std::string_view selectedEngineId() const noexcept {
+        if (m_selectedEngineIndex < m_engines.size()) {
+            return m_engines[m_selectedEngineIndex].id;
+        }
+        return {};
     }
 
     /// Freezes a SceneSnapshot and launches an asynchronous CPU render.
