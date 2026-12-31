@@ -495,7 +495,7 @@ bool RenderPanel::drawRenderSettingsSidebar(scene::Scene& scene, const scene::Se
     }
 
     // --- 2. Sampling & Anti-Aliasing ---
-    if (ImGui::CollapsingHeader("Sampling & Anti-Aliasing", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (ImGui::CollapsingHeader("Sampling & Anti-Aliasing")) {
         if (beginPropertyTable("##SamplingProps")) {
             propertyRow("Samples / px");
             {
@@ -644,8 +644,7 @@ bool RenderPanel::drawRenderSettingsSidebar(scene::Scene& scene, const scene::Se
     }
 
     // --- 3. Depth of Field ---
-    if (ImGui::CollapsingHeader("Depth of Field",
-                                rs.enableDof ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
+    if (ImGui::CollapsingHeader("Depth of Field")) {
         if (beginPropertyTable("##DofProps")) {
             propertyRow("Enable DoF");
             {
@@ -710,7 +709,7 @@ bool RenderPanel::drawRenderSettingsSidebar(scene::Scene& scene, const scene::Se
     }
 
     // --- 4. Ray Tracing & Lighting ---
-    if (ImGui::CollapsingHeader("Ray Tracing & Lighting", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (ImGui::CollapsingHeader("Ray Tracing & Lighting")) {
         if (beginPropertyTable("##RayProps")) {
             propertyRow("Max Depth");
             {
@@ -800,7 +799,7 @@ bool RenderPanel::drawRenderSettingsSidebar(scene::Scene& scene, const scene::Se
     }
 
     // --- 5. Atmosphere ---
-    if (ImGui::CollapsingHeader("Atmosphere", rs.enableFog ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
+    if (ImGui::CollapsingHeader("Atmosphere")) {
         if (beginPropertyTable("##AtmoProps")) {
             propertyRow("Distance Fog");
             {
@@ -844,7 +843,7 @@ bool RenderPanel::drawRenderSettingsSidebar(scene::Scene& scene, const scene::Se
     }
 
     // --- 6. Tone Mapping & CPU ---
-    if (ImGui::CollapsingHeader("Tone Mapping & CPU", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (ImGui::CollapsingHeader("Tone Mapping & CPU")) {
         if (beginPropertyTable("##OutputProps")) {
             propertyRow("Exposure");
             {

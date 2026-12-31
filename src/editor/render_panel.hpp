@@ -82,7 +82,7 @@ private:
 
     bool m_open = false;
     bool m_requestFocus = false;
-    bool m_showSettingsSidebar = true;
+    bool m_showSettingsSidebar = false;
     float m_settingsSidebarWidth = 320.0f;
     uint32_t m_configuredWindowId = 0;
     std::vector<render::RenderEngineInfo> m_engines;
