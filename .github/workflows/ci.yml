@@ -92,6 +92,44 @@ jobs:
       - name: Run headless Catch2 tests
         run: ctest --preset linux-debug --output-on-failure
 
+  build-and-test-linux-release:
+    name: Build & Test (Linux Release + LTO)
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/tinybit/raysplitter-ci-linux:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    env:
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache
+      SCCACHE_CACHE_SIZE: 1G
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Cache sccache objects
+        uses: actions/cache@v6
+        with:
+          path: .sccache
+          key: Linux-release-sccache-v1-${{ hashFiles('cmake/deps_versions.cmake') }}-${{ github.sha }}
+          restore-keys: |
+            Linux-release-sccache-v1-${{ hashFiles('cmake/deps_versions.cmake') }}-
+            Linux-release-sccache-v1-
+
+      - name: Configure (Release + LTO)
+        run: cmake --preset linux-release -DRS_DEPS_PREFIX=/opt/raysplitter-deps
+
+      - name: Build (Release + LTO)
+        run: cmake --build --preset linux-release --parallel
+
+      - name: Run headless Catch2 tests (Release)
+        run: ctest --test-dir build/linux-release --output-on-failure
+
+      - name: CLI Release render smoke test
+        run: ./build/linux-release/raysplitter-cli --width 160 --height 100 --spp 4 --filter mitchell --adaptive -o /tmp/ci_smoke.png && test -s /tmp/ci_smoke.png
+
   build-and-test:
     strategy:
       fail-fast: false

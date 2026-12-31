@@ -156,9 +156,13 @@ void drawTelemetryBar(const render::RenderProgress& prog, uint32_t textureWidth,
     const float fraction = std::clamp(prog.fraction(), 0.0f, 1.0f);
     switch (prog.state) {
     case render::RenderState::Running:
-        std::snprintf(progressText, sizeof(progressText), "Rendering: %.0f%% (%u/%u tiles)",
-                      fraction * 100.0f, static_cast<unsigned>(prog.tilesCompleted),
-                      static_cast<unsigned>(prog.tilesTotal));
+        if (prog.finalizing) {
+            std::snprintf(progressText, sizeof(progressText), "Finalizing seams...");
+        } else {
+            std::snprintf(progressText, sizeof(progressText), "Rendering: %.0f%% (%u/%u tiles)",
+                          fraction * 100.0f, static_cast<unsigned>(prog.tilesCompleted),
+                          static_cast<unsigned>(prog.tilesTotal));
+        }
         break;
     case render::RenderState::Completed:
         std::snprintf(progressText, sizeof(progressText), "Completed in %.2f s",
@@ -1210,18 +1214,33 @@ void RenderPanel::syncTextureIfNeeded(gfx::IViewportBackend& backend) {
 
     uint32_t w = 0;
     uint32_t h = 0;
-    if (m_framebuffer.copyRgba8(m_stagingRgba8, w, h)) {
-        m_displayTexture = backend.updateImageTexture(0, w, h, m_stagingRgba8);
-        m_uploadedRevision = rev;
-        m_textureWidth = w;
-        m_textureHeight = h;
-        m_lastTextureUploadTime = std::chrono::steady_clock::now();
-    } else {
+    scene::DirtyRect dirty{};
+    try {
+        if (m_framebuffer.copyDirtyRgba8(m_stagingRgba8, w, h, dirty)) {
+            if (!m_displayTexture.valid() || m_textureWidth != w || m_textureHeight != h) {
+                m_displayTexture = backend.updateImageTexture(0, w, h, m_stagingRgba8);
+            } else if (dirty.valid()) {
+                m_displayTexture = backend.updateImageTextureRegion(
+                    0, w, h, dirty.x0, dirty.y0, dirty.width, dirty.height, m_stagingRgba8);
+            }
+            m_uploadedRevision = rev;
+            m_textureWidth = w;
+            m_textureHeight = h;
+            m_lastTextureUploadTime = std::chrono::steady_clock::now();
+        } else {
+            m_displayTexture = {};
+            m_uploadedRevision = rev;
+            m_textureWidth = 0;
+            m_textureHeight = 0;
+            m_lastTextureUploadTime = {};
+        }
+    } catch (const std::bad_alloc&) {
+        m_stagingRgba8.clear();
+        m_stagingRgba8.shrink_to_fit();
         m_displayTexture = {};
         m_uploadedRevision = rev;
-        m_textureWidth = 0;
-        m_textureHeight = 0;
-        m_lastTextureUploadTime = {};
+        m_lastError = "Out of memory allocating UI preview buffer (try a lower resolution)";
+        core::logError("Render", m_lastError);
     }
 }
 
@@ -1454,8 +1473,20 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
 
     ImGui::SameLine();
     ImGui::BeginDisabled(!hasImage());
-    if (ImGui::Button("Save PNG...")) {
+    const bool isPartialCancelled = (prog.state == render::RenderState::Cancelled);
+    if (isPartialCancelled) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.44f, 0.12f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.78f, 0.52f, 0.16f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.56f, 0.36f, 0.10f, 1.0f));
+    }
+    if (ImGui::Button(isPartialCancelled ? "Save Partial PNG..." : "Save PNG...")) {
         outRequestSavePng = true;
+    }
+    if (isPartialCancelled) {
+        ImGui::PopStyleColor(3);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Render was cancelled — exports the partial image rendered so far");
+        }
     }
     ImGui::EndDisabled();
 
@@ -1474,6 +1505,9 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         m_fitToWindow = false;
         m_zoom = 1.0f;
         m_panOffset = glm::vec2{0.0f};
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("1:1 true physical screen pixels (Retina / HiDPI aware)");
     }
     ImGui::SameLine();
     if (drawAccentToggleButton("200%", !m_fitToWindow && std::abs(m_zoom - 2.0f) < 0.005f)) {
@@ -1571,14 +1605,18 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
                     ImVec2(canvasCenter.x - textSize.x * 0.5f, canvasCenter.y - textSize.y * 0.5f));
                 ImGui::TextDisabled("%s", hint);
             } else {
+                const ImGuiIO& io = ImGui::GetIO();
+                const float fbScale =
+                    (io.DisplayFramebufferScale.x > 0.0f) ? io.DisplayFramebufferScale.x : 1.0f;
                 const float imgW = static_cast<float>(m_textureWidth);
                 const float imgH = static_cast<float>(m_textureHeight);
                 const float padW = std::max(1.0f, canvasW - kCanvasPaddingPx);
                 const float padH = std::max(1.0f, canvasH - kCanvasPaddingPx);
-                // Uniform aspect-ratio-locked scale so complete or partially rendered images fit
-                // cleanly inside any window size (from 320x240 up to 16K) without distortion.
+                // Uniform aspect-ratio-locked scale expressed in TRUE physical pixel zoom
+                // (1.0 = 1 rendered pixel per 1 physical Retina/HiDPI display pixel).
                 const float fitScale =
-                    std::clamp(std::min(padW / imgW, padH / imgH), kMinFitScale, kMaxZoom);
+                    std::clamp(std::min((padW * fbScale) / imgW, (padH * fbScale) / imgH),
+                               kMinFitScale, kMaxZoom);
 
                 if (m_fitToWindow) {
                     m_zoom = fitScale;
@@ -1593,24 +1631,25 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
                                            ImGuiButtonFlags_MouseButtonMiddle);
                 const bool canvasHovered = ImGui::IsItemHovered();
                 const bool canvasActive = ImGui::IsItemActive();
-                const ImGuiIO& io = ImGui::GetIO();
 
                 if (canvasHovered && std::abs(io.MouseWheel) > 1e-4f) {
-                    const float prevScale = m_fitToWindow ? fitScale : m_zoom;
+                    const float prevZoom = m_fitToWindow ? fitScale : m_zoom;
                     const float zoomFactor = std::pow(kZoomStepBase, io.MouseWheel);
-                    const float nextScale =
-                        std::clamp(prevScale * zoomFactor, std::min(kMinZoom, fitScale), kMaxZoom);
+                    const float nextZoom =
+                        std::clamp(prevZoom * zoomFactor, std::min(kMinZoom, fitScale), kMaxZoom);
 
                     const glm::vec2 prevPan = m_fitToWindow ? glm::vec2{0.0f} : m_panOffset;
                     const glm::vec2 cursorRel(io.MousePos.x - canvasCenter.x,
                                               io.MousePos.y - canvasCenter.y);
-                    if (prevScale > 1e-5f) {
-                        const glm::vec2 imageOffset = (cursorRel - prevPan) / prevScale;
-                        m_panOffset = cursorRel - imageOffset * nextScale;
+                    const float prevLogicalScale = prevZoom / fbScale;
+                    const float nextLogicalScale = nextZoom / fbScale;
+                    if (prevLogicalScale > 1e-5f) {
+                        const glm::vec2 imageOffset = (cursorRel - prevPan) / prevLogicalScale;
+                        m_panOffset = cursorRel - imageOffset * nextLogicalScale;
                     }
 
                     m_fitToWindow = false;
-                    m_zoom = nextScale;
+                    m_zoom = nextZoom;
                 }
 
                 if (!m_fitToWindow && canvasActive &&
@@ -1620,7 +1659,7 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
                     m_panOffset.y += io.MouseDelta.y;
                 }
 
-                const float scale = m_fitToWindow ? fitScale : m_zoom;
+                const float scale = (m_fitToWindow ? fitScale : m_zoom) / fbScale;
                 const float drawW = imgW * scale;
                 const float drawH = imgH * scale;
 

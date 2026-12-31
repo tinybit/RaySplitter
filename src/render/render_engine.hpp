@@ -101,6 +101,8 @@ struct RenderProgress {
     uint64_t samplesEvaluated = 0;
     uint64_t pixelsCompleted = 0;
     double elapsedMs = 0.0;
+    double setupTimeMs = 0.0;
+    bool finalizing = false;
     std::string errorMessage;
 
     [[nodiscard]] float fraction() const noexcept {

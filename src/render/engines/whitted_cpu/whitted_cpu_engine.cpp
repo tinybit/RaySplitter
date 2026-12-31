@@ -926,6 +926,85 @@ inline void splatSingleSample(float sx, float sy, const glm::vec3& color, float 
     }
 }
 
+/// Per-pixel state retained across the two-pass tile adaptive refinement loop (Pass 1A: initial
+/// per-pixel Welford convergence; Pass 1B: neighbor-contrast refinement for thin sub-pixel edges).
+struct AdaptivePixelState {
+    PerPixelSampleState sampleState{};
+    glm::dvec3 colorSum{0.0};
+    uint32_t validSamples = 0;
+    uint32_t samplesTaken = 0;
+    uint32_t lumCount = 0;
+    double lumMean = 0.0;
+    double lumM2 = 0.0;
+};
+
+/// Advances an adaptive pixel from `state.samplesTaken` up to `ctx.spp`, stopping early when
+/// Welford luminance SEM drops below `ctx.adaptiveThreshold` after at least `minStopSamples`.
+[[nodiscard]] bool advanceAdaptivePixel(const PixelRenderContext& ctx, uint32_t px, uint32_t py,
+                                        uint32_t minStopSamples, AdaptivePixelState& state,
+                                        uint64_t& rayCount,
+                                        std::vector<FilmSample>* outSamples) noexcept {
+    const SceneSnapshot& snapshot = *ctx.snapshot;
+    const RenderConfig& config = *ctx.config;
+    const SkyLut& skyLut = *ctx.skyLut;
+
+    for (uint32_t s = state.samplesTaken; s < ctx.spp; ++s) {
+        if (ctx.cancelFlag->load(std::memory_order_relaxed)) {
+            return false;
+        }
+
+        const glm::vec2 sub = generatePixelSample(config.samplePattern, px, py, s, ctx.samplerGrid,
+                                                  state.sampleState);
+        const float sx = static_cast<float>(px) + sub.x;
+        const float sy = static_cast<float>(py) + sub.y;
+
+        core::Ray primary = ctx.makePrimaryRay(sx, sy);
+        if (ctx.dofActive) {
+            const glm::vec2 disk = sampleConcentricDisk(sampleLens2D(state.sampleState, s));
+            primary = applyThinLensDof(primary, disk, ctx.clampedAperture, ctx.focusDist,
+                                       ctx.camForward, ctx.camRight, ctx.camUp);
+        }
+
+        const glm::vec3 sampleColor =
+            shadeRay(snapshot, primary, config, skyLut, 0, ctx.effectiveMaxDepth, 1.0f,
+                     *ctx.cancelFlag, rayCount);
+        ++state.samplesTaken;
+
+        if (std::isfinite(sampleColor.r) && std::isfinite(sampleColor.g) &&
+            std::isfinite(sampleColor.b)) {
+            const glm::vec3 clampedColor =
+                glm::clamp(sampleColor, glm::vec3{0.0f}, glm::vec3{kMaxSampleRadiance});
+            if (outSamples != nullptr) {
+                outSamples->push_back(FilmSample{sx, sy, clampedColor});
+            } else {
+                state.colorSum += glm::dvec3{clampedColor};
+            }
+            ++state.validSamples;
+
+            const double lum = static_cast<double>(rec709Luminance(clampedColor));
+            ++state.lumCount;
+            const double delta = lum - state.lumMean;
+            state.lumMean += delta / static_cast<double>(state.lumCount);
+            const double delta2 = lum - state.lumMean;
+            state.lumM2 += delta * delta2;
+        }
+
+        if (state.samplesTaken >= minStopSamples && state.samplesTaken < ctx.spp &&
+            ((state.samplesTaken - minStopSamples) % 4u) == 0u && state.lumCount >= 2u) {
+            const float variance =
+                static_cast<float>(state.lumM2 / static_cast<double>(state.lumCount - 1u));
+            const float meanLum = static_cast<float>(state.lumMean);
+            const float sem =
+                std::sqrt(std::max(variance, 0.0f) / static_cast<float>(state.lumCount)) /
+                std::max(meanLum, 0.05f);
+            if (sem < ctx.adaptiveThreshold) {
+                break;
+            }
+        }
+    }
+    return true;
+}
+
 [[nodiscard]] PixelResult renderPixel(const PixelRenderContext& ctx, uint32_t px, uint32_t py,
                                       uint64_t& rayCount, std::vector<FilmSample>* outSamples,
                                       const StreamSplatTarget* streamSplat) noexcept {
@@ -1252,6 +1331,7 @@ core::Result<void> WhittedCpuEngine::startRender(std::shared_ptr<const SceneSnap
                                                  const RenderConfig& config,
                                                  scene::Framebuffer& targetFramebuffer) {
     constexpr uint32_t kMaxRenderDimension = 16384u;
+    constexpr uint64_t kMaxRenderMemoryBytes = 8ULL * 1024ULL * 1024ULL * 1024ULL; // 8 GiB guard
     if (!snapshot) {
         return core::Result<void>::err("Cannot start render: scene snapshot is null.");
     }
@@ -1263,6 +1343,15 @@ core::Result<void> WhittedCpuEngine::startRender(std::shared_ptr<const SceneSnap
                                        std::to_string(kMaxRenderDimension) + "px).");
     }
 
+    const uint64_t pixelCount64 =
+        static_cast<uint64_t>(config.width) * static_cast<uint64_t>(config.height);
+    // Estimate Framebuffer (16 B/px) + UI staging (4 B/px) + seam rings (~4 B/px).
+    const uint64_t estimatedBytes = pixelCount64 * 24ULL;
+    if (estimatedBytes > kMaxRenderMemoryBytes) {
+        return core::Result<void>::err(
+            "Cannot start render: resolution exceeds 8 GiB memory budget.");
+    }
+
     std::scoped_lock lifecycleLock(m_lifecycleMutex);
     if (m_running.load(std::memory_order_acquire)) {
         return core::Result<void>::err("Cannot start render: a render is already in progress.");
@@ -1271,8 +1360,10 @@ core::Result<void> WhittedCpuEngine::startRender(std::shared_ptr<const SceneSnap
     joinWorkersLocked();
 
     try {
-        targetFramebuffer.resize(config.width, config.height);
-        targetFramebuffer.clear(config.backgroundColor, config.exposure, config.acesToneMap);
+        const auto renderBeginTime = std::chrono::steady_clock::now();
+
+        targetFramebuffer.resizeAndClear(config.width, config.height, config.backgroundColor,
+                                         config.exposure, config.acesToneMap);
 
         const uint32_t clampedTileSize = std::clamp(config.tileSize, kMinTileSize, kMaxTileSize);
         m_tiles.clear();
@@ -1329,15 +1420,18 @@ core::Result<void> WhittedCpuEngine::startRender(std::shared_ptr<const SceneSnap
         if (useFilmSplatting) {
             const float effRadius =
                 effectiveFilterRadius(config.reconstructionFilter, config.filterRadius);
-            // All non-Box filters vanish at |d| >= r, so samples in [px, px + 1) only reach
-            // destination pixels within ceil(r - 0.5) (e.g., pad = 1 for r = 1.5).
             const uint32_t filterPad =
                 static_cast<uint32_t>(std::max(1, static_cast<int>(std::ceil(effRadius - 0.5f))));
             seamStorage = std::make_shared<TileSeamStorage>(
                 config.width, config.height, clampedTileSize, tilesX, tilesY, filterPad);
         }
 
+        const auto setupEndTime = std::chrono::steady_clock::now();
+        const double setupMs =
+            std::chrono::duration<double, std::milli>(setupEndTime - renderBeginTime).count();
+
         m_cancelRequested.store(false, std::memory_order_release);
+        m_finalizing.store(false, std::memory_order_release);
         m_nextTile.store(0, std::memory_order_relaxed);
         m_nextSeamTile.store(0, std::memory_order_relaxed);
         m_phase1Remaining.store(numThreads + 1u, std::memory_order_release);
@@ -1350,7 +1444,8 @@ core::Result<void> WhittedCpuEngine::startRender(std::shared_ptr<const SceneSnap
             m_samplesEvaluated.store(0, std::memory_order_relaxed);
             m_pixelsCompleted.store(0, std::memory_order_relaxed);
             m_state = RenderState::Running;
-            m_startTime = std::chrono::steady_clock::now();
+            m_startTime = renderBeginTime;
+            m_setupTimeMs = setupMs;
             m_finalElapsedMs = 0.0;
             m_errorMessage.clear();
         }
@@ -1414,6 +1509,9 @@ RenderProgress WhittedCpuEngine::progress() const {
         std::scoped_lock lock(m_stateMutex);
         out.state = m_state;
         out.errorMessage = m_errorMessage;
+        out.setupTimeMs = m_setupTimeMs;
+        out.finalizing =
+            (m_state == RenderState::Running) && m_finalizing.load(std::memory_order_acquire);
         if (m_state == RenderState::Running) {
             const auto now = std::chrono::steady_clock::now();
             out.elapsedMs = std::chrono::duration<double, std::milli>(now - m_startTime).count();
@@ -1452,6 +1550,7 @@ void WhittedCpuEngine::workerLoop(std::shared_ptr<const SceneSnapshot> snapshot,
             if (self->m_activeWorkers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                 const auto now = std::chrono::steady_clock::now();
                 const bool wasCancelled = self->m_cancelRequested.load(std::memory_order_acquire);
+                self->m_finalizing.store(false, std::memory_order_release);
                 {
                     std::scoped_lock lock(self->m_stateMutex);
                     self->m_finalElapsedMs =
@@ -1545,16 +1644,24 @@ void WhittedCpuEngine::workerLoop(std::shared_ptr<const SceneSnapshot> snapshot,
         std::vector<FilmSample> pixelSamples;
         std::vector<LocalSplatPixel> localSplat;
         std::vector<uint8_t> seamMask;
+        std::vector<AdaptivePixelState> tileAdapt;
+        std::vector<std::vector<FilmSample>> tileAdaptSamples;
 
-        tileLinear.reserve(static_cast<size_t>(clampedTileSize) *
-                           static_cast<size_t>(clampedTileSize));
+        const size_t maxTilePixels =
+            static_cast<size_t>(clampedTileSize) * static_cast<size_t>(clampedTileSize);
+        tileLinear.reserve(maxTilePixels);
         if (useSplatting) {
             const size_t maxRegSide =
                 static_cast<size_t>(clampedTileSize) + 2u * static_cast<size_t>(padU);
             pixelSamples.reserve(pixelCtx.spp);
             localSplat.reserve(maxRegSide * maxRegSide);
-            seamMask.reserve(static_cast<size_t>(clampedTileSize) *
-                             static_cast<size_t>(clampedTileSize));
+            seamMask.reserve(maxTilePixels);
+        }
+        if (pixelCtx.adaptiveActive) {
+            tileAdapt.resize(maxTilePixels);
+            if (useSplatting) {
+                tileAdaptSamples.resize(maxTilePixels);
+            }
         }
 
         const uint32_t totalTiles = static_cast<uint32_t>(m_tiles.size());
@@ -1594,51 +1701,163 @@ void WhittedCpuEngine::workerLoop(std::shared_ptr<const SceneSnapshot> snapshot,
             uint64_t tilePixels = 0;
             bool aborted = false;
 
-            const bool streamFixedSplat = useSplatting && !pixelCtx.adaptiveActive;
-            StreamSplatTarget streamTarget{};
-            if (streamFixedSplat) {
-                streamTarget.filterLut = &filterLut;
-                streamTarget.minXBound = static_cast<int>(rx0);
-                streamTarget.maxXBound = static_cast<int>(rx1) - 1;
-                streamTarget.minYBound = static_cast<int>(ry0);
-                streamTarget.maxYBound = static_cast<int>(ry1) - 1;
-                streamTarget.regW = regW;
-                streamTarget.sampleScale = 1.0f / static_cast<float>(pixelCtx.spp);
-                streamTarget.localSplat = &localSplat;
-            }
-
-            for (uint32_t ty = 0; ty < tile.height; ++ty) {
-                if (m_cancelRequested.load(std::memory_order_acquire)) {
-                    aborted = true;
-                    break;
-                }
-
-                const uint32_t py = tile.y0 + ty;
-                const size_t rowOffset = static_cast<size_t>(ty) * static_cast<size_t>(tile.width);
-
-                for (uint32_t tx = 0; tx < tile.width; ++tx) {
-                    const uint32_t px = tile.x0 + tx;
-                    const PixelResult pxResult =
-                        renderPixel(pixelCtx, px, py, tileRays,
-                                    (useSplatting && !streamFixedSplat) ? &pixelSamples : nullptr,
-                                    streamFixedSplat ? &streamTarget : nullptr);
-                    if (pxResult.aborted) {
+            if (pixelCtx.adaptiveActive) {
+                const size_t tileCount =
+                    static_cast<size_t>(tile.width) * static_cast<size_t>(tile.height);
+                // Pass 1A: initial per-pixel adaptive sampling.
+                for (uint32_t ty = 0; ty < tile.height; ++ty) {
+                    if (m_cancelRequested.load(std::memory_order_acquire)) {
                         aborted = true;
                         break;
                     }
-                    if (useSplatting) {
-                        if (!streamFixedSplat) {
-                            splatPixelSamples(pixelSamples, filterLut, rx0, ry0, rx1, ry1, regW,
-                                              localSplat);
+                    const uint32_t py = tile.y0 + ty;
+                    const size_t rowOffset =
+                        static_cast<size_t>(ty) * static_cast<size_t>(tile.width);
+                    for (uint32_t tx = 0; tx < tile.width; ++tx) {
+                        const uint32_t px = tile.x0 + tx;
+                        const size_t idx = rowOffset + tx;
+                        AdaptivePixelState& st = tileAdapt[idx];
+                        st = AdaptivePixelState{};
+                        st.sampleState = makePerPixelSampleState(px, py, pixelCtx.samplerGrid,
+                                                                 pixelCtx.dofActive);
+                        std::vector<FilmSample>* sampleBuf = nullptr;
+                        if (useSplatting) {
+                            tileAdaptSamples[idx].clear();
+                            sampleBuf = &tileAdaptSamples[idx];
                         }
-                    } else {
-                        tileLinear[rowOffset + tx] = pxResult.color;
+                        if (!advanceAdaptivePixel(pixelCtx, px, py, pixelCtx.minSamples, st,
+                                                  tileRays, sampleBuf)) {
+                            aborted = true;
+                            break;
+                        }
                     }
-                    tileSamples += static_cast<uint64_t>(pxResult.samplesTaken);
-                    ++tilePixels;
+                    if (aborted) {
+                        break;
+                    }
                 }
-                if (aborted) {
-                    break;
+
+                // Pass 1B: neighbor-contrast refinement so thin sub-pixel edges missed by all 4
+                // initial samples are automatically refined up to max spp.
+                if (!aborted) {
+                    for (uint32_t ty = 0; ty < tile.height; ++ty) {
+                        if (m_cancelRequested.load(std::memory_order_acquire)) {
+                            aborted = true;
+                            break;
+                        }
+                        const uint32_t py = tile.y0 + ty;
+                        const size_t rowOffset =
+                            static_cast<size_t>(ty) * static_cast<size_t>(tile.width);
+                        for (uint32_t tx = 0; tx < tile.width; ++tx) {
+                            const size_t idx = rowOffset + tx;
+                            AdaptivePixelState& st = tileAdapt[idx];
+                            if (st.samplesTaken >= pixelCtx.spp || st.lumCount == 0u) {
+                                continue;
+                            }
+                            double maxContrast = 0.0;
+                            auto checkNb = [&](size_t nbIdx) noexcept {
+                                if (tileAdapt[nbIdx].lumCount > 0u) {
+                                    maxContrast =
+                                        std::max(maxContrast,
+                                                 std::abs(st.lumMean - tileAdapt[nbIdx].lumMean));
+                                }
+                            };
+                            if (tx > 0u) {
+                                checkNb(idx - 1u);
+                            }
+                            if (tx + 1u < tile.width) {
+                                checkNb(idx + 1u);
+                            }
+                            if (ty > 0u) {
+                                checkNb(idx - static_cast<size_t>(tile.width));
+                            }
+                            if (ty + 1u < tile.height) {
+                                checkNb(idx + static_cast<size_t>(tile.width));
+                            }
+
+                            const double contrastLimit =
+                                4.0 * static_cast<double>(pixelCtx.adaptiveThreshold) *
+                                std::max(st.lumMean, 0.05);
+                            if (maxContrast > contrastLimit) {
+                                const uint32_t nextMinStop =
+                                    std::min(pixelCtx.spp, st.samplesTaken + 4u);
+                                std::vector<FilmSample>* sampleBuf =
+                                    useSplatting ? &tileAdaptSamples[idx] : nullptr;
+                                if (!advanceAdaptivePixel(pixelCtx, tile.x0 + tx, py, nextMinStop,
+                                                          st, tileRays, sampleBuf)) {
+                                    aborted = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (aborted) {
+                            break;
+                        }
+                    }
+                }
+
+                // Commit adaptive tile samples to localSplat / tileLinear.
+                if (!aborted) {
+                    for (size_t idx = 0; idx < tileCount; ++idx) {
+                        const AdaptivePixelState& st = tileAdapt[idx];
+                        if (config.showSampleHeatmap) {
+                            const float ratio = static_cast<float>(st.samplesTaken) /
+                                                static_cast<float>(pixelCtx.spp);
+                            tileLinear[idx] = evaluateSampleHeatmap(ratio);
+                        } else if (useSplatting) {
+                            splatPixelSamples(tileAdaptSamples[idx], filterLut, rx0, ry0, rx1, ry1,
+                                              regW, localSplat);
+                        } else if (st.validSamples > 0u) {
+                            const double invValid = 1.0 / static_cast<double>(st.validSamples);
+                            tileLinear[idx] = glm::vec3{st.colorSum * invValid};
+                        } else {
+                            tileLinear[idx] = glm::vec3{0.0f};
+                        }
+                        tileSamples += static_cast<uint64_t>(st.samplesTaken);
+                        ++tilePixels;
+                    }
+                }
+            } else {
+                const bool streamFixedSplat = useSplatting;
+                StreamSplatTarget streamTarget{};
+                if (streamFixedSplat) {
+                    streamTarget.filterLut = &filterLut;
+                    streamTarget.minXBound = static_cast<int>(rx0);
+                    streamTarget.maxXBound = static_cast<int>(rx1) - 1;
+                    streamTarget.minYBound = static_cast<int>(ry0);
+                    streamTarget.maxYBound = static_cast<int>(ry1) - 1;
+                    streamTarget.regW = regW;
+                    streamTarget.sampleScale = 1.0f / static_cast<float>(pixelCtx.spp);
+                    streamTarget.localSplat = &localSplat;
+                }
+
+                for (uint32_t ty = 0; ty < tile.height; ++ty) {
+                    if (m_cancelRequested.load(std::memory_order_acquire)) {
+                        aborted = true;
+                        break;
+                    }
+
+                    const uint32_t py = tile.y0 + ty;
+                    const size_t rowOffset =
+                        static_cast<size_t>(ty) * static_cast<size_t>(tile.width);
+
+                    for (uint32_t tx = 0; tx < tile.width; ++tx) {
+                        const uint32_t px = tile.x0 + tx;
+                        const PixelResult pxResult =
+                            renderPixel(pixelCtx, px, py, tileRays, nullptr,
+                                        streamFixedSplat ? &streamTarget : nullptr);
+                        if (pxResult.aborted) {
+                            aborted = true;
+                            break;
+                        }
+                        if (!useSplatting) {
+                            tileLinear[rowOffset + tx] = pxResult.color;
+                        }
+                        tileSamples += static_cast<uint64_t>(pxResult.samplesTaken);
+                        ++tilePixels;
+                    }
+                    if (aborted) {
+                        break;
+                    }
                 }
             }
 
@@ -1689,6 +1908,7 @@ void WhittedCpuEngine::workerLoop(std::shared_ptr<const SceneSnapshot> snapshot,
             }
 
             if (!m_cancelRequested.load(std::memory_order_acquire)) {
+                m_finalizing.store(true, std::memory_order_release);
                 const uint32_t tilesX = seamStorage->tilesX;
                 const uint32_t tilesY = seamStorage->tilesY;
 

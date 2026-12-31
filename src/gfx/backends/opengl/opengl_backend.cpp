@@ -916,7 +916,7 @@ ViewportTexture OpenGLBackend::updateImageTexture(uint32_t imageSlot, uint32_t w
     if (slot.width != uploadWidth || slot.height != uploadHeight) {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(uploadWidth),
                      static_cast<GLsizei>(uploadHeight), 0, GL_RGBA, GL_UNSIGNED_BYTE, uploadData);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
@@ -926,11 +926,70 @@ ViewportTexture OpenGLBackend::updateImageTexture(uint32_t imageSlot, uint32_t w
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(uploadWidth),
                         static_cast<GLsizei>(uploadHeight), GL_RGBA, GL_UNSIGNED_BYTE, uploadData);
     }
+    glGenerateMipmap(GL_TEXTURE_2D);
     glBindTexture(GL_TEXTURE_2D, 0);
     glPixelStorei(GL_UNPACK_ALIGNMENT, prevAlignment);
     RS_GL_CHECK();
 
     // CPU RGBA8 framebuffers are already top-down, so no vertical UV flip is needed.
+    return ViewportTexture{
+        static_cast<ImTextureID>(static_cast<uintptr_t>(slot.texture.id())),
+        glm::vec2{0.0f, 0.0f},
+        glm::vec2{1.0f, 1.0f},
+    };
+}
+
+ViewportTexture OpenGLBackend::updateImageTextureRegion(uint32_t imageSlot, uint32_t fullWidth,
+                                                        uint32_t fullHeight, uint32_t dirtyX,
+                                                        uint32_t dirtyY, uint32_t dirtyW,
+                                                        uint32_t dirtyH,
+                                                        std::span<const uint8_t> fullRgba8) {
+    if (!m_initialized || fullWidth == 0 || fullHeight == 0) {
+        return {};
+    }
+
+    const uint32_t maxTex = static_cast<uint32_t>(std::max<GLint>(m_maxTextureSize, 1024));
+    auto it = m_imageSlots.find(imageSlot);
+    if (it == m_imageSlots.end() || !it->second.texture.valid() || it->second.width != fullWidth ||
+        it->second.height != fullHeight || fullWidth > maxTex || fullHeight > maxTex ||
+        dirtyW == 0 || dirtyH == 0 ||
+        (dirtyX == 0 && dirtyY == 0 && dirtyW >= fullWidth && dirtyH >= fullHeight)) {
+        return updateImageTexture(imageSlot, fullWidth, fullHeight, fullRgba8);
+    }
+
+    const size_t expectedBytes =
+        static_cast<size_t>(fullWidth) * static_cast<size_t>(fullHeight) * 4u;
+    if (fullRgba8.size() < expectedBytes || dirtyX >= fullWidth || dirtyY >= fullHeight) {
+        return updateImageTexture(imageSlot, fullWidth, fullHeight, fullRgba8);
+    }
+
+    const uint32_t clampedW = std::min(dirtyW, fullWidth - dirtyX);
+    const uint32_t clampedH = std::min(dirtyH, fullHeight - dirtyY);
+
+    GLint prevAlignment = 4;
+    GLint prevRowLength = 0;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevAlignment);
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prevRowLength);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(fullWidth));
+
+    const uint8_t* subPtr =
+        fullRgba8.data() + (static_cast<size_t>(dirtyY) * static_cast<size_t>(fullWidth) +
+                            static_cast<size_t>(dirtyX)) *
+                               4u;
+
+    CpuImageSlot& slot = it->second;
+    glBindTexture(GL_TEXTURE_2D, slot.texture.id());
+    glTexSubImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(dirtyX), static_cast<GLint>(dirtyY),
+                    static_cast<GLsizei>(clampedW), static_cast<GLsizei>(clampedH), GL_RGBA,
+                    GL_UNSIGNED_BYTE, subPtr);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, prevRowLength);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, prevAlignment);
+    RS_GL_CHECK();
+
     return ViewportTexture{
         static_cast<ImTextureID>(static_cast<uintptr_t>(slot.texture.id())),
         glm::vec2{0.0f, 0.0f},
