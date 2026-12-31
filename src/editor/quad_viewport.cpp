@@ -11,6 +11,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <SDL3/SDL.h>
 #include <string>
 #include <utility>
 
@@ -24,6 +25,12 @@ constexpr float kOrbitMinDistance = 0.5f;
 constexpr float kOrbitMaxDistance = 200.0f;
 constexpr float kOrbitMaxPitchDeg = 89.0f;
 constexpr float kOrbitSensitivityDegPerPx = 0.35f;
+constexpr float kFlyLookSensitivityDegPerPt = 0.18f;
+constexpr float kFlyMinSpeed = 0.5f;
+constexpr float kFlyMaxSpeed = 60.0f;
+constexpr float kFlySprintMultiplier = 2.8f;
+constexpr float kFlySlowMultiplier = 0.30f;
+constexpr float kFlyMaxRawDeltaPerEvent = 500.0f;
 constexpr float kLeftPanDragThresholdPx = 4.0f;
 constexpr float kPickMaxDragDistanceSq = kLeftPanDragThresholdPx * kLeftPanDragThresholdPx;
 
@@ -273,6 +280,110 @@ computeRenderCameraFrameRect(ImVec2 imageMin, float canvasW, float canvasH, floa
     return clicked;
 }
 
+[[nodiscard]] bool drawFlyModeToggleButton(bool active, bool compact) {
+    const char* label =
+        active ? (compact ? "Esc" : "Flying (Esc)") : (compact ? "Fly" : "Fly Mode");
+    const ImVec2 textSz = ImGui::CalcTextSize(label);
+    constexpr float kPadLeft = 6.0f;
+    constexpr float kIconW = 11.0f;
+    constexpr float kIconGap = 5.0f;
+    constexpr float kPadRight = 8.0f;
+    const float btnW = kPadLeft + kIconW + kIconGap + textSz.x + kPadRight;
+    const float btnH = ImGui::GetFrameHeight();
+
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3.0f);
+    if (active) {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.46f, 0.86f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.54f, 0.94f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.15f, 0.38f, 0.74f, 1.0f));
+    } else {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.23f, 0.31f, 0.95f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.32f, 0.44f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.15f, 0.20f, 0.28f, 1.0f));
+    }
+
+    const bool clicked = ImGui::Button("##PaneFlyMode", ImVec2(btnW, btnH));
+
+    const ImVec2 bMin = ImGui::GetItemRectMin();
+    const ImVec2 bMax = ImGui::GetItemRectMax();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    dl->AddRect(bMin, bMax, active ? IM_COL32(145, 208, 255, 235) : IM_COL32(110, 145, 195, 120),
+                3.0f, 0, active ? 1.25f : 1.0f);
+
+    // Crisp first-person reticle / crosshair vector icon
+    const float cx = std::floor(bMin.x + kPadLeft + kIconW * 0.5f) + 0.5f;
+    const float cy = std::floor((bMin.y + bMax.y) * 0.5f) + 0.5f;
+    const ImU32 iconCol = active ? IM_COL32(255, 255, 255, 252) : IM_COL32(195, 222, 255, 240);
+    dl->AddCircle(ImVec2(cx, cy), 3.2f, iconCol, 14, 1.15f);
+    dl->AddLine(ImVec2(cx - 5.2f, cy), ImVec2(cx - 2.3f, cy), iconCol, 1.15f);
+    dl->AddLine(ImVec2(cx + 2.3f, cy), ImVec2(cx + 5.2f, cy), iconCol, 1.15f);
+    dl->AddLine(ImVec2(cx, cy - 5.2f), ImVec2(cx, cy - 2.3f), iconCol, 1.15f);
+    dl->AddLine(ImVec2(cx, cy + 2.3f), ImVec2(cx, cy + 5.2f), iconCol, 1.15f);
+
+    const float textX = bMin.x + kPadLeft + kIconW + kIconGap;
+    const float textY = std::floor((bMin.y + bMax.y - textSz.y) * 0.5f);
+    dl->AddText(ImVec2(textX, textY),
+                active ? IM_COL32(255, 255, 255, 252) : IM_COL32(226, 236, 248, 245), label);
+
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar();
+
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+        ImGui::SetTooltip(
+            "%s",
+            active ? "Fly Mode active — press Esc to exit"
+                   : "First-person Fly Mode (WASD walk, E/Space up, Q/C down, Trackpad/Mouse look, "
+                     "Scroll speed, Esc exit)");
+    }
+    return clicked;
+}
+
+void drawFlyModeOverlayHud(ImDrawList* drawList, ImVec2 imageMin, float canvasW, float canvasH,
+                           float flySpeed) {
+    // Minimal unobtrusive center crosshair reticle
+    const float cx = std::floor(imageMin.x + canvasW * 0.5f) + 0.5f;
+    const float cy = std::floor(imageMin.y + canvasH * 0.5f) + 0.5f;
+    constexpr float kGap = 3.5f;
+    constexpr float kLen = 8.5f;
+    const ImU32 shadowCol = IM_COL32(0, 0, 0, 145);
+    const ImU32 retCol = IM_COL32(255, 255, 255, 190);
+    auto drawTick = [&](ImVec2 a, ImVec2 b) {
+        drawList->AddLine(ImVec2(a.x + 1.0f, a.y + 1.0f), ImVec2(b.x + 1.0f, b.y + 1.0f), shadowCol,
+                          1.4f);
+        drawList->AddLine(a, b, retCol, 1.2f);
+    };
+    drawTick(ImVec2(cx - kLen, cy), ImVec2(cx - kGap, cy));
+    drawTick(ImVec2(cx + kGap, cy), ImVec2(cx + kLen, cy));
+    drawTick(ImVec2(cx, cy - kLen), ImVec2(cx, cy - kGap));
+    drawTick(ImVec2(cx, cy + kGap), ImVec2(cx, cy + kLen));
+    drawList->AddCircleFilled(ImVec2(cx, cy), 1.3f, retCol, 8);
+
+    // Bottom-center floating keybind + speed HUD pill
+    char hintBuf[160]{};
+    if (canvasW >= 540.0f) {
+        std::snprintf(hintBuf, sizeof(hintBuf),
+                      "FLY MODE  |  WASD Walk  |  E/Space Up  |  Q/C Down  |  Shift Sprint  |  "
+                      "%.1f m/s (Scroll)  |  Esc Exit",
+                      flySpeed);
+    } else {
+        std::snprintf(hintBuf, sizeof(hintBuf), "FLY  |  WASD  |  E/Q  |  %.1f m/s  |  Esc Exit",
+                      flySpeed);
+    }
+    const ImVec2 txtSz = ImGui::CalcTextSize(hintBuf);
+    constexpr float kPadX = 11.0f;
+    constexpr float kPadY = 4.0f;
+    const float pillW = txtSz.x + kPadX * 2.0f;
+    const float pillH = txtSz.y + kPadY * 2.0f;
+    const float px = std::floor(imageMin.x + (canvasW - pillW) * 0.5f);
+    const float py = std::floor(imageMin.y + canvasH - pillH - 10.0f);
+    const ImVec2 pMin(px, py);
+    const ImVec2 pMax(px + pillW, py + pillH);
+    drawList->AddRectFilled(pMin, pMax, IM_COL32(12, 18, 28, 205), 5.0f);
+    drawList->AddRect(pMin, pMax, IM_COL32(72, 156, 252, 195), 5.0f, 0, 1.2f);
+    drawList->AddText(ImVec2(px + kPadX, py + kPadY), IM_COL32(226, 238, 255, 245), hintBuf);
+}
+
 void drawRenderCameraFramingGuides(ImDrawList* drawList, ImVec2 imageMin, float canvasW,
                                    float canvasH, const RenderCameraFrameRect& frame,
                                    const scene::RenderSettings& settings, bool previewActive,
@@ -377,6 +488,9 @@ bool QuadViewport::hasAnyActivePreviewPane() const noexcept {
 }
 
 bool QuadViewport::isPreviewInteracting() const noexcept {
+    if (m_flySlot.has_value()) {
+        return m_flyMovedThisFrame;
+    }
     return m_gizmo.isActive() || m_renderCamDragging || m_pinchActive ||
            ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
            ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
@@ -550,6 +664,211 @@ void QuadViewport::cancelActiveInteractions() noexcept {
     m_pinchUndoSnapshot.reset();
     m_renderCamDragging = false;
     m_renderCamDragSnapshot.reset();
+    m_flySlot.reset();
+    m_flyPendingDeltaX = 0.0f;
+    m_flyPendingDeltaY = 0.0f;
+    m_flySkipFirstMotionFrame = false;
+    m_flyMovedThisFrame = false;
+    m_flyUndoSnapshot.reset();
+}
+
+void QuadViewport::enterFlyMode(uint32_t slot, const scene::Scene& scene) {
+    if (slot >= 4) {
+        return;
+    }
+    auto& pane = m_panes[slot];
+    if (pane.isOrtho) {
+        return;
+    }
+
+    // Clear any in-progress mouse/gizmo drags cleanly before capturing relative mouse.
+    m_gizmo.cancel();
+    m_leftPanArmedSlot.reset();
+    m_leftPanActive = false;
+
+    const scene::Camera& cam = pane.lockToRenderCamera ? scene.renderCamera() : pane.camera;
+    glm::vec3 look = cam.target - cam.position;
+    float dist = glm::length(look);
+    if (dist < 0.05f) {
+        look = glm::vec3{0.0f, 0.0f, -1.0f};
+        dist = 8.0f;
+    }
+    const glm::vec3 fwd = look / dist;
+
+    m_activeSlot = slot;
+    m_flySlot = slot;
+    m_flyYawRad = std::atan2(fwd.x, fwd.z);
+    m_flyPitchRad =
+        std::clamp(std::asin(std::clamp(fwd.y, -1.0f, 1.0f)), -kOrbitMaxPitchDeg * core::kDegToRad,
+                   kOrbitMaxPitchDeg * core::kDegToRad);
+    m_flyFocusDist = std::clamp(dist, 1.5f, 50.0f);
+    m_flyPendingDeltaX = 0.0f;
+    m_flyPendingDeltaY = 0.0f;
+    m_flySkipFirstMotionFrame = true;
+    m_flyMovedThisFrame = false;
+    if (pane.lockToRenderCamera) {
+        m_flyUndoSnapshot = scene;
+    } else {
+        m_flyUndoSnapshot.reset();
+    }
+}
+
+void QuadViewport::exitFlyMode(scene::Scene& scene, scene::UndoStack& undoStack) noexcept {
+    if (!m_flySlot.has_value()) {
+        return;
+    }
+    if (m_flyUndoSnapshot.has_value()) {
+        if (*m_flyUndoSnapshot != scene) {
+            undoStack.pushUndoState(std::move(*m_flyUndoSnapshot), "Fly Render Camera");
+        }
+        m_flyUndoSnapshot.reset();
+    }
+    m_flySlot.reset();
+    m_flyPendingDeltaX = 0.0f;
+    m_flyPendingDeltaY = 0.0f;
+    m_flySkipFirstMotionFrame = false;
+    m_flyMovedThisFrame = false;
+}
+
+void QuadViewport::onFlyMouseMotion(float relX, float relY) noexcept {
+    if (!m_flySlot.has_value()) {
+        return;
+    }
+    if (!std::isfinite(relX) || !std::isfinite(relY)) {
+        return;
+    }
+    // Discard any warp spike emitted by the OS immediately upon enabling relative mouse mode.
+    if (m_flySkipFirstMotionFrame || std::abs(relX) > kFlyMaxRawDeltaPerEvent ||
+        std::abs(relY) > kFlyMaxRawDeltaPerEvent) {
+        return;
+    }
+    m_flyPendingDeltaX += relX;
+    m_flyPendingDeltaY += relY;
+}
+
+void QuadViewport::onFlyScroll(float wheelY) noexcept {
+    if (!m_flySlot.has_value() || !std::isfinite(wheelY) || std::abs(wheelY) < 1e-5f) {
+        return;
+    }
+    m_flySpeed = std::clamp(m_flySpeed * std::pow(1.12f, wheelY), kFlyMinSpeed, kFlyMaxSpeed);
+}
+
+bool QuadViewport::updateFlyMode(scene::Scene& scene) {
+    m_flyMovedThisFrame = false;
+    if (!m_flySlot.has_value() || *m_flySlot >= 4) {
+        return false;
+    }
+
+    const uint32_t slot = *m_flySlot;
+    auto& pane = m_panes[slot];
+    if (pane.isOrtho || (m_maximizedSlot.has_value() && *m_maximizedSlot != slot)) {
+        return false;
+    }
+
+    if (m_flySkipFirstMotionFrame) {
+        m_flySkipFirstMotionFrame = false;
+        m_flyPendingDeltaX = 0.0f;
+        m_flyPendingDeltaY = 0.0f;
+    }
+
+    const float dx = m_flyPendingDeltaX;
+    const float dy = m_flyPendingDeltaY;
+    m_flyPendingDeltaX = 0.0f;
+    m_flyPendingDeltaY = 0.0f;
+
+    bool looked = false;
+    if (dx != 0.0f || dy != 0.0f) {
+        const float sensRad = kFlyLookSensitivityDegPerPt * core::kDegToRad;
+        m_flyYawRad -= dx * sensRad;
+        const float maxPitchRad = kOrbitMaxPitchDeg * core::kDegToRad;
+        m_flyPitchRad = std::clamp(m_flyPitchRad - dy * sensRad, -maxPitchRad, maxPitchRad);
+        looked = true;
+    }
+
+    // Physical-scancode continuous WASD movement (grounded XZ FPS walk + E/Space up, Q/C down).
+    int numKeys = 0;
+    const bool* keys = SDL_GetKeyboardState(&numKeys);
+    auto keyDown = [&](SDL_Scancode sc) noexcept -> bool {
+        return keys != nullptr && static_cast<int>(sc) < numKeys && keys[sc];
+    };
+
+    const bool cmdOrCtrl = keyDown(SDL_SCANCODE_LGUI) || keyDown(SDL_SCANCODE_RGUI) ||
+                           keyDown(SDL_SCANCODE_LCTRL) || keyDown(SDL_SCANCODE_RCTRL);
+
+    glm::vec3 moveH{0.0f};
+    float moveV = 0.0f;
+    if (!cmdOrCtrl) {
+        const glm::vec3 flatForward{std::sin(m_flyYawRad), 0.0f, std::cos(m_flyYawRad)};
+        const glm::vec3 flatRight{-flatForward.z, 0.0f, flatForward.x};
+
+        if (keyDown(SDL_SCANCODE_W) || keyDown(SDL_SCANCODE_UP)) {
+            moveH += flatForward;
+        }
+        if (keyDown(SDL_SCANCODE_S) || keyDown(SDL_SCANCODE_DOWN)) {
+            moveH -= flatForward;
+        }
+        if (keyDown(SDL_SCANCODE_D) || keyDown(SDL_SCANCODE_RIGHT)) {
+            moveH += flatRight;
+        }
+        if (keyDown(SDL_SCANCODE_A) || keyDown(SDL_SCANCODE_LEFT)) {
+            moveH -= flatRight;
+        }
+        const float hLen = glm::length(moveH);
+        if (hLen > 1e-4f) {
+            moveH /= hLen;
+        }
+
+        if (keyDown(SDL_SCANCODE_E) || keyDown(SDL_SCANCODE_SPACE)) {
+            moveV += 1.0f;
+        }
+        if (keyDown(SDL_SCANCODE_Q) || keyDown(SDL_SCANCODE_C)) {
+            moveV -= 1.0f;
+        }
+    }
+
+    const bool moved = (glm::length(moveH) > 1e-4f) || (std::abs(moveV) > 1e-4f);
+    if (!looked && !moved) {
+        return false;
+    }
+
+    m_flyMovedThisFrame = true;
+
+    float speed = m_flySpeed;
+    if (keyDown(SDL_SCANCODE_LSHIFT) || keyDown(SDL_SCANCODE_RSHIFT)) {
+        speed *= kFlySprintMultiplier;
+    } else if (keyDown(SDL_SCANCODE_LALT) || keyDown(SDL_SCANCODE_RALT)) {
+        speed *= kFlySlowMultiplier;
+    }
+
+    const float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.0f, 0.05f);
+    const glm::vec3 deltaPos = (moveH + glm::vec3{0.0f, moveV, 0.0f}) * (speed * dt);
+
+    const float cosPitch = std::cos(m_flyPitchRad);
+    const glm::vec3 fwd{
+        cosPitch * std::sin(m_flyYawRad),
+        std::sin(m_flyPitchRad),
+        cosPitch * std::cos(m_flyYawRad),
+    };
+
+    if (pane.lockToRenderCamera) {
+        scene::Camera& cam = scene.renderCamera();
+        cam.position += deltaPos;
+        cam.target = cam.position + fwd * m_flyFocusDist;
+        cam.up = glm::vec3{0.0f, 1.0f, 0.0f};
+        return true;
+    }
+
+    // Free Perspective pane: keep orbit parameters perfectly in sync for seamless exit.
+    pane.camera.position += deltaPos;
+    pane.camera.target = pane.camera.position + fwd * m_flyFocusDist;
+    pane.camera.up = glm::vec3{0.0f, 1.0f, 0.0f};
+
+    const glm::vec3 offset = pane.camera.position - pane.camera.target;
+    pane.orbitDistance = m_flyFocusDist;
+    pane.orbitYawDeg = std::atan2(offset.x, offset.z) * core::kRadToDeg;
+    pane.orbitPitchDeg =
+        std::asin(std::clamp(offset.y / m_flyFocusDist, -1.0f, 1.0f)) * core::kRadToDeg;
+    return false;
 }
 
 void QuadViewport::onPinchBegin() noexcept {
@@ -598,9 +917,25 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
     ImGui::PopStyleVar();
 
     if (!open) {
+        exitFlyMode(scene, undoStack);
         m_viewportPreview.deactivate();
         ImGui::End();
         return false;
+    }
+
+    bool sceneMutated = false;
+
+    // Auto-exit Fly Mode cleanly if its owner pane became hidden (e.g. another pane maximized) or
+    // switched to an orthographic mode.
+    if (m_flySlot.has_value()) {
+        const uint32_t flySlot = *m_flySlot;
+        if (flySlot >= 4 || m_panes[flySlot].isOrtho ||
+            (m_maximizedSlot.has_value() && *m_maximizedSlot != flySlot)) {
+            exitFlyMode(scene, undoStack);
+        } else if (updateFlyMode(scene)) {
+            sceneMutated = true;
+            ++sceneVersion;
+        }
     }
 
     // Harvest any preview render that completed between frames so it displays with zero extra
@@ -613,7 +948,7 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
                                      m_lastPreviewFrameH, isPreviewInteracting(), backend);
     }
 
-    bool sceneMutated = false;
+    bool paneMutated = false;
     uint32_t maxPreviewFrameW = 0;
     uint32_t maxPreviewFrameH = 0;
     auto accumulatePreviewDim = [&](uint32_t w, uint32_t h) {
@@ -626,8 +961,8 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
         if (m_maximizedSlot.has_value() && *m_maximizedSlot < 4) {
             uint32_t pw = 0;
             uint32_t ph = 0;
-            sceneMutated |= drawSinglePane(*m_maximizedSlot, avail.x, avail.y, scene, selection,
-                                           undoStack, backend, pw, ph);
+            paneMutated |= drawSinglePane(*m_maximizedSlot, avail.x, avail.y, scene, selection,
+                                          undoStack, backend, pw, ph);
             accumulatePreviewDim(pw, ph);
         } else {
             constexpr float kGap = 4.0f;
@@ -641,8 +976,8 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
                 }
                 uint32_t pw = 0;
                 uint32_t ph = 0;
-                sceneMutated |= drawSinglePane(slot, cellW, cellH, scene, selection, undoStack,
-                                               backend, pw, ph);
+                paneMutated |= drawSinglePane(slot, cellW, cellH, scene, selection, undoStack,
+                                              backend, pw, ph);
                 accumulatePreviewDim(pw, ph);
             }
             ImGui::PopStyleVar();
@@ -683,7 +1018,8 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
     // Consume accumulated per-frame pinch scale cleanly so it never replays on the next frame.
     m_pendingPinchScale = 1.0f;
 
-    if (sceneMutated) {
+    if (paneMutated) {
+        sceneMutated = true;
         ++sceneVersion;
     }
 
@@ -694,7 +1030,7 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
     if (!hasPreviewNow) {
         m_viewportPreview.deactivate();
         m_previewStatus = {};
-    } else if (!hadPreviewAtTop || sceneMutated) {
+    } else if (!hadPreviewAtTop || paneMutated) {
         // Launch immediately on the same frame the user clicks Render Preview ON or moves a
         // gizmo/camera so the GPU/CPU starts tracing with zero extra frame latency.
         m_previewStatus =
@@ -798,12 +1134,27 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
 
         if (pane.lockToRenderCamera) {
             ImGui::SameLine(0.0f, 6.0f);
-            const float availForPreview = rightX - ImGui::GetCursorPosX() - 6.0f;
-            const bool compactBtn = (availForPreview < 126.0f);
+            const float availForButtons = rightX - ImGui::GetCursorPosX() - 6.0f;
+            const bool compactPreview = (availForButtons < 224.0f);
             if (drawRenderPreviewToggleButton(pane.showRenderPreview, m_previewStatus.isRendering,
-                                              compactBtn)) {
+                                              compactPreview)) {
                 pane.showRenderPreview = !pane.showRenderPreview;
                 m_activeSlot = slot;
+            }
+        }
+
+        const bool supportsFlyMode = !pane.isOrtho;
+        if (supportsFlyMode) {
+            ImGui::SameLine(0.0f, 5.0f);
+            const bool isFlyPane = m_flySlot.has_value() && (*m_flySlot == slot);
+            const float availForFly = rightX - ImGui::GetCursorPosX() - 6.0f;
+            const bool compactFly = (availForFly < 96.0f);
+            if (drawFlyModeToggleButton(isFlyPane, compactFly)) {
+                if (isFlyPane) {
+                    exitFlyMode(scene, undoStack);
+                } else {
+                    enterFlyMode(slot, scene);
+                }
             }
         }
 
@@ -922,9 +1273,14 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
                                       m_previewStatus);
     }
 
-    // Subtle bottom-left selected-entity HUD tag on the active viewport (so even when zoomed
-    // deep inside a large Ground Plane, the active selection is always crystal clear).
-    if (isActive && !selection.isEmpty()) {
+    const bool isFlyPane = m_flySlot.has_value() && (*m_flySlot == slot);
+    if (isFlyPane) {
+        drawFlyModeOverlayHud(ImGui::GetWindowDrawList(), imageMin, canvasW, canvasH, m_flySpeed);
+    }
+
+    // Subtle bottom-left selected-entity HUD tag on the active viewport (hidden during Fly Mode
+    // so the viewport stays clean like a game view).
+    if (isActive && !selection.isEmpty() && !isFlyPane) {
         std::string selName;
         if (selection.kind == scene::SelectionKind::Object) {
             if (const auto* obj = scene.findObject(core::ObjectId{selection.id})) {
@@ -958,6 +1314,13 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     }
 
     bool sceneMutated = false;
+
+    // While Fly Mode owns the window's relative mouse capture, hide the TransformGizmo on the
+    // flying pane and skip normal mouse orbit/pan/picking across all panes.
+    if (m_flySlot.has_value()) {
+        ImGui::EndChild();
+        return false;
+    }
 
     const bool gizmoActiveBefore = m_gizmo.isActive();
     const bool leftPanOwnsOtherPane =

@@ -87,9 +87,14 @@ public:
     void toggleAllGrids() noexcept;
 
     [[nodiscard]] bool isGizmoActive() const noexcept { return m_gizmo.isActive(); }
+    [[nodiscard]] bool isFlyModeActive() const noexcept { return m_flySlot.has_value(); }
 
-    /// Cancels any active gizmo or locked-camera drag and discards pending pre-drag snapshots.
-    /// Must be called on document replacement (New/Open), Undo/Redo, or destructive selection loss.
+    /// Exits FPS Fly Mode cleanly and commits a coalesced Undo entry if the Render Camera moved.
+    void exitFlyMode(scene::Scene& scene, scene::UndoStack& undoStack) noexcept;
+
+    /// Cancels any active gizmo, Fly Mode, or locked-camera drag and discards pending pre-drag
+    /// snapshots. Must be called on document replacement (New/Open), Undo/Redo, or destructive
+    /// selection loss.
     void cancelActiveInteractions() noexcept;
 
     /// Native multi-touch trackpad pinch-to-zoom hooks (fed from SDL_EVENT_PINCH_*).
@@ -97,9 +102,15 @@ public:
     void onPinchUpdate(float scale) noexcept;
     void onPinchEnd() noexcept;
 
+    /// Raw relative mouse/trackpad & scroll hooks while Fly Mode is active.
+    void onFlyMouseMotion(float relX, float relY) noexcept;
+    void onFlyScroll(float wheelY) noexcept;
+
 private:
     void applyViewMode(ViewportPaneState& pane, ViewportViewMode mode, bool resetTarget) const;
     void syncPerspectiveOrbitCamera(ViewportPaneState& pane) const;
+    void enterFlyMode(uint32_t slot, const scene::Scene& scene);
+    bool updateFlyMode(scene::Scene& scene);
     [[nodiscard]] bool hasAnyActivePreviewPane() const noexcept;
     [[nodiscard]] bool isPreviewInteracting() const noexcept;
     bool drawSinglePane(uint32_t slot, float logicalWidth, float logicalHeight, scene::Scene& scene,
@@ -137,6 +148,18 @@ private:
     // Undo coalescing for locked Render Camera navigation
     bool m_renderCamDragging = false;
     std::optional<scene::Scene> m_renderCamDragSnapshot;
+
+    // First-person grounded WASD + trackpad/mouse free-look Fly Mode state
+    std::optional<uint32_t> m_flySlot;
+    float m_flyYawRad = 0.0f;
+    float m_flyPitchRad = 0.0f;
+    float m_flyFocusDist = 8.0f;
+    float m_flySpeed = 5.5f;
+    float m_flyPendingDeltaX = 0.0f;
+    float m_flyPendingDeltaY = 0.0f;
+    bool m_flySkipFirstMotionFrame = false;
+    bool m_flyMovedThisFrame = false;
+    std::optional<scene::Scene> m_flyUndoSnapshot;
 };
 
 } // namespace rs::editor
