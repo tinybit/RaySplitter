@@ -4,6 +4,7 @@
 #include "scene/primitive.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <imgui.h>
 #include <optional>
@@ -38,6 +39,72 @@ namespace {
     return t;
 }
 
+enum class HierarchyIcon {
+    Add,
+    Duplicate,
+    Delete,
+};
+
+bool drawHierarchyIconButton(const char* id, HierarchyIcon icon, const char* tooltip, bool enabled,
+                             bool dangerHover = false) {
+    constexpr ImVec2 kButtonSize(28.0f, 24.0f);
+    if (dangerHover && enabled) {
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.68f, 0.18f, 0.20f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.56f, 0.14f, 0.16f, 1.0f));
+    }
+
+    const bool clicked = ImGui::Button(id, kButtonSize);
+    const ImVec2 rMin = ImGui::GetItemRectMin();
+    const ImVec2 rMax = ImGui::GetItemRectMax();
+    const float cx = std::floor((rMin.x + rMax.x) * 0.5f) + 0.5f;
+    const float cy = std::floor((rMin.y + rMax.y) * 0.5f) + 0.5f;
+
+    ImVec4 colVec = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+    if (!enabled) {
+        colVec.w *= 0.42f;
+    }
+    const ImU32 col = ImGui::ColorConvertFloat4ToU32(colVec);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    switch (icon) {
+    case HierarchyIcon::Add: {
+        constexpr float kArm = 5.0f;
+        dl->AddLine(ImVec2(cx - kArm, cy), ImVec2(cx + kArm, cy), col, 2.0f);
+        dl->AddLine(ImVec2(cx, cy - kArm), ImVec2(cx, cy + kArm), col, 2.0f);
+        break;
+    }
+    case HierarchyIcon::Duplicate: {
+        // Back sheet (top-left L-shape) + front sheet (rounded rect)
+        const ImVec2 bMin(cx - 5.5f, cy - 5.5f);
+        const ImVec2 fMin(cx - 2.0f, cy - 2.0f);
+        const ImVec2 fMax(cx + 5.5f, cy + 5.5f);
+        dl->AddLine(ImVec2(bMin.x, bMin.y + 7.0f), bMin, col, 1.5f);
+        dl->AddLine(bMin, ImVec2(bMin.x + 7.0f, bMin.y), col, 1.5f);
+        dl->AddRect(fMin, fMax, col, 1.2f, 0, 1.5f);
+        break;
+    }
+    case HierarchyIcon::Delete: {
+        // Crisp minimal trash can: top handle + lid bar + bin body + 2 inner ribs
+        dl->AddLine(ImVec2(cx - 2.0f, cy - 5.5f), ImVec2(cx + 2.0f, cy - 5.5f), col, 1.5f);
+        dl->AddLine(ImVec2(cx - 5.0f, cy - 3.5f), ImVec2(cx + 5.0f, cy - 3.5f), col, 1.6f);
+        dl->AddRect(ImVec2(cx - 3.8f, cy - 3.5f), ImVec2(cx + 3.8f, cy + 5.5f), col, 1.0f, 0, 1.4f);
+        dl->AddLine(ImVec2(cx - 1.3f, cy - 1.2f), ImVec2(cx - 1.3f, cy + 3.4f), col, 1.2f);
+        dl->AddLine(ImVec2(cx + 1.3f, cy - 1.2f), ImVec2(cx + 1.3f, cy + 3.4f), col, 1.2f);
+        break;
+    }
+    }
+
+    if (dangerHover && enabled) {
+        ImGui::PopStyleColor(2);
+    }
+
+    if (tooltip != nullptr &&
+        ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort)) {
+        ImGui::SetTooltip("%s", tooltip);
+    }
+    return clicked;
+}
+
 } // namespace
 
 bool HierarchyPanel::draw(scene::Scene& scene, scene::Selection& selection,
@@ -52,8 +119,10 @@ bool HierarchyPanel::draw(scene::Scene& scene, scene::Selection& selection,
     const bool canModifySelection = selection.kind == scene::SelectionKind::Object ||
                                     selection.kind == scene::SelectionKind::Light;
 
-    // Top action bar: + Add, Duplicate, Delete
-    if (ImGui::Button("+ Add")) {
+    // Top icon action bar: Add, Duplicate, Delete
+    const bool mac = ImGui::GetIO().ConfigMacOSXBehaviors;
+    if (drawHierarchyIconButton("##HierarchyAdd", HierarchyIcon::Add, "Add Primitive or Light",
+                                true)) {
         ImGui::OpenPopup("HierarchyAddPopup");
     }
 
@@ -97,9 +166,11 @@ bool HierarchyPanel::draw(scene::Scene& scene, scene::Selection& selection,
         ImGui::EndPopup();
     }
 
-    ImGui::SameLine();
+    ImGui::SameLine(0.0f, 5.0f);
     ImGui::BeginDisabled(!canModifySelection);
-    if (ImGui::Button("Duplicate")) {
+    if (drawHierarchyIconButton("##HierarchyDuplicate", HierarchyIcon::Duplicate,
+                                mac ? "Duplicate Selected (Cmd+D)" : "Duplicate Selected (Ctrl+D)",
+                                canModifySelection)) {
         if (selection.kind == scene::SelectionKind::Object) {
             scene::Scene before = scene;
             const core::ObjectId newId = scene.duplicateObject(core::ObjectId{selection.id});
@@ -119,8 +190,9 @@ bool HierarchyPanel::draw(scene::Scene& scene, scene::Selection& selection,
         }
     }
 
-    ImGui::SameLine();
-    if (ImGui::Button("Delete")) {
+    ImGui::SameLine(0.0f, 5.0f);
+    if (drawHierarchyIconButton("##HierarchyDelete", HierarchyIcon::Delete,
+                                "Delete Selected (Backspace / Del)", canModifySelection, true)) {
         if (selection.kind == scene::SelectionKind::Object) {
             scene::Scene before = scene;
             if (scene.removeObject(core::ObjectId{selection.id})) {
