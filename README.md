@@ -8,9 +8,11 @@ Every major subsystem is an isolated CMake static library with strict one-way de
 
 - `rs_core` — Math, transforms, typed IDs, `Result<T>`, logging (`glm` + C++20 stdlib only)
 - `rs_scene` — Scene graph, analytic primitives, camera math, CPU ray picking, framebuffer, undo stack
-- `rs_io` — Native `.scene.json` atomic persistence (`nlohmann/json`)
+- `rs_io` — Native `.scene.json` atomic persistence (`nlohmann/json`) and atomic PNG export (`stb_image_write`)
+- `rs_render_api` / `rs_render_whitted` — Swappable `IRenderEngine` interface + multithreaded CPU Whitted / Blinn-Phong ray tracer (shadows, mirror reflection, Snell + Fresnel glass refraction, deterministic stratified AA, optional distance fog, ACES tone mapping)
 - `rs_gfx_api` / `rs_gfx_opengl` — Swappable `IViewportBackend` interface (starts with OpenGL 4.1 Core; designed for future native Metal on macOS and Vulkan on Windows/Linux)
-- `rs_editor` — Dear ImGui docking workspace, 4-viewport editor (Top / Front / Right orthographic + Perspective / Render Camera), `ImGuizmo` transform handles, scene hierarchy, inspector, native OS file dialogs
+- `rs_editor` — Dear ImGui docking workspace, 4-viewport editor (Top / Front / Right orthographic + Perspective / Render Camera), `ImGuizmo` transform handles, live progressive `Render Output` panel, scene hierarchy, inspector, native OS file dialogs
+- `raysplitter-cli` — Headless CLI batch renderer (zero SDL, ImGui, or GPU dependency)
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), [`docs/EPIC-01-EDITOR.md`](docs/EPIC-01-EDITOR.md), and [`docs/ENGINEERING-STANDARDS.md`](docs/ENGINEERING-STANDARDS.md) for the full design and roadmap.
 
@@ -66,6 +68,12 @@ build\windows-debug\raysplitter.exe
 | Undo / Redo | `Cmd+Z` / `Cmd+Shift+Z` (`Ctrl+Z` / `Ctrl+Y` on Windows/Linux) |
 | Duplicate / Delete selected | `Cmd+D` / `Delete` or `Backspace` |
 | New / Open / Save / Save As | `Cmd+N` / `Cmd+O` / `Cmd+S` / `Cmd+Shift+S` |
+| Render scene / Cancel active render | `Cmd+R` (or `F9`) / `Esc` |
+
+### Headless CLI Rendering
+```bash
+./build/macos-release/raysplitter-cli [scene.scene.json] -o out.png --width 1280 --height 720 --spp 16
+```
 
 ## License
 

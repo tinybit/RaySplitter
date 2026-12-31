@@ -1,0 +1,93 @@
+#pragma once
+
+#include "core/result.hpp"
+#include "gfx/viewport_backend.hpp"
+#include "render/registry.hpp"
+#include "render/render_engine.hpp"
+#include "scene/framebuffer.hpp"
+#include "scene/scene.hpp"
+#include "scene/undo_stack.hpp"
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace rs::editor {
+
+/// Interactive live progressive Render Output panel backed by any rs::render::IRenderEngine.
+/// Streams completed tiles to IViewportBackend::updateImageTexture at 60Hz, supports zoom/pan,
+/// pixel RGB inspection, cancellation, and atomic PNG export.
+class RenderPanel {
+public:
+    RenderPanel();
+    ~RenderPanel();
+
+    RenderPanel(const RenderPanel&) = delete;
+    RenderPanel& operator=(const RenderPanel&) = delete;
+
+    void open() noexcept { m_open = true; }
+    [[nodiscard]] bool isOpen() const noexcept { return m_open; }
+    [[nodiscard]] bool isRendering() const noexcept;
+    [[nodiscard]] bool hasImage() const noexcept {
+        return m_framebuffer.width() > 0 && m_framebuffer.height() > 0;
+    }
+
+    /// Freezes a SceneSnapshot and launches an asynchronous CPU render.
+    void startRender(const scene::Scene& scene);
+    void cancelRender() noexcept;
+
+    /// Cancels any active render and joins worker threads cleanly (called before app shutdown).
+    void shutdown();
+
+    /// Discards any pending coalesced Render Options undo snapshot (called on New/Open/Undo/Redo).
+    void resetPendingEdit() noexcept;
+
+    /// Exports the current rendered framebuffer to PNG on disk.
+    [[nodiscard]] core::Result<void> savePngToDisk(const std::filesystem::path& path) const;
+
+    /// Draws the Render Output window when open.
+    /// Sets `outRequestSavePng = true` when the user clicks "Save PNG...".
+    /// Returns true if scene render settings were mutated.
+    bool draw(scene::Scene& scene, scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
+              bool& outRequestSavePng);
+
+    [[nodiscard]] std::string statusSummary() const;
+
+private:
+    void ensureEngineSelected();
+    void syncTextureIfNeeded(gfx::IViewportBackend& backend);
+    bool drawQuickRenderOptions(scene::Scene& scene, scene::UndoStack& undoStack);
+    void flushPendingUndo(const scene::Scene& currentScene, scene::UndoStack& undoStack);
+    void trackOptionWidgetUndo(const scene::Scene& sceneBeforeWidget, bool editedThisFrame,
+                               scene::UndoStack& undoStack, const char* label);
+
+    bool m_open = false;
+    std::vector<render::RenderEngineInfo> m_engines;
+    size_t m_selectedEngineIndex = 0;
+
+    // Declare m_framebuffer BEFORE m_engine so reverse member destruction unconditionally joins
+    // worker threads before destroying the framebuffer they write to.
+    scene::Framebuffer m_framebuffer;
+    std::unique_ptr<render::IRenderEngine> m_engine;
+
+    std::vector<uint8_t> m_stagingRgba8;
+    uint32_t m_textureWidth = 0;
+    uint32_t m_textureHeight = 0;
+    uint64_t m_uploadedRevision = 0;
+    gfx::ViewportTexture m_displayTexture{};
+
+    // Coalesced undo state for continuous Render Options widget drags
+    std::optional<scene::Scene> m_pendingUndoSnapshot;
+    std::string m_pendingUndoLabel;
+
+    // Viewer zoom/pan state
+    bool m_fitToWindow = true;
+    float m_zoom = 1.0f;
+    glm::vec2 m_panOffset{0.0f};
+    std::string m_lastError;
+};
+
+} // namespace rs::editor

@@ -3,6 +3,8 @@
 #include <atomic>
 #include <cstdint>
 #include <glm/glm.hpp>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -10,6 +12,7 @@ namespace rs::scene {
 
 /// Linear HDR accumulation buffer + tonemapped sRGB RGBA8 display buffer.
 /// Shared contract between IRenderEngine (Epic 2+) and IViewportBackend::updateImageTexture.
+/// Thread-safe for concurrent worker writeTile() calls and UI copyRgba8() / sampleLinearPixel().
 class Framebuffer {
 public:
     Framebuffer() = default;
@@ -19,10 +22,27 @@ public:
     void clear(const glm::vec3& linearColor = glm::vec3{0.0f});
 
     /// Writes a single linear RGB pixel and updates the corresponding sRGB RGBA8 texel.
+    /// Intended for single-threaded callers; multithreaded engines should use writeTile().
     void setPixelLinear(uint32_t x, uint32_t y, const glm::vec3& linearRgb);
 
-    /// Converts all linear RGB pixels into sRGB RGBA8 and bumps the revision counter.
-    void resolveToRgba8();
+    /// Thread-safely commits a rendered rectangular tile (row-major, tileWidth * tileHeight),
+    /// applying exposure, optional ACES filmic tone mapping, and IEC 61966-2-1 linear-to-sRGB
+    /// encoding into RGBA8, then increments the revision counter.
+    void writeTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uint32_t tileHeight,
+                   std::span<const glm::vec3> linearTile, float exposure = 1.0f,
+                   bool acesToneMap = false);
+
+    /// Converts all linear RGB pixels into sRGB RGBA8 (with optional exposure & ACES tone mapping)
+    /// and bumps the revision counter.
+    void resolveToRgba8(float exposure = 1.0f, bool acesToneMap = false);
+
+    /// Thread-safely copies the current RGBA8 buffer and dimensions for UI upload or PNG export.
+    /// Returns false if the framebuffer is empty (width == 0 || height == 0).
+    [[nodiscard]] bool copyRgba8(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,
+                                 uint32_t& outHeight) const;
+
+    /// Thread-safely reads a single linear HDR pixel (used by RenderPanel pixel inspector).
+    [[nodiscard]] std::optional<glm::vec3> sampleLinearPixel(uint32_t x, uint32_t y) const;
 
     void bumpRevision() noexcept { m_revision.fetch_add(1, std::memory_order_release); }
 
@@ -36,6 +56,7 @@ public:
     [[nodiscard]] std::span<const uint8_t> rgba8Pixels() const noexcept { return m_rgba8; }
 
 private:
+    mutable std::mutex m_mutex;
     uint32_t m_width = 0;
     uint32_t m_height = 0;
     std::vector<glm::vec3> m_linearRgb;

@@ -32,6 +32,19 @@ struct RenderSettings {
     uint32_t maxDepth = 5;
     glm::vec3 backgroundColor{0.08f, 0.09f, 0.11f};
 
+    // Shading, environment, fog, and tone-mapping controls (persisted with safe v1 defaults)
+    bool useSkyGradient = true;
+    float ambientStrength = 0.12f;
+    bool enableShadows = true;
+    bool enableReflections = true;
+    bool enableRefractions = true;
+    bool enableFog = false;
+    float fogDensity = 0.04f;
+    glm::vec3 fogColor{0.10f, 0.12f, 0.16f};
+    float exposure = 1.0f;
+    bool acesToneMap = true;
+    uint32_t threadCount = 0; // 0 = auto (hardware_concurrency)
+
     [[nodiscard]] float aspectRatio() const noexcept {
         return height > 0 ? static_cast<float>(width) / static_cast<float>(height) : 16.0f / 9.0f;
     }

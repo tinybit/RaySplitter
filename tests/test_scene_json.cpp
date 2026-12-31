@@ -37,6 +37,20 @@ void requireSceneEquivalent(const rs::scene::Scene& actual, const rs::scene::Sce
     REQUIRE(actualSettings.samplesPerPixel == expectedSettings.samplesPerPixel);
     REQUIRE(actualSettings.maxDepth == expectedSettings.maxDepth);
     requireVec3Near(actualSettings.backgroundColor, expectedSettings.backgroundColor);
+    REQUIRE(actualSettings.useSkyGradient == expectedSettings.useSkyGradient);
+    REQUIRE(actualSettings.ambientStrength ==
+            Catch::Approx(expectedSettings.ambientStrength).margin(kFloatMargin));
+    REQUIRE(actualSettings.enableShadows == expectedSettings.enableShadows);
+    REQUIRE(actualSettings.enableReflections == expectedSettings.enableReflections);
+    REQUIRE(actualSettings.enableRefractions == expectedSettings.enableRefractions);
+    REQUIRE(actualSettings.enableFog == expectedSettings.enableFog);
+    REQUIRE(actualSettings.fogDensity ==
+            Catch::Approx(expectedSettings.fogDensity).margin(kFloatMargin));
+    requireVec3Near(actualSettings.fogColor, expectedSettings.fogColor);
+    REQUIRE(actualSettings.exposure ==
+            Catch::Approx(expectedSettings.exposure).margin(kFloatMargin));
+    REQUIRE(actualSettings.acesToneMap == expectedSettings.acesToneMap);
+    REQUIRE(actualSettings.threadCount == expectedSettings.threadCount);
 
     // Render camera
     const auto& actualCam = actual.renderCamera();
@@ -147,11 +161,23 @@ TEST_CASE("Scene JSON round-trips default scene accurately", "[io][scene_json]")
 TEST_CASE("Scene JSON round-trips all primitives, lights, and orthographic camera",
           "[io][scene_json]") {
     rs::scene::Scene scene;
-    scene.renderSettings().width = 1920;
-    scene.renderSettings().height = 1080;
-    scene.renderSettings().samplesPerPixel = 16;
-    scene.renderSettings().maxDepth = 8;
-    scene.renderSettings().backgroundColor = {0.15f, 0.25f, 0.35f};
+    auto& settings = scene.renderSettings();
+    settings.width = 1920;
+    settings.height = 1080;
+    settings.samplesPerPixel = 16;
+    settings.maxDepth = 8;
+    settings.backgroundColor = {0.15f, 0.25f, 0.35f};
+    settings.useSkyGradient = false;
+    settings.ambientStrength = 0.25f;
+    settings.enableShadows = false;
+    settings.enableReflections = false;
+    settings.enableRefractions = false;
+    settings.enableFog = true;
+    settings.fogDensity = 0.085f;
+    settings.fogColor = {0.42f, 0.53f, 0.64f};
+    settings.exposure = 1.75f;
+    settings.acesToneMap = false;
+    settings.threadCount = 6;
 
     auto& cam = scene.renderCamera();
     cam.projection = rs::scene::ProjectionType::Orthographic;
@@ -500,4 +526,56 @@ TEST_CASE("Deserialization accepts case-insensitive enum names and minimal JSON"
     REQUIRE(scene.lights().size() == 1);
     REQUIRE(scene.lights()[0].type == rs::scene::LightType::Directional);
     REQUIRE(scene.lights()[0].id.valid());
+}
+
+TEST_CASE("Legacy v1 renderSettings JSON loads cleanly with Epic 2 defaults", "[io][scene_json]") {
+    constexpr std::string_view kLegacyV1Json = R"({
+        "schemaVersion": 1,
+        "app": "RaySplitter",
+        "renderSettings": {
+            "width": 640,
+            "height": 480,
+            "samplesPerPixel": 2,
+            "maxDepth": 4,
+            "backgroundColor": [0.1, 0.2, 0.3]
+        }
+    })";
+
+    const auto res = rs::io::deserializeSceneFromJson(kLegacyV1Json);
+    REQUIRE(res.isOk());
+
+    const rs::scene::RenderSettings defaults{};
+    const auto& loaded = res.value().renderSettings();
+    REQUIRE(loaded.width == 640);
+    REQUIRE(loaded.height == 480);
+    REQUIRE(loaded.samplesPerPixel == 2);
+    REQUIRE(loaded.maxDepth == 4);
+    requireVec3Near(loaded.backgroundColor, glm::vec3{0.1f, 0.2f, 0.3f});
+
+    REQUIRE(loaded.useSkyGradient == defaults.useSkyGradient);
+    REQUIRE(loaded.ambientStrength == Catch::Approx(defaults.ambientStrength).margin(kFloatMargin));
+    REQUIRE(loaded.enableShadows == defaults.enableShadows);
+    REQUIRE(loaded.enableReflections == defaults.enableReflections);
+    REQUIRE(loaded.enableRefractions == defaults.enableRefractions);
+    REQUIRE(loaded.enableFog == defaults.enableFog);
+    REQUIRE(loaded.fogDensity == Catch::Approx(defaults.fogDensity).margin(kFloatMargin));
+    requireVec3Near(loaded.fogColor, defaults.fogColor);
+    REQUIRE(loaded.exposure == Catch::Approx(defaults.exposure).margin(kFloatMargin));
+    REQUIRE(loaded.acesToneMap == defaults.acesToneMap);
+    REQUIRE(loaded.threadCount == defaults.threadCount);
+
+    SECTION("Invalid types on Epic 2 renderSettings fields are rejected") {
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "renderSettings": {"enableFog": "yes"}})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "renderSettings": {"fogColor": [0.1, 0.2]}})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "renderSettings": {"threadCount": -2}})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "renderSettings": {"exposure": 1e50}})")
+                    .isErr());
+    }
 }

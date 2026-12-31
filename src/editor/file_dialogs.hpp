@@ -13,6 +13,7 @@ namespace rs::editor {
 enum class FileDialogAction {
     OpenScene,
     SaveScene,
+    SavePng,
 };
 
 struct FileDialogResult {
@@ -31,6 +32,7 @@ public:
 
     void requestOpenScene(SDL_Window* window, const std::filesystem::path& defaultDir = {});
     void requestSaveScene(SDL_Window* window, const std::filesystem::path& defaultPath = {});
+    void requestSavePng(SDL_Window* window, const std::filesystem::path& defaultPath = {});
 
     [[nodiscard]] std::optional<FileDialogResult> pollResult();
 

@@ -60,76 +60,74 @@ endfunction()
 
 # ------------------------------------------------------------------------------
 # Pinned Third-Party Dependencies
-# Uses prebuilt CONFIG packages from RS_DEPS_PREFIX / CMAKE_PREFIX_PATH when available
-# (~0.2s configure, zero SDL3 probes), seamlessly falling back to FetchContent otherwise.
+# When RS_DEPS_PREFIX is set (CI / GHCR image / shared local worktree prefix), resolve exact
+# pinned CONFIG packages strictly from RS_DEPS_PREFIX (~1s configure, zero SDL3 probes).
+# Otherwise fall back to pinned FetchContent archives so local builds work with zero setup and
+# never accidentally pick up mismatched system/Homebrew dynamic libraries.
 # ------------------------------------------------------------------------------
-set(SDL_SHARED OFF CACHE BOOL "" FORCE)
-set(SDL_STATIC ON CACHE BOOL "" FORCE)
-set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
-set(SDL_TESTS OFF CACHE BOOL "" FORCE)
-set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(SDL_AUDIO OFF CACHE BOOL "" FORCE)
-set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
-set(SDL_JOYSTICK OFF CACHE BOOL "" FORCE)
-set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
-set(SDL_SENSOR OFF CACHE BOOL "" FORCE)
-
-FetchContent_Declare(
-    SDL3
-    URL "${RS_DEP_SDL3_URL}"
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-    FIND_PACKAGE_ARGS CONFIG
-)
-
-set(GLM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(
-    glm
-    URL "${RS_DEP_GLM_URL}"
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-    FIND_PACKAGE_ARGS CONFIG
-)
-
-set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
-FetchContent_Declare(
-    nlohmann_json
-    URL "${RS_DEP_NLOHMANN_JSON_URL}"
-    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-    FIND_PACKAGE_ARGS CONFIG
-)
-
-# Dear ImGui & ImGuizmo: prefer pre-unpacked sources inside RS_DEPS_PREFIX, else FetchContent.
 if(RS_DEPS_PREFIX AND EXISTS "${RS_DEPS_PREFIX}/share/raysplitter-sources/imgui/imgui.cpp")
+    find_package(SDL3 CONFIG REQUIRED NO_DEFAULT_PATH PATHS "${RS_DEPS_PREFIX}")
+    find_package(glm CONFIG REQUIRED NO_DEFAULT_PATH PATHS "${RS_DEPS_PREFIX}")
+    find_package(nlohmann_json CONFIG REQUIRED NO_DEFAULT_PATH PATHS "${RS_DEPS_PREFIX}")
+    if(RS_BUILD_TESTS)
+        find_package(Catch2 3 CONFIG REQUIRED NO_DEFAULT_PATH PATHS "${RS_DEPS_PREFIX}")
+    endif()
     set(imgui_SOURCE_DIR "${RS_DEPS_PREFIX}/share/raysplitter-sources/imgui")
+    set(imguizmo_SOURCE_DIR "${RS_DEPS_PREFIX}/share/raysplitter-sources/imguizmo")
 else()
+    set(SDL_SHARED OFF CACHE BOOL "" FORCE)
+    set(SDL_STATIC ON CACHE BOOL "" FORCE)
+    set(SDL_TEST_LIBRARY OFF CACHE BOOL "" FORCE)
+    set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+    set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(SDL_AUDIO OFF CACHE BOOL "" FORCE)
+    set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
+    set(SDL_JOYSTICK OFF CACHE BOOL "" FORCE)
+    set(SDL_HAPTIC OFF CACHE BOOL "" FORCE)
+    set(SDL_SENSOR OFF CACHE BOOL "" FORCE)
+
+    FetchContent_Declare(
+        SDL3
+        URL "${RS_DEP_SDL3_URL}"
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+
+    set(GLM_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        glm
+        URL "${RS_DEP_GLM_URL}"
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+
+    set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+        nlohmann_json
+        URL "${RS_DEP_NLOHMANN_JSON_URL}"
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+
     FetchContent_Declare(
         imgui
         URL "${RS_DEP_IMGUI_URL}"
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
-    FetchContent_MakeAvailable(imgui)
-endif()
 
-if(RS_DEPS_PREFIX AND EXISTS "${RS_DEPS_PREFIX}/share/raysplitter-sources/imguizmo/src/ImGuizmo.cpp")
-    set(imguizmo_SOURCE_DIR "${RS_DEPS_PREFIX}/share/raysplitter-sources/imguizmo")
-else()
     FetchContent_Declare(
         imguizmo
         URL "${RS_DEP_IMGUIZMO_URL}"
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE
     )
-    FetchContent_MakeAvailable(imguizmo)
-endif()
 
-if(RS_BUILD_TESTS)
-    FetchContent_Declare(
-        Catch2
-        URL "${RS_DEP_CATCH2_URL}"
-        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-        FIND_PACKAGE_ARGS 3 CONFIG
-    )
-    FetchContent_MakeAvailable(SDL3 glm nlohmann_json Catch2)
-else()
-    FetchContent_MakeAvailable(SDL3 glm nlohmann_json)
+    if(RS_BUILD_TESTS)
+        FetchContent_Declare(
+            Catch2
+            URL "${RS_DEP_CATCH2_URL}"
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        )
+        FetchContent_MakeAvailable(SDL3 glm nlohmann_json imgui imguizmo Catch2)
+    else()
+        FetchContent_MakeAvailable(SDL3 glm nlohmann_json imgui imguizmo)
+    endif()
 endif()
 
 # ------------------------------------------------------------------------------
@@ -193,14 +191,53 @@ add_library(rs_scene STATIC
 target_link_libraries(rs_scene PUBLIC rs_core)
 rs_apply_warnings(rs_scene)
 
+# Header-only stb_image_write wrapper (SYSTEM include keeps third-party warnings silent)
+add_library(rs_stb INTERFACE)
+target_include_directories(rs_stb SYSTEM INTERFACE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/stb
+)
+
 # ------------------------------------------------------------------------------
-# Layer 3: rs_io (depends strictly on rs_scene + nlohmann_json)
+# Layer 3: rs_io (depends strictly on rs_scene + nlohmann_json + stb)
 # ------------------------------------------------------------------------------
 add_library(rs_io STATIC
     src/io/scene_json.cpp
+    src/io/image_io.cpp
 )
-target_link_libraries(rs_io PUBLIC rs_scene nlohmann_json::nlohmann_json)
+target_link_libraries(rs_io
+    PUBLIC
+    rs_scene
+    nlohmann_json::nlohmann_json
+    PRIVATE
+    rs_stb
+)
 rs_apply_warnings(rs_io)
+
+# ------------------------------------------------------------------------------
+# Layer 4b: rs_render_api (Swappable ray-tracing engine seam — 100% headless)
+# ------------------------------------------------------------------------------
+add_library(rs_render_api STATIC
+    src/render/scene_snapshot.cpp
+)
+target_link_libraries(rs_render_api PUBLIC rs_scene)
+rs_apply_warnings(rs_render_api)
+
+# ------------------------------------------------------------------------------
+# Layer 4b Engine: rs_render_whitted (Multithreaded CPU Whitted/Blinn-Phong)
+# ------------------------------------------------------------------------------
+find_package(Threads REQUIRED)
+
+add_library(rs_render_whitted STATIC
+    src/render/engines/whitted_cpu/whitted_cpu_engine.cpp
+    src/render/registry.cpp
+)
+target_link_libraries(rs_render_whitted
+    PUBLIC
+    rs_render_api
+    PRIVATE
+    Threads::Threads
+)
+rs_apply_warnings(rs_render_whitted)
 
 # ------------------------------------------------------------------------------
 # Layer 4a: rs_gfx_api (Viewport backend interface — zero OpenGL/Metal/Vulkan)
@@ -248,18 +285,20 @@ endif()
 rs_apply_warnings(rs_gfx_opengl)
 
 # ------------------------------------------------------------------------------
-# Layer 5: rs_editor (depends ONLY on scene, io, gfx_api, imgui, imguizmo)
+# Layer 5: rs_editor (depends ONLY on scene, io, render_api, gfx_api, imgui, imguizmo)
 # ------------------------------------------------------------------------------
 add_library(rs_editor STATIC
     src/editor/file_dialogs.cpp
     src/editor/quad_viewport.cpp
     src/editor/hierarchy_panel.cpp
     src/editor/inspector_panel.cpp
+    src/editor/render_panel.cpp
     src/editor/editor_app.cpp
 )
 target_link_libraries(rs_editor PUBLIC
     rs_scene
     rs_io
+    rs_render_api
     rs_gfx_api
     rs_imguizmo
 )
@@ -307,8 +346,21 @@ endif()
 target_link_libraries(raysplitter PRIVATE
     rs_editor
     rs_gfx_opengl
+    rs_render_whitted
 )
 rs_apply_warnings(raysplitter)
+
+# ------------------------------------------------------------------------------
+# Layer 6b: Headless CLI Renderer (zero SDL, ImGui, or GPU dependency)
+# ------------------------------------------------------------------------------
+add_executable(raysplitter-cli
+    src/cli/main.cpp
+)
+target_link_libraries(raysplitter-cli PRIVATE
+    rs_io
+    rs_render_whitted
+)
+rs_apply_warnings(raysplitter-cli)
 
 # ------------------------------------------------------------------------------
 # Headless Unit Tests (zero SDL, ImGui, or GPU dependency)
@@ -322,9 +374,12 @@ if(RS_BUILD_TESTS)
         tests/test_picking.cpp
         tests/test_undo_stack.cpp
         tests/test_scene_json.cpp
+        tests/test_image_io.cpp
+        tests/test_whitted_render.cpp
     )
     target_link_libraries(rs_tests PRIVATE
         rs_io
+        rs_render_whitted
         Catch2::Catch2WithMain
     )
     rs_apply_warnings(rs_tests)

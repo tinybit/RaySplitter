@@ -632,6 +632,132 @@ bool InspectorPanel::drawRenderSettingsSection(scene::Scene& scene, scene::UndoS
         trackWidgetUndo(before, edited, undoStack, "Edit Background Color");
     }
 
+    ImGui::Spacing();
+    ImGui::Separator();
+
+    // Environment & Shading
+    {
+        bool useSky = rs.useSkyGradient;
+        if (ImGui::Checkbox("Sky Gradient", &useSky)) {
+            undoStack.pushUndoState(scene, useSky ? "Enable Sky Gradient" : "Disable Sky Gradient");
+            rs.useSkyGradient = useSky;
+            mutated = true;
+        }
+    }
+
+    {
+        const scene::Scene before = scene;
+        const bool edited =
+            ImGui::SliderFloat("Ambient Strength", &rs.ambientStrength, 0.0f, 1.0f, "%.2f");
+        if (edited) {
+            rs.ambientStrength = std::clamp(rs.ambientStrength, 0.0f, 1.0f);
+            mutated = true;
+        }
+        trackWidgetUndo(before, edited, undoStack, "Edit Ambient Strength");
+    }
+
+    {
+        bool shadows = rs.enableShadows;
+        if (ImGui::Checkbox("Shadows", &shadows)) {
+            undoStack.pushUndoState(scene, shadows ? "Enable Shadows" : "Disable Shadows");
+            rs.enableShadows = shadows;
+            mutated = true;
+        }
+    }
+
+    {
+        bool reflections = rs.enableReflections;
+        if (ImGui::Checkbox("Reflections", &reflections)) {
+            undoStack.pushUndoState(scene,
+                                    reflections ? "Enable Reflections" : "Disable Reflections");
+            rs.enableReflections = reflections;
+            mutated = true;
+        }
+    }
+
+    {
+        bool refractions = rs.enableRefractions;
+        if (ImGui::Checkbox("Refractions", &refractions)) {
+            undoStack.pushUndoState(scene,
+                                    refractions ? "Enable Refractions" : "Disable Refractions");
+            rs.enableRefractions = refractions;
+            mutated = true;
+        }
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+
+    // Atmosphere (Distance Fog)
+    {
+        bool enableFog = rs.enableFog;
+        if (ImGui::Checkbox("Distance Fog", &enableFog)) {
+            undoStack.pushUndoState(scene,
+                                    enableFog ? "Enable Distance Fog" : "Disable Distance Fog");
+            rs.enableFog = enableFog;
+            mutated = true;
+        }
+    }
+
+    ImGui::BeginDisabled(!rs.enableFog);
+    {
+        const scene::Scene before = scene;
+        const bool edited =
+            ImGui::DragFloat("Fog Density", &rs.fogDensity, 0.005f, 0.0f, 2.0f, "%.3f");
+        if (edited) {
+            rs.fogDensity = std::clamp(rs.fogDensity, 0.0f, 5.0f);
+            mutated = true;
+        }
+        trackWidgetUndo(before, edited, undoStack, "Edit Fog Density");
+    }
+
+    {
+        const scene::Scene before = scene;
+        const bool edited = ImGui::ColorEdit3("Fog Color", glm::value_ptr(rs.fogColor));
+        if (edited) {
+            mutated = true;
+        }
+        trackWidgetUndo(before, edited, undoStack, "Edit Fog Color");
+    }
+    ImGui::EndDisabled();
+
+    ImGui::Spacing();
+    ImGui::Separator();
+
+    // Tone Mapping & Threading
+    {
+        const scene::Scene before = scene;
+        const bool edited = ImGui::DragFloat("Exposure", &rs.exposure, 0.02f, 0.05f, 10.0f, "%.2f");
+        if (edited) {
+            rs.exposure = std::clamp(rs.exposure, 0.05f, 10.0f);
+            mutated = true;
+        }
+        trackWidgetUndo(before, edited, undoStack, "Edit Exposure");
+    }
+
+    {
+        bool aces = rs.acesToneMap;
+        if (ImGui::Checkbox("ACES Tone Map", &aces)) {
+            undoStack.pushUndoState(scene, aces ? "Enable ACES Tone Map" : "Disable ACES Tone Map");
+            rs.acesToneMap = aces;
+            mutated = true;
+        }
+    }
+
+    {
+        int threads = static_cast<int>(rs.threadCount);
+        const scene::Scene before = scene;
+        const bool edited = ImGui::DragInt("Threads (0 = Auto)", &threads, 0.25f, 0, 256);
+        if (edited) {
+            rs.threadCount = static_cast<uint32_t>(std::clamp(threads, 0, 256));
+            mutated = true;
+        }
+        trackWidgetUndo(before, edited, undoStack, "Edit Thread Count");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Number of CPU worker threads (0 uses all available cores)");
+        }
+    }
+
     ImGui::PopID();
     return mutated;
 }

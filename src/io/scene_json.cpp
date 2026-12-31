@@ -183,6 +183,22 @@ constexpr std::string_view kAppName = "RaySplitter";
     if (!bgRes) {
         return bgRes;
     }
+    auto ambientRes = finiteFloatToJson(settings.ambientStrength, "renderSettings.ambientStrength");
+    if (!ambientRes) {
+        return core::Result<Json>::err(ambientRes.error());
+    }
+    auto fogDensityRes = finiteFloatToJson(settings.fogDensity, "renderSettings.fogDensity");
+    if (!fogDensityRes) {
+        return core::Result<Json>::err(fogDensityRes.error());
+    }
+    auto fogColorRes = vec3ToJson(settings.fogColor, "renderSettings.fogColor");
+    if (!fogColorRes) {
+        return fogColorRes;
+    }
+    auto exposureRes = finiteFloatToJson(settings.exposure, "renderSettings.exposure");
+    if (!exposureRes) {
+        return core::Result<Json>::err(exposureRes.error());
+    }
 
     Json out = Json::object();
     out["width"] = settings.width;
@@ -190,6 +206,17 @@ constexpr std::string_view kAppName = "RaySplitter";
     out["samplesPerPixel"] = settings.samplesPerPixel;
     out["maxDepth"] = settings.maxDepth;
     out["backgroundColor"] = std::move(bgRes).value();
+    out["useSkyGradient"] = settings.useSkyGradient;
+    out["ambientStrength"] = ambientRes.value();
+    out["enableShadows"] = settings.enableShadows;
+    out["enableReflections"] = settings.enableReflections;
+    out["enableRefractions"] = settings.enableRefractions;
+    out["enableFog"] = settings.enableFog;
+    out["fogDensity"] = fogDensityRes.value();
+    out["fogColor"] = std::move(fogColorRes).value();
+    out["exposure"] = exposureRes.value();
+    out["acesToneMap"] = settings.acesToneMap;
+    out["threadCount"] = settings.threadCount;
     return core::Result<Json>::ok(std::move(out));
 }
 
@@ -564,6 +591,42 @@ constexpr std::string_view kAppName = "RaySplitter";
         return core::Result<scene::RenderSettings>::err(res.error());
     }
     if (auto res = readOptionalVec3(obj, "backgroundColor", settings.backgroundColor, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalBool(obj, "useSkyGradient", settings.useSkyGradient, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalFloat(obj, "ambientStrength", settings.ambientStrength, kCtx);
+        !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalBool(obj, "enableShadows", settings.enableShadows, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalBool(obj, "enableReflections", settings.enableReflections, kCtx);
+        !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalBool(obj, "enableRefractions", settings.enableRefractions, kCtx);
+        !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalBool(obj, "enableFog", settings.enableFog, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalFloat(obj, "fogDensity", settings.fogDensity, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalVec3(obj, "fogColor", settings.fogColor, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalFloat(obj, "exposure", settings.exposure, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalBool(obj, "acesToneMap", settings.acesToneMap, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalUInt32(obj, "threadCount", settings.threadCount, kCtx); !res) {
         return core::Result<scene::RenderSettings>::err(res.error());
     }
     return core::Result<scene::RenderSettings>::ok(settings);

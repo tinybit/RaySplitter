@@ -66,11 +66,20 @@ constexpr int kMinWindowHeight = 600;
     return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
 
-[[nodiscard]] bool hasJsonExtension(const std::filesystem::path& path) {
+[[nodiscard]] bool hasExtensionInsensitive(const std::filesystem::path& path,
+                                           std::string_view expectedLowerExt) {
     std::string ext = pathToUtf8String(path.extension());
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    return ext == ".json";
+    return ext == expectedLowerExt;
+}
+
+[[nodiscard]] bool hasJsonExtension(const std::filesystem::path& path) {
+    return hasExtensionInsensitive(path, ".json");
+}
+
+[[nodiscard]] bool hasPngExtension(const std::filesystem::path& path) {
+    return hasExtensionInsensitive(path, ".png");
 }
 
 } // namespace
@@ -167,7 +176,6 @@ int EditorApp::run() {
         drawMainMenuBar();
         drawDockspaceAndPanels();
         drawStatusBar();
-        drawRenderStubModal();
 
         m_backend->endFrame();
     }
@@ -177,6 +185,8 @@ int EditorApp::run() {
 
 void EditorApp::shutdown() {
     m_running = false;
+    // Stop and join ray-tracer worker threads before tearing down the viewport backend / GPU.
+    m_renderPanel.shutdown();
     if (m_backend) {
         m_backend->shutdown();
         m_backend.reset();
@@ -213,14 +223,14 @@ void EditorApp::handleSdlEvent(const SDL_Event& event) {
 
 void EditorApp::handleGlobalShortcuts() {
     const ImGuiIO& io = ImGui::GetIO();
-    if (io.WantTextInput || m_showRenderStubModal || m_quadViewport.isGizmoActive()) {
+    if (io.WantTextInput || m_quadViewport.isGizmoActive()) {
         return;
     }
 
     const bool primaryMod = io.ConfigMacOSXBehaviors ? io.KeySuper : io.KeyCtrl;
     const bool noMods = !primaryMod && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt && !io.KeyShift;
 
-    // File & Edit shortcuts (Cmd on macOS, Ctrl on Windows/Linux)
+    // File, Edit & Render shortcuts (Cmd on macOS, Ctrl on Windows/Linux)
     if (primaryMod && !io.KeyAlt) {
         if (!io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_N, false)) {
             actionNewScene();
@@ -254,6 +264,10 @@ void EditorApp::handleGlobalShortcuts() {
             actionDuplicateSelected();
             return;
         }
+        if (!io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_R, false)) {
+            actionRenderScene();
+            return;
+        }
     }
 
     // Viewport maximize / quad toggle: Alt+W
@@ -274,8 +288,13 @@ void EditorApp::handleGlobalShortcuts() {
         return;
     }
 
-    if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) ||
-        ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) {
+    if (ImGui::IsKeyPressed(ImGuiKey_F9, false)) {
+        actionRenderScene();
+    } else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && m_renderPanel.isRendering()) {
+        m_renderPanel.cancelRender();
+        m_statusMessage = "Cancelling render...";
+    } else if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) ||
+               ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) {
         actionDeleteSelected();
     } else if (ImGui::IsKeyPressed(ImGuiKey_Q, false)) {
         m_quadViewport.setTool(GizmoTool::Select);
@@ -409,8 +428,19 @@ void EditorApp::drawMainMenuBar() {
     }
 
     if (ImGui::BeginMenu("Render")) {
-        if (ImGui::MenuItem("Render Scene...")) {
-            m_showRenderStubModal = true;
+        if (ImGui::MenuItem("Render Scene", mac ? "Cmd+R / F9" : "Ctrl+R / F9")) {
+            actionRenderScene();
+        }
+        if (ImGui::MenuItem("Open Render Output")) {
+            m_renderPanel.open();
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Cancel Render", "Esc", false, m_renderPanel.isRendering())) {
+            m_renderPanel.cancelRender();
+            m_statusMessage = "Cancelling render...";
+        }
+        if (ImGui::MenuItem("Save Render as PNG...", nullptr, false, m_renderPanel.hasImage())) {
+            actionSavePngDialog();
         }
         ImGui::EndMenu();
     }
@@ -467,9 +497,15 @@ void EditorApp::drawDockspaceAndPanels() {
     ImGui::End();
 
     bool sceneMutated = false;
+    bool requestSavePng = false;
     sceneMutated |= m_hierarchyPanel.draw(m_scene, m_selection, m_undoStack);
     sceneMutated |= m_quadViewport.draw(m_scene, m_selection, m_undoStack, *m_backend);
     sceneMutated |= m_inspectorPanel.draw(m_scene, m_selection, m_undoStack);
+    sceneMutated |= m_renderPanel.draw(m_scene, m_undoStack, *m_backend, requestSavePng);
+
+    if (requestSavePng) {
+        actionSavePngDialog();
+    }
 
     if (sceneMutated && !m_dirty) {
         m_dirty = true;
@@ -505,9 +541,17 @@ void EditorApp::drawStatusBar() {
         const std::string fileDisplay =
             m_currentFilePath.has_value() ? pathToUtf8String(*m_currentFilePath) : "Untitled";
 
+        const bool isRendering = m_renderPanel.isRendering();
+        if (!isRendering && (m_statusMessage == "Rendering scene..." ||
+                             m_statusMessage == "Cancelling render...")) {
+            m_statusMessage = m_renderPanel.statusSummary();
+        }
+        const std::string statusDisplay =
+            isRendering ? m_renderPanel.statusSummary() : m_statusMessage;
+
         ImGui::Text("%s  |  %s  |  %s  |  Snap: %s  |  %s%s  |  %s", backendName, toolName,
                     spaceName, snapText, fileDisplay.c_str(), m_dirty ? "*" : "",
-                    m_statusMessage.c_str());
+                    statusDisplay.c_str());
 
         char fpsBuf[32]{};
         std::snprintf(fpsBuf, sizeof(fpsBuf), "%.1f FPS", ImGui::GetIO().Framerate);
@@ -521,53 +565,6 @@ void EditorApp::drawStatusBar() {
     ImGui::End();
 
     ImGui::PopStyleVar(3);
-}
-
-void EditorApp::drawRenderStubModal() {
-    constexpr const char* kPopupTitle = "Render Scene - Epic 2 Preview";
-    if (m_showRenderStubModal && !ImGui::IsPopupOpen(kPopupTitle)) {
-        ImGui::OpenPopup(kPopupTitle);
-    }
-
-    const ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-    ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(460.0f, 0.0f), ImGuiCond_Appearing);
-
-    bool open = true;
-    if (ImGui::BeginPopupModal(kPopupTitle, &open, ImGuiWindowFlags_AlwaysAutoResize)) {
-        const auto& rs = m_scene.renderSettings();
-
-        ImGui::TextUnformatted("CPU Ray Tracing Hook (WhittedCpuEngine)");
-        ImGui::Separator();
-        ImGui::Spacing();
-        ImGui::TextWrapped(
-            "RaySplitter's editor shell is wired and ready for Epic 2. "
-            "WhittedCpuEngine will attach here via IRenderEngine, rendering this exact scene "
-            "snapshot and streaming progressive tiles through "
-            "IViewportBackend::updateImageTexture().");
-
-        ImGui::Spacing();
-        ImGui::Separator();
-        ImGui::Text("Objects:         %zu", m_scene.objects().size());
-        ImGui::Text("Lights:          %zu", m_scene.lights().size());
-        ImGui::Text("Materials:       %zu", m_scene.materials().size());
-        ImGui::Text("Resolution:      %u x %u (aspect %.3f)", rs.width, rs.height,
-                    rs.aspectRatio());
-        ImGui::Text("Samples / Pixel: %u", rs.samplesPerPixel);
-        ImGui::Text("Max Ray Depth:   %u", rs.maxDepth);
-
-        ImGui::Spacing();
-        if (ImGui::Button("Close", ImVec2(120.0f, 0.0f)) ||
-            ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-            m_showRenderStubModal = false;
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
-    }
-
-    if (!open) {
-        m_showRenderStubModal = false;
-    }
 }
 
 void EditorApp::processCompletedFileDialogs() {
@@ -590,6 +587,18 @@ void EditorApp::processCompletedFileDialogs() {
                 savePath += ".scene.json";
             }
             saveSceneToDisk(savePath);
+        } else if (dialogResult->action == FileDialogAction::SavePng) {
+            std::filesystem::path pngPath = dialogResult->path;
+            if (!hasPngExtension(pngPath)) {
+                pngPath += ".png";
+            }
+            const auto saveResult = m_renderPanel.savePngToDisk(pngPath);
+            if (saveResult.isErr()) {
+                core::logError("ImageIO", saveResult.error());
+                m_statusMessage = "PNG export failed: " + saveResult.error();
+            } else {
+                m_statusMessage = "Saved PNG: " + pathToUtf8String(pngPath.filename());
+            }
         }
     }
 }
@@ -608,6 +617,7 @@ void EditorApp::updateWindowTitle() {
 void EditorApp::actionNewScene() {
     m_quadViewport.cancelActiveInteractions();
     m_inspectorPanel.resetPendingEdit(true);
+    m_renderPanel.resetPendingEdit();
     m_scene = scene::Scene::createDefaultScene();
     m_selection = {};
     m_undoStack.clear();
@@ -641,6 +651,34 @@ void EditorApp::actionSaveSceneAsDialog() {
     m_fileDialogs.requestSaveScene(m_window, defaultPath);
 }
 
+void EditorApp::actionSavePngDialog() {
+    std::filesystem::path defaultPath("render.png");
+    if (m_currentFilePath.has_value()) {
+        std::filesystem::path stem = m_currentFilePath->stem();
+        // Strip the ".scene" suffix from "*.scene.json" so "demo.scene.json" -> "demo.png".
+        if (hasExtensionInsensitive(stem, ".scene") && !stem.stem().empty()) {
+            stem = stem.stem();
+        }
+        if (!stem.empty()) {
+            std::filesystem::path pngName = stem;
+            pngName += ".png";
+            defaultPath = m_currentFilePath->parent_path().empty()
+                              ? pngName
+                              : (m_currentFilePath->parent_path() / pngName);
+        }
+    }
+    m_fileDialogs.requestSavePng(m_window, defaultPath);
+}
+
+void EditorApp::actionRenderScene() {
+    m_renderPanel.startRender(m_scene);
+    if (m_renderPanel.isRendering()) {
+        m_statusMessage = "Rendering scene...";
+    } else {
+        m_statusMessage = m_renderPanel.statusSummary();
+    }
+}
+
 void EditorApp::actionDuplicateSelected() {
     if (m_selection.kind == scene::SelectionKind::Object) {
         scene::Scene before = m_scene;
@@ -668,6 +706,7 @@ void EditorApp::actionDuplicateSelected() {
 void EditorApp::actionDeleteSelected() {
     m_quadViewport.cancelActiveInteractions();
     m_inspectorPanel.resetPendingEdit(false);
+    m_renderPanel.resetPendingEdit();
     if (m_selection.kind == scene::SelectionKind::Object) {
         scene::Scene before = m_scene;
         if (m_scene.removeObject(core::ObjectId{m_selection.id})) {
@@ -692,6 +731,7 @@ void EditorApp::actionDeleteSelected() {
 void EditorApp::actionUndo() {
     m_quadViewport.cancelActiveInteractions();
     m_inspectorPanel.resetPendingEdit(false);
+    m_renderPanel.resetPendingEdit();
     if (!m_undoStack.canUndo()) {
         return;
     }
@@ -713,6 +753,7 @@ void EditorApp::actionUndo() {
 void EditorApp::actionRedo() {
     m_quadViewport.cancelActiveInteractions();
     m_inspectorPanel.resetPendingEdit(false);
+    m_renderPanel.resetPendingEdit();
     if (!m_undoStack.canRedo()) {
         return;
     }
@@ -741,6 +782,7 @@ void EditorApp::loadSceneFromDisk(const std::filesystem::path& path) {
 
     m_quadViewport.cancelActiveInteractions();
     m_inspectorPanel.resetPendingEdit(true);
+    m_renderPanel.resetPendingEdit();
     m_scene = std::move(loadResult.value());
     m_selection = {};
     m_undoStack.clear();
