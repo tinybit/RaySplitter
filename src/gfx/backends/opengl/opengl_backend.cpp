@@ -484,6 +484,9 @@ core::Result<void> OpenGLBackend::init(SDL_Window* window) {
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    // Only allow dragging windows from their title bar / tab so dragging gizmos or panning inside
+    // 3D viewports never grabs or undocks the Viewports panel.
+    io.ConfigWindowsMoveFromTitleBarOnly = true;
 
     // On macOS Retina, DisplaySize is in logical points while DisplayFramebufferScale is 2.0,
     // so displayScale / pixelDensity stays 1.0 (avoiding 2x overscaling). On Windows HiDPI,

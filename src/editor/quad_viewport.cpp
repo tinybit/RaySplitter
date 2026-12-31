@@ -8,6 +8,7 @@
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <imgui.h>
+#include <imgui_internal.h>
 
 // ImGuizmo requires imgui.h to be included first.
 #include <algorithm>
@@ -257,6 +258,7 @@ void QuadViewport::cancelActiveInteractions() noexcept {
         ImGuizmo::PopID();
     }
     m_gizmoWasUsing = false;
+    m_orthoRotDragging = false;
     m_preDragSnapshot.reset();
     m_leftPanArmedSlot.reset();
     m_leftPanActive = false;
@@ -300,8 +302,23 @@ void QuadViewport::syncPerspectiveOrbitCamera(ViewportPaneState& pane) const {
 
 bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
                         scene::UndoStack& undoStack, gfx::IViewportBackend& backend) {
-    // Must be called once per frame outside any ImGui::Begin() window before Manipulate().
+    // Pin ImGuizmo's hidden overlay window to the main viewport so multi-viewport mode never
+    // spawns an independent invisible OS window, and configure comfortable handle proportions.
+    if (ImGuiViewport* mainVp = ImGui::GetMainViewport()) {
+        ImGui::SetNextWindowViewport(mainVp->ID);
+    }
     ImGuizmo::BeginFrame();
+    ImGuizmo::SetGizmoSizeClipSpace(0.16f);
+    {
+        ImGuizmo::Style& gs = ImGuizmo::GetStyle();
+        gs.TranslationLineThickness = 4.0f;
+        gs.TranslationLineArrowSize = 9.0f;
+        gs.RotationLineThickness = 3.5f;
+        gs.RotationOuterLineThickness = 2.8f;
+        gs.ScaleLineThickness = 4.0f;
+        gs.ScaleLineCircleSize = 7.0f;
+        gs.CenterCircleSize = 7.0f;
+    }
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4.0f, 4.0f));
     constexpr ImGuiWindowFlags windowFlags =
@@ -402,6 +419,16 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
         }
     }
 
+    if (m_orthoRotDragging && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        m_orthoRotDragging = false;
+        if (m_preDragSnapshot.has_value()) {
+            if (*m_preDragSnapshot != scene) {
+                undoStack.pushUndoState(std::move(*m_preDragSnapshot), "Transform");
+            }
+            m_preDragSnapshot.reset();
+        }
+    }
+
     // Finalize coalesced locked Render Camera drag undo once all navigation mouse buttons release.
     const bool anyNavButtonDown = ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
                                   ImGui::IsMouseDown(ImGuiMouseButton_Middle) ||
@@ -453,7 +480,7 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
                                                     : ImVec4(0.24f, 0.26f, 0.30f, 1.0f));
 
     constexpr ImGuiWindowFlags childFlags =
-        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoMove;
     const bool childVisible = ImGui::BeginChild(childId, ImVec2(logicalWidth, logicalHeight),
                                                 ImGuiChildFlags_Borders, childFlags);
 
@@ -581,27 +608,29 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
 
     bool sceneMutated = false;
 
-    const bool gizmoActiveBefore = m_gizmoWasUsing;
+    const bool gizmoActiveBefore = m_gizmoWasUsing || m_orthoRotDragging;
+    const uint32_t activeGizmoOwner = m_orthoRotDragging ? m_orthoRotOwnerSlot : m_gizmoOwnerSlot;
     const bool leftPanOwnsOtherPane =
         m_leftPanActive && m_leftPanArmedSlot.has_value() && (*m_leftPanArmedSlot != slot);
+    // Strictly one pane owns gizmo interaction at a time (hovered pane when idle, or active drag
+    // owner) so non-hovered panes never overwrite shared ImGuizmo hover / ring-radius state.
     const bool allowGizmoInteraction =
-        !m_leftPanActive &&
-        (m_gizmoWasUsing ? (slot == m_gizmoOwnerSlot) : (imageHovered || slot == m_activeSlot));
+        !m_leftPanActive && (gizmoActiveBefore ? (slot == activeGizmoOwner) : imageHovered);
 
     const bool gizmoDrawn =
         (m_tool != GizmoTool::Select) && !selection.isEmpty() &&
         !(selection.kind == scene::SelectionKind::RenderCamera && viewingRenderCam) &&
-        !(selection.kind == scene::SelectionKind::RenderCamera && m_tool != GizmoTool::Translate);
+        !(selection.kind == scene::SelectionKind::RenderCamera && m_tool == GizmoTool::Scale);
 
+    bool gizmoOver = false;
     if (gizmoDrawn) {
         sceneMutated |= drawGizmoForPane(slot, pane, activeCam, glm::vec2{imageMin.x, imageMin.y},
                                          glm::vec2{canvasW, canvasH}, scene, selection, undoStack,
-                                         allowGizmoInteraction);
+                                         allowGizmoInteraction, gizmoOver);
     }
 
-    const bool gizmoOver = gizmoDrawn && ImGuizmo::IsOver();
-    const bool gizmoUsing = gizmoDrawn && ImGuizmo::IsUsingAny();
-    const bool gizmoActiveAfter = m_gizmoWasUsing;
+    const bool gizmoUsing = gizmoDrawn && (ImGuizmo::IsUsingAny() || m_orthoRotDragging);
+    const bool gizmoActiveAfter = m_gizmoWasUsing || m_orthoRotDragging;
 
     // Arm 1-finger Left-drag viewport pan when a clean click starts inside this pane outside any
     // gizmo handle. Short clicks (< 4 px) fall through to CPU ray-picking on release.
@@ -868,18 +897,28 @@ bool QuadViewport::drawGizmoForPane(uint32_t slot, const ViewportPaneState& pane
                                     const scene::Camera& activeCam, glm::vec2 imageMin,
                                     glm::vec2 imageSize, scene::Scene& scene,
                                     const scene::Selection& selection, scene::UndoStack& undoStack,
-                                    bool allowInteraction) {
+                                    bool allowInteraction, bool& outGizmoHovered) {
+    outGizmoHovered = false;
     if (m_tool == GizmoTool::Select || selection.isEmpty()) {
         return false;
     }
     if (selection.kind == scene::SelectionKind::RenderCamera &&
-        ((slot == 3 && pane.lockToRenderCamera) || m_tool != GizmoTool::Translate)) {
+        ((slot == 3 && pane.lockToRenderCamera) || m_tool == GizmoTool::Scale)) {
         return false;
+    }
+
+    // Use our native 2D in-plane rotation ring for World-space Orthographic views (Top/Front/Right)
+    // so the drawn circle and clickable hit band match pixel-for-pixel and never collide with
+    // ImGuizmo's shared global mRadiusSquareCenter state from the Perspective viewport.
+    if (pane.isOrtho && m_tool == GizmoTool::Rotate && m_space == GizmoSpace::World) {
+        return drawOrthoRotationGizmo(slot, pane, activeCam, imageMin, imageSize, scene, selection,
+                                      undoStack, allowInteraction, outGizmoHovered);
     }
 
     scene::SceneObject* selectedObj = nullptr;
     scene::Light* selectedLight = nullptr;
     glm::mat4 model{1.0f};
+    float camTargetDist = 5.0f;
 
     switch (selection.kind) {
     case scene::SelectionKind::Object:
@@ -896,18 +935,47 @@ bool QuadViewport::drawGizmoForPane(uint32_t slot, const ViewportPaneState& pane
         }
         model = selectedLight->transform.modelMatrix();
         break;
-    case scene::SelectionKind::RenderCamera:
-        model = glm::translate(glm::mat4{1.0f}, scene.renderCamera().position);
+    case scene::SelectionKind::RenderCamera: {
+        const scene::Camera& rc = scene.renderCamera();
+        const glm::vec3 camRight = rc.right();
+        const glm::vec3 camUp = rc.orthoUp();
+        const glm::vec3 camBack = -rc.forward();
+        camTargetDist = std::max(0.25f, glm::length(rc.target - rc.position));
+        model = glm::mat4{1.0f};
+        model[0] = glm::vec4{camRight, 0.0f};
+        model[1] = glm::vec4{camUp, 0.0f};
+        model[2] = glm::vec4{camBack, 0.0f};
+        model[3] = glm::vec4{rc.position, 1.0f};
         break;
+    }
     case scene::SelectionKind::None:
         return false;
     }
+
+    // ImGuizmo scale operates in local space to avoid shearing rotated transforms.
+    const bool orthoWorld = pane.isOrtho && (m_space == GizmoSpace::World);
+    const ImGuizmo::MODE mode = (m_tool == GizmoTool::Scale || m_space == GizmoSpace::Local)
+                                    ? ImGuizmo::LOCAL
+                                    : ImGuizmo::WORLD;
 
     ImGuizmo::OPERATION op = ImGuizmo::TRANSLATE;
     float snapValues[3] = {m_translateSnap, m_translateSnap, m_translateSnap};
     switch (m_tool) {
     case GizmoTool::Translate:
-        op = ImGuizmo::TRANSLATE;
+        if (orthoWorld) {
+            if (pane.gridPlane == gfx::GridPlane::XZ) {
+                op =
+                    static_cast<ImGuizmo::OPERATION>(ImGuizmo::TRANSLATE_X | ImGuizmo::TRANSLATE_Z);
+            } else if (pane.gridPlane == gfx::GridPlane::XY) {
+                op =
+                    static_cast<ImGuizmo::OPERATION>(ImGuizmo::TRANSLATE_X | ImGuizmo::TRANSLATE_Y);
+            } else {
+                op =
+                    static_cast<ImGuizmo::OPERATION>(ImGuizmo::TRANSLATE_Y | ImGuizmo::TRANSLATE_Z);
+            }
+        } else {
+            op = ImGuizmo::TRANSLATE;
+        }
         snapValues[0] = snapValues[1] = snapValues[2] = m_translateSnap;
         break;
     case GizmoTool::Rotate:
@@ -922,15 +990,13 @@ bool QuadViewport::drawGizmoForPane(uint32_t slot, const ViewportPaneState& pane
         return false;
     }
 
-    // ImGuizmo scale operates in local space to avoid shearing rotated transforms.
-    const ImGuizmo::MODE mode = (m_tool == GizmoTool::Scale || m_space == GizmoSpace::Local)
-                                    ? ImGuizmo::LOCAL
-                                    : ImGuizmo::WORLD;
     const float* snapPtr = m_snapEnabled ? snapValues : nullptr;
 
     const float aspect = imageSize.y > 0.0f ? (imageSize.x / imageSize.y) : 1.0f;
     const glm::mat4 view = activeCam.viewMatrix();
-    const glm::mat4 projGL = activeCam.projectionMatrixGL(aspect);
+    // ImGuizmo::ComputeCameraRay unprojects NDC z = 0.0 (near) and z = 1.0 (far), so pass the
+    // Zero-to-One projection matrix (prevents orthographic near-plane offset & inverted drags).
+    const glm::mat4 projZO = activeCam.projectionMatrixZO(aspect);
 
     struct GizmoIdScope {
         explicit GizmoIdScope(int id) { ImGuizmo::PushID(id); }
@@ -941,28 +1007,41 @@ bool QuadViewport::drawGizmoForPane(uint32_t slot, const ViewportPaneState& pane
     ImGuizmo::SetDrawlist(ImGui::GetWindowDrawList());
     ImGuizmo::SetRect(imageMin.x, imageMin.y, imageSize.x, imageSize.y);
 
-    // Note: ImGuizmo::Enable(false) clears ImGuizmo's global mbUsing flag.
-    // While another slot owns an active drag, keep Enable(true) and draw passively with a copy;
-    // ImGuizmo gates interaction on mActualID == mEditingID so passive panes cannot interfere.
     const bool passiveDuringOtherDrag = m_gizmoWasUsing && (slot != m_gizmoOwnerSlot);
-    ImGuizmo::Enable(passiveDuringOtherDrag ? true : allowInteraction);
-
-    if (passiveDuringOtherDrag) {
+    if (passiveDuringOtherDrag || !allowInteraction) {
+        // ImGuizmo::Enable(false) preserves any ongoing drag owned by another pane ID while
+        // skipping all input handling and drawing a clean passive reference gizmo.
+        ImGuizmo::Enable(false);
         glm::mat4 passiveModel = model;
-        ImGuizmo::Manipulate(glm::value_ptr(view), glm::value_ptr(projGL), op, mode,
+        ImGuizmo::Manipulate(glm::value_ptr(view), glm::value_ptr(projZO), op, mode,
                              glm::value_ptr(passiveModel), nullptr, snapPtr);
         return false;
     }
 
+    ImGuizmo::Enable(true);
+
+    // ImGuizmo's HandleRotation and HandleScale abort if the mouse leaves the pane window during
+    // a drag (`!gContext.mbMouseOver`). While this pane owns an active drag, accept whichever
+    // ImGui window the cursor passes over so wide circular rotation/scale sweeps never freeze.
+    const bool ownsActiveDrag = m_gizmoWasUsing && (slot == m_gizmoOwnerSlot);
+    if (ownsActiveDrag && ImGui::GetCurrentContext() != nullptr) {
+        ImGuizmo::SetAlternativeWindow(ImGui::GetCurrentContext()->HoveredWindow);
+    } else {
+        ImGuizmo::SetAlternativeWindow(nullptr);
+    }
+
     std::optional<scene::Scene> candidateSnapshot;
-    if (!m_gizmoWasUsing && allowInteraction) {
+    if (!m_gizmoWasUsing) {
         candidateSnapshot = scene;
     }
 
-    const bool changed = ImGuizmo::Manipulate(glm::value_ptr(view), glm::value_ptr(projGL), op,
+    const bool changed = ImGuizmo::Manipulate(glm::value_ptr(view), glm::value_ptr(projZO), op,
                                               mode, glm::value_ptr(model), nullptr, snapPtr);
+    ImGuizmo::SetAlternativeWindow(nullptr);
 
     const bool isUsingNow = ImGuizmo::IsUsing();
+    outGizmoHovered = isUsingNow || (ImGuizmo::GetHoveredHandleType() != ImGuizmo::MT_NONE);
+
     if (isUsingNow && !m_gizmoWasUsing) {
         m_gizmoWasUsing = true;
         m_gizmoOwnerSlot = slot;
@@ -970,19 +1049,33 @@ bool QuadViewport::drawGizmoForPane(uint32_t slot, const ViewportPaneState& pane
     }
 
     if (changed) {
+        auto applyToolToTransform = [&](core::Transform& dst) {
+            if (m_tool == GizmoTool::Translate) {
+                dst.position = glm::vec3{model[3].x, model[3].y, model[3].z};
+            } else if (m_tool == GizmoTool::Rotate) {
+                const core::Transform decomposed = core::Transform::fromMatrix(model);
+                dst.rotationDeg = decomposed.rotationDeg;
+            } else if (m_tool == GizmoTool::Scale) {
+                const core::Transform decomposed = core::Transform::fromMatrix(model);
+                dst.scale = decomposed.safeScale();
+            }
+        };
+
         if (selectedObj != nullptr) {
-            core::Transform decomposed = core::Transform::fromMatrix(model);
-            decomposed.scale = decomposed.safeScale();
-            selectedObj->transform = decomposed;
+            applyToolToTransform(selectedObj->transform);
         } else if (selectedLight != nullptr) {
-            core::Transform decomposed = core::Transform::fromMatrix(model);
-            decomposed.scale = decomposed.safeScale();
-            selectedLight->transform = decomposed;
+            applyToolToTransform(selectedLight->transform);
         } else if (selection.kind == scene::SelectionKind::RenderCamera) {
-            const glm::vec3 newPos{model[3].x, model[3].y, model[3].z};
-            const glm::vec3 delta = newPos - scene.renderCamera().position;
-            scene.renderCamera().position = newPos;
-            scene.renderCamera().target += delta;
+            scene::Camera& rc = scene.renderCamera();
+            if (m_tool == GizmoTool::Translate) {
+                const glm::vec3 newPos{model[3].x, model[3].y, model[3].z};
+                const glm::vec3 delta = newPos - rc.position;
+                rc.position = newPos;
+                rc.target += delta;
+            } else if (m_tool == GizmoTool::Rotate) {
+                const glm::vec3 rotatedForward = -glm::normalize(glm::vec3{model[2]});
+                rc.target = rc.position + rotatedForward * camTargetDist;
+            }
         }
     }
 
@@ -996,6 +1089,252 @@ bool QuadViewport::drawGizmoForPane(uint32_t slot, const ViewportPaneState& pane
         }
     }
 
+    return changed;
+}
+
+bool QuadViewport::drawOrthoRotationGizmo(uint32_t slot, const ViewportPaneState& pane,
+                                          const scene::Camera& activeCam, glm::vec2 imageMin,
+                                          glm::vec2 imageSize, scene::Scene& scene,
+                                          const scene::Selection& selection,
+                                          scene::UndoStack& undoStack, bool allowInteraction,
+                                          bool& outGizmoHovered) {
+    outGizmoHovered = false;
+
+    scene::SceneObject* selectedObj = nullptr;
+    scene::Light* selectedLight = nullptr;
+    glm::vec3 worldPos{0.0f};
+    glm::quat currentQuat{1.0f, 0.0f, 0.0f, 0.0f};
+    glm::vec3 currentEulerDeg{0.0f};
+    glm::vec3 currentCamForward{0.0f, 0.0f, -1.0f};
+    float currentCamDist = 5.0f;
+
+    switch (selection.kind) {
+    case scene::SelectionKind::Object:
+        selectedObj = scene.findObject(core::ObjectId{selection.id});
+        if (selectedObj == nullptr) {
+            return false;
+        }
+        worldPos = selectedObj->transform.position;
+        currentQuat = selectedObj->transform.rotationQuat();
+        currentEulerDeg = selectedObj->transform.rotationDeg;
+        break;
+    case scene::SelectionKind::Light:
+        selectedLight = scene.findLight(core::LightId{selection.id});
+        if (selectedLight == nullptr) {
+            return false;
+        }
+        worldPos = selectedLight->transform.position;
+        currentQuat = selectedLight->transform.rotationQuat();
+        currentEulerDeg = selectedLight->transform.rotationDeg;
+        break;
+    case scene::SelectionKind::RenderCamera: {
+        const scene::Camera& rc = scene.renderCamera();
+        worldPos = rc.position;
+        currentCamForward = rc.forward();
+        currentCamDist = std::max(0.25f, glm::length(rc.target - rc.position));
+        break;
+    }
+    case scene::SelectionKind::None:
+        return false;
+    }
+
+    // World rotation axis perpendicular to the orthographic plane (pointing toward the camera).
+    glm::vec3 worldAxis{0.0f, 1.0f, 0.0f};
+    ImU32 baseRingColor = IM_COL32(82, 208, 96, 235); // Green = Y (Top)
+    const char* axisName = "Y";
+    if (pane.gridPlane == gfx::GridPlane::XY) {
+        worldAxis = glm::vec3{0.0f, 0.0f, 1.0f};
+        baseRingColor = IM_COL32(82, 158, 250, 235); // Blue = Z (Front)
+        axisName = "Z";
+    } else if (pane.gridPlane == gfx::GridPlane::YZ) {
+        worldAxis = glm::vec3{1.0f, 0.0f, 0.0f};
+        baseRingColor = IM_COL32(236, 86, 86, 235); // Red = X (Right)
+        axisName = "X";
+    }
+
+    const float aspect = imageSize.y > 0.0f ? (imageSize.x / imageSize.y) : 1.0f;
+    const glm::mat4 vp = activeCam.projectionMatrixZO(aspect) * activeCam.viewMatrix();
+    const glm::vec4 clip = vp * glm::vec4{worldPos, 1.0f};
+    if (std::abs(clip.w) < 1e-6f) {
+        return false;
+    }
+    const glm::vec3 ndc = glm::vec3{clip} / clip.w;
+    const ImVec2 centerScreen(imageMin.x + (ndc.x * 0.5f + 0.5f) * imageSize.x,
+                              imageMin.y + (0.5f - ndc.y * 0.5f) * imageSize.y);
+
+    const float ringRadius = std::clamp(std::min(imageSize.x, imageSize.y) * 0.17f, 38.0f, 84.0f);
+    constexpr float kRingHitHalfWidthPx = 12.0f;
+
+    const ImGuiIO& io = ImGui::GetIO();
+    const float dx = io.MousePos.x - centerScreen.x;
+    const float dy = io.MousePos.y - centerScreen.y;
+    const float mouseDist = std::sqrt(dx * dx + dy * dy);
+    const bool overRing = allowInteraction && !m_orthoRotDragging && !m_gizmoWasUsing &&
+                          (std::abs(mouseDist - ringRadius) <= kRingHitHalfWidthPx);
+
+    const bool ownsDrag = m_orthoRotDragging && (m_orthoRotOwnerSlot == slot);
+    outGizmoHovered = ownsDrag || overRing;
+
+    bool changed = false;
+
+    // Begin drag on left-click over the drawn ring.
+    if (overRing && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsAnyItemHovered() &&
+        !ImGui::IsAnyItemActive()) {
+        m_orthoRotDragging = true;
+        m_orthoRotOwnerSlot = slot;
+        m_orthoRotCenterScreen = glm::vec2{centerScreen.x, centerScreen.y};
+        const float startAngle = std::atan2(dy, dx);
+        m_orthoRotStartMouseAngle = startAngle;
+        m_orthoRotPrevMouseAngle = startAngle;
+        m_orthoRotAccumRad = 0.0f;
+        m_orthoRotStartQuat = currentQuat;
+        m_orthoRotStartEulerDeg = currentEulerDeg;
+        m_orthoRotStartCamForward = currentCamForward;
+        m_orthoRotCamDist = currentCamDist;
+        m_preDragSnapshot = scene;
+        outGizmoHovered = true;
+    }
+
+    // Active drag update (continues smoothly even when cursor sweeps outside the 1/4 pane).
+    float appliedWorldRad = 0.0f;
+    if (m_orthoRotDragging && m_orthoRotOwnerSlot == slot) {
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            m_orthoRotDragging = false;
+            if (m_preDragSnapshot.has_value()) {
+                if (*m_preDragSnapshot != scene) {
+                    undoStack.pushUndoState(std::move(*m_preDragSnapshot), "Transform");
+                }
+                m_preDragSnapshot.reset();
+            }
+        } else {
+            const float curDx = io.MousePos.x - m_orthoRotCenterScreen.x;
+            const float curDy = io.MousePos.y - m_orthoRotCenterScreen.y;
+            if (curDx * curDx + curDy * curDy > 4.0f) {
+                const float curAngle = std::atan2(curDy, curDx);
+                float step = curAngle - m_orthoRotPrevMouseAngle;
+                // Unwrap across +/-pi so multi-turn drags stay continuous.
+                if (step > core::kPi) {
+                    step -= 2.0f * core::kPi;
+                } else if (step < -core::kPi) {
+                    step += 2.0f * core::kPi;
+                }
+                m_orthoRotAccumRad += step;
+                m_orthoRotPrevMouseAngle = curAngle;
+            }
+
+            // Screen +Y points downward, so counter-clockwise screen motion (negative screen delta)
+            // corresponds to positive right-handed rotation around the camera-facing world axis.
+            float worldDeg = -m_orthoRotAccumRad * core::kRadToDeg;
+            if (m_snapEnabled && m_rotateSnapDeg > 1e-4f) {
+                worldDeg = std::round(worldDeg / m_rotateSnapDeg) * m_rotateSnapDeg;
+            }
+            appliedWorldRad = worldDeg * core::kDegToRad;
+
+            if (std::abs(appliedWorldRad) > 1e-6f || m_snapEnabled) {
+                const glm::quat qDelta = glm::angleAxis(appliedWorldRad, worldAxis);
+                auto computeNextEuler = [&]() -> glm::vec3 {
+                    // Preserve clean single-axis Euler readouts past +/-90 deg when the other two
+                    // axes are zero; otherwise compose exact world-space quaternions.
+                    if (pane.gridPlane == gfx::GridPlane::XZ &&
+                        std::abs(m_orthoRotStartEulerDeg.x) < 1e-3f &&
+                        std::abs(m_orthoRotStartEulerDeg.z) < 1e-3f) {
+                        return glm::vec3{0.0f, m_orthoRotStartEulerDeg.y + worldDeg, 0.0f};
+                    }
+                    if (pane.gridPlane == gfx::GridPlane::XY &&
+                        std::abs(m_orthoRotStartEulerDeg.x) < 1e-3f &&
+                        std::abs(m_orthoRotStartEulerDeg.y) < 1e-3f) {
+                        return glm::vec3{0.0f, 0.0f, m_orthoRotStartEulerDeg.z + worldDeg};
+                    }
+                    if (pane.gridPlane == gfx::GridPlane::YZ &&
+                        std::abs(m_orthoRotStartEulerDeg.y) < 1e-3f &&
+                        std::abs(m_orthoRotStartEulerDeg.z) < 1e-3f) {
+                        return glm::vec3{m_orthoRotStartEulerDeg.x + worldDeg, 0.0f, 0.0f};
+                    }
+                    const glm::quat qNew = glm::normalize(qDelta * m_orthoRotStartQuat);
+                    return core::Transform::fromMatrix(glm::mat4_cast(qNew)).rotationDeg;
+                };
+
+                if (selectedObj != nullptr) {
+                    const glm::vec3 nextEuler = computeNextEuler();
+                    if (selectedObj->transform.rotationDeg != nextEuler) {
+                        selectedObj->transform.rotationDeg = nextEuler;
+                        changed = true;
+                    }
+                } else if (selectedLight != nullptr) {
+                    const glm::vec3 nextEuler = computeNextEuler();
+                    if (selectedLight->transform.rotationDeg != nextEuler) {
+                        selectedLight->transform.rotationDeg = nextEuler;
+                        changed = true;
+                    }
+                } else if (selection.kind == scene::SelectionKind::RenderCamera) {
+                    scene::Camera& rc = scene.renderCamera();
+                    const glm::vec3 newFwd = glm::normalize(qDelta * m_orthoRotStartCamForward);
+                    const glm::vec3 newTarget = rc.position + newFwd * m_orthoRotCamDist;
+                    if (rc.target != newTarget) {
+                        rc.target = newTarget;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Draw crisp clipped 2D rotation ring + active angle pie sector + live degree readout.
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    drawList->PushClipRect(ImVec2(imageMin.x, imageMin.y),
+                           ImVec2(imageMin.x + imageSize.x, imageMin.y + imageSize.y), true);
+
+    const bool isDraggingThis = m_orthoRotDragging && (m_orthoRotOwnerSlot == slot);
+    const ImU32 activeHighlight = IM_COL32(252, 210, 68, 255);
+    const ImU32 inactiveColor = IM_COL32(150, 155, 165, 120);
+    const ImU32 ringColor = isDraggingThis || overRing
+                                ? activeHighlight
+                                : (allowInteraction ? baseRingColor : inactiveColor);
+    const float ringThickness = (isDraggingThis || overRing) ? 4.5f : 3.2f;
+
+    // Filled angle sector while actively dragging (triangle fan supports full +/-360 deg cleanly)
+    if (isDraggingThis && std::abs(appliedWorldRad) > 1e-4f) {
+        const float startScreenAng = m_orthoRotStartMouseAngle;
+        const float sweepScreenRad = -appliedWorldRad; // Match screen clockwise sign
+        const float clampedSweep = std::clamp(sweepScreenRad, -2.0f * core::kPi, 2.0f * core::kPi);
+        constexpr int kPieSegments = 48;
+        const ImU32 fillCol = IM_COL32(252, 210, 68, 60);
+        ImVec2 firstEdge{};
+        ImVec2 prevEdge{};
+        for (int i = 0; i <= kPieSegments; ++i) {
+            const float frac = static_cast<float>(i) / static_cast<float>(kPieSegments);
+            const float ang = startScreenAng + clampedSweep * frac;
+            const ImVec2 edge(centerScreen.x + std::cos(ang) * ringRadius,
+                              centerScreen.y + std::sin(ang) * ringRadius);
+            if (i == 0) {
+                firstEdge = edge;
+            } else {
+                drawList->AddTriangleFilled(centerScreen, prevEdge, edge, fillCol);
+            }
+            prevEdge = edge;
+        }
+        drawList->AddLine(centerScreen, firstEdge, IM_COL32(255, 255, 255, 190), 1.5f);
+        drawList->AddLine(centerScreen, prevEdge, activeHighlight, 2.5f);
+    }
+
+    // Main 360-degree circle + center pivot dot
+    drawList->AddCircle(centerScreen, ringRadius, IM_COL32(0, 0, 0, 110), 64, ringThickness + 2.0f);
+    drawList->AddCircle(centerScreen, ringRadius, ringColor, 64, ringThickness);
+    drawList->AddCircleFilled(centerScreen, 4.0f, ringColor, 16);
+
+    // Axis badge or live degree label
+    char label[48]{};
+    if (isDraggingThis) {
+        std::snprintf(label, sizeof(label), "%s: %+.1f deg", axisName,
+                      appliedWorldRad * core::kRadToDeg);
+    } else {
+        std::snprintf(label, sizeof(label), "%s", axisName);
+    }
+    const ImVec2 labelPos(centerScreen.x + ringRadius + 6.0f, centerScreen.y - 8.0f);
+    drawList->AddText(ImVec2(labelPos.x + 1.0f, labelPos.y + 1.0f), IM_COL32(0, 0, 0, 200), label);
+    drawList->AddText(labelPos, ringColor, label);
+
+    drawList->PopClipRect();
     return changed;
 }
 

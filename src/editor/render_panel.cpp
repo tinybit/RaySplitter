@@ -602,9 +602,9 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                 case AaMode::Fixed:
                     return "Fixed";
                 case AaMode::Adaptive:
-                    return "Adaptive (Early Stop)";
+                    return "Adaptive";
                 }
-                return "Adaptive (Early Stop)";
+                return "Adaptive";
             };
 
             propertyRow("AA Mode",
@@ -1032,8 +1032,8 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
         ImGui::Spacing();
     }
 
-    // --- 6. Tone Mapping & CPU ---
-    if (ImGui::CollapsingHeader("Tone Mapping & CPU")) {
+    // --- 6. Tone Mapping & Compute ---
+    if (ImGui::CollapsingHeader("Tone Mapping & Compute")) {
         if (beginPropertyTable("##OutputProps")) {
             propertyRow("Exposure");
             {
@@ -1527,10 +1527,11 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
     ImGui::SameLine();
 
     if (drawAccentToggleButton("Fit", m_fitToWindow)) {
-        m_fitToWindow = !m_fitToWindow;
-        if (m_fitToWindow) {
-            m_panOffset = glm::vec2{0.0f};
-        }
+        m_fitToWindow = true;
+        m_panOffset = glm::vec2{0.0f};
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Fit rendered image to window (or double-click image)");
     }
     ImGui::SameLine();
     if (drawAccentToggleButton("1:1", !m_fitToWindow && std::abs(m_zoom - 1.0f) < 0.005f)) {
@@ -1663,6 +1664,12 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
                                            ImGuiButtonFlags_MouseButtonMiddle);
                 const bool canvasHovered = ImGui::IsItemHovered();
                 const bool canvasActive = ImGui::IsItemActive();
+
+                if (canvasHovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+                    m_fitToWindow = true;
+                    m_zoom = fitScale;
+                    m_panOffset = glm::vec2{0.0f};
+                }
 
                 if (canvasHovered && std::abs(io.MouseWheel) > 1e-4f) {
                     const float prevZoom = m_fitToWindow ? fitScale : m_zoom;
