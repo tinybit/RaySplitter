@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -29,8 +30,13 @@ constexpr float kZoomStepBase = 1.15f;
 constexpr float kCanvasPaddingPx = 16.0f;
 constexpr float kMinVisibleImageMarginPx = 32.0f;
 constexpr float kPixelHighlightMinScale = 4.0f;
-constexpr int kMinRenderWindowWidth = 600;
-constexpr int kMinRenderWindowHeight = 400;
+constexpr int kMinRenderWindowWidth = 640;
+constexpr int kMinRenderWindowHeight = 420;
+constexpr float kSplitterWidth = 6.0f;
+constexpr float kMinSidebarWidth = 285.0f;
+constexpr float kMaxSidebarWidth = 460.0f;
+constexpr float kMinViewerWidth = 260.0f;
+constexpr float kPropertyLabelWidth = 108.0f;
 constexpr int kMinRenderDim = 16;
 constexpr int kMaxRenderDim = 16384;
 constexpr int64_t kLiveUploadIntervalMs = 65;
@@ -107,6 +113,29 @@ bool drawAccentToggleButton(const char* label, bool active) {
     return clicked;
 }
 
+bool beginPropertyTable(const char* id) {
+    constexpr ImGuiTableFlags kFlags =
+        ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoBordersInBody;
+    if (!ImGui::BeginTable(id, 2, kFlags)) {
+        return false;
+    }
+    ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, kPropertyLabelWidth);
+    ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthStretch);
+    return true;
+}
+
+void propertyRow(const char* label, const char* tooltip = nullptr) {
+    ImGui::TableNextRow();
+    ImGui::TableSetColumnIndex(0);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    if (tooltip != nullptr && ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", tooltip);
+    }
+    ImGui::TableSetColumnIndex(1);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+}
+
 void formatRayCount(uint64_t rays, char* buf, size_t bufSize) {
     if (rays >= 1'000'000ULL) {
         std::snprintf(buf, bufSize, "%.2fM rays", static_cast<double>(rays) / 1.0e6);
@@ -146,7 +175,7 @@ void drawTelemetryBar(const render::RenderProgress& prog, uint32_t textureWidth,
         break;
     }
 
-    ImGui::ProgressBar(fraction, ImVec2(-1.0f, 0.0f), progressText);
+    ImGui::ProgressBar(fraction, ImVec2(-FLT_MIN, 0.0f), progressText);
 
     const double elapsedSec = prog.elapsedMs / 1000.0;
     const double mraysPerSec =
@@ -170,12 +199,9 @@ void drawTelemetryBar(const render::RenderProgress& prog, uint32_t textureWidth,
         ImGui::Text("%s  |  %s (%.2f MRays/s)  |  %.2f s", resBuf, raysBuf, mraysPerSec,
                     elapsedSec);
     }
-    ImGui::SameLine();
-    ImGui::TextDisabled("|");
-    ImGui::SameLine();
 
     if (hoveredPixel.valid) {
-        ImGui::Text("px(%u,%u)  lin(%.3f,%.3f,%.3f)  sRGB(%u,%u,%u)",
+        ImGui::Text("px(%u,%u)  lin(%.3f, %.3f, %.3f)  sRGB(%u, %u, %u)",
                     static_cast<unsigned>(hoveredPixel.x), static_cast<unsigned>(hoveredPixel.y),
                     hoveredPixel.linear.r, hoveredPixel.linear.g, hoveredPixel.linear.b,
                     static_cast<unsigned>(hoveredPixel.r), static_cast<unsigned>(hoveredPixel.g),
@@ -261,16 +287,11 @@ glm::vec3 RenderPanel::resolveFocusTarget(const scene::Scene& scene,
     return glm::vec3{0.0f};
 }
 
-bool RenderPanel::drawQuickRenderOptions(scene::Scene& scene, const scene::Selection& selection,
-                                         scene::UndoStack& undoStack) {
-    if (!ImGui::CollapsingHeader("Render Settings")) {
-        flushPendingUndo(scene, undoStack);
-        return false;
-    }
-
+bool RenderPanel::drawRenderSettingsSidebar(scene::Scene& scene, const scene::Selection& selection,
+                                            scene::UndoStack& undoStack) {
     bool mutated = false;
     scene::RenderSettings& rs = scene.renderSettings();
-    ImGui::PushID("RenderPanelOptions");
+    ImGui::PushID("RenderSettingsSidebar");
 
     auto applyResolution = [&](uint32_t newW, uint32_t newH, const char* undoLabel) {
         if (rs.width != newW || rs.height != newH) {
@@ -304,338 +325,371 @@ bool RenderPanel::drawQuickRenderOptions(scene::Scene& scene, const scene::Selec
         applyResolution(newW, newH, undoLabel);
     };
 
-    char nativeLabel[64]{};
-    std::snprintf(nativeLabel, sizeof(nativeLabel), "Native Display (%ux%u)",
-                  static_cast<unsigned>(m_nativeDisplayWidth),
-                  static_cast<unsigned>(m_nativeDisplayHeight));
+    ImGui::TextUnformatted("Render Settings");
+    ImGui::Separator();
 
-    const bool isNative = (rs.width == m_nativeDisplayWidth && rs.height == m_nativeDisplayHeight);
+    // --- 1. Output & Resolution ---
+    if (ImGui::CollapsingHeader("Output & Resolution", ImGuiTreeNodeFlags_DefaultOpen)) {
+        char nativeLabel[64]{};
+        std::snprintf(nativeLabel, sizeof(nativeLabel), "Native Display (%ux%u)",
+                      static_cast<unsigned>(m_nativeDisplayWidth),
+                      static_cast<unsigned>(m_nativeDisplayHeight));
+        const bool isNative =
+            (rs.width == m_nativeDisplayWidth && rs.height == m_nativeDisplayHeight);
 
-    char presetPreview[64]{};
-    if (isNative) {
-        std::snprintf(presetPreview, sizeof(presetPreview), "%s", nativeLabel);
-    } else {
-        const char* matchedLabel = nullptr;
-        for (const auto& preset : kResolutionPresets) {
-            if (rs.width == preset.width && rs.height == preset.height) {
-                matchedLabel = preset.label;
-                break;
+        char presetPreview[64]{};
+        if (isNative) {
+            std::snprintf(presetPreview, sizeof(presetPreview), "%s", nativeLabel);
+        } else {
+            const char* matchedLabel = nullptr;
+            for (const auto& preset : kResolutionPresets) {
+                if (rs.width == preset.width && rs.height == preset.height) {
+                    matchedLabel = preset.label;
+                    break;
+                }
+            }
+            if (matchedLabel != nullptr) {
+                std::snprintf(presetPreview, sizeof(presetPreview), "%s", matchedLabel);
+            } else {
+                std::snprintf(presetPreview, sizeof(presetPreview), "Custom (%ux%u)",
+                              static_cast<unsigned>(rs.width), static_cast<unsigned>(rs.height));
             }
         }
-        if (matchedLabel != nullptr) {
-            std::snprintf(presetPreview, sizeof(presetPreview), "%s", matchedLabel);
-        } else {
-            std::snprintf(presetPreview, sizeof(presetPreview), "Custom (%ux%u)",
-                          static_cast<unsigned>(rs.width), static_cast<unsigned>(rs.height));
-        }
-    }
 
-    // Row 1: Resolution preset combo + quick Native / 0.5x / 2x buttons
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted("Resolution:");
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(215.0f);
-    if (ImGui::BeginCombo("##ResPreset", presetPreview)) {
-        if (ImGui::Selectable(nativeLabel, isNative)) {
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::BeginCombo("##ResPreset", presetPreview)) {
+            if (ImGui::Selectable(nativeLabel, isNative)) {
+                applyResolution(m_nativeDisplayWidth, m_nativeDisplayHeight,
+                                "Set Native Display Resolution");
+            }
+            if (isNative) {
+                ImGui::SetItemDefaultFocus();
+            }
+            ImGui::Separator();
+            for (const auto& preset : kResolutionPresets) {
+                const bool selected =
+                    (!isNative && rs.width == preset.width && rs.height == preset.height);
+                if (ImGui::Selectable(preset.label, selected)) {
+                    applyResolution(preset.width, preset.height, "Change Render Resolution");
+                }
+                if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        if (drawAccentToggleButton("Native", isNative)) {
             applyResolution(m_nativeDisplayWidth, m_nativeDisplayHeight,
                             "Set Native Display Resolution");
         }
-        if (isNative) {
-            ImGui::SetItemDefaultFocus();
-        }
-        ImGui::Separator();
-        for (const auto& preset : kResolutionPresets) {
-            const bool selected =
-                (!isNative && rs.width == preset.width && rs.height == preset.height);
-            if (ImGui::Selectable(preset.label, selected)) {
-                applyResolution(preset.width, preset.height, "Change Render Resolution");
-            }
-            if (selected) {
-                ImGui::SetItemDefaultFocus();
-            }
-        }
-        ImGui::EndCombo();
-    }
-
-    ImGui::SameLine();
-    if (drawAccentToggleButton("Native", isNative)) {
-        applyResolution(m_nativeDisplayWidth, m_nativeDisplayHeight,
-                        "Set Native Display Resolution");
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Match display physical resolution (%ux%u)",
-                          static_cast<unsigned>(m_nativeDisplayWidth),
-                          static_cast<unsigned>(m_nativeDisplayHeight));
-    }
-
-    const bool canScaleDown = (rs.width > static_cast<uint32_t>(kMinRenderDim) &&
-                               rs.height > static_cast<uint32_t>(kMinRenderDim));
-    const bool canScaleUp = (rs.width < static_cast<uint32_t>(kMaxRenderDim) &&
-                             rs.height < static_cast<uint32_t>(kMaxRenderDim));
-
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!canScaleDown);
-    if (ImGui::Button("0.5x")) {
-        applyResolutionScale(0.5, "Halve Render Resolution");
-    }
-    ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("Halve render resolution (0.5x)");
-    }
-
-    ImGui::SameLine();
-    ImGui::BeginDisabled(!canScaleUp);
-    if (ImGui::Button("2x")) {
-        applyResolutionScale(2.0, "Double Render Resolution");
-    }
-    ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("Double render resolution (2x)");
-    }
-
-    // Row 2: Freeform Width & Height inputs + Aspect Lock
-    ImGui::PushItemWidth(92.0f);
-    {
-        int width = static_cast<int>(rs.width);
-        const scene::Scene before = scene;
-        const bool edited = ImGui::DragInt("Width", &width, 8.0f, kMinRenderDim, kMaxRenderDim);
-        if (edited) {
-            const bool justActivated = ImGui::IsItemActivated();
-            const scene::RenderSettings& aspectRef =
-                (!justActivated && m_pendingUndoSnapshot.has_value())
-                    ? m_pendingUndoSnapshot->renderSettings()
-                    : before.renderSettings();
-            const double aspect =
-                (aspectRef.width > 0u && aspectRef.height > 0u)
-                    ? (static_cast<double>(aspectRef.width) / static_cast<double>(aspectRef.height))
-                    : (16.0 / 9.0);
-            rs.width = static_cast<uint32_t>(std::clamp(width, kMinRenderDim, kMaxRenderDim));
-            if (m_lockAspect) {
-                rs.height = static_cast<uint32_t>(
-                    std::clamp(std::lround(static_cast<double>(rs.width) / aspect),
-                               static_cast<long>(kMinRenderDim), static_cast<long>(kMaxRenderDim)));
-            }
-            mutated = true;
-        }
-        trackOptionWidgetUndo(before, edited, undoStack, "Edit Render Width");
-    }
-
-    ImGui::SameLine();
-    {
-        int height = static_cast<int>(rs.height);
-        const scene::Scene before = scene;
-        const bool edited = ImGui::DragInt("Height", &height, 8.0f, kMinRenderDim, kMaxRenderDim);
-        if (edited) {
-            const bool justActivated = ImGui::IsItemActivated();
-            const scene::RenderSettings& aspectRef =
-                (!justActivated && m_pendingUndoSnapshot.has_value())
-                    ? m_pendingUndoSnapshot->renderSettings()
-                    : before.renderSettings();
-            const double aspect =
-                (aspectRef.width > 0u && aspectRef.height > 0u)
-                    ? (static_cast<double>(aspectRef.width) / static_cast<double>(aspectRef.height))
-                    : (16.0 / 9.0);
-            rs.height = static_cast<uint32_t>(std::clamp(height, kMinRenderDim, kMaxRenderDim));
-            if (m_lockAspect) {
-                rs.width = static_cast<uint32_t>(
-                    std::clamp(std::lround(static_cast<double>(rs.height) * aspect),
-                               static_cast<long>(kMinRenderDim), static_cast<long>(kMaxRenderDim)));
-            }
-            mutated = true;
-        }
-        trackOptionWidgetUndo(before, edited, undoStack, "Edit Render Height");
-    }
-    ImGui::PopItemWidth();
-
-    ImGui::SameLine();
-    ImGui::Checkbox("Lock Aspect", &m_lockAspect);
-    ImGui::SameLine();
-    const double megapixels =
-        (static_cast<double>(rs.width) * static_cast<double>(rs.height)) / 1.0e6;
-    ImGui::TextDisabled("(Aspect %.3f, %.2f MP)", static_cast<double>(rs.aspectRatio()),
-                        megapixels);
-
-    ImGui::Spacing();
-
-    if (ImGui::BeginTable("##RenderOptionsGrid", 2, ImGuiTableFlags_SizingStretchSame)) {
-        ImGui::TableNextRow();
-
-        // Left column: Multi-sampling AA, Reconstruction Filter, Adaptive AA, and Depth of Field
-        ImGui::TableSetColumnIndex(0);
-        ImGui::PushItemWidth(175.0f);
-
-        {
-            int spp = static_cast<int>(rs.samplesPerPixel);
-            const scene::Scene before = scene;
-            const bool edited = ImGui::DragInt("Samples / Pixel", &spp, 1.0f, 1, 1024);
-            if (edited) {
-                rs.samplesPerPixel = static_cast<uint32_t>(std::clamp(spp, 1, 1024));
-                if (rs.samplesPerPixel >= 2u && rs.minAdaptiveSamples > rs.samplesPerPixel) {
-                    rs.minAdaptiveSamples = rs.samplesPerPixel;
-                }
-                mutated = true;
-            }
-            trackOptionWidgetUndo(before, edited, undoStack, "Edit Samples Per Pixel");
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Match display physical resolution (%ux%u)",
+                              static_cast<unsigned>(m_nativeDisplayWidth),
+                              static_cast<unsigned>(m_nativeDisplayHeight));
         }
 
-        {
-            constexpr std::array<scene::SamplePattern, 4> kPatterns = {
-                scene::SamplePattern::R2QuasiRandom,
-                scene::SamplePattern::Stratified,
-                scene::SamplePattern::UniformGrid,
-                scene::SamplePattern::Random,
-            };
-            if (ImGui::BeginCombo("Sample Pattern", samplePatternName(rs.samplePattern))) {
-                for (const auto pattern : kPatterns) {
-                    const bool selected = (pattern == rs.samplePattern);
-                    if (ImGui::Selectable(samplePatternName(pattern), selected)) {
-                        if (pattern != rs.samplePattern) {
-                            flushPendingUndo(scene, undoStack);
-                            undoStack.pushUndoState(scene, "Change Sample Pattern");
-                            rs.samplePattern = pattern;
-                            mutated = true;
-                        }
-                    }
-                    if (selected) {
-                        ImGui::SetItemDefaultFocus();
-                    }
-                }
-                ImGui::EndCombo();
-            }
-        }
+        const bool canScaleDown = (rs.width > static_cast<uint32_t>(kMinRenderDim) &&
+                                   rs.height > static_cast<uint32_t>(kMinRenderDim));
+        const bool canScaleUp = (rs.width < static_cast<uint32_t>(kMaxRenderDim) &&
+                                 rs.height < static_cast<uint32_t>(kMaxRenderDim));
 
-        {
-            constexpr std::array<scene::ReconstructionFilter, 5> kFilters = {
-                scene::ReconstructionFilter::Mitchell, scene::ReconstructionFilter::BlackmanHarris,
-                scene::ReconstructionFilter::Gaussian, scene::ReconstructionFilter::Tent,
-                scene::ReconstructionFilter::Box,
-            };
-            if (ImGui::BeginCombo("Filter", reconstructionFilterName(rs.reconstructionFilter))) {
-                for (const auto filter : kFilters) {
-                    const bool selected = (filter == rs.reconstructionFilter);
-                    if (ImGui::Selectable(reconstructionFilterName(filter), selected)) {
-                        if (filter != rs.reconstructionFilter) {
-                            flushPendingUndo(scene, undoStack);
-                            undoStack.pushUndoState(scene, "Change Reconstruction Filter");
-                            rs.reconstructionFilter = filter;
-                            mutated = true;
-                        }
-                    }
-                    if (selected) {
-                        ImGui::SetItemDefaultFocus();
-                    }
-                }
-                ImGui::EndCombo();
-            }
-        }
-
-        ImGui::BeginDisabled(rs.reconstructionFilter == scene::ReconstructionFilter::Box);
-        {
-            const scene::Scene before = scene;
-            const bool edited =
-                ImGui::DragFloat("Filter Radius", &rs.filterRadius, 0.05f, 0.5f, 3.0f, "%.2f");
-            if (edited) {
-                rs.filterRadius = std::clamp(rs.filterRadius, 0.5f, 3.0f);
-                mutated = true;
-            }
-            trackOptionWidgetUndo(before, edited, undoStack, "Edit Filter Radius");
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!canScaleDown);
+        if (ImGui::Button("0.5x")) {
+            applyResolutionScale(0.5, "Halve Render Resolution");
         }
         ImGui::EndDisabled();
-
-        {
-            bool adaptive = rs.adaptiveSampling;
-            if (ImGui::Checkbox("Adaptive AA", &adaptive)) {
-                flushPendingUndo(scene, undoStack);
-                undoStack.pushUndoState(scene,
-                                        adaptive ? "Enable Adaptive AA" : "Disable Adaptive AA");
-                rs.adaptiveSampling = adaptive;
-                mutated = true;
-            }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Early-stop converged pixels using luminance variance");
-            }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Halve render resolution (0.5x)");
         }
 
-        if (rs.adaptiveSampling) {
-            ImGui::Indent();
-            const int maxMinSpp = std::max(2, static_cast<int>(rs.samplesPerPixel));
-            ImGui::BeginDisabled(rs.samplesPerPixel < 2u);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!canScaleUp);
+        if (ImGui::Button("2x")) {
+            applyResolutionScale(2.0, "Double Render Resolution");
+        }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            ImGui::SetTooltip("Double render resolution (2x)");
+        }
+
+        const double megapixels =
+            (static_cast<double>(rs.width) * static_cast<double>(rs.height)) / 1.0e6;
+        char mpBuf[32]{};
+        std::snprintf(mpBuf, sizeof(mpBuf), "%.2f MP", megapixels);
+        const float mpWidth = ImGui::CalcTextSize(mpBuf).x;
+        const float rightX = ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - mpWidth;
+        if (rightX > ImGui::GetCursorPosX() + 6.0f) {
+            ImGui::SameLine(rightX);
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%s", mpBuf);
+        }
+
+        if (beginPropertyTable("##ResProps")) {
+            propertyRow("Width");
             {
-                int minSpp = std::clamp(static_cast<int>(rs.minAdaptiveSamples), 2, maxMinSpp);
+                int width = static_cast<int>(rs.width);
                 const scene::Scene before = scene;
-                const bool edited = ImGui::DragInt("Min SPP", &minSpp, 1.0f, 2, maxMinSpp);
+                const bool edited =
+                    ImGui::DragInt("##Width", &width, 8.0f, kMinRenderDim, kMaxRenderDim);
                 if (edited) {
-                    rs.minAdaptiveSamples = static_cast<uint32_t>(std::clamp(minSpp, 2, maxMinSpp));
+                    const bool justActivated = ImGui::IsItemActivated();
+                    const scene::RenderSettings& aspectRef =
+                        (!justActivated && m_pendingUndoSnapshot.has_value())
+                            ? m_pendingUndoSnapshot->renderSettings()
+                            : before.renderSettings();
+                    const double aspect = (aspectRef.width > 0u && aspectRef.height > 0u)
+                                              ? (static_cast<double>(aspectRef.width) /
+                                                 static_cast<double>(aspectRef.height))
+                                              : (16.0 / 9.0);
+                    rs.width =
+                        static_cast<uint32_t>(std::clamp(width, kMinRenderDim, kMaxRenderDim));
+                    if (m_lockAspect) {
+                        rs.height = static_cast<uint32_t>(std::clamp(
+                            std::lround(static_cast<double>(rs.width) / aspect),
+                            static_cast<long>(kMinRenderDim), static_cast<long>(kMaxRenderDim)));
+                    }
                     mutated = true;
                 }
-                trackOptionWidgetUndo(before, edited, undoStack, "Edit Adaptive Min SPP");
+                trackOptionWidgetUndo(before, edited, undoStack, "Edit Render Width");
+            }
+
+            propertyRow("Height");
+            {
+                int height = static_cast<int>(rs.height);
+                const scene::Scene before = scene;
+                const bool edited =
+                    ImGui::DragInt("##Height", &height, 8.0f, kMinRenderDim, kMaxRenderDim);
+                if (edited) {
+                    const bool justActivated = ImGui::IsItemActivated();
+                    const scene::RenderSettings& aspectRef =
+                        (!justActivated && m_pendingUndoSnapshot.has_value())
+                            ? m_pendingUndoSnapshot->renderSettings()
+                            : before.renderSettings();
+                    const double aspect = (aspectRef.width > 0u && aspectRef.height > 0u)
+                                              ? (static_cast<double>(aspectRef.width) /
+                                                 static_cast<double>(aspectRef.height))
+                                              : (16.0 / 9.0);
+                    rs.height =
+                        static_cast<uint32_t>(std::clamp(height, kMinRenderDim, kMaxRenderDim));
+                    if (m_lockAspect) {
+                        rs.width = static_cast<uint32_t>(std::clamp(
+                            std::lround(static_cast<double>(rs.height) * aspect),
+                            static_cast<long>(kMinRenderDim), static_cast<long>(kMaxRenderDim)));
+                    }
+                    mutated = true;
+                }
+                trackOptionWidgetUndo(before, edited, undoStack, "Edit Render Height");
+            }
+
+            propertyRow("Lock Aspect");
+            ImGui::Checkbox("##LockAspect", &m_lockAspect);
+            ImGui::SameLine();
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%.3f", static_cast<double>(rs.aspectRatio()));
+
+            ImGui::EndTable();
+        }
+        ImGui::Spacing();
+    }
+
+    // --- 2. Sampling & Anti-Aliasing ---
+    if (ImGui::CollapsingHeader("Sampling & Anti-Aliasing", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (beginPropertyTable("##SamplingProps")) {
+            propertyRow("Samples / px");
+            {
+                int spp = static_cast<int>(rs.samplesPerPixel);
+                const scene::Scene before = scene;
+                const bool edited = ImGui::DragInt("##Spp", &spp, 1.0f, 1, 1024);
+                if (edited) {
+                    rs.samplesPerPixel = static_cast<uint32_t>(std::clamp(spp, 1, 1024));
+                    if (rs.samplesPerPixel >= 2u && rs.minAdaptiveSamples > rs.samplesPerPixel) {
+                        rs.minAdaptiveSamples = rs.samplesPerPixel;
+                    }
+                    mutated = true;
+                }
+                trackOptionWidgetUndo(before, edited, undoStack, "Edit Samples Per Pixel");
+            }
+
+            propertyRow("Pattern");
+            {
+                constexpr std::array<scene::SamplePattern, 4> kPatterns = {
+                    scene::SamplePattern::R2QuasiRandom,
+                    scene::SamplePattern::Stratified,
+                    scene::SamplePattern::UniformGrid,
+                    scene::SamplePattern::Random,
+                };
+                if (ImGui::BeginCombo("##SamplePattern", samplePatternName(rs.samplePattern))) {
+                    for (const auto pattern : kPatterns) {
+                        const bool selected = (pattern == rs.samplePattern);
+                        if (ImGui::Selectable(samplePatternName(pattern), selected)) {
+                            if (pattern != rs.samplePattern) {
+                                flushPendingUndo(scene, undoStack);
+                                undoStack.pushUndoState(scene, "Change Sample Pattern");
+                                rs.samplePattern = pattern;
+                                mutated = true;
+                            }
+                        }
+                        if (selected) {
+                            ImGui::SetItemDefaultFocus();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+
+            propertyRow("Filter");
+            {
+                constexpr std::array<scene::ReconstructionFilter, 5> kFilters = {
+                    scene::ReconstructionFilter::Mitchell,
+                    scene::ReconstructionFilter::BlackmanHarris,
+                    scene::ReconstructionFilter::Gaussian,
+                    scene::ReconstructionFilter::Tent,
+                    scene::ReconstructionFilter::Box,
+                };
+                if (ImGui::BeginCombo("##Filter",
+                                      reconstructionFilterName(rs.reconstructionFilter))) {
+                    for (const auto filter : kFilters) {
+                        const bool selected = (filter == rs.reconstructionFilter);
+                        if (ImGui::Selectable(reconstructionFilterName(filter), selected)) {
+                            if (filter != rs.reconstructionFilter) {
+                                flushPendingUndo(scene, undoStack);
+                                undoStack.pushUndoState(scene, "Change Reconstruction Filter");
+                                rs.reconstructionFilter = filter;
+                                mutated = true;
+                            }
+                        }
+                        if (selected) {
+                            ImGui::SetItemDefaultFocus();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+
+            propertyRow("Filter Radius");
+            ImGui::BeginDisabled(rs.reconstructionFilter == scene::ReconstructionFilter::Box);
+            {
+                const scene::Scene before = scene;
+                const bool edited =
+                    ImGui::DragFloat("##FilterRadius", &rs.filterRadius, 0.05f, 0.5f, 3.0f, "%.2f");
+                if (edited) {
+                    rs.filterRadius = std::clamp(rs.filterRadius, 0.5f, 3.0f);
+                    mutated = true;
+                }
+                trackOptionWidgetUndo(before, edited, undoStack, "Edit Filter Radius");
             }
             ImGui::EndDisabled();
 
+            propertyRow("Adaptive AA", "Early-stop converged pixels using luminance variance");
             {
-                const scene::Scene before = scene;
-                const bool edited = ImGui::DragFloat("Noise Threshold", &rs.adaptiveThreshold,
-                                                     0.0005f, 0.001f, 0.2f, "%.4f");
-                if (edited) {
-                    rs.adaptiveThreshold = std::clamp(rs.adaptiveThreshold, 0.001f, 0.2f);
-                    mutated = true;
-                }
-                trackOptionWidgetUndo(before, edited, undoStack, "Edit Adaptive Noise Threshold");
-            }
-
-            {
-                bool heatmap = rs.showSampleHeatmap;
-                if (ImGui::Checkbox("Sample Heatmap", &heatmap)) {
+                bool adaptive = rs.adaptiveSampling;
+                if (ImGui::Checkbox("##AdaptiveAA", &adaptive)) {
                     flushPendingUndo(scene, undoStack);
-                    undoStack.pushUndoState(scene, heatmap ? "Enable Sample Heatmap"
-                                                           : "Disable Sample Heatmap");
-                    rs.showSampleHeatmap = heatmap;
+                    undoStack.pushUndoState(scene, adaptive ? "Enable Adaptive AA"
+                                                            : "Disable Adaptive AA");
+                    rs.adaptiveSampling = adaptive;
                     mutated = true;
                 }
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetTooltip(
-                        "Visualize per-pixel adaptive sample density (blue = low, red = max)");
+            }
+
+            if (rs.adaptiveSampling) {
+                propertyRow("Min SPP");
+                const int maxMinSpp = std::max(2, static_cast<int>(rs.samplesPerPixel));
+                ImGui::BeginDisabled(rs.samplesPerPixel < 2u);
+                {
+                    int minSpp = std::clamp(static_cast<int>(rs.minAdaptiveSamples), 2, maxMinSpp);
+                    const scene::Scene before = scene;
+                    const bool edited = ImGui::DragInt("##MinSpp", &minSpp, 1.0f, 2, maxMinSpp);
+                    if (edited) {
+                        rs.minAdaptiveSamples =
+                            static_cast<uint32_t>(std::clamp(minSpp, 2, maxMinSpp));
+                        mutated = true;
+                    }
+                    trackOptionWidgetUndo(before, edited, undoStack, "Edit Adaptive Min SPP");
+                }
+                ImGui::EndDisabled();
+
+                propertyRow("Noise Thresh.");
+                {
+                    const scene::Scene before = scene;
+                    const bool edited = ImGui::DragFloat("##NoiseThresh", &rs.adaptiveThreshold,
+                                                         0.0005f, 0.001f, 0.2f, "%.4f");
+                    if (edited) {
+                        rs.adaptiveThreshold = std::clamp(rs.adaptiveThreshold, 0.001f, 0.2f);
+                        mutated = true;
+                    }
+                    trackOptionWidgetUndo(before, edited, undoStack,
+                                          "Edit Adaptive Noise Threshold");
+                }
+
+                propertyRow("Sample Heatmap",
+                            "Visualize per-pixel adaptive sample density (blue = low, red = max)");
+                {
+                    bool heatmap = rs.showSampleHeatmap;
+                    if (ImGui::Checkbox("##Heatmap", &heatmap)) {
+                        flushPendingUndo(scene, undoStack);
+                        undoStack.pushUndoState(scene, heatmap ? "Enable Sample Heatmap"
+                                                               : "Disable Sample Heatmap");
+                        rs.showSampleHeatmap = heatmap;
+                        mutated = true;
+                    }
                 }
             }
-            ImGui::Unindent();
-        }
 
-        {
-            bool dof = rs.enableDof;
-            if (ImGui::Checkbox("Depth of Field", &dof)) {
-                flushPendingUndo(scene, undoStack);
-                undoStack.pushUndoState(scene,
-                                        dof ? "Enable Depth of Field" : "Disable Depth of Field");
-                rs.enableDof = dof;
-                mutated = true;
+            ImGui::EndTable();
+        }
+        ImGui::Spacing();
+    }
+
+    // --- 3. Depth of Field ---
+    if (ImGui::CollapsingHeader("Depth of Field",
+                                rs.enableDof ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
+        if (beginPropertyTable("##DofProps")) {
+            propertyRow("Enable DoF");
+            {
+                bool dof = rs.enableDof;
+                if (ImGui::Checkbox("##EnableDof", &dof)) {
+                    flushPendingUndo(scene, undoStack);
+                    undoStack.pushUndoState(scene, dof ? "Enable Depth of Field"
+                                                       : "Disable Depth of Field");
+                    rs.enableDof = dof;
+                    mutated = true;
+                }
             }
+
+            if (rs.enableDof) {
+                propertyRow("Aperture");
+                {
+                    const scene::Scene before = scene;
+                    const bool edited =
+                        ImGui::DragFloat("##Aperture", &rs.aperture, 0.005f, 0.0f, 2.0f, "%.3f");
+                    if (edited) {
+                        rs.aperture = std::clamp(rs.aperture, 0.0f, 2.0f);
+                        mutated = true;
+                    }
+                    trackOptionWidgetUndo(before, edited, undoStack, "Edit DoF Aperture");
+                }
+
+                propertyRow("Focus Dist");
+                {
+                    const scene::Scene before = scene;
+                    const bool edited = ImGui::DragFloat("##FocusDist", &rs.focusDistance, 0.05f,
+                                                         0.1f, 200.0f, "%.2f");
+                    if (edited) {
+                        rs.focusDistance = std::clamp(rs.focusDistance, 0.1f, 200.0f);
+                        mutated = true;
+                    }
+                    trackOptionWidgetUndo(before, edited, undoStack, "Edit DoF Focus Distance");
+                }
+            }
+
+            ImGui::EndTable();
         }
 
         if (rs.enableDof) {
-            ImGui::Indent();
-            {
-                const scene::Scene before = scene;
-                const bool edited =
-                    ImGui::DragFloat("Aperture", &rs.aperture, 0.005f, 0.0f, 2.0f, "%.3f");
-                if (edited) {
-                    rs.aperture = std::clamp(rs.aperture, 0.0f, 2.0f);
-                    mutated = true;
-                }
-                trackOptionWidgetUndo(before, edited, undoStack, "Edit DoF Aperture");
-            }
-
-            {
-                const scene::Scene before = scene;
-                const bool edited =
-                    ImGui::DragFloat("Focus Dist", &rs.focusDistance, 0.05f, 0.1f, 200.0f, "%.2f");
-                if (edited) {
-                    rs.focusDistance = std::clamp(rs.focusDistance, 0.1f, 200.0f);
-                    mutated = true;
-                }
-                trackOptionWidgetUndo(before, edited, undoStack, "Edit DoF Focus Distance");
-            }
-
-            if (ImGui::Button("Focus on Selected")) {
+            if (ImGui::Button("Focus on Selected", ImVec2(-FLT_MIN, 0.0f))) {
                 const float dist = glm::length(resolveFocusTarget(scene, selection) -
                                                scene.renderCamera().position);
                 if (std::isfinite(dist)) {
@@ -651,160 +705,189 @@ bool RenderPanel::drawQuickRenderOptions(scene::Scene& scene, const scene::Selec
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("Set focus distance to selected object/light (or scene center)");
             }
-            ImGui::Unindent();
         }
+        ImGui::Spacing();
+    }
 
-        ImGui::PopItemWidth();
-
-        // Right column: Ray depth, environment, tone mapping, ray-tracing features, fog & threads
-        ImGui::TableSetColumnIndex(1);
-        ImGui::PushItemWidth(150.0f);
-
-        {
-            int maxDepth = static_cast<int>(rs.maxDepth);
-            const scene::Scene before = scene;
-            const bool edited = ImGui::DragInt("Max Depth", &maxDepth, 0.25f, 0, 32);
-            if (edited) {
-                rs.maxDepth = static_cast<uint32_t>(std::clamp(maxDepth, 0, 32));
-                mutated = true;
+    // --- 4. Ray Tracing & Lighting ---
+    if (ImGui::CollapsingHeader("Ray Tracing & Lighting", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (beginPropertyTable("##RayProps")) {
+            propertyRow("Max Depth");
+            {
+                int maxDepth = static_cast<int>(rs.maxDepth);
+                const scene::Scene before = scene;
+                const bool edited = ImGui::DragInt("##MaxDepth", &maxDepth, 0.25f, 0, 32);
+                if (edited) {
+                    rs.maxDepth = static_cast<uint32_t>(std::clamp(maxDepth, 0, 32));
+                    mutated = true;
+                }
+                trackOptionWidgetUndo(before, edited, undoStack, "Edit Max Ray Depth");
             }
-            trackOptionWidgetUndo(before, edited, undoStack, "Edit Max Ray Depth");
+
+            propertyRow("Shadows");
+            {
+                bool shadows = rs.enableShadows;
+                if (ImGui::Checkbox("##Shadows", &shadows)) {
+                    flushPendingUndo(scene, undoStack);
+                    undoStack.pushUndoState(scene, shadows ? "Enable Shadows" : "Disable Shadows");
+                    rs.enableShadows = shadows;
+                    mutated = true;
+                }
+            }
+
+            propertyRow("Reflections");
+            {
+                bool reflections = rs.enableReflections;
+                if (ImGui::Checkbox("##Reflections", &reflections)) {
+                    flushPendingUndo(scene, undoStack);
+                    undoStack.pushUndoState(scene, reflections ? "Enable Reflections"
+                                                               : "Disable Reflections");
+                    rs.enableReflections = reflections;
+                    mutated = true;
+                }
+            }
+
+            propertyRow("Refractions");
+            {
+                bool refractions = rs.enableRefractions;
+                if (ImGui::Checkbox("##Refractions", &refractions)) {
+                    flushPendingUndo(scene, undoStack);
+                    undoStack.pushUndoState(scene, refractions ? "Enable Refractions"
+                                                               : "Disable Refractions");
+                    rs.enableRefractions = refractions;
+                    mutated = true;
+                }
+            }
+
+            propertyRow("Ambient");
+            {
+                const scene::Scene before = scene;
+                const bool edited =
+                    ImGui::SliderFloat("##Ambient", &rs.ambientStrength, 0.0f, 1.0f, "%.2f");
+                if (edited) {
+                    rs.ambientStrength = std::clamp(rs.ambientStrength, 0.0f, 1.0f);
+                    mutated = true;
+                }
+                trackOptionWidgetUndo(before, edited, undoStack, "Edit Ambient Strength");
+            }
+
+            propertyRow("Sky Gradient");
+            {
+                bool sky = rs.useSkyGradient;
+                if (ImGui::Checkbox("##SkyGradient", &sky)) {
+                    flushPendingUndo(scene, undoStack);
+                    undoStack.pushUndoState(scene,
+                                            sky ? "Enable Sky Gradient" : "Disable Sky Gradient");
+                    rs.useSkyGradient = sky;
+                    mutated = true;
+                }
+            }
+
+            propertyRow("Background");
+            {
+                const scene::Scene before = scene;
+                const bool edited =
+                    ImGui::ColorEdit3("##Background", glm::value_ptr(rs.backgroundColor));
+                if (edited) {
+                    mutated = true;
+                }
+                trackOptionWidgetUndo(before, edited, undoStack, "Edit Background Color");
+            }
+
+            ImGui::EndTable();
         }
+        ImGui::Spacing();
+    }
 
-        {
-            const scene::Scene before = scene;
-            const bool edited =
-                ImGui::DragFloat("Exposure", &rs.exposure, 0.02f, 0.05f, 10.0f, "%.2f");
-            if (edited) {
-                rs.exposure = std::clamp(rs.exposure, 0.05f, 10.0f);
-                mutated = true;
+    // --- 5. Atmosphere ---
+    if (ImGui::CollapsingHeader("Atmosphere", rs.enableFog ? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
+        if (beginPropertyTable("##AtmoProps")) {
+            propertyRow("Distance Fog");
+            {
+                bool fog = rs.enableFog;
+                if (ImGui::Checkbox("##DistanceFog", &fog)) {
+                    flushPendingUndo(scene, undoStack);
+                    undoStack.pushUndoState(scene,
+                                            fog ? "Enable Distance Fog" : "Disable Distance Fog");
+                    rs.enableFog = fog;
+                    mutated = true;
+                }
             }
-            trackOptionWidgetUndo(before, edited, undoStack, "Edit Exposure");
+
+            ImGui::BeginDisabled(!rs.enableFog);
+            propertyRow("Fog Density");
+            {
+                const scene::Scene before = scene;
+                const bool edited =
+                    ImGui::DragFloat("##FogDensity", &rs.fogDensity, 0.005f, 0.0f, 2.0f, "%.3f");
+                if (edited) {
+                    rs.fogDensity = std::clamp(rs.fogDensity, 0.0f, 5.0f);
+                    mutated = true;
+                }
+                trackOptionWidgetUndo(before, edited, undoStack, "Edit Fog Density");
+            }
+
+            propertyRow("Fog Color");
+            {
+                const scene::Scene before = scene;
+                const bool edited = ImGui::ColorEdit3("##FogColor", glm::value_ptr(rs.fogColor));
+                if (edited) {
+                    mutated = true;
+                }
+                trackOptionWidgetUndo(before, edited, undoStack, "Edit Fog Color");
+            }
+            ImGui::EndDisabled();
+
+            ImGui::EndTable();
         }
+        ImGui::Spacing();
+    }
 
-        {
-            const scene::Scene before = scene;
-            const bool edited = ImGui::ColorEdit3("Background", glm::value_ptr(rs.backgroundColor));
-            if (edited) {
-                mutated = true;
+    // --- 6. Tone Mapping & CPU ---
+    if (ImGui::CollapsingHeader("Tone Mapping & CPU", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (beginPropertyTable("##OutputProps")) {
+            propertyRow("Exposure");
+            {
+                const scene::Scene before = scene;
+                const bool edited =
+                    ImGui::DragFloat("##Exposure", &rs.exposure, 0.02f, 0.05f, 10.0f, "%.2f");
+                if (edited) {
+                    rs.exposure = std::clamp(rs.exposure, 0.05f, 10.0f);
+                    mutated = true;
+                }
+                trackOptionWidgetUndo(before, edited, undoStack, "Edit Exposure");
             }
-            trackOptionWidgetUndo(before, edited, undoStack, "Edit Background Color");
+
+            propertyRow("ACES Filmic");
+            {
+                bool aces = rs.acesToneMap;
+                if (ImGui::Checkbox("##AcesToneMap", &aces)) {
+                    flushPendingUndo(scene, undoStack);
+                    undoStack.pushUndoState(scene, aces ? "Enable ACES Tone Map"
+                                                        : "Disable ACES Tone Map");
+                    rs.acesToneMap = aces;
+                    mutated = true;
+                }
+            }
+
+            propertyRow("Threads", "Number of CPU worker threads (0 = all available cores)");
+            {
+                int threads = static_cast<int>(rs.threadCount);
+                const scene::Scene before = scene;
+                const char* fmt = (threads == 0) ? "0 (Auto)" : "%d";
+                const bool edited = ImGui::DragInt("##Threads", &threads, 0.25f, 0, 256, fmt);
+                if (edited) {
+                    rs.threadCount = static_cast<uint32_t>(std::clamp(threads, 0, 256));
+                    mutated = true;
+                }
+                trackOptionWidgetUndo(before, edited, undoStack, "Edit Thread Count");
+            }
+
+            ImGui::EndTable();
         }
-
-        {
-            const scene::Scene before = scene;
-            const bool edited =
-                ImGui::SliderFloat("Ambient", &rs.ambientStrength, 0.0f, 1.0f, "%.2f");
-            if (edited) {
-                rs.ambientStrength = std::clamp(rs.ambientStrength, 0.0f, 1.0f);
-                mutated = true;
-            }
-            trackOptionWidgetUndo(before, edited, undoStack, "Edit Ambient Strength");
-        }
-
-        {
-            int threads = static_cast<int>(rs.threadCount);
-            const scene::Scene before = scene;
-            const bool edited = ImGui::DragInt("Threads (0=Auto)", &threads, 0.25f, 0, 256);
-            if (edited) {
-                rs.threadCount = static_cast<uint32_t>(std::clamp(threads, 0, 256));
-                mutated = true;
-            }
-            trackOptionWidgetUndo(before, edited, undoStack, "Edit Thread Count");
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("Number of CPU worker threads (0 uses all available cores)");
-            }
-        }
-
-        ImGui::PopItemWidth();
-
-        {
-            bool aces = rs.acesToneMap;
-            if (ImGui::Checkbox("ACES Tone Map", &aces)) {
-                flushPendingUndo(scene, undoStack);
-                undoStack.pushUndoState(scene,
-                                        aces ? "Enable ACES Tone Map" : "Disable ACES Tone Map");
-                rs.acesToneMap = aces;
-                mutated = true;
-            }
-            ImGui::SameLine();
-            bool sky = rs.useSkyGradient;
-            if (ImGui::Checkbox("Sky Gradient", &sky)) {
-                flushPendingUndo(scene, undoStack);
-                undoStack.pushUndoState(scene,
-                                        sky ? "Enable Sky Gradient" : "Disable Sky Gradient");
-                rs.useSkyGradient = sky;
-                mutated = true;
-            }
-        }
-
-        {
-            bool shadows = rs.enableShadows;
-            if (ImGui::Checkbox("Shadows", &shadows)) {
-                flushPendingUndo(scene, undoStack);
-                undoStack.pushUndoState(scene, shadows ? "Enable Shadows" : "Disable Shadows");
-                rs.enableShadows = shadows;
-                mutated = true;
-            }
-            ImGui::SameLine();
-            bool reflections = rs.enableReflections;
-            if (ImGui::Checkbox("Reflections", &reflections)) {
-                flushPendingUndo(scene, undoStack);
-                undoStack.pushUndoState(scene,
-                                        reflections ? "Enable Reflections" : "Disable Reflections");
-                rs.enableReflections = reflections;
-                mutated = true;
-            }
-            ImGui::SameLine();
-            bool refractions = rs.enableRefractions;
-            if (ImGui::Checkbox("Refractions", &refractions)) {
-                flushPendingUndo(scene, undoStack);
-                undoStack.pushUndoState(scene,
-                                        refractions ? "Enable Refractions" : "Disable Refractions");
-                rs.enableRefractions = refractions;
-                mutated = true;
-            }
-        }
-
-        {
-            bool fog = rs.enableFog;
-            if (ImGui::Checkbox("Distance Fog", &fog)) {
-                flushPendingUndo(scene, undoStack);
-                undoStack.pushUndoState(scene,
-                                        fog ? "Enable Distance Fog" : "Disable Distance Fog");
-                rs.enableFog = fog;
-                mutated = true;
-            }
-        }
-
-        ImGui::BeginDisabled(!rs.enableFog);
-        ImGui::PushItemWidth(150.0f);
-        {
-            const scene::Scene before = scene;
-            const bool edited =
-                ImGui::DragFloat("Fog Density", &rs.fogDensity, 0.005f, 0.0f, 2.0f, "%.3f");
-            if (edited) {
-                rs.fogDensity = std::clamp(rs.fogDensity, 0.0f, 5.0f);
-                mutated = true;
-            }
-            trackOptionWidgetUndo(before, edited, undoStack, "Edit Fog Density");
-        }
-        {
-            const scene::Scene before = scene;
-            const bool edited = ImGui::ColorEdit3("Fog Color", glm::value_ptr(rs.fogColor));
-            if (edited) {
-                mutated = true;
-            }
-            trackOptionWidgetUndo(before, edited, undoStack, "Edit Fog Color");
-        }
-        ImGui::PopItemWidth();
-        ImGui::EndDisabled();
-
-        ImGui::EndTable();
     }
 
     ImGui::PopID();
-    ImGui::Separator();
     return mutated;
 }
 
@@ -1000,7 +1083,8 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
     // the main editor viewport), with a genuine OS title bar (native traffic lights / resize /
     // multi-monitor drag) and no duplicate ImGui title bar underneath.
     const bool multiViewport = (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0;
-    ImGuiWindowFlags windowFlags = ImGuiWindowFlags_NoDocking;
+    ImGuiWindowFlags windowFlags = ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoScrollbar |
+                                   ImGuiWindowFlags_NoScrollWithMouse;
     if (multiViewport) {
         ImGuiWindowClass renderWindowClass{};
         renderWindowClass.ViewportFlagsOverrideSet = ImGuiViewportFlags_NoAutoMerge;
@@ -1019,7 +1103,7 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         m_requestFocus = false;
     }
 
-    ImGui::SetNextWindowSize(ImVec2(1040.0f, 720.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(1180.0f, 740.0f), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin("Render Output", &m_open, windowFlags)) {
         ImGui::End();
         if (!m_open) {
@@ -1030,7 +1114,7 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
     }
 
     // Enforce a clean OS-level minimum window size on the detached Render Output window so
-    // shrinking never collapses or overlaps the toolbar controls.
+    // shrinking never collapses or overlaps the toolbar or sidebar.
     if (multiViewport) {
         const ImGuiViewport* vp = ImGui::GetWindowViewport();
         if (vp != nullptr && vp != ImGui::GetMainViewport() && vp->PlatformHandle != nullptr) {
@@ -1051,9 +1135,9 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
     const bool rendering = isRendering();
     const render::RenderProgress prog = m_engine ? m_engine->progress() : render::RenderProgress{};
 
-    // --- Top Control Strip ---
+    // --- Top Control Toolbar ---
     ImGui::BeginDisabled(rendering || m_engines.empty());
-    ImGui::SetNextItemWidth(210.0f);
+    ImGui::SetNextItemWidth(200.0f);
     const char* enginePreview = (!m_engines.empty() && m_selectedEngineIndex < m_engines.size())
                                     ? m_engines[m_selectedEngineIndex].displayName.c_str()
                                     : "No Render Engine";
@@ -1089,7 +1173,6 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.14f, 0.42f, 0.76f, 1.0f));
         if (ImGui::Button("Render", ImVec2(88.0f, 0.0f))) {
             startRender(scene);
-            // Sync immediately so texture dimensions & pixel inspector match on the same frame.
             syncTextureIfNeeded(backend);
         }
         ImGui::PopStyleColor(3);
@@ -1127,177 +1210,266 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
     ImGui::SameLine();
     ImGui::TextDisabled("%.0f%%", m_zoom * 100.0f);
 
+    // Right-aligned toggle button for the vertical Render Settings sidebar
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const char* settingsBtnLabel = "Settings";
+    const float settingsBtnW =
+        ImGui::CalcTextSize(settingsBtnLabel).x + style.FramePadding.x * 2.0f;
+    const float settingsBtnX = ImGui::GetWindowContentRegionMax().x - settingsBtnW;
+    if (settingsBtnX > ImGui::GetCursorPosX() + 12.0f) {
+        ImGui::SameLine(settingsBtnX);
+    } else {
+        ImGui::SameLine();
+    }
+    if (drawAccentToggleButton(settingsBtnLabel, m_showSettingsSidebar)) {
+        m_showSettingsSidebar = !m_showSettingsSidebar;
+        if (!m_showSettingsSidebar) {
+            flushPendingUndo(scene, undoStack);
+        }
+    }
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("Show / hide vertical Render Settings panel");
+    }
+
     ImGui::Separator();
 
-    // --- Compact Collapsible Render Settings ---
-    mutated |= drawQuickRenderOptions(scene, selection, undoStack);
+    // --- Split Workspace: Full-Height Viewer (Left) + Vertical Render Settings (Right) ---
+    const ImVec2 bodyAvail = ImGui::GetContentRegionAvail();
+    const float bodyW = std::max(1.0f, bodyAvail.x);
+    const float bodyH = std::max(1.0f, bodyAvail.y);
 
-    // --- Image Viewer Canvas ---
-    const std::string& errorText = !m_lastError.empty() ? m_lastError : prog.errorMessage;
-    const ImGuiStyle& style = ImGui::GetStyle();
-    const float progressBarH = ImGui::GetFrameHeight();
-    const float textLineH = ImGui::GetTextLineHeightWithSpacing();
-    float footerHeight = style.ItemSpacing.y * 2.0f + progressBarH + textLineH + 2.0f;
-    if (!errorText.empty()) {
-        footerHeight += textLineH;
+    const bool showSidebar =
+        m_showSettingsSidebar && (bodyW > kMinViewerWidth + kMinSidebarWidth + kSplitterWidth);
+    float sidebarW = 0.0f;
+    float viewerW = bodyW;
+    if (showSidebar) {
+        const float maxAllowedSidebar =
+            std::min(kMaxSidebarWidth, bodyW - kMinViewerWidth - kSplitterWidth);
+        sidebarW = std::clamp(m_settingsSidebarWidth, kMinSidebarWidth, maxAllowedSidebar);
+        viewerW = std::max(1.0f, bodyW - sidebarW - kSplitterWidth);
     }
-    const float canvasHeight = std::max(120.0f, ImGui::GetContentRegionAvail().y - footerHeight);
 
-    HoveredPixelInfo hoveredPixel{};
-
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.07f, 0.08f, 0.09f, 1.0f));
+    // Left Column: Rendered Image Canvas + Telemetry Footer
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-    constexpr ImGuiWindowFlags kCanvasFlags =
+    constexpr ImGuiWindowFlags kViewerColFlags =
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
-    const bool canvasVisible = ImGui::BeginChild("##RenderCanvas", ImVec2(0.0f, canvasHeight),
-                                                 ImGuiChildFlags_Borders, kCanvasFlags);
+    const bool viewerVisible =
+        ImGui::BeginChild("##RenderViewerColumn", ImVec2(viewerW, bodyH), 0, kViewerColFlags);
     ImGui::PopStyleVar();
-    ImGui::PopStyleColor();
 
-    if (canvasVisible) {
-        const ImVec2 canvasMin = ImGui::GetCursorScreenPos();
-        const ImVec2 canvasAvail = ImGui::GetContentRegionAvail();
-        const float canvasW = std::max(1.0f, canvasAvail.x);
-        const float canvasH = std::max(1.0f, canvasAvail.y);
-        const ImVec2 canvasMax(canvasMin.x + canvasW, canvasMin.y + canvasH);
-        const ImVec2 canvasCenter(canvasMin.x + canvasW * 0.5f, canvasMin.y + canvasH * 0.5f);
+    if (viewerVisible) {
+        const std::string& errorText = !m_lastError.empty() ? m_lastError : prog.errorMessage;
+        const float progressBarH = ImGui::GetFrameHeight();
+        const float textLineH = ImGui::GetTextLineHeightWithSpacing();
+        float footerHeight = style.ItemSpacing.y * 2.0f + progressBarH + textLineH * 2.0f + 4.0f;
+        if (!errorText.empty()) {
+            footerHeight += textLineH;
+        }
+        const float canvasHeight =
+            std::max(120.0f, ImGui::GetContentRegionAvail().y - footerHeight);
 
-        if (!hasImage() || !m_displayTexture.valid() || m_textureWidth == 0 ||
-            m_textureHeight == 0) {
-            const char* hint = ImGui::GetIO().ConfigMacOSXBehaviors
-                                   ? "Click Render (Cmd+R / F9) to ray-trace the current scene"
-                                   : "Click Render (Ctrl+R / F9) to ray-trace the current scene";
-            const ImVec2 textSize = ImGui::CalcTextSize(hint);
-            ImGui::SetCursorScreenPos(
-                ImVec2(canvasCenter.x - textSize.x * 0.5f, canvasCenter.y - textSize.y * 0.5f));
-            ImGui::TextDisabled("%s", hint);
-        } else {
-            const float imgW = static_cast<float>(m_textureWidth);
-            const float imgH = static_cast<float>(m_textureHeight);
-            const float padW = std::max(1.0f, canvasW - kCanvasPaddingPx);
-            const float padH = std::max(1.0f, canvasH - kCanvasPaddingPx);
-            // Uniform aspect-ratio-locked scale so complete or partially rendered images fit
-            // cleanly inside any window size (from 320x240 up to 16K) without distortion.
-            const float fitScale =
-                std::clamp(std::min(padW / imgW, padH / imgH), kMinFitScale, kMaxZoom);
+        HoveredPixelInfo hoveredPixel{};
 
-            if (m_fitToWindow) {
-                m_zoom = fitScale;
-                m_panOffset = glm::vec2{0.0f};
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.07f, 0.08f, 0.09f, 1.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+        constexpr ImGuiWindowFlags kCanvasFlags =
+            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+        const bool canvasVisible = ImGui::BeginChild("##RenderCanvas", ImVec2(0.0f, canvasHeight),
+                                                     ImGuiChildFlags_Borders, kCanvasFlags);
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+
+        if (canvasVisible) {
+            const ImVec2 canvasMin = ImGui::GetCursorScreenPos();
+            const ImVec2 canvasAvail = ImGui::GetContentRegionAvail();
+            const float canvasW = std::max(1.0f, canvasAvail.x);
+            const float canvasH = std::max(1.0f, canvasAvail.y);
+            const ImVec2 canvasMax(canvasMin.x + canvasW, canvasMin.y + canvasH);
+            const ImVec2 canvasCenter(canvasMin.x + canvasW * 0.5f, canvasMin.y + canvasH * 0.5f);
+
+            if (!hasImage() || !m_displayTexture.valid() || m_textureWidth == 0 ||
+                m_textureHeight == 0) {
+                const char* hint =
+                    ImGui::GetIO().ConfigMacOSXBehaviors
+                        ? "Click Render (Cmd+R / F9) to ray-trace the current scene"
+                        : "Click Render (Ctrl+R / F9) to ray-trace the current scene";
+                const ImVec2 textSize = ImGui::CalcTextSize(hint);
+                ImGui::SetCursorScreenPos(
+                    ImVec2(canvasCenter.x - textSize.x * 0.5f, canvasCenter.y - textSize.y * 0.5f));
+                ImGui::TextDisabled("%s", hint);
             } else {
-                m_zoom = std::clamp(m_zoom, std::min(kMinZoom, fitScale), kMaxZoom);
-            }
+                const float imgW = static_cast<float>(m_textureWidth);
+                const float imgH = static_cast<float>(m_textureHeight);
+                const float padW = std::max(1.0f, canvasW - kCanvasPaddingPx);
+                const float padH = std::max(1.0f, canvasH - kCanvasPaddingPx);
+                // Uniform aspect-ratio-locked scale so complete or partially rendered images fit
+                // cleanly inside any window size (from 320x240 up to 16K) without distortion.
+                const float fitScale =
+                    std::clamp(std::min(padW / imgW, padH / imgH), kMinFitScale, kMaxZoom);
 
-            // Capture pointer events inside the canvas so Left/Middle drag pans the image rather
-            // than dragging the floating Render Output window.
-            ImGui::InvisibleButton("##RenderCanvasInput", ImVec2(canvasW, canvasH),
-                                   ImGuiButtonFlags_MouseButtonLeft |
-                                       ImGuiButtonFlags_MouseButtonMiddle);
-            const bool canvasHovered = ImGui::IsItemHovered();
-            const bool canvasActive = ImGui::IsItemActive();
-            const ImGuiIO& io = ImGui::GetIO();
-
-            if (canvasHovered && std::abs(io.MouseWheel) > 1e-4f) {
-                const float prevScale = m_fitToWindow ? fitScale : m_zoom;
-                const float zoomFactor = std::pow(kZoomStepBase, io.MouseWheel);
-                const float nextScale =
-                    std::clamp(prevScale * zoomFactor, std::min(kMinZoom, fitScale), kMaxZoom);
-
-                // Keep the pixel beneath the cursor stationary as zoom changes.
-                const glm::vec2 prevPan = m_fitToWindow ? glm::vec2{0.0f} : m_panOffset;
-                const glm::vec2 cursorRel(io.MousePos.x - canvasCenter.x,
-                                          io.MousePos.y - canvasCenter.y);
-                if (prevScale > 1e-5f) {
-                    const glm::vec2 imageOffset = (cursorRel - prevPan) / prevScale;
-                    m_panOffset = cursorRel - imageOffset * nextScale;
+                if (m_fitToWindow) {
+                    m_zoom = fitScale;
+                    m_panOffset = glm::vec2{0.0f};
+                } else {
+                    m_zoom = std::clamp(m_zoom, std::min(kMinZoom, fitScale), kMaxZoom);
                 }
 
-                m_fitToWindow = false;
-                m_zoom = nextScale;
-            }
+                // Capture pointer events inside the canvas so Left/Middle drag pans the image.
+                ImGui::InvisibleButton("##RenderCanvasInput", ImVec2(canvasW, canvasH),
+                                       ImGuiButtonFlags_MouseButtonLeft |
+                                           ImGuiButtonFlags_MouseButtonMiddle);
+                const bool canvasHovered = ImGui::IsItemHovered();
+                const bool canvasActive = ImGui::IsItemActive();
+                const ImGuiIO& io = ImGui::GetIO();
 
-            if (!m_fitToWindow && canvasActive &&
-                (ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f) ||
-                 ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f))) {
-                m_panOffset.x += io.MouseDelta.x;
-                m_panOffset.y += io.MouseDelta.y;
-            }
+                if (canvasHovered && std::abs(io.MouseWheel) > 1e-4f) {
+                    const float prevScale = m_fitToWindow ? fitScale : m_zoom;
+                    const float zoomFactor = std::pow(kZoomStepBase, io.MouseWheel);
+                    const float nextScale =
+                        std::clamp(prevScale * zoomFactor, std::min(kMinZoom, fitScale), kMaxZoom);
 
-            const float scale = m_fitToWindow ? fitScale : m_zoom;
-            const float drawW = imgW * scale;
-            const float drawH = imgH * scale;
+                    const glm::vec2 prevPan = m_fitToWindow ? glm::vec2{0.0f} : m_panOffset;
+                    const glm::vec2 cursorRel(io.MousePos.x - canvasCenter.x,
+                                              io.MousePos.y - canvasCenter.y);
+                    if (prevScale > 1e-5f) {
+                        const glm::vec2 imageOffset = (cursorRel - prevPan) / prevScale;
+                        m_panOffset = cursorRel - imageOffset * nextScale;
+                    }
 
-            if (!m_fitToWindow) {
-                const float maxPanX =
-                    std::max(0.0f, (drawW + canvasW) * 0.5f - kMinVisibleImageMarginPx);
-                const float maxPanY =
-                    std::max(0.0f, (drawH + canvasH) * 0.5f - kMinVisibleImageMarginPx);
-                m_panOffset.x = std::clamp(m_panOffset.x, -maxPanX, maxPanX);
-                m_panOffset.y = std::clamp(m_panOffset.y, -maxPanY, maxPanY);
-            }
+                    m_fitToWindow = false;
+                    m_zoom = nextScale;
+                }
 
-            const ImVec2 imageMin(canvasCenter.x + m_panOffset.x - drawW * 0.5f,
-                                  canvasCenter.y + m_panOffset.y - drawH * 0.5f);
-            const ImVec2 imageMax(imageMin.x + drawW, imageMin.y + drawH);
+                if (!m_fitToWindow && canvasActive &&
+                    (ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f) ||
+                     ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f))) {
+                    m_panOffset.x += io.MouseDelta.x;
+                    m_panOffset.y += io.MouseDelta.y;
+                }
 
-            ImDrawList* drawList = ImGui::GetWindowDrawList();
-            drawList->PushClipRect(canvasMin, canvasMax, true);
-            drawList->AddImage(m_displayTexture.textureId, imageMin, imageMax,
-                               ImVec2(m_displayTexture.uv0.x, m_displayTexture.uv0.y),
-                               ImVec2(m_displayTexture.uv1.x, m_displayTexture.uv1.y));
-            drawList->AddRect(imageMin, imageMax, IM_COL32(90, 96, 108, 180));
+                const float scale = m_fitToWindow ? fitScale : m_zoom;
+                const float drawW = imgW * scale;
+                const float drawH = imgH * scale;
 
-            if (canvasHovered && drawW > 0.0f && drawH > 0.0f) {
-                const ImVec2 mp = io.MousePos;
-                const bool insideImage = mp.x >= imageMin.x && mp.x < imageMax.x &&
-                                         mp.y >= imageMin.y && mp.y < imageMax.y &&
-                                         mp.x >= canvasMin.x && mp.x < canvasMax.x &&
-                                         mp.y >= canvasMin.y && mp.y < canvasMax.y;
-                if (insideImage) {
-                    const float u = (mp.x - imageMin.x) / drawW;
-                    const float v = (mp.y - imageMin.y) / drawH;
-                    const uint32_t px = std::min(m_textureWidth - 1u,
-                                                 static_cast<uint32_t>(std::max(0.0f, u * imgW)));
-                    const uint32_t py = std::min(m_textureHeight - 1u,
-                                                 static_cast<uint32_t>(std::max(0.0f, v * imgH)));
+                if (!m_fitToWindow) {
+                    const float maxPanX =
+                        std::max(0.0f, (drawW + canvasW) * 0.5f - kMinVisibleImageMarginPx);
+                    const float maxPanY =
+                        std::max(0.0f, (drawH + canvasH) * 0.5f - kMinVisibleImageMarginPx);
+                    m_panOffset.x = std::clamp(m_panOffset.x, -maxPanX, maxPanX);
+                    m_panOffset.y = std::clamp(m_panOffset.y, -maxPanY, maxPanY);
+                }
 
-                    if (const auto lin = m_framebuffer.sampleLinearPixel(px, py); lin.has_value()) {
-                        hoveredPixel.valid = true;
-                        hoveredPixel.x = px;
-                        hoveredPixel.y = py;
-                        hoveredPixel.linear = *lin;
+                const ImVec2 imageMin(canvasCenter.x + m_panOffset.x - drawW * 0.5f,
+                                      canvasCenter.y + m_panOffset.y - drawH * 0.5f);
+                const ImVec2 imageMax(imageMin.x + drawW, imageMin.y + drawH);
 
-                        const size_t idx =
-                            (static_cast<size_t>(py) * static_cast<size_t>(m_textureWidth) +
-                             static_cast<size_t>(px)) *
-                            4u;
-                        if (idx + 2u < m_stagingRgba8.size()) {
-                            hoveredPixel.r = m_stagingRgba8[idx + 0u];
-                            hoveredPixel.g = m_stagingRgba8[idx + 1u];
-                            hoveredPixel.b = m_stagingRgba8[idx + 2u];
-                        }
+                ImDrawList* drawList = ImGui::GetWindowDrawList();
+                drawList->PushClipRect(canvasMin, canvasMax, true);
+                drawList->AddImage(m_displayTexture.textureId, imageMin, imageMax,
+                                   ImVec2(m_displayTexture.uv0.x, m_displayTexture.uv0.y),
+                                   ImVec2(m_displayTexture.uv1.x, m_displayTexture.uv1.y));
+                drawList->AddRect(imageMin, imageMax, IM_COL32(90, 96, 108, 180));
 
-                        if (scale >= kPixelHighlightMinScale) {
-                            const ImVec2 pMin(imageMin.x + static_cast<float>(px) * scale,
-                                              imageMin.y + static_cast<float>(py) * scale);
-                            const ImVec2 pMax(pMin.x + scale, pMin.y + scale);
-                            drawList->AddRect(pMin, pMax, IM_COL32(255, 220, 80, 220));
+                if (canvasHovered && drawW > 0.0f && drawH > 0.0f) {
+                    const ImVec2 mp = io.MousePos;
+                    const bool insideImage = mp.x >= imageMin.x && mp.x < imageMax.x &&
+                                             mp.y >= imageMin.y && mp.y < imageMax.y &&
+                                             mp.x >= canvasMin.x && mp.x < canvasMax.x &&
+                                             mp.y >= canvasMin.y && mp.y < canvasMax.y;
+                    if (insideImage) {
+                        const float u = (mp.x - imageMin.x) / drawW;
+                        const float v = (mp.y - imageMin.y) / drawH;
+                        const uint32_t px = std::min(
+                            m_textureWidth - 1u, static_cast<uint32_t>(std::max(0.0f, u * imgW)));
+                        const uint32_t py = std::min(
+                            m_textureHeight - 1u, static_cast<uint32_t>(std::max(0.0f, v * imgH)));
+
+                        if (const auto lin = m_framebuffer.sampleLinearPixel(px, py);
+                            lin.has_value()) {
+                            hoveredPixel.valid = true;
+                            hoveredPixel.x = px;
+                            hoveredPixel.y = py;
+                            hoveredPixel.linear = *lin;
+
+                            const size_t idx =
+                                (static_cast<size_t>(py) * static_cast<size_t>(m_textureWidth) +
+                                 static_cast<size_t>(px)) *
+                                4u;
+                            if (idx + 2u < m_stagingRgba8.size()) {
+                                hoveredPixel.r = m_stagingRgba8[idx + 0u];
+                                hoveredPixel.g = m_stagingRgba8[idx + 1u];
+                                hoveredPixel.b = m_stagingRgba8[idx + 2u];
+                            }
+
+                            if (scale >= kPixelHighlightMinScale) {
+                                const ImVec2 pMin(imageMin.x + static_cast<float>(px) * scale,
+                                                  imageMin.y + static_cast<float>(py) * scale);
+                                const ImVec2 pMax(pMin.x + scale, pMin.y + scale);
+                                drawList->AddRect(pMin, pMax, IM_COL32(255, 220, 80, 220));
+                            }
                         }
                     }
                 }
-            }
 
-            drawList->PopClipRect();
+                drawList->PopClipRect();
+            }
         }
+        ImGui::EndChild();
+
+        drawTelemetryBar(prog, m_textureWidth, m_textureHeight,
+                         scene.renderSettings().adaptiveSampling, hoveredPixel, errorText);
     }
     ImGui::EndChild();
 
-    // --- Bottom Telemetry Bar ---
-    drawTelemetryBar(prog, m_textureWidth, m_textureHeight, scene.renderSettings().adaptiveSampling,
-                     hoveredPixel, errorText);
+    // Draggable Vertical Splitter + Vertical Right Render Settings Sidebar
+    if (showSidebar) {
+        ImGui::SameLine(0.0f, 0.0f);
+
+        const ImVec2 splitMin = ImGui::GetCursorScreenPos();
+        ImGui::InvisibleButton("##RenderSidebarSplitter", ImVec2(kSplitterWidth, bodyH));
+        const bool splitHovered = ImGui::IsItemHovered();
+        const bool splitActive = ImGui::IsItemActive();
+        if (splitHovered || splitActive) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        }
+        if (splitActive && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+            const float maxAllowedSidebar =
+                std::min(kMaxSidebarWidth, bodyW - kMinViewerWidth - kSplitterWidth);
+            m_settingsSidebarWidth =
+                std::clamp(m_settingsSidebarWidth - ImGui::GetIO().MouseDelta.x, kMinSidebarWidth,
+                           maxAllowedSidebar);
+        }
+
+        const ImU32 splitCol = splitActive    ? IM_COL32(242, 163, 61, 220)
+                               : splitHovered ? IM_COL32(92, 148, 220, 190)
+                                              : IM_COL32(56, 64, 76, 160);
+        const float lineX = std::floor(splitMin.x + kSplitterWidth * 0.5f);
+        ImGui::GetWindowDrawList()->AddLine(ImVec2(lineX, splitMin.y),
+                                            ImVec2(lineX, splitMin.y + bodyH), splitCol,
+                                            (splitHovered || splitActive) ? 2.0f : 1.0f);
+
+        ImGui::SameLine(0.0f, 0.0f);
+
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.10f, 0.11f, 0.13f, 1.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
+        const bool sidebarVisible =
+            ImGui::BeginChild("##RenderSettingsSidebarChild", ImVec2(sidebarW, bodyH),
+                              ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+
+        if (sidebarVisible) {
+            mutated |= drawRenderSettingsSidebar(scene, selection, undoStack);
+        }
+        ImGui::EndChild();
+    } else {
+        flushPendingUndo(scene, undoStack);
+    }
 
     ImGui::End();
     if (!m_open) {
+        m_configuredWindowId = 0;
         flushPendingUndo(scene, undoStack);
     }
     return mutated;
