@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -117,6 +118,10 @@ core::Result<void> EditorApp::init(const AppLaunchOptions& options) {
     }
     SDL_SetWindowMinimumSize(m_window, kMinWindowWidth, kMinWindowHeight);
 
+    const glm::uvec2 nativeRes = queryNativeDisplayResolution();
+    m_renderPanel.setNativeDisplaySize(nativeRes.x, nativeRes.y);
+    m_inspectorPanel.setNativeDisplaySize(nativeRes.x, nativeRes.y);
+
     auto initResult = m_backend->init(m_window);
     if (initResult.isErr()) {
         const std::string err = initResult.error();
@@ -136,9 +141,13 @@ core::Result<void> EditorApp::init(const AppLaunchOptions& options) {
         loadSceneFromDisk(*options.initialScenePath);
         if (!m_currentFilePath.has_value()) {
             m_scene = scene::Scene::createDefaultScene();
+            m_scene.renderSettings().width = nativeRes.x;
+            m_scene.renderSettings().height = nativeRes.y;
         }
     } else {
         m_scene = scene::Scene::createDefaultScene();
+        m_scene.renderSettings().width = nativeRes.x;
+        m_scene.renderSettings().height = nativeRes.y;
         m_dirty = false;
         m_statusMessage = "Loaded default scene";
     }
@@ -496,6 +505,12 @@ void EditorApp::drawDockspaceAndPanels() {
     ImGui::DockSpace(dockspaceId, ImVec2(0.0f, 0.0f), ImGuiDockNodeFlags_None);
     ImGui::End();
 
+    // Refresh native display size each frame so moving the window across monitors immediately
+    // updates the Native Display preset in both Render Output and Inspector.
+    const glm::uvec2 nativeRes = queryNativeDisplayResolution();
+    m_renderPanel.setNativeDisplaySize(nativeRes.x, nativeRes.y);
+    m_inspectorPanel.setNativeDisplaySize(nativeRes.x, nativeRes.y);
+
     bool sceneMutated = false;
     bool requestSavePng = false;
     sceneMutated |= m_hierarchyPanel.draw(m_scene, m_selection, m_undoStack);
@@ -614,11 +629,48 @@ void EditorApp::updateWindowTitle() {
     SDL_SetWindowTitle(m_window, title.c_str());
 }
 
+glm::uvec2 EditorApp::queryNativeDisplayResolution() const noexcept {
+    constexpr glm::uvec2 kFallbackRes{3840u, 2160u};
+    constexpr long kMinNativeDim = 320L;
+    constexpr long kMaxNativeDim = 16384L;
+
+    SDL_DisplayID displayId = (m_window != nullptr) ? SDL_GetDisplayForWindow(m_window) : 0;
+    if (displayId == 0) {
+        displayId = SDL_GetPrimaryDisplay();
+    }
+    if (displayId == 0) {
+        return kFallbackRes;
+    }
+
+    const SDL_DisplayMode* mode = SDL_GetCurrentDisplayMode(displayId);
+    if (mode == nullptr || mode->w <= 0 || mode->h <= 0) {
+        return kFallbackRes;
+    }
+
+    const float density = (std::isfinite(mode->pixel_density) && mode->pixel_density > 0.0f)
+                              ? mode->pixel_density
+                              : 1.0f;
+    const double physW = static_cast<double>(mode->w) * static_cast<double>(density);
+    const double physH = static_cast<double>(mode->h) * static_cast<double>(density);
+    if (!std::isfinite(physW) || !std::isfinite(physH)) {
+        return kFallbackRes;
+    }
+
+    const long w = std::clamp(std::lround(physW), kMinNativeDim, kMaxNativeDim);
+    const long h = std::clamp(std::lround(physH), kMinNativeDim, kMaxNativeDim);
+    return glm::uvec2{static_cast<uint32_t>(w), static_cast<uint32_t>(h)};
+}
+
 void EditorApp::actionNewScene() {
     m_quadViewport.cancelActiveInteractions();
     m_inspectorPanel.resetPendingEdit(true);
     m_renderPanel.resetPendingEdit();
     m_scene = scene::Scene::createDefaultScene();
+    const glm::uvec2 nativeRes = queryNativeDisplayResolution();
+    m_scene.renderSettings().width = nativeRes.x;
+    m_scene.renderSettings().height = nativeRes.y;
+    m_renderPanel.setNativeDisplaySize(nativeRes.x, nativeRes.y);
+    m_inspectorPanel.setNativeDisplaySize(nativeRes.x, nativeRes.y);
     m_selection = {};
     m_undoStack.clear();
     m_currentFilePath.reset();

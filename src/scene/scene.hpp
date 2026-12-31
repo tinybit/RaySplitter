@@ -25,12 +25,41 @@ struct SceneObject {
     [[nodiscard]] bool operator==(const SceneObject&) const noexcept = default;
 };
 
+enum class SamplePattern {
+    R2QuasiRandom, // Modern Cranley-Patterson shifted R2 low-discrepancy sequence
+    Stratified,    // Jittered NxN sub-pixel strata
+    UniformGrid,   // Deterministic uniform sub-pixel MSAA grid
+    Random,        // Pure PCG Monte Carlo sub-pixel sampling
+};
+
+enum class ReconstructionFilter {
+    Mitchell,       // Mitchell-Netravali (B=1/3, C=1/3): cinema-grade crisp edges
+    BlackmanHarris, // Smooth, zero-ringing modern filter (Cycles default)
+    Gaussian,       // Soft photographic falloff
+    Tent,           // Fast linear triangle filter
+    Box,            // Classic unweighted pixel average
+};
+
 struct RenderSettings {
-    uint32_t width = 1280;
-    uint32_t height = 720;
-    uint32_t samplesPerPixel = 4;
+    // Modern default: 4K UHD headless/CLI; GUI auto-snaps new scenes to Native Display resolution.
+    // Freeform custom dimensions supported from 16x16 up to 16K (16384x16384).
+    uint32_t width = 3840;
+    uint32_t height = 2160;
+    uint32_t samplesPerPixel = 16;
     uint32_t maxDepth = 5;
     glm::vec3 backgroundColor{0.08f, 0.09f, 0.11f};
+
+    // Modern multi-sampling, reconstruction filter, adaptive AA, and thin-lens Depth of Field
+    SamplePattern samplePattern = SamplePattern::R2QuasiRandom;
+    ReconstructionFilter reconstructionFilter = ReconstructionFilter::Mitchell;
+    float filterRadius = 1.5f;
+    bool adaptiveSampling = true;
+    uint32_t minAdaptiveSamples = 4;
+    float adaptiveThreshold = 0.015f;
+    bool showSampleHeatmap = false;
+    bool enableDof = false;
+    float aperture = 0.08f;
+    float focusDistance = 7.5f;
 
     // Shading, environment, fog, and tone-mapping controls (persisted with safe v1 defaults)
     bool useSkyGradient = true;

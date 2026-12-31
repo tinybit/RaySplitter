@@ -4,12 +4,14 @@
 #include "scene/scene.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <string>
 #include <thread>
@@ -172,6 +174,8 @@ TEST_CASE("WhittedCpuEngine determinism: 1 thread vs 4 threads are bit-for-bit i
     CHECK(prog1.tilesTotal > 0);
     CHECK(prog1.tilesCompleted == prog1.tilesTotal);
     CHECK(prog1.raysCast > 0);
+    CHECK(prog1.pixelsCompleted == 48u * 36u);
+    CHECK(prog1.samplesEvaluated > 0);
 
     cfg.threadCount = 4;
     Framebuffer fb4;
@@ -179,6 +183,8 @@ TEST_CASE("WhittedCpuEngine determinism: 1 thread vs 4 threads are bit-for-bit i
     CHECK(prog4.state == RenderState::Completed);
     CHECK(prog4.tilesCompleted == prog4.tilesTotal);
     CHECK(prog4.raysCast == prog1.raysCast);
+    CHECK(prog4.samplesEvaluated == prog1.samplesEvaluated);
+    CHECK(prog4.pixelsCompleted == prog1.pixelsCompleted);
 
     std::vector<uint8_t> rgba1;
     std::vector<uint8_t> rgba4;
@@ -851,4 +857,414 @@ TEST_CASE("WhittedCpuEngine preserves self-emission on reflective surfaces and r
     huge.height = 32768;
     CHECK(engine->startRender(snapshot, huge, fb).isErr());
     CHECK_FALSE(engine->isRunning());
+}
+
+TEST_CASE(
+    "WhittedCpuEngine all sample patterns and reconstruction filters render deterministically",
+    "[render][whitted][sampling][filters]") {
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::scene::Framebuffer;
+    using rs::scene::ReconstructionFilter;
+    using rs::scene::SamplePattern;
+    using rs::scene::Scene;
+
+    const Scene scene = Scene::createDefaultScene();
+
+    const std::array<SamplePattern, 4> patterns = {
+        SamplePattern::R2QuasiRandom,
+        SamplePattern::Stratified,
+        SamplePattern::UniformGrid,
+        SamplePattern::Random,
+    };
+
+    for (const SamplePattern pattern : patterns) {
+        RenderConfig cfg;
+        cfg.width = 32;
+        cfg.height = 24;
+        cfg.samplesPerPixel = 12;
+        cfg.maxDepth = 3;
+        cfg.tileSize = 16;
+        cfg.samplePattern = pattern;
+        cfg.reconstructionFilter = ReconstructionFilter::Mitchell;
+        cfg.filterRadius = 1.5f;
+        cfg.adaptiveSampling = true;
+        cfg.minAdaptiveSamples = 4;
+        cfg.adaptiveThreshold = 0.015f;
+
+        cfg.threadCount = 1;
+        Framebuffer fb1;
+        const auto prog1 = renderBlocking(scene, cfg, fb1);
+        REQUIRE(prog1.state == RenderState::Completed);
+        CHECK(prog1.pixelsCompleted == 32u * 24u);
+        CHECK(prog1.samplesEvaluated >= 32u * 24u * 4u);
+        CHECK(prog1.samplesEvaluated <= 32u * 24u * 12u);
+
+        cfg.threadCount = 4;
+        Framebuffer fb4;
+        const auto prog4 = renderBlocking(scene, cfg, fb4);
+        REQUIRE(prog4.state == RenderState::Completed);
+        CHECK(prog4.raysCast == prog1.raysCast);
+        CHECK(prog4.samplesEvaluated == prog1.samplesEvaluated);
+        CHECK(prog4.pixelsCompleted == prog1.pixelsCompleted);
+
+        std::vector<uint8_t> rgba1;
+        std::vector<uint8_t> rgba4;
+        uint32_t w1 = 0;
+        uint32_t h1 = 0;
+        uint32_t w4 = 0;
+        uint32_t h4 = 0;
+        REQUIRE(fb1.copyRgba8(rgba1, w1, h1));
+        REQUIRE(fb4.copyRgba8(rgba4, w4, h4));
+        CHECK(w1 == w4);
+        CHECK(h1 == h4);
+        CHECK(rgba1 == rgba4);
+    }
+
+    const std::array<ReconstructionFilter, 5> filters = {
+        ReconstructionFilter::Mitchell, ReconstructionFilter::BlackmanHarris,
+        ReconstructionFilter::Gaussian, ReconstructionFilter::Tent,
+        ReconstructionFilter::Box,
+    };
+
+    for (const ReconstructionFilter filter : filters) {
+        RenderConfig cfg;
+        cfg.width = 32;
+        cfg.height = 24;
+        cfg.samplesPerPixel = 8;
+        cfg.maxDepth = 3;
+        cfg.tileSize = 16;
+        cfg.samplePattern = SamplePattern::R2QuasiRandom;
+        cfg.reconstructionFilter = filter;
+        cfg.filterRadius = 1.5f;
+        cfg.adaptiveSampling = false;
+
+        cfg.threadCount = 1;
+        Framebuffer fb1;
+        const auto prog1 = renderBlocking(scene, cfg, fb1);
+        REQUIRE(prog1.state == RenderState::Completed);
+        CHECK(prog1.pixelsCompleted == 32u * 24u);
+        CHECK(prog1.samplesEvaluated == 32u * 24u * 8u);
+        CHECK(prog1.avgSamplesPerPixel() == Catch::Approx(8.0f));
+
+        cfg.threadCount = 4;
+        Framebuffer fb4;
+        const auto prog4 = renderBlocking(scene, cfg, fb4);
+        REQUIRE(prog4.state == RenderState::Completed);
+        CHECK(prog4.raysCast == prog1.raysCast);
+        CHECK(prog4.samplesEvaluated == prog1.samplesEvaluated);
+
+        std::vector<uint8_t> rgba1;
+        std::vector<uint8_t> rgba4;
+        uint32_t w1 = 0;
+        uint32_t h1 = 0;
+        uint32_t w4 = 0;
+        uint32_t h4 = 0;
+        REQUIRE(fb1.copyRgba8(rgba1, w1, h1));
+        REQUIRE(fb4.copyRgba8(rgba4, w4, h4));
+        CHECK(w1 == w4);
+        CHECK(h1 == h4);
+        CHECK(rgba1 == rgba4);
+
+        // Every linear pixel must be finite and non-negative (even for Mitchell negative lobes).
+        bool allPixelsValid = true;
+        float totalLum = 0.0f;
+        for (uint32_t y = 0; y < cfg.height; ++y) {
+            for (uint32_t x = 0; x < cfg.width; ++x) {
+                const auto px = fb1.sampleLinearPixel(x, y);
+                if (!px.has_value() || !std::isfinite(px->r) || !std::isfinite(px->g) ||
+                    !std::isfinite(px->b) || px->r < 0.0f || px->g < 0.0f || px->b < 0.0f) {
+                    allPixelsValid = false;
+                } else {
+                    totalLum += luminance(*px);
+                }
+            }
+        }
+        CHECK(allPixelsValid);
+        CHECK(totalLum > 1.0f);
+    }
+}
+
+TEST_CASE("WhittedCpuEngine adaptive sampling saves work on flat regions and refines edges",
+          "[render][whitted][adaptive]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::scene::Framebuffer;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::ReconstructionFilter;
+    using rs::scene::SamplePattern;
+    using rs::scene::Scene;
+
+    Scene scene;
+
+    Material whiteEmitter;
+    whiteEmitter.name = "White Emitter";
+    whiteEmitter.albedo = glm::vec3{1.0f};
+    whiteEmitter.emission = glm::vec3{1.0f};
+    const auto whiteId = scene.addMaterial(whiteEmitter);
+
+    // High-contrast white sphere against pure black sky: ~90% of pixels are uniform flat regions
+    // while a sharp circular silhouette separates them.
+    scene.addObject(
+        PrimitiveType::Sphere, "Hero Sphere",
+        Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{2.0f, 2.0f, 2.0f}},
+        whiteId);
+
+    scene.renderCamera().position = glm::vec3{0.0f, 0.0f, 5.0f};
+    scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+    scene.renderCamera().fovYDeg = 45.0f;
+
+    const std::array<SamplePattern, 3> adaptivePatterns = {
+        SamplePattern::R2QuasiRandom,
+        SamplePattern::Stratified,
+        SamplePattern::UniformGrid,
+    };
+
+    for (const SamplePattern pattern : adaptivePatterns) {
+        RenderConfig cfg;
+        cfg.width = 64;
+        cfg.height = 64;
+        cfg.samplesPerPixel = 32;
+        cfg.maxDepth = 1;
+        cfg.tileSize = 16;
+        cfg.samplePattern = pattern;
+        cfg.reconstructionFilter = ReconstructionFilter::BlackmanHarris;
+        cfg.filterRadius = 1.25f;
+        cfg.adaptiveSampling = true;
+        cfg.minAdaptiveSamples = 4;
+        cfg.adaptiveThreshold = 0.015f;
+        cfg.backgroundColor = glm::vec3{0.0f};
+        cfg.useSkyGradient = false;
+        cfg.ambientStrength = 0.0f;
+        cfg.acesToneMap = false;
+        cfg.threadCount = 4;
+
+        Framebuffer fbAdaptive;
+        const auto progAdaptive = renderBlocking(scene, cfg, fbAdaptive);
+        REQUIRE(progAdaptive.state == RenderState::Completed);
+        CHECK(progAdaptive.pixelsCompleted == 64u * 64u);
+        CHECK(progAdaptive.avgSamplesPerPixel() > static_cast<float>(cfg.minAdaptiveSamples));
+        CHECK(progAdaptive.avgSamplesPerPixel() < static_cast<float>(cfg.samplesPerPixel) * 0.6f);
+
+        // Flat sphere center and flat sky corner must converge accurately.
+        const auto centerPx = fbAdaptive.sampleLinearPixel(32, 32);
+        const auto skyPx = fbAdaptive.sampleLinearPixel(4, 4);
+        REQUIRE(centerPx.has_value());
+        REQUIRE(skyPx.has_value());
+        CHECK(luminance(*centerPx) == Catch::Approx(1.0f).margin(1e-2f));
+        CHECK(luminance(*skyPx) == Catch::Approx(0.0f).margin(1e-2f));
+
+        // Sample heatmap confirms high-contrast silhouette edges spend far more samples than flat
+        // sky (navy/cyan low-red vs gold/crimson high-red).
+        cfg.showSampleHeatmap = true;
+        Framebuffer fbHeat;
+        REQUIRE(renderBlocking(scene, cfg, fbHeat).state == RenderState::Completed);
+
+        const auto flatSkyHeat = fbHeat.sampleLinearPixel(4, 4);
+        REQUIRE(flatSkyHeat.has_value());
+
+        float maxEdgeHeatRed = 0.0f;
+        for (uint32_t x = 40; x < 56; ++x) {
+            const auto edgeHeat = fbHeat.sampleLinearPixel(x, 32);
+            REQUIRE(edgeHeat.has_value());
+            maxEdgeHeatRed = std::max(maxEdgeHeatRed, edgeHeat->r);
+        }
+        CHECK(flatSkyHeat->r < 0.10f);
+        CHECK(maxEdgeHeatRed > 0.70f);
+    }
+}
+
+TEST_CASE("WhittedCpuEngine sample heatmap outputs valid non-black false-color visualization",
+          "[render][whitted][heatmap]") {
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::scene::Framebuffer;
+    using rs::scene::Scene;
+
+    const Scene scene = Scene::createDefaultScene();
+
+    // Non-adaptive heatmap: every pixel evaluates 100% of max SPP -> uniform crimson.
+    RenderConfig cfg;
+    cfg.width = 32;
+    cfg.height = 24;
+    cfg.samplesPerPixel = 8;
+    cfg.maxDepth = 2;
+    cfg.tileSize = 16;
+    cfg.adaptiveSampling = false;
+    cfg.showSampleHeatmap = true;
+    cfg.acesToneMap = false;
+    cfg.threadCount = 2;
+
+    Framebuffer fbFull;
+    REQUIRE(renderBlocking(scene, cfg, fbFull).state == RenderState::Completed);
+    const auto fullSample = fbFull.sampleLinearPixel(16, 12);
+    REQUIRE(fullSample.has_value());
+    CHECK(fullSample->r == Catch::Approx(0.95f).margin(1e-3f));
+    CHECK(fullSample->g == Catch::Approx(0.15f).margin(1e-3f));
+    CHECK(fullSample->b == Catch::Approx(0.12f).margin(1e-3f));
+
+    // Adaptive heatmap: every pixel must be finite, non-black, and in [0, 1], containing both
+    // cool low-sample flat regions and warm high-sample edges.
+    cfg.samplesPerPixel = 16;
+    cfg.adaptiveSampling = true;
+    cfg.minAdaptiveSamples = 4;
+    cfg.adaptiveThreshold = 0.015f;
+
+    Framebuffer fbAdaptiveHeat;
+    REQUIRE(renderBlocking(scene, cfg, fbAdaptiveHeat).state == RenderState::Completed);
+
+    bool allValidAndNonBlack = true;
+    bool sawCoolPixel = false;
+    bool sawWarmPixel = false;
+    for (uint32_t y = 0; y < cfg.height; ++y) {
+        for (uint32_t x = 0; x < cfg.width; ++x) {
+            const auto px = fbAdaptiveHeat.sampleLinearPixel(x, y);
+            if (!px.has_value() || !std::isfinite(px->r) || !std::isfinite(px->g) ||
+                !std::isfinite(px->b) || px->r < 0.0f || px->g < 0.0f || px->b < 0.0f ||
+                px->r > 1.0f || px->g > 1.0f || px->b > 1.0f || luminance(*px) <= 0.05f) {
+                allValidAndNonBlack = false;
+            } else {
+                if (px->b > px->r) {
+                    sawCoolPixel = true;
+                }
+                if (px->r > px->b) {
+                    sawWarmPixel = true;
+                }
+            }
+        }
+    }
+    CHECK(allValidAndNonBlack);
+    CHECK(sawCoolPixel);
+    CHECK(sawWarmPixel);
+}
+
+TEST_CASE("WhittedCpuEngine thin-lens Depth of Field blurs out-of-focus edge and keeps focal "
+          "target sharp",
+          "[render][whitted][dof]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::scene::Framebuffer;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::ReconstructionFilter;
+    using rs::scene::SamplePattern;
+    using rs::scene::Scene;
+
+    Scene scene;
+
+    Material whiteEmitter;
+    whiteEmitter.name = "White Target";
+    whiteEmitter.albedo = glm::vec3{1.0f};
+    whiteEmitter.emission = glm::vec3{1.0f};
+    const auto whiteId = scene.addMaterial(whiteEmitter);
+
+    // Camera at z = +6 looking at z = 0 (focal plane distance = 6.0).
+    scene.renderCamera().position = glm::vec3{0.0f, 0.0f, 6.0f};
+    scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+    scene.renderCamera().fovYDeg = 40.0f;
+
+    // Left target: thin emissive card right on the focal plane (z = 0, distance 6).
+    // Inner right silhouette projects to px ~= 34.5 on an 80x60 frame.
+    scene.addObject(
+        PrimitiveType::Box, "In-Focus Target",
+        Transform{glm::vec3{-1.0f, 0.0f, -0.01f}, glm::vec3{0.0f}, glm::vec3{1.2f, 2.4f, 0.02f}},
+        whiteId);
+
+    // Right target: thin emissive card far behind the focal plane (z = -12, distance 18).
+    // Inner left silhouette projects to px ~= 45.5 on an 80x60 frame with a wide blur circle.
+    scene.addObject(
+        PrimitiveType::Box, "Out-Of-Focus Target",
+        Transform{glm::vec3{3.0f, 0.0f, -12.025f}, glm::vec3{0.0f}, glm::vec3{3.6f, 7.2f, 0.05f}},
+        whiteId);
+
+    RenderConfig cfg;
+    cfg.width = 80;
+    cfg.height = 60;
+    cfg.samplesPerPixel = 64;
+    cfg.maxDepth = 1;
+    cfg.tileSize = 16;
+    cfg.samplePattern = SamplePattern::R2QuasiRandom;
+    cfg.reconstructionFilter = ReconstructionFilter::Box;
+    cfg.adaptiveSampling = false;
+    cfg.backgroundColor = glm::vec3{0.0f};
+    cfg.useSkyGradient = false;
+    cfg.ambientStrength = 0.0f;
+    cfg.acesToneMap = false;
+    cfg.enableDof = false;
+    cfg.aperture = 0.60f;
+    cfg.focusDistance = 6.0f;
+    cfg.threadCount = 4;
+
+    Framebuffer fbPinhole;
+    REQUIRE(renderBlocking(scene, cfg, fbPinhole).state == RenderState::Completed);
+
+    cfg.enableDof = true;
+    Framebuffer fbDof4;
+    const auto progDof4 = renderBlocking(scene, cfg, fbDof4);
+    REQUIRE(progDof4.state == RenderState::Completed);
+
+    // Verify DoF is bit-for-bit deterministic across 1 vs 4 threads.
+    cfg.threadCount = 1;
+    Framebuffer fbDof1;
+    const auto progDof1 = renderBlocking(scene, cfg, fbDof1);
+    REQUIRE(progDof1.state == RenderState::Completed);
+    CHECK(progDof1.raysCast == progDof4.raysCast);
+    std::vector<uint8_t> rgbaDof1;
+    std::vector<uint8_t> rgbaDof4;
+    uint32_t w1 = 0;
+    uint32_t h1 = 0;
+    uint32_t w4 = 0;
+    uint32_t h4 = 0;
+    REQUIRE(fbDof1.copyRgba8(rgbaDof1, w1, h1));
+    REQUIRE(fbDof4.copyRgba8(rgbaDof4, w4, h4));
+    CHECK(w1 == w4);
+    CHECK(h1 == h4);
+    CHECK(rgbaDof1 == rgbaDof4);
+
+    // Measure horizontal edge transition width (pixels with 0.05 < lum < 0.95) and L1 difference
+    // vs pinhole along midline y = 30 around each target's inner silhouette edge.
+    auto countTransitionPixels = [](const Framebuffer& fb, uint32_t xBegin, uint32_t xEnd,
+                                    uint32_t y) -> uint32_t {
+        uint32_t count = 0;
+        for (uint32_t x = xBegin; x <= xEnd; ++x) {
+            const auto px = fb.sampleLinearPixel(x, y);
+            REQUIRE(px.has_value());
+            const float lum = luminance(*px);
+            if (lum > 0.05f && lum < 0.95f) {
+                ++count;
+            }
+        }
+        return count;
+    };
+
+    auto edgeL1Diff = [](const Framebuffer& a, const Framebuffer& b, uint32_t xBegin, uint32_t xEnd,
+                         uint32_t y) -> float {
+        float sum = 0.0f;
+        for (uint32_t x = xBegin; x <= xEnd; ++x) {
+            const auto pa = a.sampleLinearPixel(x, y);
+            const auto pb = b.sampleLinearPixel(x, y);
+            REQUIRE(pa.has_value());
+            REQUIRE(pb.has_value());
+            sum += std::abs(luminance(*pa) - luminance(*pb));
+        }
+        return sum;
+    };
+
+    const uint32_t pinholeRightWidth = countTransitionPixels(fbPinhole, 40, 53, 30);
+    const uint32_t dofRightWidth = countTransitionPixels(fbDof4, 40, 53, 30);
+    const uint32_t dofLeftWidth = countTransitionPixels(fbDof4, 28, 39, 30);
+
+    CHECK(pinholeRightWidth <= 1u);
+    CHECK(dofRightWidth >= 4u);
+    CHECK(dofLeftWidth <= 2u);
+    CHECK(dofRightWidth > dofLeftWidth * 2u);
+
+    const float inFocusDiff = edgeL1Diff(fbPinhole, fbDof4, 28, 39, 30);
+    const float outOfFocusDiff = edgeL1Diff(fbPinhole, fbDof4, 40, 53, 30);
+    CHECK(inFocusDiff < 0.25f);
+    CHECK(outOfFocusDiff > 1.0f);
+    CHECK(outOfFocusDiff > inFocusDiff * 5.0f);
 }

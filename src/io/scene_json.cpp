@@ -132,6 +132,81 @@ constexpr std::string_view kAppName = "RaySplitter";
                                                std::string(text) + "'");
 }
 
+[[nodiscard]] std::string_view samplePatternToString(scene::SamplePattern pattern) noexcept {
+    switch (pattern) {
+    case scene::SamplePattern::R2QuasiRandom:
+        return "r2";
+    case scene::SamplePattern::Stratified:
+        return "stratified";
+    case scene::SamplePattern::UniformGrid:
+        return "uniform_grid";
+    case scene::SamplePattern::Random:
+        return "random";
+    }
+    return "r2";
+}
+
+[[nodiscard]] core::Result<scene::SamplePattern> samplePatternFromString(std::string_view text,
+                                                                         std::string_view context) {
+    const std::string lower = toLowerAscii(text);
+    if (lower == "r2") {
+        return core::Result<scene::SamplePattern>::ok(scene::SamplePattern::R2QuasiRandom);
+    }
+    if (lower == "stratified") {
+        return core::Result<scene::SamplePattern>::ok(scene::SamplePattern::Stratified);
+    }
+    if (lower == "uniform_grid") {
+        return core::Result<scene::SamplePattern>::ok(scene::SamplePattern::UniformGrid);
+    }
+    if (lower == "random") {
+        return core::Result<scene::SamplePattern>::ok(scene::SamplePattern::Random);
+    }
+    return core::Result<scene::SamplePattern>::err(
+        std::string(context) + ": unknown sample pattern '" + std::string(text) +
+        "' (expected r2, stratified, uniform_grid, or random)");
+}
+
+[[nodiscard]] std::string_view
+reconstructionFilterToString(scene::ReconstructionFilter filter) noexcept {
+    switch (filter) {
+    case scene::ReconstructionFilter::Mitchell:
+        return "mitchell";
+    case scene::ReconstructionFilter::BlackmanHarris:
+        return "blackman_harris";
+    case scene::ReconstructionFilter::Gaussian:
+        return "gaussian";
+    case scene::ReconstructionFilter::Tent:
+        return "tent";
+    case scene::ReconstructionFilter::Box:
+        return "box";
+    }
+    return "mitchell";
+}
+
+[[nodiscard]] core::Result<scene::ReconstructionFilter>
+reconstructionFilterFromString(std::string_view text, std::string_view context) {
+    const std::string lower = toLowerAscii(text);
+    if (lower == "mitchell") {
+        return core::Result<scene::ReconstructionFilter>::ok(scene::ReconstructionFilter::Mitchell);
+    }
+    if (lower == "blackman_harris") {
+        return core::Result<scene::ReconstructionFilter>::ok(
+            scene::ReconstructionFilter::BlackmanHarris);
+    }
+    if (lower == "gaussian") {
+        return core::Result<scene::ReconstructionFilter>::ok(scene::ReconstructionFilter::Gaussian);
+    }
+    if (lower == "tent") {
+        return core::Result<scene::ReconstructionFilter>::ok(scene::ReconstructionFilter::Tent);
+    }
+    if (lower == "box") {
+        return core::Result<scene::ReconstructionFilter>::ok(scene::ReconstructionFilter::Box);
+    }
+    return core::Result<scene::ReconstructionFilter>::err(
+        std::string(context) + ": unknown reconstruction filter '" + std::string(text) +
+        "' (expected mitchell, blackman_harris, gaussian, tent, or box)");
+}
+
 // -----------------------------------------------------------------------------
 // Serialization Helpers
 // -----------------------------------------------------------------------------
@@ -183,6 +258,24 @@ constexpr std::string_view kAppName = "RaySplitter";
     if (!bgRes) {
         return bgRes;
     }
+    auto filterRadiusRes = finiteFloatToJson(settings.filterRadius, "renderSettings.filterRadius");
+    if (!filterRadiusRes) {
+        return core::Result<Json>::err(filterRadiusRes.error());
+    }
+    auto adaptiveThresholdRes =
+        finiteFloatToJson(settings.adaptiveThreshold, "renderSettings.adaptiveThreshold");
+    if (!adaptiveThresholdRes) {
+        return core::Result<Json>::err(adaptiveThresholdRes.error());
+    }
+    auto apertureRes = finiteFloatToJson(settings.aperture, "renderSettings.aperture");
+    if (!apertureRes) {
+        return core::Result<Json>::err(apertureRes.error());
+    }
+    auto focusDistanceRes =
+        finiteFloatToJson(settings.focusDistance, "renderSettings.focusDistance");
+    if (!focusDistanceRes) {
+        return core::Result<Json>::err(focusDistanceRes.error());
+    }
     auto ambientRes = finiteFloatToJson(settings.ambientStrength, "renderSettings.ambientStrength");
     if (!ambientRes) {
         return core::Result<Json>::err(ambientRes.error());
@@ -206,6 +299,16 @@ constexpr std::string_view kAppName = "RaySplitter";
     out["samplesPerPixel"] = settings.samplesPerPixel;
     out["maxDepth"] = settings.maxDepth;
     out["backgroundColor"] = std::move(bgRes).value();
+    out["samplePattern"] = samplePatternToString(settings.samplePattern);
+    out["reconstructionFilter"] = reconstructionFilterToString(settings.reconstructionFilter);
+    out["filterRadius"] = filterRadiusRes.value();
+    out["adaptiveSampling"] = settings.adaptiveSampling;
+    out["minAdaptiveSamples"] = settings.minAdaptiveSamples;
+    out["adaptiveThreshold"] = adaptiveThresholdRes.value();
+    out["showSampleHeatmap"] = settings.showSampleHeatmap;
+    out["enableDof"] = settings.enableDof;
+    out["aperture"] = apertureRes.value();
+    out["focusDistance"] = focusDistanceRes.value();
     out["useSkyGradient"] = settings.useSkyGradient;
     out["ambientStrength"] = ambientRes.value();
     out["enableShadows"] = settings.enableShadows;
@@ -591,6 +694,58 @@ constexpr std::string_view kAppName = "RaySplitter";
         return core::Result<scene::RenderSettings>::err(res.error());
     }
     if (auto res = readOptionalVec3(obj, "backgroundColor", settings.backgroundColor, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (obj.contains("samplePattern")) {
+        auto strRes = parseString(obj.at("samplePattern"), "renderSettings.samplePattern");
+        if (!strRes) {
+            return core::Result<scene::RenderSettings>::err(strRes.error());
+        }
+        auto patternRes = samplePatternFromString(strRes.value(), "renderSettings.samplePattern");
+        if (!patternRes) {
+            return core::Result<scene::RenderSettings>::err(patternRes.error());
+        }
+        settings.samplePattern = patternRes.value();
+    }
+    if (obj.contains("reconstructionFilter")) {
+        auto strRes =
+            parseString(obj.at("reconstructionFilter"), "renderSettings.reconstructionFilter");
+        if (!strRes) {
+            return core::Result<scene::RenderSettings>::err(strRes.error());
+        }
+        auto filterRes =
+            reconstructionFilterFromString(strRes.value(), "renderSettings.reconstructionFilter");
+        if (!filterRes) {
+            return core::Result<scene::RenderSettings>::err(filterRes.error());
+        }
+        settings.reconstructionFilter = filterRes.value();
+    }
+    if (auto res = readOptionalFloat(obj, "filterRadius", settings.filterRadius, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalBool(obj, "adaptiveSampling", settings.adaptiveSampling, kCtx);
+        !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalUInt32(obj, "minAdaptiveSamples", settings.minAdaptiveSamples, kCtx);
+        !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalFloat(obj, "adaptiveThreshold", settings.adaptiveThreshold, kCtx);
+        !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalBool(obj, "showSampleHeatmap", settings.showSampleHeatmap, kCtx);
+        !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalBool(obj, "enableDof", settings.enableDof, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalFloat(obj, "aperture", settings.aperture, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalFloat(obj, "focusDistance", settings.focusDistance, kCtx); !res) {
         return core::Result<scene::RenderSettings>::err(res.error());
     }
     if (auto res = readOptionalBool(obj, "useSkyGradient", settings.useSkyGradient, kCtx); !res) {

@@ -19,6 +19,14 @@ public:
     /// Discards any in-progress widget edit snapshot (called on New, Open, Undo, Redo).
     void resetPendingEdit(bool clearLastEntity = false) noexcept;
 
+    /// Updates the detected physical pixel resolution of the host display (for the Native button).
+    void setNativeDisplaySize(uint32_t pixelWidth, uint32_t pixelHeight) noexcept {
+        if (pixelWidth > 0 && pixelHeight > 0) {
+            m_nativeDisplayWidth = pixelWidth;
+            m_nativeDisplayHeight = pixelHeight;
+        }
+    }
+
 private:
     [[nodiscard]] glm::vec3 resolveCameraFocusTarget(const scene::Scene& scene) const noexcept;
     bool drawTransformEditor(core::Transform& transform, const scene::Scene& scene,
@@ -38,6 +46,9 @@ private:
     std::string m_activeEditLabel;
     scene::Selection m_lastDrawnSelection{};
     scene::Selection m_lastEntitySelection{};
+    uint32_t m_nativeDisplayWidth = 3840;
+    uint32_t m_nativeDisplayHeight = 2160;
+    bool m_lockRenderAspect = false;
 };
 
 } // namespace rs::editor

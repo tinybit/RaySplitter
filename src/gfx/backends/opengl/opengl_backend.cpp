@@ -14,6 +14,7 @@
 #include <imgui_impl_sdl3.h>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace rs::gfx::opengl {
 
@@ -284,6 +285,108 @@ void pushOctahedron(std::vector<LineVertex>& lines, const glm::vec3& center, flo
     return glm::vec3{u, 0.0f, v};
 }
 
+struct AxisBoxSpan {
+    uint32_t first = 0;
+    uint32_t last = 0;
+    float firstWeight = 1.0f;
+    float lastWeight = 1.0f;
+    float invTotalWeight = 1.0f;
+};
+
+[[nodiscard]] std::vector<AxisBoxSpan> buildAxisBoxSpans(uint32_t srcLen, uint32_t dstLen) {
+    std::vector<AxisBoxSpan> spans(dstLen);
+    const double srcD = static_cast<double>(srcLen);
+    const double dstD = static_cast<double>(dstLen);
+
+    for (uint32_t i = 0; i < dstLen; ++i) {
+        const double s0 = (static_cast<double>(i) * srcD) / dstD;
+        const double s1 = (i + 1u == dstLen) ? srcD : (static_cast<double>(i + 1u) * srcD) / dstD;
+        const uint32_t first = std::min(srcLen - 1u, static_cast<uint32_t>(std::floor(s0)));
+        const uint32_t end = std::min(srcLen, static_cast<uint32_t>(std::ceil(s1)));
+        const uint32_t last = (end > first) ? (end - 1u) : first;
+
+        AxisBoxSpan span{};
+        span.first = first;
+        span.last = last;
+        if (first == last) {
+            span.firstWeight = 1.0f;
+            span.lastWeight = 1.0f;
+            span.invTotalWeight = 1.0f;
+        } else {
+            span.firstWeight =
+                std::clamp(static_cast<float>(static_cast<double>(first + 1u) - s0), 0.0f, 1.0f);
+            span.lastWeight =
+                std::clamp(static_cast<float>(s1 - static_cast<double>(last)), 0.0f, 1.0f);
+            const float interiorCount =
+                (last > first + 1u) ? static_cast<float>(last - first - 1u) : 0.0f;
+            const float totalWeight = span.firstWeight + interiorCount + span.lastWeight;
+            span.invTotalWeight = (totalWeight > 0.0f) ? (1.0f / totalWeight) : 0.0f;
+        }
+        spans[i] = span;
+    }
+
+    return spans;
+}
+
+/// Area-weighted box downsampler for previewing oversized (e.g. 8K/16K) CPU framebuffers on GPUs
+/// with smaller GL_MAX_TEXTURE_SIZE limits while leaving the native export buffer untouched.
+[[nodiscard]] std::vector<uint8_t> downsampleRgba8Area(std::span<const uint8_t> src, uint32_t srcW,
+                                                       uint32_t srcH, uint32_t dstW,
+                                                       uint32_t dstH) {
+    std::vector<uint8_t> dst(static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4u);
+    const std::vector<AxisBoxSpan> xSpans = buildAxisBoxSpans(srcW, dstW);
+    const std::vector<AxisBoxSpan> ySpans = buildAxisBoxSpans(srcH, dstH);
+    const size_t srcStride = static_cast<size_t>(srcW) * 4u;
+    const uint8_t* srcPtr = src.data();
+
+    for (uint32_t dy = 0; dy < dstH; ++dy) {
+        const AxisBoxSpan& ys = ySpans[dy];
+        uint8_t* dstRow = dst.data() + static_cast<size_t>(dy) * static_cast<size_t>(dstW) * 4u;
+
+        for (uint32_t dx = 0; dx < dstW; ++dx) {
+            const AxisBoxSpan& xs = xSpans[dx];
+            float r = 0.0f;
+            float g = 0.0f;
+            float b = 0.0f;
+            float a = 0.0f;
+
+            for (uint32_t sy = ys.first; sy <= ys.last; ++sy) {
+                const float wy =
+                    (sy == ys.first) ? ys.firstWeight : ((sy == ys.last) ? ys.lastWeight : 1.0f);
+                const uint8_t* srcRow = srcPtr + static_cast<size_t>(sy) * srcStride;
+
+                float rowR = 0.0f;
+                float rowG = 0.0f;
+                float rowB = 0.0f;
+                float rowA = 0.0f;
+                for (uint32_t sx = xs.first; sx <= xs.last; ++sx) {
+                    const float wx = (sx == xs.first) ? xs.firstWeight
+                                                      : ((sx == xs.last) ? xs.lastWeight : 1.0f);
+                    const uint8_t* px = srcRow + static_cast<size_t>(sx) * 4u;
+                    rowR += static_cast<float>(px[0]) * wx;
+                    rowG += static_cast<float>(px[1]) * wx;
+                    rowB += static_cast<float>(px[2]) * wx;
+                    rowA += static_cast<float>(px[3]) * wx;
+                }
+
+                r += rowR * wy;
+                g += rowG * wy;
+                b += rowB * wy;
+                a += rowA * wy;
+            }
+
+            const float invArea = xs.invTotalWeight * ys.invTotalWeight;
+            uint8_t* outPx = dstRow + static_cast<size_t>(dx) * 4u;
+            outPx[0] = static_cast<uint8_t>(std::clamp(r * invArea + 0.5f, 0.0f, 255.0f));
+            outPx[1] = static_cast<uint8_t>(std::clamp(g * invArea + 0.5f, 0.0f, 255.0f));
+            outPx[2] = static_cast<uint8_t>(std::clamp(b * invArea + 0.5f, 0.0f, 255.0f));
+            outPx[3] = static_cast<uint8_t>(std::clamp(a * invArea + 0.5f, 0.0f, 255.0f));
+        }
+    }
+
+    return dst;
+}
+
 } // namespace
 
 OpenGLBackend::~OpenGLBackend() {
@@ -336,11 +439,16 @@ core::Result<void> OpenGLBackend::init(SDL_Window* window) {
         return core::Result<void>::err("Failed to load OpenGL 4.1 functions via gladLoadGL");
     }
 
+    m_maxTextureSize = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &m_maxTextureSize);
+    m_maxTextureSize = std::max<GLint>(m_maxTextureSize, 1024);
+
     const auto* rendererStr = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
     const auto* versionStr = reinterpret_cast<const char*>(glGetString(GL_VERSION));
     core::logInfo("OpenGL", std::string("Initialized ") +
                                 (versionStr != nullptr ? versionStr : "OpenGL 4.1") + " on " +
-                                (rendererStr != nullptr ? rendererStr : "unknown GPU"));
+                                (rendererStr != nullptr ? rendererStr : "unknown GPU") +
+                                " (GL_MAX_TEXTURE_SIZE=" + std::to_string(m_maxTextureSize) + ")");
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -708,6 +816,25 @@ ViewportTexture OpenGLBackend::updateImageTexture(uint32_t imageSlot, uint32_t w
         return {};
     }
 
+    uint32_t uploadWidth = width;
+    uint32_t uploadHeight = height;
+    std::vector<uint8_t> previewBuf;
+    const uint8_t* uploadData = rgba8.data();
+
+    const uint32_t maxTex = static_cast<uint32_t>(std::max<GLint>(m_maxTextureSize, 1024));
+    if (width > maxTex || height > maxTex) {
+        const double scale = std::min(static_cast<double>(maxTex) / static_cast<double>(width),
+                                      static_cast<double>(maxTex) / static_cast<double>(height));
+        uploadWidth = std::clamp<uint32_t>(
+            static_cast<uint32_t>(std::floor(static_cast<double>(width) * scale + 0.5)), 1u,
+            maxTex);
+        uploadHeight = std::clamp<uint32_t>(
+            static_cast<uint32_t>(std::floor(static_cast<double>(height) * scale + 0.5)), 1u,
+            maxTex);
+        previewBuf = downsampleRgba8Area(rgba8, width, height, uploadWidth, uploadHeight);
+        uploadData = previewBuf.data();
+    }
+
     CpuImageSlot& slot = m_imageSlots[imageSlot];
     if (!slot.texture.valid()) {
         slot.texture.create();
@@ -718,18 +845,18 @@ ViewportTexture OpenGLBackend::updateImageTexture(uint32_t imageSlot, uint32_t w
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
     glBindTexture(GL_TEXTURE_2D, slot.texture.id());
-    if (slot.width != width || slot.height != height) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(width),
-                     static_cast<GLsizei>(height), 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba8.data());
+    if (slot.width != uploadWidth || slot.height != uploadHeight) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(uploadWidth),
+                     static_cast<GLsizei>(uploadHeight), 0, GL_RGBA, GL_UNSIGNED_BYTE, uploadData);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        slot.width = width;
-        slot.height = height;
+        slot.width = uploadWidth;
+        slot.height = uploadHeight;
     } else {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(width),
-                        static_cast<GLsizei>(height), GL_RGBA, GL_UNSIGNED_BYTE, rgba8.data());
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(uploadWidth),
+                        static_cast<GLsizei>(uploadHeight), GL_RGBA, GL_UNSIGNED_BYTE, uploadData);
     }
     glBindTexture(GL_TEXTURE_2D, 0);
     glPixelStorei(GL_UNPACK_ALIGNMENT, prevAlignment);
