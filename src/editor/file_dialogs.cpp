@@ -13,6 +13,14 @@ namespace rs::editor {
 namespace {
 
 // Static storage keeps filter strings valid across asynchronous OS dialog execution.
+constexpr SDL_DialogFileFilter kOpenFilters[] = {
+    {"Scenes & 3D Models (*.json, *.obj, *.gltf, *.glb)", "json;obj;gltf;glb"},
+    {"RaySplitter Scene (*.json)", "json"},
+    {"3D Models (*.obj, *.gltf, *.glb)", "obj;gltf;glb"},
+    {"All Files", "*"},
+};
+constexpr int kOpenFilterCount = static_cast<int>(std::size(kOpenFilters));
+
 constexpr SDL_DialogFileFilter kSceneFilters[] = {
     {"RaySplitter Scene", "json"},
     {"All Files", "*"},
@@ -103,8 +111,8 @@ void FileDialogs::requestOpenScene(SDL_Window* window, const std::filesystem::pa
 
     // Ownership transfers to onDialogComplete, which always reclaims CallbackContext via
     // unique_ptr.
-    SDL_ShowOpenFileDialog(&FileDialogs::onDialogComplete, ctx.release(), window, kSceneFilters,
-                           kSceneFilterCount, defaultLocationPtr, false);
+    SDL_ShowOpenFileDialog(&FileDialogs::onDialogComplete, ctx.release(), window, kOpenFilters,
+                           kOpenFilterCount, defaultLocationPtr, false);
 }
 
 void FileDialogs::requestSaveScene(SDL_Window* window, const std::filesystem::path& defaultPath) {

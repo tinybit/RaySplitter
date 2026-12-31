@@ -14,6 +14,7 @@ CMakeUserPresets.json
 *.swp
 *~
 imgui.ini
+/resources/stock_models/
 
 # Compiled artifacts
 *.o

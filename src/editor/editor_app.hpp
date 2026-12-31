@@ -79,6 +79,7 @@ private:
     void recordRecentFile(const std::filesystem::path& path);
     void persistRecentFiles();
     bool loadSceneFromDisk(const std::filesystem::path& path);
+    bool openModelAsNewScene(const std::filesystem::path& path);
     void saveSceneToDisk(const std::filesystem::path& path);
     bool importModelFromDisk(const std::filesystem::path& path);
     void assignMaterialTextureFromDisk(core::MaterialId materialId, FileDialogAction slotAction,

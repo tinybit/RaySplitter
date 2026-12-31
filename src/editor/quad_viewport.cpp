@@ -19,9 +19,9 @@ namespace rs::editor {
 
 namespace {
 
-constexpr float kOrthoMinHalfHeight = 0.1f;
+constexpr float kOrthoMinHalfHeight = 0.02f;
 constexpr float kOrthoMaxHalfHeight = 200.0f;
-constexpr float kOrbitMinDistance = 0.5f;
+constexpr float kOrbitMinDistance = 0.08f;
 constexpr float kOrbitMaxDistance = 200.0f;
 constexpr float kOrbitMaxPitchDeg = 89.0f;
 constexpr float kOrbitSensitivityDegPerPx = 0.35f;
@@ -595,9 +595,36 @@ void QuadViewport::frameSelection(const scene::Scene& scene, const scene::Select
 
     if (selection.kind == scene::SelectionKind::Object) {
         if (const auto* obj = scene.findObject(core::ObjectId{selection.id})) {
-            focus = obj->transform.position;
-            const glm::vec3 scale = glm::abs(obj->transform.safeScale());
-            radius = std::max(0.8f, glm::length(scale) * 0.75f);
+            if (obj->primitive == scene::PrimitiveType::Mesh) {
+                if (const auto mesh = scene.findMesh(obj->meshId);
+                    mesh && mesh->localBounds.valid()) {
+                    const glm::mat4 model = obj->transform.modelMatrix();
+                    core::Aabb worldBox{};
+                    for (int ix = 0; ix < 2; ++ix) {
+                        const float x =
+                            (ix == 0) ? mesh->localBounds.min.x : mesh->localBounds.max.x;
+                        for (int iy = 0; iy < 2; ++iy) {
+                            const float y =
+                                (iy == 0) ? mesh->localBounds.min.y : mesh->localBounds.max.y;
+                            for (int iz = 0; iz < 2; ++iz) {
+                                const float z =
+                                    (iz == 0) ? mesh->localBounds.min.z : mesh->localBounds.max.z;
+                                worldBox.expand(glm::vec3{model * glm::vec4{x, y, z, 1.0f}});
+                            }
+                        }
+                    }
+                    focus = worldBox.center();
+                    radius = std::max(0.08f, glm::length(worldBox.extents()) * 0.65f);
+                } else {
+                    focus = obj->transform.position;
+                    const glm::vec3 scale = glm::abs(obj->transform.safeScale());
+                    radius = std::max(0.8f, glm::length(scale) * 0.75f);
+                }
+            } else {
+                focus = obj->transform.position;
+                const glm::vec3 scale = glm::abs(obj->transform.safeScale());
+                radius = std::max(0.8f, glm::length(scale) * 0.75f);
+            }
         }
     } else if (selection.kind == scene::SelectionKind::Light) {
         if (const auto* light = scene.findLight(core::LightId{selection.id})) {
@@ -616,10 +643,11 @@ void QuadViewport::frameSelection(const scene::Scene& scene, const scene::Select
             pane.camera.target = focus;
             pane.camera.position = focus + viewOffset;
             pane.camera.orthoHalfHeight =
-                std::clamp(radius * 1.8f, 0.6f, kOrthoMaxHalfHeight * 0.5f);
+                std::clamp(radius * 1.8f, kOrthoMinHalfHeight * 2.0f, kOrthoMaxHalfHeight * 0.5f);
         } else {
             pane.camera.target = focus;
-            pane.orbitDistance = std::clamp(radius * 3.0f, 1.5f, kOrbitMaxDistance * 0.5f);
+            pane.orbitDistance =
+                std::clamp(radius * 3.0f, kOrbitMinDistance * 2.0f, kOrbitMaxDistance * 0.5f);
             syncPerspectiveOrbitCamera(pane);
         }
     };
