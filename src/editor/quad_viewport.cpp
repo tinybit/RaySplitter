@@ -1322,7 +1322,7 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
                 selName = light->name;
             }
         } else if (selection.kind == scene::SelectionKind::RenderCamera) {
-            selName = "Render Camera";
+            selName = scene.renderCameraName().empty() ? "Render Camera" : scene.renderCameraName();
         }
         if (!selName.empty()) {
             ImDrawList* dl = ImGui::GetWindowDrawList();

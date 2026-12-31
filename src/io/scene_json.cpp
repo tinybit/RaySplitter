@@ -1704,11 +1704,20 @@ deserializeSceneFromJsonImpl(std::string_view jsonText, const std::filesystem::p
         }
 
         if (root.contains("renderCamera")) {
-            auto cameraRes = parseCamera(root.at("renderCamera"));
+            const Json& camNode = root.at("renderCamera");
+            auto cameraRes = parseCamera(camNode);
             if (!cameraRes) {
                 return core::Result<scene::Scene>::err(cameraRes.error());
             }
             scene.renderCamera() = cameraRes.value();
+            std::string camName = "Render Camera";
+            if (auto nameRes = readOptionalString(camNode, "name", camName, "renderCamera");
+                !nameRes) {
+                return core::Result<scene::Scene>::err(nameRes.error());
+            }
+            if (!camName.empty()) {
+                scene.renderCameraName() = std::move(camName);
+            }
         }
 
         if (root.contains("textures")) {
@@ -1869,6 +1878,9 @@ core::Result<std::string> serializeSceneToJson(const scene::Scene& scene) {
         auto cameraRes = cameraToJson(scene.renderCamera());
         if (!cameraRes) {
             return core::Result<std::string>::err(cameraRes.error());
+        }
+        if (!scene.renderCameraName().empty() && scene.renderCameraName() != "Render Camera") {
+            cameraRes.value()["name"] = scene.renderCameraName();
         }
 
         Json texturesJson = Json::array();

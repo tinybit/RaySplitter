@@ -155,6 +155,10 @@ public:
     // Render Camera & Settings
     [[nodiscard]] Camera& renderCamera() noexcept { return m_renderCamera; }
     [[nodiscard]] const Camera& renderCamera() const noexcept { return m_renderCamera; }
+    [[nodiscard]] std::string& renderCameraName() noexcept { return m_renderCameraName; }
+    [[nodiscard]] const std::string& renderCameraName() const noexcept {
+        return m_renderCameraName;
+    }
 
     [[nodiscard]] RenderSettings& renderSettings() noexcept { return m_renderSettings; }
     [[nodiscard]] const RenderSettings& renderSettings() const noexcept { return m_renderSettings; }
@@ -172,6 +176,7 @@ private:
     std::vector<std::shared_ptr<const TriangleMesh>> m_meshes;
     std::vector<std::shared_ptr<const Texture>> m_textures;
     Camera m_renderCamera{};
+    std::string m_renderCameraName = "Render Camera";
     RenderSettings m_renderSettings{};
 
     uint64_t m_nextObjectId = 1;

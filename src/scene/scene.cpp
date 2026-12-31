@@ -593,6 +593,7 @@ bool Scene::operator==(const Scene& other) const noexcept {
     }
     if (m_objects != other.m_objects || m_materials != other.m_materials ||
         m_lights != other.m_lights || m_renderCamera != other.m_renderCamera ||
+        m_renderCameraName != other.m_renderCameraName ||
         m_renderSettings != other.m_renderSettings) {
         return false;
     }
