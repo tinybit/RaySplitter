@@ -11,12 +11,15 @@
 #include <array>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace rs::editor {
 
@@ -324,6 +327,74 @@ void drawToolbarDivider() {
            msg.starts_with("Save failed") || msg.starts_with("Dialog error") ||
            msg.starts_with("PNG export failed") || msg.starts_with("Texture load failed") ||
            msg.starts_with("Environment map load failed");
+}
+
+[[nodiscard]] std::string makeUniqueGroupCopyName(const scene::Scene& scene,
+                                                  const std::string& baseGroupName) {
+    auto groupExists = [&](const std::string& candidate) {
+        for (const auto& obj : scene.objects()) {
+            if (obj.groupName == candidate) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    std::string candidate = baseGroupName + " Copy";
+    if (!groupExists(candidate)) {
+        return candidate;
+    }
+
+    uint32_t suffix = 2u;
+    while (groupExists(baseGroupName + " Copy " + std::to_string(suffix))) {
+        ++suffix;
+    }
+    return baseGroupName + " Copy " + std::to_string(suffix);
+}
+
+[[nodiscard]] std::string generateNextGroupName(const scene::Scene& scene) {
+    auto groupExists = [&](const std::string& candidate) {
+        for (const auto& obj : scene.objects()) {
+            if (obj.groupName == candidate) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    uint32_t idx = 1u;
+    while (groupExists("Group " + std::to_string(idx))) {
+        ++idx;
+    }
+    return "Group " + std::to_string(idx);
+}
+
+[[nodiscard]] core::Aabb computeObjectsWorldBounds(const scene::Scene& scene,
+                                                   const std::vector<core::ObjectId>& objectIds) {
+    constexpr size_t kExactBoundsVertexLimit = 100000u;
+    core::Aabb bounds{};
+    for (const core::ObjectId oid : objectIds) {
+        const scene::SceneObject* obj = scene.findObject(oid);
+        if (obj == nullptr) {
+            continue;
+        }
+        if (obj->primitive == scene::PrimitiveType::Mesh) {
+            if (const auto mesh = scene.findMesh(obj->meshId);
+                mesh && !mesh->positions.empty() &&
+                mesh->positions.size() <= kExactBoundsVertexLimit) {
+                const glm::mat4 model = obj->transform.modelMatrix();
+                for (const glm::vec3& p : mesh->positions) {
+                    bounds.expand(glm::vec3{model * glm::vec4{p, 1.0f}});
+                }
+                continue;
+            }
+        }
+        const core::Aabb wb = scene::computeObjectWorldBounds(scene, *obj);
+        if (wb.valid()) {
+            bounds.expand(wb);
+        }
+    }
+    return bounds;
 }
 
 } // namespace
@@ -726,7 +797,8 @@ void EditorApp::syncNativeMenuState() {
     state.undoLabel = state.canUndo ? m_undoStack.nextUndoLabel() : std::string{};
     state.canRedo = m_undoStack.canRedo();
     state.redoLabel = state.canRedo ? m_undoStack.nextRedoLabel() : std::string{};
-    state.canDuplicateOrDelete = (m_selection.kind == scene::SelectionKind::Object ||
+    state.canDuplicateOrDelete = ((m_selection.kind == scene::SelectionKind::Object &&
+                                   m_selection.selectedObjectCount() > 0u) ||
                                   m_selection.kind == scene::SelectionKind::Light);
     state.isMaximized = m_quadViewport.isMaximized();
     state.isRendering = m_renderPanel.isRendering();
@@ -770,6 +842,22 @@ void EditorApp::handleGlobalShortcuts() {
             }
         }
         return;
+    }
+
+    // Selection & grouping shortcuts (handled directly on all platforms; not owned by macOS NSMenu)
+    if (primaryMod && !io.KeyAlt) {
+        if (!io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_A, false)) {
+            actionSelectAllObjects();
+            return;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_G, false)) {
+            if (io.KeyShift) {
+                actionUngroupSelected();
+            } else {
+                actionGroupSelected();
+            }
+            return;
+        }
     }
 
     // File, Edit & Render shortcuts (skipped when macOS NSMenu already handles Cmd+* directly)
@@ -937,8 +1025,32 @@ void EditorApp::drawMainMenuBar() {
         }
 
         ImGui::Separator();
-        const bool canEditEntity = m_selection.kind == scene::SelectionKind::Object ||
+        const bool canEditEntity = (m_selection.kind == scene::SelectionKind::Object &&
+                                    m_selection.selectedObjectCount() > 0u) ||
                                    m_selection.kind == scene::SelectionKind::Light;
+        if (ImGui::MenuItem("Select All Objects", mac ? "Cmd+A" : "Ctrl+A", false,
+                            !m_scene.objects().empty())) {
+            actionSelectAllObjects();
+        }
+        bool hasGroupedSelection = false;
+        if (m_selection.kind == scene::SelectionKind::Object) {
+            for (const core::ObjectId oid : m_selection.selectedObjectIds()) {
+                if (const auto* obj = m_scene.findObject(oid);
+                    obj != nullptr && !obj->groupName.empty()) {
+                    hasGroupedSelection = true;
+                    break;
+                }
+            }
+        }
+        if (ImGui::MenuItem("Group Selected", mac ? "Cmd+G" : "Ctrl+G", false,
+                            m_selection.isMultiObject())) {
+            actionGroupSelected();
+        }
+        if (ImGui::MenuItem("Ungroup", mac ? "Shift+Cmd+G" : "Ctrl+Shift+G", false,
+                            hasGroupedSelection)) {
+            actionUngroupSelected();
+        }
+        ImGui::Separator();
         if (ImGui::MenuItem("Duplicate", mac ? "Cmd+D" : "Ctrl+D", false, canEditEntity)) {
             actionDuplicateSelected();
         }
@@ -1496,14 +1608,70 @@ void EditorApp::actionAddLight(scene::LightType type) {
 
 void EditorApp::actionDuplicateSelected() {
     if (m_selection.kind == scene::SelectionKind::Object) {
+        // Collect selected IDs in scene order so duplicated groups preserve child ordering.
+        std::vector<core::ObjectId> orderedIds;
+        orderedIds.reserve(m_selection.selectedObjectCount());
+        for (const auto& obj : m_scene.objects()) {
+            if (m_selection.isObjectSelected(obj.id)) {
+                orderedIds.push_back(obj.id);
+            }
+        }
+        if (orderedIds.empty()) {
+            return;
+        }
+
+        // If every member of a single non-empty group is duplicated together, assign a new
+        // "<Group> Copy" group name; otherwise preserve each object's existing groupName.
+        std::string copyGroupName;
+        if (const scene::SceneObject* firstObj = m_scene.findObject(orderedIds.front());
+            firstObj != nullptr && !firstObj->groupName.empty()) {
+            const std::string& grp = firstObj->groupName;
+            bool allSameGroup = true;
+            for (const core::ObjectId oid : orderedIds) {
+                const scene::SceneObject* o = m_scene.findObject(oid);
+                if (o == nullptr || o->groupName != grp) {
+                    allSameGroup = false;
+                    break;
+                }
+            }
+            if (allSameGroup) {
+                size_t totalInGroup = 0;
+                for (const auto& obj : m_scene.objects()) {
+                    if (obj.groupName == grp) {
+                        ++totalInGroup;
+                    }
+                }
+                if (totalInGroup == orderedIds.size()) {
+                    copyGroupName = makeUniqueGroupCopyName(m_scene, grp);
+                }
+            }
+        }
+
         scene::Scene before = m_scene;
-        const core::ObjectId newId = m_scene.duplicateObject(core::ObjectId{m_selection.id});
-        if (newId.valid()) {
-            m_undoStack.pushUndoState(std::move(before), "Duplicate Object");
-            m_selection = scene::Selection{scene::SelectionKind::Object, newId.value};
+        std::vector<core::ObjectId> newIds;
+        newIds.reserve(orderedIds.size());
+        for (const core::ObjectId oid : orderedIds) {
+            const core::ObjectId newId = m_scene.duplicateObject(oid);
+            if (newId.valid()) {
+                if (!copyGroupName.empty()) {
+                    if (auto* dup = m_scene.findObject(newId)) {
+                        dup->groupName = copyGroupName;
+                    }
+                }
+                newIds.push_back(newId);
+            }
+        }
+        if (!newIds.empty()) {
+            const std::string undoLabel =
+                (newIds.size() == 1u) ? "Duplicate Object"
+                                      : ("Duplicate " + std::to_string(newIds.size()) + " Objects");
+            m_undoStack.pushUndoState(std::move(before), undoLabel);
+            m_selection.setObjects(newIds);
             ++m_sceneVersion;
             m_dirty = true;
-            m_statusMessage = "Duplicated object";
+            m_statusMessage = (newIds.size() == 1u)
+                                  ? "Duplicated object"
+                                  : ("Duplicated " + std::to_string(newIds.size()) + " objects");
             updateWindowTitle();
         }
     } else if (m_selection.kind == scene::SelectionKind::Light) {
@@ -1525,26 +1693,119 @@ void EditorApp::actionDeleteSelected() {
     m_inspectorPanel.resetPendingEdit(false);
     m_renderPanel.resetPendingEdit();
     if (m_selection.kind == scene::SelectionKind::Object) {
+        const std::vector<core::ObjectId> selectedIds = m_selection.selectedObjectIds();
+        if (selectedIds.empty()) {
+            return;
+        }
         scene::Scene before = m_scene;
-        if (m_scene.removeObject(core::ObjectId{m_selection.id})) {
-            m_undoStack.pushUndoState(std::move(before), "Delete Object");
-            m_selection = {};
+        size_t removedCount = 0;
+        for (const core::ObjectId oid : selectedIds) {
+            if (m_scene.removeObject(oid)) {
+                ++removedCount;
+            }
+        }
+        if (removedCount > 0u) {
+            const std::string undoLabel =
+                (removedCount == 1u) ? "Delete Object"
+                                     : ("Delete " + std::to_string(removedCount) + " Objects");
+            m_undoStack.pushUndoState(std::move(before), undoLabel);
+            m_selection.clear();
             ++m_sceneVersion;
             m_dirty = true;
-            m_statusMessage = "Deleted object";
+            m_statusMessage = (removedCount == 1u)
+                                  ? "Deleted object"
+                                  : ("Deleted " + std::to_string(removedCount) + " objects");
             updateWindowTitle();
         }
     } else if (m_selection.kind == scene::SelectionKind::Light) {
         scene::Scene before = m_scene;
         if (m_scene.removeLight(core::LightId{m_selection.id})) {
             m_undoStack.pushUndoState(std::move(before), "Delete Light");
-            m_selection = {};
+            m_selection.clear();
             ++m_sceneVersion;
             m_dirty = true;
             m_statusMessage = "Deleted light";
             updateWindowTitle();
         }
     }
+}
+
+void EditorApp::actionSelectAllObjects() {
+    std::vector<core::ObjectId> visibleIds;
+    visibleIds.reserve(m_scene.objects().size());
+    for (const auto& obj : m_scene.objects()) {
+        if (obj.visible) {
+            visibleIds.push_back(obj.id);
+        }
+    }
+    if (visibleIds.empty()) {
+        m_selection.clear();
+        m_statusMessage = "No visible objects to select";
+        return;
+    }
+    m_selection.setObjects(visibleIds);
+    m_statusMessage = (visibleIds.size() == 1u)
+                          ? "Selected 1 object"
+                          : ("Selected " + std::to_string(visibleIds.size()) + " objects");
+}
+
+void EditorApp::actionGroupSelected() {
+    if (m_selection.kind != scene::SelectionKind::Object) {
+        return;
+    }
+    std::vector<scene::SceneObject*> selectedObjs;
+    for (const core::ObjectId oid : m_selection.selectedObjectIds()) {
+        if (auto* obj = m_scene.findObject(oid)) {
+            selectedObjs.push_back(obj);
+        }
+    }
+    if (selectedObjs.size() < 2u) {
+        m_statusMessage = "Select 2 or more objects to group";
+        return;
+    }
+
+    m_inspectorPanel.resetPendingEdit(false);
+    const std::string groupName = generateNextGroupName(m_scene);
+    m_undoStack.pushUndoState(m_scene, "Group " + std::to_string(selectedObjs.size()) + " Objects");
+    for (scene::SceneObject* obj : selectedObjs) {
+        obj->groupName = groupName;
+    }
+    ++m_sceneVersion;
+    m_dirty = true;
+    m_statusMessage =
+        "Grouped " + std::to_string(selectedObjs.size()) + " objects into '" + groupName + "'";
+    updateWindowTitle();
+}
+
+void EditorApp::actionUngroupSelected() {
+    if (m_selection.kind != scene::SelectionKind::Object) {
+        return;
+    }
+    std::vector<scene::SceneObject*> groupedObjs;
+    for (const core::ObjectId oid : m_selection.selectedObjectIds()) {
+        if (auto* obj = m_scene.findObject(oid); obj != nullptr && !obj->groupName.empty()) {
+            groupedObjs.push_back(obj);
+        }
+    }
+    if (groupedObjs.empty()) {
+        m_statusMessage = "Selected objects are not in a group";
+        return;
+    }
+
+    m_inspectorPanel.resetPendingEdit(false);
+    const std::string undoLabel =
+        (groupedObjs.size() == 1u) ? "Ungroup Object"
+                                   : ("Ungroup " + std::to_string(groupedObjs.size()) + " Objects");
+    m_undoStack.pushUndoState(m_scene, undoLabel);
+    for (scene::SceneObject* obj : groupedObjs) {
+        obj->groupName.clear();
+    }
+    ++m_sceneVersion;
+    m_dirty = true;
+    m_statusMessage = (groupedObjs.size() == 1u)
+                          ? "Ungrouped 1 object"
+                          : ("Ungrouped " + std::to_string(groupedObjs.size()) + " objects");
+    updateWindowTitle();
 }
 
 void EditorApp::actionUndo() {
@@ -1556,13 +1817,7 @@ void EditorApp::actionUndo() {
     }
     const std::string label = m_undoStack.nextUndoLabel();
     if (m_undoStack.undo(m_scene)) {
-        if (m_selection.kind == scene::SelectionKind::Object &&
-            m_scene.findObject(core::ObjectId{m_selection.id}) == nullptr) {
-            m_selection = {};
-        } else if (m_selection.kind == scene::SelectionKind::Light &&
-                   m_scene.findLight(core::LightId{m_selection.id}) == nullptr) {
-            m_selection = {};
-        }
+        m_selection.pruneInvalid(m_scene);
         ++m_sceneVersion;
         m_dirty = true;
         m_statusMessage = label.empty() ? "Undid change" : ("Undid " + label);
@@ -1579,13 +1834,7 @@ void EditorApp::actionRedo() {
     }
     const std::string label = m_undoStack.nextRedoLabel();
     if (m_undoStack.redo(m_scene)) {
-        if (m_selection.kind == scene::SelectionKind::Object &&
-            m_scene.findObject(core::ObjectId{m_selection.id}) == nullptr) {
-            m_selection = {};
-        } else if (m_selection.kind == scene::SelectionKind::Light &&
-                   m_scene.findLight(core::LightId{m_selection.id}) == nullptr) {
-            m_selection = {};
-        }
+        m_selection.pruneInvalid(m_scene);
         ++m_sceneVersion;
         m_dirty = true;
         m_statusMessage = label.empty() ? "Redid change" : ("Redid " + label);
@@ -1741,26 +1990,7 @@ bool EditorApp::openModelAsNewScene(const std::filesystem::path& path) {
     }
 
     // Frame Render Camera cleanly on the combined imported model bounds.
-    core::Aabb modelBounds{};
-    for (const core::ObjectId oid : summary.addedObjects) {
-        if (const auto* obj = studio.findObject(oid)) {
-            if (const auto mesh = studio.findMesh(obj->meshId); mesh && mesh->localBounds.valid()) {
-                const glm::mat4 m = obj->transform.modelMatrix();
-                for (int ix = 0; ix < 2; ++ix) {
-                    const float x = (ix == 0) ? mesh->localBounds.min.x : mesh->localBounds.max.x;
-                    for (int iy = 0; iy < 2; ++iy) {
-                        const float y =
-                            (iy == 0) ? mesh->localBounds.min.y : mesh->localBounds.max.y;
-                        for (int iz = 0; iz < 2; ++iz) {
-                            const float z =
-                                (iz == 0) ? mesh->localBounds.min.z : mesh->localBounds.max.z;
-                            modelBounds.expand(glm::vec3{m * glm::vec4{x, y, z, 1.0f}});
-                        }
-                    }
-                }
-            }
-        }
-    }
+    const core::Aabb modelBounds = computeObjectsWorldBounds(studio, summary.addedObjects);
     const glm::vec3 center =
         modelBounds.valid() ? modelBounds.center() : glm::vec3{0.0f, 0.7f, 0.0f};
     const float radius =
@@ -1779,10 +2009,7 @@ bool EditorApp::openModelAsNewScene(const std::filesystem::path& path) {
     m_undoStack.clear();
     m_currentFilePath.reset();
     m_lastAssetDir = path.parent_path();
-    m_selection =
-        summary.addedObjects.empty()
-            ? scene::Selection{}
-            : scene::Selection{scene::SelectionKind::Object, summary.addedObjects.front().value};
+    m_selection.setObjects(summary.addedObjects);
     ++m_sceneVersion;
     m_dirty = true;
     m_quadViewport.resetCameras();
@@ -1831,12 +2058,36 @@ bool EditorApp::importModelFromDisk(const std::filesystem::path& path) {
         return false;
     }
 
+    // Smart auto-scale: rescale microscopic (< 0.35 m) or giant (> 20 m) models rigidly around
+    // their combined center to 2.5 m max extent and rest cleanly on y = 0.
+    bool autoScaled = false;
+    const core::Aabb combinedBounds = computeObjectsWorldBounds(m_scene, summary.addedObjects);
+    if (combinedBounds.valid()) {
+        const glm::vec3 extents = combinedBounds.extents();
+        const float maxExtent = std::max({extents.x, extents.y, extents.z});
+        if (maxExtent > core::kEpsilon && (maxExtent < 0.35f || maxExtent > 20.0f)) {
+            constexpr float kAutoScaleTargetExtent = 2.5f;
+            const float scaleFactor = kAutoScaleTargetExtent / maxExtent;
+            const glm::vec3 pivot = combinedBounds.center();
+            const glm::vec3 scaledMin = pivot + (combinedBounds.min - pivot) * scaleFactor;
+            const glm::vec3 offset =
+                pivot * (1.0f - scaleFactor) + glm::vec3{0.0f, -scaledMin.y, 0.0f};
+            for (const core::ObjectId oid : summary.addedObjects) {
+                if (auto* obj = m_scene.findObject(oid)) {
+                    obj->transform.position = obj->transform.position * scaleFactor + offset;
+                    obj->transform.scale = obj->transform.scale * scaleFactor;
+                    obj->transform.scale = obj->transform.safeScale();
+                }
+            }
+            autoScaled = true;
+        }
+    }
+
     m_lastAssetDir = path.parent_path();
     m_undoStack.pushUndoState(std::move(before), "Import " + fileName);
 
     if (!summary.addedObjects.empty()) {
-        m_selection =
-            scene::Selection{scene::SelectionKind::Object, summary.addedObjects.front().value};
+        m_selection.setObjects(summary.addedObjects);
     }
 
     ++m_sceneVersion;
@@ -1844,9 +2095,9 @@ bool EditorApp::importModelFromDisk(const std::filesystem::path& path) {
 
     char statusBuf[256]{};
     const size_t meshCount = summary.addedMeshes.size();
-    std::snprintf(statusBuf, sizeof(statusBuf), "Imported %s (%zu %s, %u tris)", fileName.c_str(),
+    std::snprintf(statusBuf, sizeof(statusBuf), "Imported %s (%zu %s, %u tris%s)", fileName.c_str(),
                   meshCount, (meshCount == 1u) ? "mesh" : "meshes",
-                  static_cast<unsigned>(summary.totalTriangles));
+                  static_cast<unsigned>(summary.totalTriangles), autoScaled ? ", auto-scaled" : "");
     m_statusMessage = statusBuf;
 
     m_quadViewport.frameSelection(m_scene, m_selection, true);

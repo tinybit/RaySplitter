@@ -594,37 +594,22 @@ void QuadViewport::frameSelection(const scene::Scene& scene, const scene::Select
     float radius = 3.2f;
 
     if (selection.kind == scene::SelectionKind::Object) {
-        if (const auto* obj = scene.findObject(core::ObjectId{selection.id})) {
-            if (obj->primitive == scene::PrimitiveType::Mesh) {
-                if (const auto mesh = scene.findMesh(obj->meshId);
-                    mesh && mesh->localBounds.valid()) {
-                    const glm::mat4 model = obj->transform.modelMatrix();
-                    core::Aabb worldBox{};
-                    for (int ix = 0; ix < 2; ++ix) {
-                        const float x =
-                            (ix == 0) ? mesh->localBounds.min.x : mesh->localBounds.max.x;
-                        for (int iy = 0; iy < 2; ++iy) {
-                            const float y =
-                                (iy == 0) ? mesh->localBounds.min.y : mesh->localBounds.max.y;
-                            for (int iz = 0; iz < 2; ++iz) {
-                                const float z =
-                                    (iz == 0) ? mesh->localBounds.min.z : mesh->localBounds.max.z;
-                                worldBox.expand(glm::vec3{model * glm::vec4{x, y, z, 1.0f}});
-                            }
-                        }
-                    }
-                    focus = worldBox.center();
-                    radius = std::max(0.08f, glm::length(worldBox.extents()) * 0.65f);
-                } else {
-                    focus = obj->transform.position;
-                    const glm::vec3 scale = glm::abs(obj->transform.safeScale());
-                    radius = std::max(0.8f, glm::length(scale) * 0.75f);
-                }
-            } else {
-                focus = obj->transform.position;
-                const glm::vec3 scale = glm::abs(obj->transform.safeScale());
-                radius = std::max(0.8f, glm::length(scale) * 0.75f);
+        core::Aabb combinedBounds{};
+        glm::vec3 sumPos{0.0f};
+        size_t foundCount = 0;
+        for (const core::ObjectId oid : selection.selectedObjectIds()) {
+            if (const auto* obj = scene.findObject(oid)) {
+                combinedBounds.expand(scene::computeObjectWorldBounds(scene, *obj));
+                sumPos += obj->transform.position;
+                ++foundCount;
             }
+        }
+        if (combinedBounds.valid()) {
+            focus = combinedBounds.center();
+            radius = std::max(0.08f, glm::length(combinedBounds.extents()) * 0.65f);
+        } else if (foundCount > 0u) {
+            focus = sumPos / static_cast<float>(foundCount);
+            radius = 1.5f;
         }
     } else if (selection.kind == scene::SelectionKind::Light) {
         if (const auto* light = scene.findLight(core::LightId{selection.id})) {
@@ -685,8 +670,12 @@ void QuadViewport::toggleAllGrids() noexcept {
 
 void QuadViewport::cancelActiveInteractions() noexcept {
     m_gizmo.cancel();
-    m_leftPanArmedSlot.reset();
-    m_leftPanActive = false;
+    m_marqueeArmedSlot.reset();
+    m_marqueeStartScreen = glm::vec2{0.0f};
+    m_marqueeActive = false;
+    m_spacePanSlot.reset();
+    m_navDragSlot.reset();
+    m_navDragButton = -1;
     m_pinchActive = false;
     m_pendingPinchScale = 1.0f;
     m_pinchUndoSnapshot.reset();
@@ -711,8 +700,12 @@ void QuadViewport::enterFlyMode(uint32_t slot, const scene::Scene& scene) {
 
     // Clear any in-progress mouse/gizmo drags cleanly before capturing relative mouse.
     m_gizmo.cancel();
-    m_leftPanArmedSlot.reset();
-    m_leftPanActive = false;
+    m_marqueeArmedSlot.reset();
+    m_marqueeStartScreen = glm::vec2{0.0f};
+    m_marqueeActive = false;
+    m_spacePanSlot.reset();
+    m_navDragSlot.reset();
+    m_navDragButton = -1;
 
     const scene::Camera& cam = pane.lockToRenderCamera ? scene.renderCamera() : pane.camera;
     glm::vec3 look = cam.target - cam.position;
@@ -1037,10 +1030,18 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
         m_pinchUndoSnapshot.reset();
     }
 
-    // Clear 1-finger left-pan state once left mouse button is released anywhere.
+    // Clear marquee & space-pan state once left mouse button is released anywhere.
     if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-        m_leftPanArmedSlot.reset();
-        m_leftPanActive = false;
+        m_marqueeArmedSlot.reset();
+        m_marqueeActive = false;
+        m_spacePanSlot.reset();
+    }
+
+    // Clear Right / Middle / Alt+Left navigation drag owner once its button releases.
+    if (m_navDragSlot.has_value() &&
+        (m_navDragButton < 0 || !ImGui::IsMouseDown(m_navDragButton))) {
+        m_navDragSlot.reset();
+        m_navDragButton = -1;
     }
 
     // Consume accumulated per-frame pinch scale cleanly so it never replays on the next frame.
@@ -1311,7 +1312,9 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     if (isActive && !selection.isEmpty() && !isFlyPane) {
         std::string selName;
         if (selection.kind == scene::SelectionKind::Object) {
-            if (const auto* obj = scene.findObject(core::ObjectId{selection.id})) {
+            if (selection.isMultiObject()) {
+                selName = std::to_string(selection.selectedObjectCount()) + " Objects Selected";
+            } else if (const auto* obj = scene.findObject(core::ObjectId{selection.id})) {
                 selName = obj->name;
             }
         } else if (selection.kind == scene::SelectionKind::Light) {
@@ -1351,10 +1354,13 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     }
 
     const bool gizmoActiveBefore = m_gizmo.isActive();
-    const bool leftPanOwnsOtherPane =
-        m_leftPanActive && m_leftPanArmedSlot.has_value() && (*m_leftPanArmedSlot != slot);
+    const bool marqueeOwnsOtherPane =
+        m_marqueeArmedSlot.has_value() && (*m_marqueeArmedSlot != slot);
+    const bool spacePanOwnsOtherPane = m_spacePanSlot.has_value() && (*m_spacePanSlot != slot);
+    const bool navDragOwnsOtherPane = m_navDragSlot.has_value() && (*m_navDragSlot != slot);
     const bool allowGizmoInteraction =
-        !m_leftPanActive && (gizmoActiveBefore ? (slot == m_gizmo.ownerSlot()) : imageHovered);
+        !m_marqueeActive && !m_spacePanSlot.has_value() && !m_navDragSlot.has_value() &&
+        (gizmoActiveBefore ? (slot == m_gizmo.ownerSlot()) : imageHovered);
 
     bool gizmoOver = false;
     {
@@ -1374,60 +1380,142 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     const bool gizmoUsing = m_gizmo.isActive();
     const bool gizmoActiveAfter = m_gizmo.isActive();
 
-    // Arm 1-finger Left-drag viewport pan when a clean click starts inside this pane outside any
-    // gizmo handle. Short clicks (< 4 px) fall through to CPU ray-picking on release.
+    // Left-click-down outside any gizmo handle (without Alt):
+    // - Holding Space arms universal Space+Left-drag pan across all viewports.
+    // - Without Space arms Left-drag marquee box selection (short click < 4 px ray-picks).
     if (imageHovered && !io.KeyAlt && !gizmoOver && !gizmoUsing && !gizmoActiveBefore &&
-        !gizmoActiveAfter && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-        m_leftPanArmedSlot = slot;
-        m_leftPanActive = false;
+        !gizmoActiveAfter && !m_navDragSlot.has_value() &&
+        ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        if (ImGui::IsKeyDown(ImGuiKey_Space)) {
+            m_spacePanSlot = slot;
+            m_marqueeArmedSlot.reset();
+            m_marqueeActive = false;
+        } else {
+            m_marqueeArmedSlot = slot;
+            m_marqueeStartScreen = glm::vec2{io.MousePos.x, io.MousePos.y};
+            m_marqueeActive = false;
+            m_spacePanSlot.reset();
+        }
     }
 
-    const bool leftPanArmedForThisPane =
-        m_leftPanArmedSlot.has_value() && (*m_leftPanArmedSlot == slot);
-    if (leftPanArmedForThisPane && !gizmoUsing && !gizmoActiveBefore && !gizmoActiveAfter &&
+    // Arm Right / Middle / Alt+Left viewport navigation drag owner for this pane.
+    if (imageHovered && !gizmoActiveBefore && !gizmoActiveAfter && !gizmoUsing &&
+        !m_marqueeActive && !m_spacePanSlot.has_value()) {
+        if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+            m_navDragSlot = slot;
+            m_navDragButton = ImGuiMouseButton_Right;
+        } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
+            m_navDragSlot = slot;
+            m_navDragButton = ImGuiMouseButton_Middle;
+        } else if (io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            m_navDragSlot = slot;
+            m_navDragButton = ImGuiMouseButton_Left;
+        }
+    }
+
+    const bool marqueeArmedForThisPane =
+        m_marqueeArmedSlot.has_value() && (*m_marqueeArmedSlot == slot);
+    if (marqueeArmedForThisPane && !gizmoUsing && !gizmoActiveBefore && !gizmoActiveAfter &&
         ImGui::IsMouseDragging(ImGuiMouseButton_Left, kLeftPanDragThresholdPx)) {
-        m_leftPanActive = true;
+        m_marqueeActive = true;
     }
 
-    const bool leftPanForThisPane = leftPanArmedForThisPane && m_leftPanActive;
-    if (leftPanForThisPane) {
+    const bool spacePanForThisPane = m_spacePanSlot.has_value() && (*m_spacePanSlot == slot) &&
+                                     ImGui::IsMouseDown(ImGuiMouseButton_Left);
+    const bool navDragForThisPane = m_navDragSlot.has_value() && (*m_navDragSlot == slot);
+
+    if (spacePanForThisPane ||
+        (imageHovered && ImGui::IsKeyDown(ImGuiKey_Space) && !io.WantTextInput && !gizmoOver &&
+         !gizmoUsing && !m_marqueeActive)) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
 
-    // Viewport navigation (skip when gizmo is active or another pane owns an active left-pan).
-    if (!gizmoActiveBefore && !gizmoActiveAfter && !gizmoUsing && !leftPanOwnsOtherPane) {
-        sceneMutated |=
-            handlePaneNavigation(slot, pane, scene, undoStack, glm::vec2{imageMin.x, imageMin.y},
-                                 canvasW, canvasH, glm::vec2{renderFrame.min.x, renderFrame.min.y},
-                                 glm::vec2{renderFrame.width, renderFrame.height},
-                                 adjustedRenderCam, imageHovered, leftPanForThisPane);
+    // Viewport navigation (skip when gizmo or marquee is active, or another pane owns a drag).
+    if (!gizmoActiveBefore && !gizmoActiveAfter && !gizmoUsing && !m_marqueeActive &&
+        !marqueeOwnsOtherPane && !spacePanOwnsOtherPane && !navDragOwnsOtherPane) {
+        sceneMutated |= handlePaneNavigation(
+            slot, pane, scene, undoStack, glm::vec2{imageMin.x, imageMin.y}, canvasW, canvasH,
+            glm::vec2{renderFrame.min.x, renderFrame.min.y},
+            glm::vec2{renderFrame.width, renderFrame.height}, adjustedRenderCam, imageHovered,
+            spacePanForThisPane, navDragForThisPane);
     }
 
-    // CPU ray-picking on clean short left-click release that STARTED outside any gizmo handle in
-    // this viewport (`leftPanArmedForThisPane` guarantees gizmo clicks never fall through to pick).
-    if (leftPanArmedForThisPane && imageHovered && !io.KeyAlt && !gizmoOver && !gizmoUsing &&
-        !gizmoActiveBefore && !gizmoActiveAfter && !m_leftPanActive &&
-        ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
-        const ImVec2 clickPos = io.MouseClickedPos[ImGuiMouseButton_Left];
-        const bool clickedInside = clickPos.x >= imageMin.x && clickPos.x <= imageMin.x + canvasW &&
-                                   clickPos.y >= imageMin.y && clickPos.y <= imageMin.y + canvasH;
-        const ImVec2 dragDelta = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left, 0.0f);
-        const float dragDistSq = dragDelta.x * dragDelta.x + dragDelta.y * dragDelta.y;
+    const ImVec2 imageMax(imageMin.x + canvasW, imageMin.y + canvasH);
+    auto clampToCanvas = [&](glm::vec2 p) noexcept -> ImVec2 {
+        return ImVec2(std::clamp(p.x, imageMin.x, imageMax.x),
+                      std::clamp(p.y, imageMin.y, imageMax.y));
+    };
 
-        if (clickedInside && dragDistSq < kPickMaxDragDistanceSq) {
-            const glm::vec2 uv01{
-                (io.MousePos.x - imageMin.x) / canvasW,
-                (io.MousePos.y - imageMin.y) / canvasH,
-            };
-            if (uv01.x >= 0.0f && uv01.x <= 1.0f && uv01.y >= 0.0f && uv01.y <= 1.0f) {
-                const core::Ray ray = activeCam.screenPointToRay(uv01, aspect);
-                scene::PickOptions pickOpts{};
-                pickOpts.includeLights = true;
-                pickOpts.includeRenderCamera = !isRenderCam;
-                const scene::PickResult pick = scene::pickScene(scene, ray, pickOpts);
-                selection = pick.selection;
+    // Finalize Left-drag marquee box selection or short-click CPU ray-pick on Left release.
+    if (marqueeArmedForThisPane && !gizmoUsing && !gizmoActiveBefore && !gizmoActiveAfter &&
+        ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+        const glm::vec2 mouseNow{io.MousePos.x, io.MousePos.y};
+        const glm::vec2 dragVec = mouseNow - m_marqueeStartScreen;
+        const float dragDistSq = glm::dot(dragVec, dragVec);
+        const bool wasMarqueeDrag = m_marqueeActive || (dragDistSq >= kPickMaxDragDistanceSq);
+        const bool primaryMod = io.ConfigMacOSXBehaviors ? io.KeySuper : io.KeyCtrl;
+
+        if (wasMarqueeDrag) {
+            const ImVec2 p0 = clampToCanvas(m_marqueeStartScreen);
+            const ImVec2 p1 = clampToCanvas(mouseNow);
+            const glm::vec2 uv0{(p0.x - imageMin.x) / canvasW, (p0.y - imageMin.y) / canvasH};
+            const glm::vec2 uv1{(p1.x - imageMin.x) / canvasW, (p1.y - imageMin.y) / canvasH};
+            const glm::vec2 uvMin{std::min(uv0.x, uv1.x), std::min(uv0.y, uv1.y)};
+            const glm::vec2 uvMax{std::max(uv0.x, uv1.x), std::max(uv0.y, uv1.y)};
+
+            const auto hits =
+                scene::pickObjectsInScreenRect(scene, activeCam, aspect, uvMin, uvMax);
+            if (io.KeyShift) {
+                for (const core::ObjectId oid : hits) {
+                    selection.addObject(oid);
+                }
+            } else if (primaryMod) {
+                for (const core::ObjectId oid : hits) {
+                    selection.toggleObject(oid);
+                }
+            } else {
+                selection.setObjects(hits);
+            }
+        } else if (imageHovered && !io.KeyAlt) {
+            const ImVec2 clickPos = io.MouseClickedPos[ImGuiMouseButton_Left];
+            const bool clickedInside = clickPos.x >= imageMin.x && clickPos.x <= imageMax.x &&
+                                       clickPos.y >= imageMin.y && clickPos.y <= imageMax.y;
+            if (clickedInside) {
+                const glm::vec2 uv01{
+                    (io.MousePos.x - imageMin.x) / canvasW,
+                    (io.MousePos.y - imageMin.y) / canvasH,
+                };
+                if (uv01.x >= 0.0f && uv01.x <= 1.0f && uv01.y >= 0.0f && uv01.y <= 1.0f) {
+                    const core::Ray ray = activeCam.screenPointToRay(uv01, aspect);
+                    scene::PickOptions pickOpts{};
+                    pickOpts.includeLights = true;
+                    pickOpts.includeRenderCamera = !isRenderCam;
+                    const scene::PickResult pick = scene::pickScene(scene, ray, pickOpts);
+                    if (pick.selection.kind == scene::SelectionKind::Object && io.KeyShift) {
+                        selection.addObject(core::ObjectId{pick.selection.id});
+                    } else if (pick.selection.kind == scene::SelectionKind::Object && primaryMod) {
+                        selection.toggleObject(core::ObjectId{pick.selection.id});
+                    } else if (pick.hit() || (!io.KeyShift && !primaryMod)) {
+                        selection = pick.selection;
+                    }
+                }
             }
         }
+
+        m_marqueeArmedSlot.reset();
+        m_marqueeActive = false;
+    }
+
+    // Draw translucent studio-blue marquee box while actively box-selecting in this pane.
+    if (m_marqueeActive && m_marqueeArmedSlot.has_value() && (*m_marqueeArmedSlot == slot) &&
+        ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        const ImVec2 p0 = clampToCanvas(m_marqueeStartScreen);
+        const ImVec2 p1 = clampToCanvas(glm::vec2{io.MousePos.x, io.MousePos.y});
+        const ImVec2 rMin(std::min(p0.x, p1.x), std::min(p0.y, p1.y));
+        const ImVec2 rMax(std::max(p0.x, p1.x), std::max(p0.y, p1.y));
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(rMin, rMax, IM_COL32(56, 138, 252, 42));
+        dl->AddRect(rMin, rMax, IM_COL32(88, 166, 255, 225), 0.0f, 0, 1.25f);
     }
 
     ImGui::EndChild();
@@ -1438,9 +1526,9 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
                                         scene::UndoStack& undoStack, glm::vec2 imageMin,
                                         float logicalWidth, float logicalHeight, glm::vec2 frameMin,
                                         glm::vec2 frameSize, const scene::Camera& adjustedRenderCam,
-                                        bool isHovered, bool leftPanActive) {
+                                        bool isHovered, bool spacePanActive, bool navDragActive) {
     (void)slot;
-    if (!isHovered && !leftPanActive) {
+    if (!isHovered && !spacePanActive && !navDragActive) {
         return false;
     }
 
@@ -1467,11 +1555,17 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
         std::clamp((io.MousePos.y - imageMin.y) / safeHeight, 0.0f, 1.0f),
     };
 
-    // Orthographic panes (Top, Front, Right): 1-finger/Right/Middle pan + cursor-anchored zoom.
+    // Orthographic panes (Top, Bottom, Front, Back, Right, Left): Right/Middle/Space+Left pan +
+    // cursor-anchored zoom (plain Left-drag is reserved for Marquee Box Selection).
     if (pane.isOrtho) {
-        const bool panDrag =
-            leftPanActive || (isHovered && (ImGui::IsMouseDragging(ImGuiMouseButton_Right, 0.0f) ||
-                                            ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f)));
+        const bool rightDrag =
+            navDragActive && ImGui::IsMouseDragging(ImGuiMouseButton_Right, 0.0f);
+        const bool middleDrag =
+            navDragActive && ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f);
+        const bool panDrag = spacePanActive || rightDrag || middleDrag;
+        if (panDrag) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        }
         if (panDrag && (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f)) {
             const float worldPerPixel = (2.0f * pane.camera.orthoHalfHeight) / safeHeight;
             const glm::vec3 move =
@@ -1488,12 +1582,15 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
         return false;
     }
 
-    const bool altLeftDrag =
-        isHovered && io.KeyAlt && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f);
-    const bool rightDrag = isHovered && ImGui::IsMouseDragging(ImGuiMouseButton_Right, 0.0f);
-    const bool middleDrag = isHovered && ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f);
-    const bool panDrag = leftPanActive || middleDrag || (io.KeyShift && rightDrag);
+    const bool altLeftDrag = navDragActive && (m_navDragButton == ImGuiMouseButton_Left) &&
+                             ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f);
+    const bool rightDrag = navDragActive && ImGui::IsMouseDragging(ImGuiMouseButton_Right, 0.0f);
+    const bool middleDrag = navDragActive && ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f);
+    const bool panDrag = spacePanActive || middleDrag || (io.KeyShift && rightDrag);
     const bool orbitDrag = !panDrag && (rightDrag || altLeftDrag);
+    if (panDrag) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    }
 
     // Locked Render Camera navigation mutates the scene directly (with undo coalescing).
     if (pane.lockToRenderCamera) {

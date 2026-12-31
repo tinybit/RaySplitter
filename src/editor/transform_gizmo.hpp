@@ -1,8 +1,10 @@
 #pragma once
 
+#include "core/ids.hpp"
 #include "core/math.hpp"
 #include "gfx/viewport_backend.hpp"
 #include "scene/camera.hpp"
+#include "scene/picking.hpp"
 #include "scene/scene.hpp"
 #include "scene/undo_stack.hpp"
 
@@ -10,6 +12,8 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <optional>
+#include <string>
+#include <vector>
 
 namespace rs::editor {
 
@@ -79,6 +83,12 @@ private:
         Center,  // Screen-plane move / Screen-axis roll / Uniform XYZ scale
     };
 
+    struct StartObjectState {
+        core::ObjectId id{};
+        core::Transform transform{};
+        glm::mat4 modelMatrix{1.0f};
+    };
+
     void commitDragUndo(scene::Scene& scene, scene::UndoStack& undoStack);
 
     bool m_active = false;
@@ -86,6 +96,8 @@ private:
     GizmoTool m_dragTool = GizmoTool::Select;
     HandleKind m_dragHandle = HandleKind::None;
     std::optional<scene::Scene> m_preDragSnapshot;
+    std::vector<StartObjectState> m_startObjects;
+    std::string m_dragUndoLabel;
 
     // Captured start state for drift-free cumulative drags
     glm::vec3 m_startPos{0.0f};

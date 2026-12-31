@@ -53,6 +53,38 @@ constexpr float kZeroDirSqEps = 1e-12f;
 
 } // namespace
 
+core::Aabb computeObjectWorldBounds(const Scene& scene, const SceneObject& obj) noexcept {
+    const glm::mat4 model = obj.transform.modelMatrix();
+    core::Aabb localBox{};
+    if (obj.primitive == PrimitiveType::Mesh) {
+        if (const auto mesh = scene.findMesh(obj.meshId); mesh && mesh->localBounds.valid()) {
+            localBox = mesh->localBounds;
+        } else {
+            localBox.min = glm::vec3{-0.5f};
+            localBox.max = glm::vec3{0.5f};
+        }
+    } else if (obj.primitive == PrimitiveType::Plane) {
+        localBox.min = glm::vec3{-0.5f, -1e-4f, -0.5f};
+        localBox.max = glm::vec3{0.5f, 1e-4f, 0.5f};
+    } else {
+        localBox.min = glm::vec3{-0.5f};
+        localBox.max = glm::vec3{0.5f};
+    }
+
+    core::Aabb worldBox{};
+    for (int ix = 0; ix < 2; ++ix) {
+        const float x = (ix == 0) ? localBox.min.x : localBox.max.x;
+        for (int iy = 0; iy < 2; ++iy) {
+            const float y = (iy == 0) ? localBox.min.y : localBox.max.y;
+            for (int iz = 0; iz < 2; ++iz) {
+                const float z = (iz == 0) ? localBox.min.z : localBox.max.z;
+                worldBox.expand(glm::vec3{model * glm::vec4{x, y, z, 1.0f}});
+            }
+        }
+    }
+    return worldBox;
+}
+
 PickResult pickScene(const Scene& scene, const core::Ray& worldRay,
                      const PickOptions& options) noexcept {
     if (glm::dot(worldRay.dir, worldRay.dir) < kZeroDirSqEps) {
@@ -134,6 +166,112 @@ PickResult pickScene(const Scene& scene, const core::Ray& worldRay,
     }
 
     return best;
+}
+
+std::vector<core::ObjectId> pickObjectsInScreenRect(const Scene& scene, const Camera& camera,
+                                                    float aspect, glm::vec2 uvMin,
+                                                    glm::vec2 uvMax) {
+    std::vector<core::ObjectId> result;
+    const glm::vec2 rMin{std::min(uvMin.x, uvMax.x), std::min(uvMin.y, uvMax.y)};
+    const glm::vec2 rMax{std::max(uvMin.x, uvMax.x), std::max(uvMin.y, uvMax.y)};
+    if (rMax.x < 0.0f || rMax.y < 0.0f || rMin.x > 1.0f || rMin.y > 1.0f) {
+        return result;
+    }
+
+    const float safeAspect = std::max(0.01f, aspect);
+    const glm::mat4 vp = camera.projectionMatrixZO(safeAspect) * camera.viewMatrix();
+    const bool isOrtho = (camera.projection == ProjectionType::Orthographic);
+
+    auto projectToUv = [&](const glm::vec3& worldPt, glm::vec2& outUv) noexcept -> bool {
+        const glm::vec4 clip = vp * glm::vec4{worldPt, 1.0f};
+        if (!isOrtho && clip.w <= 1e-4f) {
+            return false;
+        }
+        if (std::abs(clip.w) < 1e-6f) {
+            return false;
+        }
+        const glm::vec3 ndc = glm::vec3{clip} / clip.w;
+        if (!isOrtho && (ndc.z < 0.0f || ndc.z > 1.0f)) {
+            return false;
+        }
+        outUv = glm::vec2{ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f};
+        return std::isfinite(outUv.x) && std::isfinite(outUv.y);
+    };
+
+    for (const SceneObject& obj : scene.objects()) {
+        if (!obj.visible) {
+            continue;
+        }
+        const core::Aabb worldBox = computeObjectWorldBounds(scene, obj);
+        if (!worldBox.valid()) {
+            continue;
+        }
+
+        // For large floor/backdrop Planes, require the projected center OR all 4 corners to lie
+        // inside the marquee so boxing models sitting on a floor never grabs the floor by mistake.
+        if (obj.primitive == PrimitiveType::Plane) {
+            glm::vec2 centerUv{};
+            const bool centerInside = projectToUv(worldBox.center(), centerUv) &&
+                                      centerUv.x >= rMin.x && centerUv.x <= rMax.x &&
+                                      centerUv.y >= rMin.y && centerUv.y <= rMax.y;
+            if (centerInside) {
+                result.push_back(obj.id);
+                continue;
+            }
+            bool allCornersInside = true;
+            for (int ix = 0; ix < 2 && allCornersInside; ++ix) {
+                const float x = (ix == 0) ? worldBox.min.x : worldBox.max.x;
+                for (int iz = 0; iz < 2 && allCornersInside; ++iz) {
+                    const float z = (iz == 0) ? worldBox.min.z : worldBox.max.z;
+                    glm::vec2 uv{};
+                    if (!projectToUv(glm::vec3{x, worldBox.center().y, z}, uv) || uv.x < rMin.x ||
+                        uv.x > rMax.x || uv.y < rMin.y || uv.y > rMax.y) {
+                        allCornersInside = false;
+                    }
+                }
+            }
+            if (allCornersInside) {
+                result.push_back(obj.id);
+            }
+            continue;
+        }
+
+        glm::vec2 projMin{std::numeric_limits<float>::max()};
+        glm::vec2 projMax{std::numeric_limits<float>::lowest()};
+        int projectedCount = 0;
+
+        glm::vec2 uv{};
+        if (projectToUv(worldBox.center(), uv)) {
+            projMin = glm::min(projMin, uv);
+            projMax = glm::max(projMax, uv);
+            ++projectedCount;
+        }
+        for (int ix = 0; ix < 2; ++ix) {
+            const float x = (ix == 0) ? worldBox.min.x : worldBox.max.x;
+            for (int iy = 0; iy < 2; ++iy) {
+                const float y = (iy == 0) ? worldBox.min.y : worldBox.max.y;
+                for (int iz = 0; iz < 2; ++iz) {
+                    const float z = (iz == 0) ? worldBox.min.z : worldBox.max.z;
+                    if (projectToUv(glm::vec3{x, y, z}, uv)) {
+                        projMin = glm::min(projMin, uv);
+                        projMax = glm::max(projMax, uv);
+                        ++projectedCount;
+                    }
+                }
+            }
+        }
+
+        if (projectedCount == 0) {
+            continue;
+        }
+        const bool overlaps = (projMax.x >= rMin.x && projMin.x <= rMax.x && projMax.y >= rMin.y &&
+                               projMin.y <= rMax.y);
+        if (overlaps) {
+            result.push_back(obj.id);
+        }
+    }
+
+    return result;
 }
 
 } // namespace rs::scene

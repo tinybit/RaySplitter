@@ -10,6 +10,7 @@
 
 #include <array>
 #include <cstdint>
+#include <glm/glm.hpp>
 #include <optional>
 #include <string_view>
 
@@ -121,7 +122,7 @@ private:
                               scene::UndoStack& undoStack, glm::vec2 imageMin, float logicalWidth,
                               float logicalHeight, glm::vec2 frameMin, glm::vec2 frameSize,
                               const scene::Camera& adjustedRenderCam, bool isHovered,
-                              bool leftPanActive);
+                              bool spacePanActive, bool navDragActive);
 
     std::array<ViewportPaneState, 4> m_panes;
     uint32_t m_activeSlot = 3;
@@ -136,9 +137,17 @@ private:
     uint32_t m_lastPreviewFrameW = 0;
     uint32_t m_lastPreviewFrameH = 0;
 
-    // 1-finger Left-drag viewport panning state (distinguishes quick click pick vs pan drag)
-    std::optional<uint32_t> m_leftPanArmedSlot;
-    bool m_leftPanActive = false;
+    // Left-drag marquee box selection state (distinguishes quick click pick vs box select)
+    std::optional<uint32_t> m_marqueeArmedSlot;
+    glm::vec2 m_marqueeStartScreen{0.0f};
+    bool m_marqueeActive = false;
+
+    // Space + Left-drag universal viewport pan state
+    std::optional<uint32_t> m_spacePanSlot;
+
+    // Right / Middle / Alt+Left viewport navigation drag owner pane
+    std::optional<uint32_t> m_navDragSlot;
+    int m_navDragButton = -1;
 
     // Native trackpad multi-touch pinch-to-zoom state
     bool m_pinchActive = false;
