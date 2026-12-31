@@ -85,7 +85,7 @@ struct RenderSettings {
     // Epic 4 Monte Carlo PBR Path Tracer controls (optional with safe defaults for v1-v3 JSON)
     uint32_t pathTracerBounces = 8;
     uint32_t russianRouletteDepth = 3;
-    float fireflyClamp = 10.0f; // Indirect-bounce radiance clamp (0 = unclamped)
+    float fireflyClamp = 4.0f; // Indirect-bounce radiance clamp (0 = unclamped)
     bool enableNextEventEstimation = true;
     bool enableHdriImportanceSampling = true;
     bool enableDenoise = false;

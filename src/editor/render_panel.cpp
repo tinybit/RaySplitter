@@ -175,7 +175,7 @@ void formatRayCount(uint64_t rays, char* buf, size_t bufSize) {
 
 void drawTelemetryBar(const render::RenderProgress& prog, uint32_t textureWidth,
                       uint32_t textureHeight, const render::RenderConfig& frozenConfig,
-                      bool hasFrozenConfig, const HoveredPixelInfo& hoveredPixel,
+                      bool hasFrozenConfig, bool isPathTracer, const HoveredPixelInfo& hoveredPixel,
                       const std::string& errorText) {
     char progressText[128]{};
     const float fraction = std::clamp(prog.fraction(), 0.0f, 1.0f);
@@ -224,9 +224,14 @@ void drawTelemetryBar(const render::RenderProgress& prog, uint32_t textureWidth,
         std::snprintf(resBuf, sizeof(resBuf), "--x--");
     }
 
-    char sppBuf[48]{};
+    char sppBuf[64]{};
     if (hasFrozenConfig) {
-        if (frozenConfig.samplesPerPixel <= 1u && !frozenConfig.enableDof) {
+        if (isPathTracer) {
+            const float avg = (prog.pixelsCompleted > 0u) ? prog.avgSamplesPerPixel() : 0.0f;
+            std::snprintf(sppBuf, sizeof(sppBuf), "%.0f / %u spp (Progressive%s)", avg,
+                          static_cast<unsigned>(frozenConfig.samplesPerPixel),
+                          frozenConfig.enableDenoise ? ", Denoised" : "");
+        } else if (frozenConfig.samplesPerPixel <= 1u && !frozenConfig.enableDof) {
             std::snprintf(sppBuf, sizeof(sppBuf), "1 spp (No AA)");
         } else if (frozenConfig.adaptiveSampling) {
             const float avg = (prog.pixelsCompleted > 0u) ? prog.avgSamplesPerPixel() : 0.0f;
@@ -860,6 +865,64 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
 
         const float ptLabelW = std::min(156.0f, ImGui::GetContentRegionAvail().x * 0.56f);
         if (beginPropertyTable("##PathTracerProps", ptLabelW)) {
+            propertyRow("Samples / px",
+                        "Monte Carlo path samples per pixel (higher = cleaner GI & reflections; "
+                        "64-256 recommended for final renders)");
+            {
+                const uint32_t prevSpp = rs.samplesPerPixel;
+                const uint32_t prevMinSpp = rs.minAdaptiveSamples;
+                int spp = static_cast<int>(rs.samplesPerPixel);
+                const bool edited = ImGui::DragInt("##PtSpp", &spp, 2.0f, 1, 4096);
+                if (edited) {
+                    rs.samplesPerPixel = static_cast<uint32_t>(std::clamp(spp, 1, 4096));
+                    if (rs.minAdaptiveSamples > rs.samplesPerPixel) {
+                        rs.minAdaptiveSamples = rs.samplesPerPixel;
+                    }
+                    mutated = true;
+                }
+                trackLazyOptionUndo(scene, edited, undoStack, "Edit Path Tracer Samples",
+                                    [prevSpp, prevMinSpp](scene::Scene& snap) {
+                                        snap.renderSettings().samplesPerPixel = prevSpp;
+                                        snap.renderSettings().minAdaptiveSamples = prevMinSpp;
+                                    });
+            }
+
+            propertyRow("Quality Presets", "Quick sample counts for Monte Carlo Path Tracing");
+            {
+                constexpr std::array<uint32_t, 5> kPtPresets = {16u, 64u, 128u, 256u, 512u};
+                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3.0f, 2.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5.0f, 2.0f));
+                for (size_t pi = 0; pi < kPtPresets.size(); ++pi) {
+                    if (pi > 0u) {
+                        ImGui::SameLine();
+                    }
+                    const uint32_t presetSpp = kPtPresets[pi];
+                    const bool active = (rs.samplesPerPixel == presetSpp);
+                    if (active) {
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.46f, 0.84f, 1.0f));
+                    }
+                    char pLabel[24]{};
+                    std::snprintf(pLabel, sizeof(pLabel), "%u##PtPreset%u",
+                                  static_cast<unsigned>(presetSpp),
+                                  static_cast<unsigned>(presetSpp));
+                    if (ImGui::Button(pLabel)) {
+                        if (rs.samplesPerPixel != presetSpp) {
+                            flushPendingUndo(scene, undoStack);
+                            undoStack.pushUndoState(scene, "Set Path Tracer Samples");
+                            rs.samplesPerPixel = presetSpp;
+                            if (rs.minAdaptiveSamples > rs.samplesPerPixel) {
+                                rs.minAdaptiveSamples = rs.samplesPerPixel;
+                            }
+                            mutated = true;
+                        }
+                    }
+                    if (active) {
+                        ImGui::PopStyleColor();
+                    }
+                }
+                ImGui::PopStyleVar(2);
+            }
+
             propertyRow("GI Max Bounces",
                         "Maximum Monte Carlo path bounce depth for global illumination");
             {
@@ -2005,8 +2068,9 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         }
         ImGui::EndChild();
 
+        const bool isPtEngine = selectedEngineId().starts_with("pathtracer_");
         drawTelemetryBar(prog, m_textureWidth, m_textureHeight, m_lastRenderConfig,
-                         m_hasRenderConfig, hoveredPixel, errorText);
+                         m_hasRenderConfig, isPtEngine, hoveredPixel, errorText);
     }
     ImGui::EndChild();
 

@@ -70,7 +70,7 @@ struct RenderConfig {
     // Epic 4 Monte Carlo PBR Path Tracer parameters
     uint32_t pathTracerBounces = 8;
     uint32_t russianRouletteDepth = 3;
-    float fireflyClamp = 10.0f;
+    float fireflyClamp = 4.0f;
     bool enableNextEventEstimation = true;
     bool enableHdriImportanceSampling = true;
     bool enableDenoise = false;

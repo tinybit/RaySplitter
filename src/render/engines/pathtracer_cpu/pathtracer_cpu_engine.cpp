@@ -1510,6 +1510,10 @@ struct PathRenderContext {
     glm::vec3 throughput{1.0f};
     bool prevWasDelta = true;
     float prevBsdfPdf = 0.0f;
+    // Path-space roughness regularization (Filter Glossy, Kaplanyan & Dachsbacher 2013):
+    // floors indirect GGX roughness after diffuse/rough bounces to eliminate SDS fireflies while
+    // keeping primary camera reflections and crystal-clear glass refractions 100% sharp.
+    float pathMinRoughness = 0.0f;
     bool hitPrimaryGeometry = false;
     float primaryHitT = 0.0f;
 
@@ -1695,9 +1699,14 @@ struct PathRenderContext {
         }
 
         const float effTransmission = config.enableRefractions ? mat.transmission : 0.0f;
-        const BsdfState bsdf = buildBsdfState(baseColor, metallic, rawRoughness, mat.anisotropy,
-                                              mat.clearcoat, mat.clearcoatRoughness,
-                                              effTransmission, mat.ior, hit.frontFace, woLocal);
+        const float regRoughness =
+            (bounce > 0u) ? std::max(rawRoughness, pathMinRoughness) : rawRoughness;
+        const float regCoatRoughness = (bounce > 0u)
+                                           ? std::max(mat.clearcoatRoughness, pathMinRoughness)
+                                           : mat.clearcoatRoughness;
+        const BsdfState bsdf =
+            buildBsdfState(baseColor, metallic, regRoughness, mat.anisotropy, mat.clearcoat,
+                           regCoatRoughness, effTransmission, mat.ior, hit.frontFace, woLocal);
 
         // Self-emission on exterior/non-internal surfaces (evaluated even if albedo is black).
         if (!bsdf.isInternalGlass && std::max({emission.r, emission.g, emission.b}) > 0.0f) {
@@ -1813,6 +1822,10 @@ struct PathRenderContext {
         ray = core::Ray{nextOrigin, wiWorld};
         prevWasDelta = sample.isDelta;
         prevBsdfPdf = sample.pdf;
+        if (!sample.isDelta) {
+            pathMinRoughness =
+                std::max(pathMinRoughness, std::clamp(regRoughness * 0.70f, 0.30f, 0.65f));
+        }
     }
 
     if (hitPrimaryGeometry && config.enableFog && std::isfinite(config.fogDensity) &&

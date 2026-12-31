@@ -797,7 +797,15 @@ TEST_CASE("PathTracerCpuEngine HDRI 2D-CDF importance sampling, cancellation, an
         REQUIRE(leftVarBefore > 1e-3f);
         REQUIRE(rightVarBefore > 1e-3f);
 
+        // Inject an isolated single-pixel white firefly spike in the dark region.
+        fb.setPixelLinear(12u, 24u, glm::vec3{12.0f, 12.0f, 12.0f});
+
         fb.applyEdgePreservingDenoise(1.0f, false);
+
+        // Isolated firefly must be eliminated cleanly instead of preserved by bilateral weights.
+        const auto despeckled = fb.sampleLinearPixel(12u, 24u);
+        REQUIRE(despeckled.has_value());
+        CHECK(luminance(*despeckled) < 0.40f);
 
         const float leftVarAfter = regionLuminanceVariance(fb, 4u, 4u, 19u, 43u);
         const float rightVarAfter = regionLuminanceVariance(fb, 28u, 4u, 43u, 43u);

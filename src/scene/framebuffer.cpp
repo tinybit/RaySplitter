@@ -399,67 +399,155 @@ void Framebuffer::applyEdgePreservingDenoise(float exposure, bool acesToneMap,
         1.0f / 16.0f, 1.0f / 4.0f, 3.0f / 8.0f, 1.0f / 4.0f, 1.0f / 16.0f,
     };
 
-    std::vector<glm::vec3> src(pixelCount);
-    for (size_t i = 0; i < pixelCount; ++i) {
-        src[i] = sanitizeLinearRgb(m_linearRgb[i]);
-    }
-    std::vector<glm::vec3> dst(pixelCount);
-    std::vector<glm::vec3> mapped(pixelCount);
+    const unsigned int hwThreads = std::thread::hardware_concurrency();
+    const size_t workerCount = (pixelCount >= 32768u && hwThreads > 1u)
+                                   ? std::min<size_t>({static_cast<size_t>(hwThreads), 16u, height})
+                                   : 1u;
 
+    auto runRowRange = [&](auto&& rowFn) {
+        if (workerCount <= 1u) {
+            rowFn(size_t{0}, height);
+            return;
+        }
+        std::vector<std::thread> workers;
+        workers.reserve(workerCount - 1u);
+        const size_t rowsPerWorker = (height + workerCount - 1u) / workerCount;
+        for (size_t t = 1u; t < workerCount; ++t) {
+            const size_t yBegin = t * rowsPerWorker;
+            const size_t yEnd = std::min(height, yBegin + rowsPerWorker);
+            if (yBegin >= yEnd) {
+                break;
+            }
+            workers.emplace_back([&, yBegin, yEnd]() { rowFn(yBegin, yEnd); });
+        }
+        rowFn(size_t{0}, std::min(height, rowsPerWorker));
+        for (auto& w : workers) {
+            if (w.joinable()) {
+                w.join();
+            }
+        }
+    };
+
+    auto luminanceOf = [](const glm::vec3& c) noexcept -> float {
+        return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
+    };
+
+    std::vector<glm::vec3> raw(pixelCount);
+    for (size_t i = 0; i < pixelCount; ++i) {
+        raw[i] = sanitizeLinearRgb(m_linearRgb[i]);
+    }
+
+    // Step 1: 3x3 isolated firefly outlier despeckler.
+    // A pure bilateral filter leaves isolated single-pixel Monte Carlo spikes untouched because
+    // all 8 neighbors have huge color distance (weight ~ 0). Clamping pixels whose luminance
+    // exceeds both the 2nd-brightest and median 8-neighbor luminance suppresses 1-pixel fireflies
+    // completely without touching real multi-pixel edges or specular highlights.
+    std::vector<glm::vec3> src(pixelCount);
     const int64_t maxX = static_cast<int64_t>(width) - 1;
     const int64_t maxY = static_cast<int64_t>(height) - 1;
 
-    float sigmaC = 0.14f;
-    for (uint32_t pass = 0u; pass < passCount; ++pass) {
-        // Pre-map linear HDR colors into bounded [0, 1) Reinhard space once per pass so bright
-        // specular/emissive highlights do not overwhelm neighbors while sharp edges stay crisp.
-        for (size_t i = 0; i < pixelCount; ++i) {
-            const glm::vec3& c = src[i];
-            mapped[i] = c / (glm::vec3{1.0f} + c);
+    runRowRange([&](size_t yBegin, size_t yEnd) {
+        std::array<float, 8> neighLums{};
+        for (size_t y = yBegin; y < yEnd; ++y) {
+            const int64_t iy = static_cast<int64_t>(y);
+            const size_t rowBase = y * width;
+            for (size_t x = 0; x < width; ++x) {
+                const int64_t ix = static_cast<int64_t>(x);
+                const size_t centerIdx = rowBase + x;
+                const glm::vec3 center = raw[centerIdx];
+                const float centerLum = luminanceOf(center);
+
+                size_t k = 0;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    const size_t ny =
+                        static_cast<size_t>(std::clamp<int64_t>(iy + dy, 0, maxY)) * width;
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (dx == 0 && dy == 0) {
+                            continue;
+                        }
+                        const size_t nx =
+                            static_cast<size_t>(std::clamp<int64_t>(ix + dx, 0, maxX));
+                        neighLums[k++] = luminanceOf(raw[ny + nx]);
+                    }
+                }
+                std::sort(neighLums.begin(), neighLums.end());
+                const float medianLum = 0.5f * (neighLums[3] + neighLums[4]);
+                const float secondMaxLum = neighLums[6];
+                const float spikeThreshold =
+                    std::max(1.65f * secondMaxLum, 2.5f * medianLum) + 0.04f;
+                if (centerLum > spikeThreshold && centerLum > 1e-6f) {
+                    const float targetLum = std::max(1.25f * secondMaxLum, 1.4f * medianLum);
+                    src[centerIdx] = center * (targetLum / centerLum);
+                } else {
+                    src[centerIdx] = center;
+                }
+            }
         }
+    });
+
+    // Step 2: Multithreaded 5x5 B3-spline A-Trous edge-preserving bilateral filter using
+    // perceptual sqrt-Reinhard edge-stopping (preserves midtone/dark silhouette edges sharply
+    // while smoothing Monte Carlo variance on flat/gradient surfaces).
+    std::vector<glm::vec3> dst(pixelCount);
+    std::vector<glm::vec3> mapped(pixelCount);
+
+    float sigmaC = 0.065f;
+    for (uint32_t pass = 0u; pass < passCount; ++pass) {
+        runRowRange([&](size_t yBegin, size_t yEnd) {
+            for (size_t y = yBegin; y < yEnd; ++y) {
+                const size_t rowBase = y * width;
+                for (size_t x = 0; x < width; ++x) {
+                    const glm::vec3& c = src[rowBase + x];
+                    const glm::vec3 r = c / (glm::vec3{1.0f} + c);
+                    mapped[rowBase + x] = glm::vec3{std::sqrt(r.r), std::sqrt(r.g), std::sqrt(r.b)};
+                }
+            }
+        });
 
         const int64_t step = int64_t{1} << static_cast<int>(pass);
         const float invTwoSigmaSq = 1.0f / (2.0f * sigmaC * sigmaC);
 
-        for (size_t y = 0; y < height; ++y) {
-            const int64_t iy = static_cast<int64_t>(y);
-            std::array<size_t, 5> rowBases{};
-            for (int ky = -2; ky <= 2; ++ky) {
-                const int64_t ny =
-                    std::clamp<int64_t>(iy + static_cast<int64_t>(ky) * step, 0, maxY);
-                rowBases[static_cast<size_t>(ky + 2)] = static_cast<size_t>(ny) * width;
-            }
-
-            const size_t centerRowBase = y * width;
-            for (size_t x = 0; x < width; ++x) {
-                const int64_t ix = static_cast<int64_t>(x);
-                const size_t centerIdx = centerRowBase + x;
-                const glm::vec3 centerMapped = mapped[centerIdx];
-
-                glm::vec3 accum{0.0f};
-                float weightSum = 0.0f;
-
+        runRowRange([&](size_t yBegin, size_t yEnd) {
+            for (size_t y = yBegin; y < yEnd; ++y) {
+                const int64_t iy = static_cast<int64_t>(y);
+                std::array<size_t, 5> rowBases{};
                 for (int ky = -2; ky <= 2; ++ky) {
-                    const float wy = kB3Spline1D[static_cast<size_t>(ky + 2)];
-                    const size_t rowBase = rowBases[static_cast<size_t>(ky + 2)];
-                    for (int kx = -2; kx <= 2; ++kx) {
-                        const int64_t nx =
-                            std::clamp<int64_t>(ix + static_cast<int64_t>(kx) * step, 0, maxX);
-                        const size_t nIdx = rowBase + static_cast<size_t>(nx);
-                        const glm::vec3 diff = mapped[nIdx] - centerMapped;
-                        const float colorDistSq = glm::dot(diff, diff);
-                        const float wSpatial = wy * kB3Spline1D[static_cast<size_t>(kx + 2)];
-                        const float w = wSpatial * std::exp(-colorDistSq * invTwoSigmaSq);
-                        accum += src[nIdx] * w;
-                        weightSum += w;
-                    }
+                    const int64_t ny =
+                        std::clamp<int64_t>(iy + static_cast<int64_t>(ky) * step, 0, maxY);
+                    rowBases[static_cast<size_t>(ky + 2)] = static_cast<size_t>(ny) * width;
                 }
 
-                dst[centerIdx] = (weightSum > 0.0f && std::isfinite(weightSum))
-                                     ? sanitizeLinearRgb(accum / weightSum)
-                                     : src[centerIdx];
+                const size_t centerRowBase = y * width;
+                for (size_t x = 0; x < width; ++x) {
+                    const int64_t ix = static_cast<int64_t>(x);
+                    const size_t centerIdx = centerRowBase + x;
+                    const glm::vec3 centerMapped = mapped[centerIdx];
+
+                    glm::vec3 accum{0.0f};
+                    float weightSum = 0.0f;
+
+                    for (int ky = -2; ky <= 2; ++ky) {
+                        const float wy = kB3Spline1D[static_cast<size_t>(ky + 2)];
+                        const size_t rowBase = rowBases[static_cast<size_t>(ky + 2)];
+                        for (int kx = -2; kx <= 2; ++kx) {
+                            const int64_t nx =
+                                std::clamp<int64_t>(ix + static_cast<int64_t>(kx) * step, 0, maxX);
+                            const size_t nIdx = rowBase + static_cast<size_t>(nx);
+                            const glm::vec3 diff = mapped[nIdx] - centerMapped;
+                            const float colorDistSq = glm::dot(diff, diff);
+                            const float wSpatial = wy * kB3Spline1D[static_cast<size_t>(kx + 2)];
+                            const float w = wSpatial * std::exp(-colorDistSq * invTwoSigmaSq);
+                            accum += src[nIdx] * w;
+                            weightSum += w;
+                        }
+                    }
+
+                    dst[centerIdx] = (weightSum > 0.0f && std::isfinite(weightSum))
+                                         ? sanitizeLinearRgb(accum / weightSum)
+                                         : src[centerIdx];
+                }
             }
-        }
+        });
 
         std::swap(src, dst);
         sigmaC *= 0.85f;
@@ -467,9 +555,15 @@ void Framebuffer::applyEdgePreservingDenoise(float exposure, bool acesToneMap,
 
     m_linearRgb = std::move(src);
     const float safeExposure = sanitizeExposure(exposure);
-    for (size_t i = 0; i < pixelCount; ++i) {
-        encodePixelToRgba8(&m_rgba8[i * 4u], m_linearRgb[i], safeExposure, acesToneMap);
-    }
+    runRowRange([&](size_t yBegin, size_t yEnd) {
+        for (size_t y = yBegin; y < yEnd; ++y) {
+            const size_t rowBase = y * width;
+            for (size_t x = 0; x < width; ++x) {
+                const size_t idx = rowBase + x;
+                encodePixelToRgba8(&m_rgba8[idx * 4u], m_linearRgb[idx], safeExposure, acesToneMap);
+            }
+        }
+    });
     markAllDirtyLocked();
     bumpRevision();
 }

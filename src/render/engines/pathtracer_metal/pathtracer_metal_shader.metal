@@ -2305,6 +2305,10 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
 
     bool prevWasDelta = true;
     float prevBsdfPdf = 0.0f;
+    // Path-space roughness regularization (Filter Glossy, Kaplanyan & Dachsbacher 2013):
+    // floors indirect GGX roughness after diffuse/rough bounces to eliminate SDS fireflies while
+    // keeping primary camera reflections and crystal-clear glass refractions 100% sharp.
+    float pathMinRoughness = 0.0f;
 
     bool fogActive = (params.enableFog != 0u && params.fogDensity > 0.0f);
     bool hdriNeeActive = (params.enableNee != 0u && params.enableHdriImportance != 0u &&
@@ -2513,17 +2517,21 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
             break;
         }
 
-        float alpha = max(roughness * roughness, 0.002f);
+        // Apply path-space roughness regularization strictly on indirect bounces after a rough hit.
+        float regRoughness = (bounce > 0u) ? max(roughness, pathMinRoughness) : roughness;
+        float regCoatRoughness =
+            (bounce > 0u) ? max(clearcoatRoughness, pathMinRoughness) : clearcoatRoughness;
+        float alpha = max(regRoughness * regRoughness, 0.002f);
         BsdfMaterial mat;
         mat.albedo = albedo;
         mat.metallic = metallic;
-        mat.roughness = roughness;
+        mat.roughness = regRoughness;
         mat.transmission = transmission;
         mat.ior = ior;
         mat.ax = max(alpha * (1.0f + anisotropy), 0.002f);
         mat.ay = max(alpha * (1.0f - anisotropy), 0.002f);
         mat.clearcoat = clearcoat;
-        mat.coatAlpha = max(clearcoatRoughness * clearcoatRoughness, 0.002f);
+        mat.coatAlpha = max(regCoatRoughness * regCoatRoughness, 0.002f);
         mat.enableSpecular = (params.enableReflections != 0u);
 
         float rayBias = kBaseRayBias * (1.0f + hit.t * 1e-3f);
@@ -2578,6 +2586,9 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
 
         prevWasDelta = bsdf.isDelta;
         prevBsdfPdf = bsdf.pdf;
+        if (!bsdf.isDelta) {
+            pathMinRoughness = max(pathMinRoughness, clamp(regRoughness * 0.70f, 0.30f, 0.65f));
+        }
 
         ray.origin =
             offsetOriginForDir(hit.position, geomN, rayBias, nextDir, !bsdf.isTransmission);
