@@ -1,6 +1,9 @@
 # Epic 1 — Foundations & Quad-View 3D Scene Editor
 
-This document is the implementation blueprint for **Epic 1** of **RaySplitter**. No ray-tracing rendering engine is implemented in Epic 1 yet; instead, we establish the permanent modular layered codebase, cross-platform CMake build (macOS, Windows, and Linux), interactive 4-viewport 3D scene editor, shared geometric ray-intersection layer (used immediately for picking and reused directly in Epic 2), and lossless `.scene.json` persistence.
+> **Status: Completed** (merged in PRs #1–#10; refined in PRs #12–#15 and #24–#26).
+> Subsequent UX upgrades replaced `ImGuizmo` with our unified native `TransformGizmo` (`src/editor/transform_gizmo.{hpp,cpp}`), added a native macOS AppKit menu bar and smooth live window resizing, moved orthographic blueprint grids behind 3D geometry, added Maya-style thick parametric selection cages via a GLSL 410 geometry shader, and replaced Hierarchy text actions with crisp vector icon buttons.
+
+This document is the original implementation blueprint for **Epic 1** of **RaySplitter**. No ray-tracing rendering engine is implemented in Epic 1 yet; instead, we establish the permanent modular layered codebase, cross-platform CMake build (macOS, Windows, and Linux), interactive 4-viewport 3D scene editor, shared geometric ray-intersection layer (used immediately for picking and reused directly in Epic 2), and lossless `.scene.json` persistence.
 
 ---
 

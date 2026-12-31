@@ -12,7 +12,8 @@ Every major subsystem lives behind an explicit C++ interface and is built as a s
 
 ```text
 +------------------------------------------------------------------------+
-|  6. app & editor   (UI panels, 4-viewport orchestration, gizmos, UX)   |
+|  6. app & editor   (UI panels, 4-viewport orchestration, native        |
+|                     TransformGizmo, multi-window Render Output/UX)     |
 +-----------------------------------+------------------------------------+
                                     |
           +-------------------------+-------------------------+
@@ -20,9 +21,9 @@ Every major subsystem lives behind an explicit C++ interface and is built as a s
 +-----------------------------+               +------------------------------+
 | 4a. gfx  (Viewport Backend) |               | 4b. render  (Ray Tracers)    |
 |  - gfx_api (IViewportBackend)               |  - render_api (IRenderEngine)|
-|  - gfx_opengl   (Epic 1)    |               |  - render_whitted  (Epic 2)  |
-|  - gfx_metal    (Epic 4+)   |               |  - render_pathtrace (Epic 4) |
-|  - gfx_vulkan   (Epic 4+)   |               |  - render_metal_gpu (Future) |
+|  - gfx_opengl   (Epic 1)    |               |  - whitted_cpu   (Epic 2)    |
+|  - gfx_metal    (Epic 4+)   |               |  - whitted_metal_gpu (macOS) |
+|  - gfx_vulkan   (Epic 4+)   |               |  - pathtracer_cpu  (Epic 4)  |
 +--------------+--------------+               +---------------+--------------+
                |                                              |
                +----------------------+-----------------------+
@@ -33,11 +34,11 @@ Every major subsystem lives behind an explicit C++ interface and is built as a s
                                     v
 +------------------------------------------------------------------------+
 |  2. scene  (Scene graph, Primitives, Meshes, Materials, Lights,        |
-|             Camera, Framebuffer, BVH, CPU ray-scene intersection)      |
+|             Camera, Lock-Free Framebuffer, Bvh & SIMD Bvh4, Picking)   |
 +-----------------------------------+------------------------------------+
                                     v
 +------------------------------------------------------------------------+
-|  1. core  (Math, Ray, AABB, Transform, typed IDs, ThreadPool, Logging) |
+|  1. core  (Math, Ray, AABB, 4-wide SIMD, Transform, IDs, Logging)      |
 +------------------------------------------------------------------------+
 ```
 
@@ -60,10 +61,12 @@ Owns window-context creation flags, GPU device/context lifecycle, Dear ImGui bac
 ### Seam B — Ray-Tracing Engine (`rs::render::IRenderEngine`)
 Consumes an immutable `SceneSnapshot` + `RenderConfig` and writes progressively into a `Framebuffer` (linear float RGB accumulation + tonemapped sRGB RGBA8 display buffer) with atomic progress reporting and cancellation.
 
-- **Epic 2:** `render_whitted` — Multithreaded CPU Whitted-style ray tracer (Phong/Blinn-Phong, hard shadows, recursive mirror reflection, dielectric refraction, supersampled AA, optional distance fog).
-- **Epic 4:** `render_pathtrace` — Multithreaded CPU Monte Carlo PBR path tracer (GGX metallic-roughness BSDF, global illumination, soft area-light shadows, HDRI environment sampling, depth of field, ACES tone mapping, progressive accumulation).
-- **Future:** `render_metal_gpu` (Apple Silicon Metal compute / `MTLAccelerationStructure`), `render_vulkan_gpu` (Vulkan compute / `VK_KHR_ray_tracing_pipeline`), or experimental engines.
-- **Selection:** Runtime registry selectable in the Render panel and CLI (`--engine=whitted_cpu|pathtracer_cpu|...`).
+- **Epic 2 (Shipped + Optimized):**
+  - `whitted_cpu` — Multithreaded CPU Whitted/Blinn-Phong ray tracer with Binned-SAH 4-wide SIMD `Bvh4` (ARM64 NEON / x86-64 SSE2), PBRT-style film-tile splatting, R2/Stratified/UniformGrid/Random AA, 5 reconstruction filters, 2-pass adaptive sampling + heatmap, thin-lens DoF, hard & colored transmissive shadows, mirror reflections, dielectric refraction/TIR, sky LUT, distance fog, and ACES tone mapping.
+  - `whitted_metal_gpu` *(macOS)* — Native Apple Metal compute engine behind `IRenderEngine` with full Whitted feature parity, unified shared-memory strip dispatch, and SIMD-group counter reduction (see `docs/OPTIMIZATION.md`).
+- **Epic 4:** `render_pathtrace` — Multithreaded CPU & GPU Monte Carlo PBR path tracer (GGX metallic-roughness BSDF, global illumination, soft area-light shadows, HDRI environment sampling, progressive accumulation).
+- **Future:** `render_vulkan_gpu` (Vulkan compute / `VK_KHR_ray_tracing_pipeline`) and Apple Silicon hardware RT (`MTLAccelerationStructure`) for multi-million-triangle meshes.
+- **Selection:** Runtime registry selectable in the `Render Settings` / `Render Output` Engine dropdown and CLI (`--engine=whitted_cpu|whitted_metal_gpu|...`).
 
 ---
 
@@ -93,12 +96,12 @@ Locking these conventions from Day 1 prevents mismatches between the 4 editor vi
 
 ## 4. Multi-Epic Roadmap
 
-| Epic | Scope | Primary Deliverable |
+| Epic | Scope | Status & Primary Deliverable |
 | --- | --- | --- |
-| **Epic 1** | Foundations, modular layered architecture, 4-View Scene Editor, Scene Persistence | Interactive quad-view macOS/Windows/Linux editor (`docs/EPIC-01-EDITOR.md`) |
-| **Epic 2** | Basic CPU Ray Tracer (`IRenderEngine` + `render_whitted`) | Live tile-based CPU render output, Phong/Blinn-Phong, shadows, reflection/refraction, AA, PNG export |
-| **Epic 3** | External Scene & Asset Loading + BVH | Triangle meshes, SAH/midpoint BVH, `.obj`/`.mtl` (`tinyobjloader`), `.gltf`/`.glb` (`fastgltf`), textures & `.hdr` (`stb_image`) |
-| **Epic 4** | Proper PBR Path Tracer & Native GPU Backends | `render_pathtrace` (Monte Carlo GI, GGX PBR, area lights, HDRI, ACES), `ViewportDrawList` extraction, plus optional `gfx_metal` (macOS) & `gfx_vulkan` (Windows/Linux) |
+| **Epic 1** | Foundations, modular layered architecture, 4-View Scene Editor, Scene Persistence | **Completed** — Interactive quad-view macOS/Windows/Linux editor, unified native `TransformGizmo`, Maya-style selection cages, native macOS menu (`docs/EPIC-01-EDITOR.md`) |
+| **Epic 2** | Ray Tracers (`IRenderEngine`), SIMD `Bvh4`, & Metal GPU Compute | **Completed** — `Whitted (CPU)` + `Whitted (Metal GPU)`, SAH `Bvh`/`Bvh4`, PBRT film-tile splatting, R2/Adaptive/DoF/5 filters, standalone Render windows, PNG export, `raysplitter-cli` (`docs/EPIC-02-RAYTRACER.md`, `docs/OPTIMIZATION.md`) |
+| **Epic 3** | External Scene & Asset Loading + Two-Level Mesh BLAS | **Next** — Triangle meshes, per-mesh BLAS + 4-wide SIMD Möller–Trumbore, `.obj`/`.mtl` (`tinyobjloader`), `.gltf`/`.glb` (`fastgltf`), textures & `.hdr` (`stb_image`) |
+| **Epic 4** | Proper PBR Path Tracer & Native GPU Backends | **Planned** — `render_pathtrace` (Monte Carlo GI, GGX PBR, area lights, HDRI, ACES), `ViewportDrawList` extraction, plus `gfx_metal` (macOS) & `gfx_vulkan` (Windows/Linux) |
 
 ---
 
@@ -111,9 +114,11 @@ RaySplitter/
 ├── LICENSE                        # MIT
 ├── .github/workflows/ci.yml       # macOS + Windows + Linux build & Catch2 tests
 ├── docs/
-│   ├── ARCHITECTURE.md            # This document
+│   ├── ARCHITECTURE.md            # System architecture & multi-epic roadmap
 │   ├── ENGINEERING-STANDARDS.md   # C++20, RAII, commenting, testing, and workflow rules
-│   └── EPIC-01-EDITOR.md          # Detailed plan for Epic 1
+│   ├── OPTIMIZATION.md            # CPU SIMD/BVH4, lock-free framebuffer, and Metal GPU optimization guide
+│   ├── EPIC-01-EDITOR.md          # Epic 1 implementation blueprint
+│   └── EPIC-02-RAYTRACER.md       # Epic 2 implementation blueprint
 ├── third_party/
 │   └── glad/                      # Pre-generated OpenGL 4.1 Core C loader (no Python at build time)
 ├── src/
