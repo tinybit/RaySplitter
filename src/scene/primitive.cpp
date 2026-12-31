@@ -1,5 +1,6 @@
 #include "scene/primitive.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <utility>
@@ -25,22 +26,26 @@ constexpr float kZeroDirSqEps = 1e-12f;
 }
 
 /// Unit sphere: x^2 + y^2 + z^2 = 0.25 (radius 0.5 centered at origin).
+/// Uses Hearn & Baker's closest-approach discriminant (Ray Tracing Gems Ch. 7) to avoid
+/// catastrophic float32 cancellation when far rays (e.g. orthographic near=-500 on small spheres)
+/// intersect near the origin.
 [[nodiscard]] LocalHit intersectSphere(const core::Ray& ray, float tMin, float tMax) noexcept {
     const float a = glm::dot(ray.dir, ray.dir);
     if (a < kZeroDirSqEps) {
         return {};
     }
-    const float h = glm::dot(ray.origin, ray.dir);
-    const float c = glm::dot(ray.origin, ray.origin) - kRadiusSq;
-    const float disc = h * h - a * c;
-    if (disc < 0.0f) {
+    const float invA = 1.0f / a;
+    const float tc = -glm::dot(ray.origin, ray.dir) * invA;
+    const glm::vec3 closest = ray.origin + tc * ray.dir;
+    const float q = kRadiusSq - glm::dot(closest, closest);
+    if (q < 0.0f) {
         return {};
     }
 
-    const float sqrtDisc = std::sqrt(disc);
-    float t = (-h - sqrtDisc) / a;
+    const float dt = std::sqrt(q * invA);
+    float t = tc - dt;
     if (t < tMin || t > tMax) {
-        t = (-h + sqrtDisc) / a;
+        t = tc + dt;
         if (t < tMin || t > tMax) {
             return {};
         }
@@ -51,6 +56,36 @@ constexpr float kZeroDirSqEps = 1e-12f;
     const glm::vec3 outward =
         (pLenSq > kZeroDirSqEps) ? (p / std::sqrt(pLenSq)) : glm::vec3{0.0f, 1.0f, 0.0f};
     return makeFaceHit(ray, t, outward);
+}
+
+[[nodiscard]] bool intersectSphereShadow(const core::Ray& ray, float tMin, float tMax, float& outT,
+                                         bool& outFrontFace) noexcept {
+    const float a = glm::dot(ray.dir, ray.dir);
+    if (a < kZeroDirSqEps) {
+        return false;
+    }
+    const float invA = 1.0f / a;
+    const float tc = -glm::dot(ray.origin, ray.dir) * invA;
+    const glm::vec3 closest = ray.origin + tc * ray.dir;
+    const float q = kRadiusSq - glm::dot(closest, closest);
+    if (q < 0.0f) {
+        return false;
+    }
+
+    const float dt = std::sqrt(q * invA);
+    const float t0 = tc - dt;
+    if (t0 >= tMin && t0 <= tMax) {
+        outT = t0;
+        outFrontFace = true; // Entry root of a convex sphere is always front-facing.
+        return true;
+    }
+    const float t1 = tc + dt;
+    if (t1 >= tMin && t1 <= tMax) {
+        outT = t1;
+        outFrontFace = false; // Exit root of a convex sphere is back-facing.
+        return true;
+    }
+    return false;
 }
 
 /// Unit box: [-0.5, +0.5]^3 via slab intersection tracking exact entry and exit face normals.
@@ -310,6 +345,80 @@ LocalHit intersectUnitPrimitive(PrimitiveType type, const core::Ray& localRay, f
         return intersectPlane(localRay, tMin, tMax);
     }
     return {};
+}
+
+bool intersectUnitPrimitiveShadow(PrimitiveType type, const core::Ray& localRay, float tMin,
+                                  float tMax, float& outT, bool& outFrontFace) noexcept {
+    if (tMin > tMax) {
+        return false;
+    }
+    if (type == PrimitiveType::Sphere) {
+        return intersectSphereShadow(localRay, tMin, tMax, outT, outFrontFace);
+    }
+    if (type == PrimitiveType::Plane) {
+        if (std::abs(localRay.dir.y) < kParallelEps) {
+            return false;
+        }
+        const float t = -localRay.origin.y / localRay.dir.y;
+        if (t < tMin || t > tMax) {
+            return false;
+        }
+        const float x = localRay.origin.x + t * localRay.dir.x;
+        const float z = localRay.origin.z + t * localRay.dir.z;
+        if (std::abs(x) > kHalfExtent || std::abs(z) > kHalfExtent) {
+            return false;
+        }
+        outT = t;
+        outFrontFace = localRay.dir.y < 0.0f;
+        return true;
+    }
+    if (type == PrimitiveType::Box) {
+        if (glm::dot(localRay.dir, localRay.dir) < kZeroDirSqEps) {
+            return false;
+        }
+        float tEnter = -std::numeric_limits<float>::infinity();
+        float tExit = std::numeric_limits<float>::infinity();
+        for (int axis = 0; axis < 3; ++axis) {
+            const float o = localRay.origin[axis];
+            const float d = localRay.dir[axis];
+            if (std::abs(d) < kParallelEps) {
+                if (o < -kHalfExtent || o > kHalfExtent) {
+                    return false;
+                }
+                continue;
+            }
+            const float invD = 1.0f / d;
+            float t0 = (-kHalfExtent - o) * invD;
+            float t1 = (kHalfExtent - o) * invD;
+            if (t0 > t1) {
+                std::swap(t0, t1);
+            }
+            tEnter = std::max(tEnter, t0);
+            tExit = std::min(tExit, t1);
+            if (tEnter > tExit) {
+                return false;
+            }
+        }
+        if (tEnter >= tMin && tEnter <= tMax) {
+            outT = tEnter;
+            outFrontFace = true;
+            return true;
+        }
+        if (tExit >= tMin && tExit <= tMax) {
+            outT = tExit;
+            outFrontFace = false;
+            return true;
+        }
+        return false;
+    }
+
+    const LocalHit hit = intersectUnitPrimitive(type, localRay, tMin, tMax);
+    if (!hit.hit) {
+        return false;
+    }
+    outT = hit.t;
+    outFrontFace = hit.frontFace;
+    return true;
 }
 
 WorldHit intersectTransformedPrimitive(PrimitiveType type, const core::Transform& transform,

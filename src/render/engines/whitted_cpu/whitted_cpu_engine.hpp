@@ -13,9 +13,10 @@
 
 namespace rs::render::whitted {
 
-/// Multithreaded CPU Whitted-style ray tracer with Blinn-Phong shading, hard shadows (with
-/// transmissive shadow attenuation), recursive mirror reflections, dielectric Snell + Schlick
-/// Fresnel glass refraction, deterministic stratified supersampling, and optional distance fog.
+/// Multithreaded CPU Whitted-style ray tracer with Blinn-Phong shading, hard/transmissive shadows,
+/// recursive mirror reflections, dielectric Snell + Schlick Fresnel refraction, Binned-SAH BVH
+/// traversal, PBRT-style Film-Tile Splatting (zero-atomic per-tile ring seams), thin-lens DoF,
+/// and optional distance fog.
 class WhittedCpuEngine final : public IRenderEngine {
 public:
     WhittedCpuEngine() = default;
@@ -47,21 +48,27 @@ private:
         uint32_t y0 = 0;
         uint32_t width = 0;
         uint32_t height = 0;
+        uint32_t gridX = 0;
+        uint32_t gridY = 0;
     };
 
-    struct FilmSplatBuffer;
+    struct TileSeamStorage;
 
     void workerLoop(std::shared_ptr<const SceneSnapshot> snapshot, RenderConfig config,
-                    scene::Framebuffer* framebuffer, std::shared_ptr<FilmSplatBuffer> splatBuffer);
+                    scene::Framebuffer* framebuffer, std::shared_ptr<TileSeamStorage> seamStorage);
     void joinWorkersLocked();
 
     std::mutex m_lifecycleMutex;
     std::vector<std::thread> m_workers;
     std::vector<TileRect> m_tiles;
 
-    std::atomic<bool> m_running{false};
-    std::atomic<bool> m_cancelRequested{false};
+    // Separate read-mostly cancel flag onto its own cache line to avoid false sharing with
+    // per-tile atomic progress counters.
+    alignas(128) std::atomic<bool> m_cancelRequested{false};
+    alignas(128) std::atomic<bool> m_running{false};
     std::atomic<uint32_t> m_nextTile{0};
+    std::atomic<uint32_t> m_nextSeamTile{0};
+    std::atomic<uint32_t> m_phase1Remaining{0};
     std::atomic<uint32_t> m_tilesCompleted{0};
     std::atomic<uint32_t> m_tilesTotal{0};
     std::atomic<uint32_t> m_activeWorkers{0};

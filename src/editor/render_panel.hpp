@@ -87,8 +87,9 @@ private:
     bool drawSettingsWindow(scene::Scene& scene, const scene::Selection& selection,
                             scene::UndoStack& undoStack, gfx::IViewportBackend& backend);
     void flushPendingUndo(const scene::Scene& currentScene, scene::UndoStack& undoStack);
-    void trackOptionWidgetUndo(const scene::Scene& sceneBeforeWidget, bool editedThisFrame,
-                               scene::UndoStack& undoStack, const char* label);
+    template <typename RestorePrevFn>
+    void trackLazyOptionUndo(scene::Scene& scene, bool editedThisFrame, scene::UndoStack& undoStack,
+                             const char* label, RestorePrevFn&& restorePrevFn);
 
     bool m_open = false;
     bool m_requestFocus = false;
@@ -126,6 +127,8 @@ private:
     uint32_t m_nativeDisplayWidth = 3840;
     uint32_t m_nativeDisplayHeight = 2160;
     bool m_lockAspect = false;
+    render::RenderConfig m_lastRenderConfig{};
+    bool m_hasRenderConfig = false;
     std::chrono::steady_clock::time_point m_lastTextureUploadTime{};
 };
 

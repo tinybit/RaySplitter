@@ -3,8 +3,8 @@
 #include <atomic>
 #include <cstdint>
 #include <glm/glm.hpp>
-#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <span>
 #include <vector>
 
@@ -19,7 +19,8 @@ public:
     Framebuffer(uint32_t width, uint32_t height);
 
     void resize(uint32_t width, uint32_t height);
-    void clear(const glm::vec3& linearColor = glm::vec3{0.0f});
+    void clear(const glm::vec3& linearColor = glm::vec3{0.0f}, float exposure = 1.0f,
+               bool acesToneMap = false);
 
     /// Writes a single linear RGB pixel and updates the corresponding sRGB RGBA8 texel.
     /// Intended for single-threaded callers; multithreaded engines should use writeTile().
@@ -62,7 +63,7 @@ public:
     [[nodiscard]] std::span<const uint8_t> rgba8Pixels() const noexcept { return m_rgba8; }
 
 private:
-    mutable std::mutex m_mutex;
+    mutable std::shared_mutex m_mutex;
     uint32_t m_width = 0;
     uint32_t m_height = 0;
     std::vector<glm::vec3> m_linearRgb;

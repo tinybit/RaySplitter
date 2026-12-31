@@ -54,6 +54,78 @@ struct BvhStats {
 /// Zero GPU/SDL/ImGui dependencies; immutable and thread-safe for concurrent ray traversal.
 class Bvh {
 public:
+    /// Precomputed per-ray slab reciprocals shared by BVH traversal and small-scene linear loops.
+    struct RaySlabData {
+        glm::vec3 origin{0.0f};
+        glm::vec3 invDir{0.0f};
+        uint8_t zeroAxisMask = 0;
+    };
+
+    [[nodiscard]] static inline RaySlabData makeRaySlabData(const core::Ray& ray) noexcept {
+        constexpr float kParallelEps = 1e-15f;
+        RaySlabData data{};
+        data.origin = ray.origin;
+        for (int axis = 0; axis < 3; ++axis) {
+            const float d = ray.dir[axis];
+            if (std::abs(d) < kParallelEps) {
+                data.invDir[axis] = 0.0f;
+                data.zeroAxisMask |= static_cast<uint8_t>(1u << axis);
+            } else {
+                data.invDir[axis] = 1.0f / d;
+            }
+        }
+        return data;
+    }
+
+    /// Watertight IEEE-754 slab intersection (PBRT v4 1 + 2*gamma(3) error bound) with a
+    /// branch-free fast path for non-axis-parallel rays and an exact NaN-free fallback for cardinal
+    /// rays.
+    [[nodiscard]] static inline bool intersectAabb(const RaySlabData& slab, const glm::vec3& bMin,
+                                                   const glm::vec3& bMax, float tMin, float tMax,
+                                                   float& outTNear) noexcept {
+        // PBRT v4 watertightness factor for float32 slab arithmetic: 1 + 2*gamma(3).
+        constexpr float kRobustExitPad = 1.00000024f;
+
+        if (slab.zeroAxisMask == 0u) {
+            const float tx0 = (bMin.x - slab.origin.x) * slab.invDir.x;
+            const float tx1 = (bMax.x - slab.origin.x) * slab.invDir.x;
+            const float ty0 = (bMin.y - slab.origin.y) * slab.invDir.y;
+            const float ty1 = (bMax.y - slab.origin.y) * slab.invDir.y;
+            const float tz0 = (bMin.z - slab.origin.z) * slab.invDir.z;
+            const float tz1 = (bMax.z - slab.origin.z) * slab.invDir.z;
+
+            const float tEnter =
+                std::max({tMin, std::min(tx0, tx1), std::min(ty0, ty1), std::min(tz0, tz1)});
+            const float tExit =
+                std::min({tMax, std::max(tx0, tx1), std::max(ty0, ty1), std::max(tz0, tz1)});
+            if (tEnter <= tExit * kRobustExitPad) {
+                outTNear = tEnter;
+                return true;
+            }
+            return false;
+        }
+
+        float tEnter = tMin;
+        float tExit = tMax;
+        for (int axis = 0; axis < 3; ++axis) {
+            if ((slab.zeroAxisMask & static_cast<uint8_t>(1u << axis)) != 0u) {
+                if (slab.origin[axis] < bMin[axis] || slab.origin[axis] > bMax[axis]) {
+                    return false;
+                }
+                continue;
+            }
+            const float t0 = (bMin[axis] - slab.origin[axis]) * slab.invDir[axis];
+            const float t1 = (bMax[axis] - slab.origin[axis]) * slab.invDir[axis];
+            tEnter = std::max(tEnter, std::min(t0, t1));
+            tExit = std::min(tExit, std::max(t0, t1));
+            if (tEnter > tExit * kRobustExitPad) {
+                return false;
+            }
+        }
+        outTNear = tEnter;
+        return tEnter <= tExit * kRobustExitPad;
+    }
+
     Bvh() = default;
 
     /// Builds a linear SAH BVH from primitive bounding boxes. Invalid AABBs are skipped safely.
@@ -222,76 +294,10 @@ public:
     }
 
 private:
-    struct RaySlabData {
-        glm::vec3 origin{0.0f};
-        glm::vec3 invDir{0.0f};
-        uint8_t zeroAxisMask = 0;
-    };
-
-    [[nodiscard]] static RaySlabData makeRaySlabData(const core::Ray& ray) noexcept {
-        constexpr float kParallelEps = 1e-15f;
-        RaySlabData data{};
-        data.origin = ray.origin;
-        for (int axis = 0; axis < 3; ++axis) {
-            const float d = ray.dir[axis];
-            if (std::abs(d) < kParallelEps) {
-                data.invDir[axis] = 0.0f;
-                data.zeroAxisMask |= static_cast<uint8_t>(1u << axis);
-            } else {
-                data.invDir[axis] = 1.0f / d;
-            }
-        }
-        return data;
-    }
-
-    /// Watertight IEEE-754 slab intersection (PBRT v4 1 + 2*gamma(3) error bound) with a
-    /// branch-free fast path for non-axis-parallel rays and an exact NaN-free fallback for cardinal
-    /// rays.
-    [[nodiscard]] static bool intersectNodeBounds(const RaySlabData& slab, const BvhNode& node,
-                                                  float tMin, float tMax,
-                                                  float& outTNear) noexcept {
-        // PBRT v4 watertightness factor for float32 slab arithmetic: 1 + 2*gamma(3).
-        constexpr float kRobustExitPad = 1.00000024f;
-
-        if (slab.zeroAxisMask == 0u) {
-            const float tx0 = (node.boundsMin.x - slab.origin.x) * slab.invDir.x;
-            const float tx1 = (node.boundsMax.x - slab.origin.x) * slab.invDir.x;
-            const float ty0 = (node.boundsMin.y - slab.origin.y) * slab.invDir.y;
-            const float ty1 = (node.boundsMax.y - slab.origin.y) * slab.invDir.y;
-            const float tz0 = (node.boundsMin.z - slab.origin.z) * slab.invDir.z;
-            const float tz1 = (node.boundsMax.z - slab.origin.z) * slab.invDir.z;
-
-            const float tEnter =
-                std::max({tMin, std::min(tx0, tx1), std::min(ty0, ty1), std::min(tz0, tz1)});
-            const float tExit =
-                std::min({tMax, std::max(tx0, tx1), std::max(ty0, ty1), std::max(tz0, tz1)});
-            if (tEnter <= tExit * kRobustExitPad) {
-                outTNear = tEnter;
-                return true;
-            }
-            return false;
-        }
-
-        float tEnter = tMin;
-        float tExit = tMax;
-        for (int axis = 0; axis < 3; ++axis) {
-            if ((slab.zeroAxisMask & static_cast<uint8_t>(1u << axis)) != 0u) {
-                if (slab.origin[axis] < node.boundsMin[axis] ||
-                    slab.origin[axis] > node.boundsMax[axis]) {
-                    return false;
-                }
-                continue;
-            }
-            const float t0 = (node.boundsMin[axis] - slab.origin[axis]) * slab.invDir[axis];
-            const float t1 = (node.boundsMax[axis] - slab.origin[axis]) * slab.invDir[axis];
-            tEnter = std::max(tEnter, std::min(t0, t1));
-            tExit = std::min(tExit, std::max(t0, t1));
-            if (tEnter > tExit * kRobustExitPad) {
-                return false;
-            }
-        }
-        outTNear = tEnter;
-        return tEnter <= tExit * kRobustExitPad;
+    [[nodiscard]] static inline bool intersectNodeBounds(const RaySlabData& slab,
+                                                         const BvhNode& node, float tMin,
+                                                         float tMax, float& outTNear) noexcept {
+        return intersectAabb(slab, node.boundsMin, node.boundsMax, tMin, tMax, outTNear);
     }
 
     std::vector<BvhNode> m_nodes;

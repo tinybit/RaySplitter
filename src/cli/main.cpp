@@ -813,17 +813,20 @@ int runCli(const std::vector<std::string>& args) {
             return 1;
         }
 
-        if (config.useBvh && !snapshot->bvh.empty()) {
+        if (config.useBvh && !snapshot->bvh.empty() && snapshot->objects.size() >= 10u) {
             const auto& bs = snapshot->bvh.stats();
             std::ostringstream bvhMsg;
-            bvhMsg << std::fixed << std::setprecision(2) << "Built SAH BVH (" << bs.primitiveCount
+            bvhMsg << std::fixed << std::setprecision(2) << "Using SAH BVH (" << bs.primitiveCount
                    << " primitives, " << bs.nodeCount << " nodes, " << bs.leafCount
                    << " leaves, depth=" << bs.maxDepth << ", avgLeaf=" << std::setprecision(1)
-                   << bs.avgLeafPrimitives() << ") in " << std::setprecision(3) << bs.buildTimeMs
-                   << " ms";
+                   << bs.avgLeafPrimitives() << ") built in " << std::setprecision(3)
+                   << bs.buildTimeMs << " ms";
             rs::core::logInfo("cli", bvhMsg.str());
+        } else if (!config.useBvh) {
+            rs::core::logInfo("cli", "BVH disabled via --no-bvh (using O(N) linear slab scan)");
         } else {
-            rs::core::logInfo("cli", "BVH disabled (using O(N) linear scan)");
+            rs::core::logInfo("cli", "Small scene (" + std::to_string(snapshot->objects.size()) +
+                                         " objects): using precomputed-slab linear scan");
         }
 
         {
