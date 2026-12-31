@@ -364,6 +364,7 @@ core::Result<void> EditorApp::init(const AppLaunchOptions& options) {
     }
 
     m_quadViewport.resetCameras();
+    initRecentFiles();
 
     if (options.initialScenePath.has_value()) {
         loadSceneFromDisk(*options.initialScenePath);
@@ -585,17 +586,25 @@ void EditorApp::processNativeMenuCommands() {
     }
 
     const ImGuiIO& io = ImGui::GetIO();
-    while (const auto cmd = m_nativeMenu.pollCommand()) {
+    while (const auto menuEvent = m_nativeMenu.pollCommand()) {
         if (m_quadViewport.isFlyModeActive()) {
             m_quadViewport.exitFlyMode(m_scene, m_undoStack);
             syncFlyMouseCapture();
         }
-        switch (*cmd) {
+        switch (menuEvent->command) {
         case MenuCommand::FileNew:
             actionNewScene();
             break;
         case MenuCommand::FileOpen:
             actionOpenSceneDialog();
+            break;
+        case MenuCommand::FileOpenRecent:
+            if (!menuEvent->payload.empty()) {
+                actionOpenRecentFile(io::RecentFiles::utf8ToPath(menuEvent->payload));
+            }
+            break;
+        case MenuCommand::FileClearRecent:
+            actionClearRecentFiles();
             break;
         case MenuCommand::FileSave:
             actionSaveScene();
@@ -703,6 +712,14 @@ void EditorApp::syncNativeMenuState() {
     state.isMaximized = m_quadViewport.isMaximized();
     state.isRendering = m_renderPanel.isRendering();
     state.hasRenderImage = m_renderPanel.hasImage();
+    const auto& recentEntries = m_recentFiles.entries();
+    state.recentFiles.reserve(recentEntries.size());
+    for (const auto& entry : recentEntries) {
+        state.recentFiles.push_back(RecentFileMenuItem{
+            io::RecentFiles::displayLabel(entry, recentEntries),
+            io::RecentFiles::pathToUtf8(entry),
+        });
+    }
     m_nativeMenu.syncState(state);
 }
 
@@ -833,6 +850,35 @@ void EditorApp::drawMainMenuBar() {
         }
         if (ImGui::MenuItem("Open...", mac ? "Cmd+O" : "Ctrl+O")) {
             actionOpenSceneDialog();
+        }
+        if (ImGui::BeginMenu("Open Recent")) {
+            const auto& recentEntries = m_recentFiles.entries();
+            if (recentEntries.empty()) {
+                ImGui::MenuItem("No Recent Scenes", nullptr, false, false);
+            } else {
+                std::optional<std::filesystem::path> chosenRecent;
+                for (size_t i = 0; i < recentEntries.size(); ++i) {
+                    const auto& entry = recentEntries[i];
+                    const std::string label = io::RecentFiles::displayLabel(entry, recentEntries);
+                    const std::string fullUtf8 = io::RecentFiles::pathToUtf8(entry);
+                    ImGui::PushID(static_cast<int>(i));
+                    if (ImGui::MenuItem(label.c_str())) {
+                        chosenRecent = entry;
+                    }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("%s", fullUtf8.c_str());
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("Clear Recent")) {
+                    actionClearRecentFiles();
+                }
+                if (chosenRecent.has_value()) {
+                    actionOpenRecentFile(*chosenRecent);
+                }
+            }
+            ImGui::EndMenu();
         }
         ImGui::Separator();
         if (ImGui::MenuItem("Save", mac ? "Cmd+S" : "Ctrl+S")) {
@@ -1450,15 +1496,62 @@ void EditorApp::actionRedo() {
     }
 }
 
-void EditorApp::loadSceneFromDisk(const std::filesystem::path& path) {
+void EditorApp::initRecentFiles() {
+    if (char* prefDir = SDL_GetPrefPath(nullptr, "RaySplitter")) {
+        m_recentFilesStorePath = io::RecentFiles::utf8ToPath(prefDir) / "recent_files.json";
+        SDL_free(prefDir);
+        const auto loadRes = m_recentFiles.loadFromFile(m_recentFilesStorePath);
+        if (loadRes.isErr()) {
+            core::logWarn("Editor", "Ignoring unreadable recent files store: " + loadRes.error());
+        }
+    }
+}
+
+void EditorApp::recordRecentFile(const std::filesystem::path& path) {
+    m_recentFiles.add(path);
+    persistRecentFiles();
+}
+
+void EditorApp::persistRecentFiles() {
+    if (m_recentFilesStorePath.empty()) {
+        return;
+    }
+    const auto saveRes = m_recentFiles.saveToFile(m_recentFilesStorePath);
+    if (saveRes.isErr()) {
+        core::logWarn("Editor", "Could not persist recent files: " + saveRes.error());
+    }
+}
+
+void EditorApp::actionOpenRecentFile(const std::filesystem::path& path) {
+    if (loadSceneFromDisk(path)) {
+        return;
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) && !ec) {
+        if (m_recentFiles.remove(path)) {
+            persistRecentFiles();
+            m_statusMessage =
+                "Recent file not found (removed from list): " + pathToUtf8String(path.filename());
+        }
+    }
+}
+
+void EditorApp::actionClearRecentFiles() {
+    m_recentFiles.clear();
+    persistRecentFiles();
+    m_statusMessage = "Cleared recent scenes";
+}
+
+bool EditorApp::loadSceneFromDisk(const std::filesystem::path& path) {
     auto loadResult = io::loadSceneFromFile(path);
     if (loadResult.isErr()) {
         core::logError("SceneIO", loadResult.error());
         m_statusMessage = "Load failed: " + loadResult.error();
-        return;
+        return false;
     }
 
     m_quadViewport.cancelActiveInteractions();
+    syncFlyMouseCapture();
     m_inspectorPanel.resetPendingEdit(true);
     m_renderPanel.resetPendingEdit();
     m_scene = std::move(loadResult.value());
@@ -1467,8 +1560,10 @@ void EditorApp::loadSceneFromDisk(const std::filesystem::path& path) {
     m_undoStack.clear();
     m_currentFilePath = path;
     m_dirty = false;
+    recordRecentFile(path);
     m_statusMessage = "Loaded " + pathToUtf8String(path.filename());
     updateWindowTitle();
+    return true;
 }
 
 void EditorApp::saveSceneToDisk(const std::filesystem::path& path) {
@@ -1481,6 +1576,7 @@ void EditorApp::saveSceneToDisk(const std::filesystem::path& path) {
 
     m_currentFilePath = path;
     m_dirty = false;
+    recordRecentFile(path);
     m_statusMessage = "Saved " + pathToUtf8String(path.filename());
     updateWindowTitle();
 }
