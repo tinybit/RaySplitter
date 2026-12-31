@@ -363,6 +363,8 @@ void ViewportPreview::launchRender(const scene::Scene& scene, uint64_t sceneVers
         cfg.maxDepth = std::min<uint32_t>(previewBounces, 12u);
         cfg.russianRouletteDepth = std::min<uint32_t>(cfg.russianRouletteDepth, 3u);
         cfg.enableDenoise = previewSettings.enableDenoise;
+        cfg.denoiseStrength = 1.0f;
+        cfg.denoisePasses = 3u;
     }
 
     auto snapshot = render::SceneSnapshot::buildFromScene(scene);

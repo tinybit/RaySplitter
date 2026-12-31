@@ -2360,7 +2360,8 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                         }
                     }
                     if (!failed) {
-                        framebufferPtr->applyEdgePreservingDenoise(cfg.exposure, cfg.acesToneMap);
+                        framebufferPtr->applyEdgePreservingDenoise(
+                            cfg.exposure, cfg.acesToneMap, cfg.denoisePasses, cfg.denoiseStrength);
                         std::scoped_lock lock(m_stateMutex);
                         m_progress.finalizing = false;
                     }

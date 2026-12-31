@@ -1289,7 +1289,9 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         std::scoped_lock lock(m_stateMutex);
                         m_progress.finalizing = true;
                     }
-                    framebuffer->applyEdgePreservingDenoise(safeExposure, config.acesToneMap);
+                    framebuffer->applyEdgePreservingDenoise(safeExposure, config.acesToneMap,
+                                                            config.denoisePasses,
+                                                            config.denoiseStrength);
                 }
 
                 const auto endClock = std::chrono::steady_clock::now();

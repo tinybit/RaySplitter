@@ -413,7 +413,14 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     out["fireflyClamp"] = fireflyClampRes.value();
     out["enableNextEventEstimation"] = settings.enableNextEventEstimation;
     out["enableHdriImportanceSampling"] = settings.enableHdriImportanceSampling;
+    auto denoiseStrengthRes =
+        finiteFloatToJson(settings.denoiseStrength, "renderSettings.denoiseStrength");
+    if (!denoiseStrengthRes) {
+        return core::Result<Json>::err(denoiseStrengthRes.error());
+    }
     out["enableDenoise"] = settings.enableDenoise;
+    out["denoiseStrength"] = denoiseStrengthRes.value();
+    out["denoisePasses"] = settings.denoisePasses;
     return core::Result<Json>::ok(std::move(out));
 }
 
@@ -1272,6 +1279,15 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     if (auto res = readOptionalBool(obj, "enableDenoise", settings.enableDenoise, kCtx); !res) {
         return core::Result<scene::RenderSettings>::err(res.error());
     }
+    if (auto res = readOptionalFloat(obj, "denoiseStrength", settings.denoiseStrength, kCtx);
+        !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    settings.denoiseStrength = std::clamp(settings.denoiseStrength, 0.25f, 3.0f);
+    if (auto res = readOptionalUInt32(obj, "denoisePasses", settings.denoisePasses, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    settings.denoisePasses = std::clamp(settings.denoisePasses, 1u, 5u);
     return core::Result<scene::RenderSettings>::ok(settings);
 }
 

@@ -74,6 +74,8 @@ struct RenderConfig {
     bool enableNextEventEstimation = true;
     bool enableHdriImportanceSampling = true;
     bool enableDenoise = false;
+    float denoiseStrength = 1.0f;
+    uint32_t denoisePasses = 3u;
 
     [[nodiscard]] static RenderConfig fromSceneSettings(const scene::RenderSettings& s) noexcept {
         RenderConfig cfg{};
@@ -111,6 +113,8 @@ struct RenderConfig {
         cfg.enableNextEventEstimation = s.enableNextEventEstimation;
         cfg.enableHdriImportanceSampling = s.enableHdriImportanceSampling;
         cfg.enableDenoise = s.enableDenoise;
+        cfg.denoiseStrength = s.denoiseStrength;
+        cfg.denoisePasses = s.denoisePasses;
         return cfg;
     }
 };
