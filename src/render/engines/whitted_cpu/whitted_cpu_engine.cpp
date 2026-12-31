@@ -7,7 +7,9 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <new>
 #include <numbers>
+#include <type_traits>
 #include <utility>
 
 namespace rs::render::whitted {
@@ -19,6 +21,7 @@ constexpr float kAabbParallelEps = 1e-12f;
 constexpr float kZeroNormalSqEps = 1e-12f;
 constexpr uint32_t kMinTileSize = 8;
 constexpr uint32_t kMaxTileSize = 128;
+constexpr size_t kMinObjectsForBvh = 16;
 constexpr uint32_t kMaxSamplesPerPixel = 1024;
 constexpr uint32_t kHardMaxDepth = 32;
 constexpr int kMaxGlassShadowInterfaces = 4;
@@ -420,7 +423,9 @@ struct SamplerGrid {
         }
     };
 
-    if (useBvh && !snapshot.bvh.empty()) {
+    const bool effectiveUseBvh =
+        useBvh && !snapshot.bvh.empty() && snapshot.objects.size() >= kMinObjectsForBvh;
+    if (effectiveUseBvh) {
         snapshot.bvh.traverseClosest(worldRay, tMin, bestT, testObject);
     } else {
         for (uint32_t i = 0; i < static_cast<uint32_t>(snapshot.objects.size()); ++i) {
@@ -465,6 +470,9 @@ struct SamplerGrid {
                                     float maxT, bool useBvh, uint64_t& rayCount) noexcept {
     ++rayCount;
 
+    const bool effectiveUseBvh =
+        useBvh && !snapshot.bvh.empty() && snapshot.objects.size() >= kMinObjectsForBvh;
+
     if (!snapshot.hasTransmissiveObjects) {
         auto isOpaqueBlocker = [&](uint32_t objIndex) noexcept -> bool {
             const CompiledObject& obj = snapshot.objects[objIndex];
@@ -476,7 +484,7 @@ struct SamplerGrid {
         };
 
         bool occluded = false;
-        if (useBvh && !snapshot.bvh.empty()) {
+        if (effectiveUseBvh) {
             occluded = snapshot.bvh.traverseAnyHit(shadowRay, kBaseRayBias, maxT, isOpaqueBlocker);
         } else {
             for (uint32_t i = 0; i < static_cast<uint32_t>(snapshot.objects.size()); ++i) {
@@ -526,7 +534,7 @@ struct SamplerGrid {
     };
 
     bool blocked = false;
-    if (useBvh && !snapshot.bvh.empty()) {
+    if (effectiveUseBvh) {
         blocked = snapshot.bvh.traverseAnyHit(shadowRay, kBaseRayBias, maxT, testShadowObject);
     } else {
         for (uint32_t i = 0; i < static_cast<uint32_t>(snapshot.objects.size()); ++i) {
@@ -782,9 +790,23 @@ struct PixelRenderContext {
     bool dofActive = false;
     float focusDist = 7.5f;
     float clampedAperture = 0.0f;
+
+    // Precomputed primary-ray camera basis (avoids recomputing 9x sqrt + tan per primary ray).
+    bool isPerspective = true;
+    glm::vec3 camOrigin{0.0f};
     glm::vec3 camForward{0.0f, 0.0f, -1.0f};
     glm::vec3 camRight{1.0f, 0.0f, 0.0f};
     glm::vec3 camUp{0.0f, 1.0f, 0.0f};
+    glm::vec3 camTopLeft{0.0f};
+    glm::vec3 camStepU{0.0f};
+    glm::vec3 camStepV{0.0f};
+
+    [[nodiscard]] core::Ray makePrimaryRay(float sx, float sy) const noexcept {
+        if (isPerspective) {
+            return core::Ray{camOrigin, glm::normalize(camTopLeft + sx * camStepU + sy * camStepV)};
+        }
+        return core::Ray{camTopLeft + sx * camStepU + sy * camStepV, camForward};
+    }
 };
 
 struct FilmSample {
@@ -824,8 +846,7 @@ struct PixelResult {
     if (ctx.spp == 1u && !ctx.dofActive) {
         const float sx = static_cast<float>(px) + 0.5f;
         const float sy = static_cast<float>(py) + 0.5f;
-        const glm::vec2 uv{sx * ctx.invWidth, sy * ctx.invHeight};
-        const core::Ray primary = snapshot.camera.screenPointToRay(uv, ctx.aspect);
+        const core::Ray primary = ctx.makePrimaryRay(sx, sy);
         const glm::vec3 sampleColor = shadeRay(snapshot, primary, config, 0, ctx.effectiveMaxDepth,
                                                1.0f, *ctx.cancelFlag, rayCount);
         if (std::isfinite(sampleColor.r) && std::isfinite(sampleColor.g) &&
@@ -851,9 +872,8 @@ struct PixelResult {
                 generatePixelSample(config.samplePattern, px, py, s, ctx.samplerGrid);
             const float sx = static_cast<float>(px) + sub.x;
             const float sy = static_cast<float>(py) + sub.y;
-            const glm::vec2 uv{sx * ctx.invWidth, sy * ctx.invHeight};
 
-            core::Ray primary = snapshot.camera.screenPointToRay(uv, ctx.aspect);
+            core::Ray primary = ctx.makePrimaryRay(sx, sy);
             if (ctx.dofActive) {
                 const glm::vec2 disk = sampleConcentricDisk(sampleLens2D(px, py, s));
                 primary = applyThinLensDof(primary, disk, ctx.clampedAperture, ctx.focusDist,
@@ -990,26 +1010,72 @@ void splatPixelSamples(const std::vector<FilmSample>& samples, scene::Reconstruc
 
 } // namespace
 
-/// Shared per-render film accumulation buffer using exact associative int64 fixed-point totals so
-/// concurrent tile-border merges are bit-for-bit identical across any thread count and schedule.
+/// Shared lock-free film accumulation buffer using associative atomic int64 fixed-point totals so
+/// all worker threads splat concurrently with zero global mutex contention while remaining
+/// bit-for-bit identical across any thread count and schedule.
+/// Uses raw RAII storage so worker threads fault & zero pages in parallel during Phase 0 instead
+/// of stalling the main thread on single-threaded OS VM faults.
 struct WhittedCpuEngine::FilmSplatBuffer {
-    struct FixedPixel {
-        int64_t r = 0;
-        int64_t g = 0;
-        int64_t b = 0;
-        int64_t w = 0;
+    struct AtomicFixedPixel {
+        std::atomic<int64_t> r;
+        std::atomic<int64_t> g;
+        std::atomic<int64_t> b;
+        std::atomic<int64_t> w;
     };
+    static_assert(std::is_trivially_destructible_v<AtomicFixedPixel>,
+                  "AtomicFixedPixel must be trivially destructible for raw RAII storage");
 
     uint32_t width = 0;
     uint32_t height = 0;
-    std::mutex mutex;
-    std::vector<FixedPixel> pixels;
-    std::vector<uint8_t> ownerRendered;
+    size_t pixelCount = 0;
+    AtomicFixedPixel* pixels = nullptr;
 
-    FilmSplatBuffer(uint32_t w, uint32_t h) : width(w), height(h) {
-        const size_t count = static_cast<size_t>(w) * static_cast<size_t>(h);
-        pixels.resize(count);
-        ownerRendered.assign(count, 0u);
+    FilmSplatBuffer(uint32_t w, uint32_t h)
+        : width(w), height(h), pixelCount(static_cast<size_t>(w) * static_cast<size_t>(h)) {
+        if (pixelCount > 0u) {
+            pixels = static_cast<AtomicFixedPixel*>(
+                ::operator new[](pixelCount * sizeof(AtomicFixedPixel),
+                                 std::align_val_t{alignof(AtomicFixedPixel)}));
+        }
+    }
+
+    ~FilmSplatBuffer() {
+        if (pixels != nullptr) {
+            ::operator delete[](pixels, std::align_val_t{alignof(AtomicFixedPixel)});
+            pixels = nullptr;
+        }
+    }
+
+    FilmSplatBuffer(const FilmSplatBuffer&) = delete;
+    FilmSplatBuffer& operator=(const FilmSplatBuffer&) = delete;
+
+    void zeroRange(size_t begin, size_t end) noexcept {
+        for (size_t i = begin; i < end; ++i) {
+            ::new (static_cast<void*>(&pixels[i])) AtomicFixedPixel{};
+            pixels[i].r.store(0, std::memory_order_relaxed);
+            pixels[i].g.store(0, std::memory_order_relaxed);
+            pixels[i].b.store(0, std::memory_order_relaxed);
+            pixels[i].w.store(0, std::memory_order_relaxed);
+        }
+    }
+
+    [[nodiscard]] glm::vec3 resolvePixel(size_t idx) const noexcept {
+        const double totalW = static_cast<double>(pixels[idx].w.load(std::memory_order_relaxed)) *
+                              kInvWeightFixedScale;
+        if (totalW <= 1e-9) {
+            return glm::vec3{0.0f};
+        }
+        const double invW = kInvRgbFixedScale / totalW;
+        return glm::max(
+            glm::vec3{
+                static_cast<float>(
+                    static_cast<double>(pixels[idx].r.load(std::memory_order_relaxed)) * invW),
+                static_cast<float>(
+                    static_cast<double>(pixels[idx].g.load(std::memory_order_relaxed)) * invW),
+                static_cast<float>(
+                    static_cast<double>(pixels[idx].b.load(std::memory_order_relaxed)) * invW),
+            },
+            glm::vec3{0.0f});
     }
 };
 
@@ -1043,10 +1109,7 @@ core::Result<void> WhittedCpuEngine::startRender(std::shared_ptr<const SceneSnap
 
     try {
         targetFramebuffer.resize(config.width, config.height);
-        targetFramebuffer.clear(config.backgroundColor);
-        if (config.acesToneMap || config.exposure != 1.0f) {
-            targetFramebuffer.resolveToRgba8(config.exposure, config.acesToneMap);
-        }
+        targetFramebuffer.clear(config.backgroundColor, config.exposure, config.acesToneMap);
 
         const uint32_t clampedTileSize = std::clamp(config.tileSize, kMinTileSize, kMaxTileSize);
         m_tiles.clear();
@@ -1098,7 +1161,11 @@ core::Result<void> WhittedCpuEngine::startRender(std::shared_ptr<const SceneSnap
         // Hold +1 sentinel in m_activeWorkers until all threads spawn so partial-launch rollback
         // cannot race with a worker clearing m_running early.
         m_cancelRequested.store(false, std::memory_order_release);
+        m_nextClearChunk.store(0, std::memory_order_relaxed);
+        m_phase0Remaining.store(numThreads + 1u, std::memory_order_release);
         m_nextTile.store(0, std::memory_order_relaxed);
+        m_nextSeamTile.store(0, std::memory_order_relaxed);
+        m_phase1Remaining.store(numThreads + 1u, std::memory_order_release);
         m_activeWorkers.store(numThreads + 1u, std::memory_order_release);
         {
             std::scoped_lock lock(m_stateMutex);
@@ -1123,13 +1190,26 @@ core::Result<void> WhittedCpuEngine::startRender(std::shared_ptr<const SceneSnap
             config.reconstructionFilter != scene::ReconstructionFilter::Box;
         std::shared_ptr<FilmSplatBuffer> splatBuffer;
         if (useFilmSplatting) {
-            splatBuffer = std::make_shared<FilmSplatBuffer>(config.width, config.height);
+            if (!m_cachedSplatBuffer || m_cachedSplatBuffer->width != config.width ||
+                m_cachedSplatBuffer->height != config.height) {
+                m_cachedSplatBuffer =
+                    std::make_shared<FilmSplatBuffer>(config.width, config.height);
+            }
+            splatBuffer = m_cachedSplatBuffer;
         }
 
         m_workers.reserve(numThreads);
         for (uint32_t i = 0; i < numThreads; ++i) {
             m_workers.emplace_back(&WhittedCpuEngine::workerLoop, this, snapshot, config,
                                    &targetFramebuffer, splatBuffer);
+        }
+
+        // Release Phase 0 and Phase 1 barrier sentinels.
+        if (m_phase0Remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            m_phase0Remaining.notify_all();
+        }
+        if (m_phase1Remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            m_phase1Remaining.notify_all();
         }
 
         // Release launch sentinel; if every worker already finished, finalize cleanly here.
@@ -1146,6 +1226,10 @@ core::Result<void> WhittedCpuEngine::startRender(std::shared_ptr<const SceneSnap
         }
     } catch (const std::exception& ex) {
         m_cancelRequested.store(true, std::memory_order_release);
+        m_phase0Remaining.store(0, std::memory_order_release);
+        m_phase0Remaining.notify_all();
+        m_phase1Remaining.store(0, std::memory_order_release);
+        m_phase1Remaining.notify_all();
         joinWorkersLocked();
         m_activeWorkers.store(0, std::memory_order_release);
         std::string errMsg = std::string{"Failed to start render: "} + ex.what();
@@ -1163,6 +1247,8 @@ core::Result<void> WhittedCpuEngine::startRender(std::shared_ptr<const SceneSnap
 
 void WhittedCpuEngine::cancel() noexcept {
     m_cancelRequested.store(true, std::memory_order_release);
+    m_phase0Remaining.notify_all();
+    m_phase1Remaining.notify_all();
 }
 
 void WhittedCpuEngine::wait() {
@@ -1221,9 +1307,33 @@ void WhittedCpuEngine::workerLoop(std::shared_ptr<const SceneSnapshot> snapshot,
                              : 7.5f;
     pixelCtx.clampedAperture =
         std::isfinite(config.aperture) ? std::clamp(config.aperture, 0.0f, kMaxAperture) : 0.0f;
+    pixelCtx.camOrigin = snapshot->camera.position;
     pixelCtx.camForward = snapshot->camera.forward();
     pixelCtx.camRight = snapshot->camera.right();
     pixelCtx.camUp = snapshot->camera.orthoUp();
+    pixelCtx.isPerspective = (snapshot->camera.projection == scene::ProjectionType::Perspective);
+    if (pixelCtx.isPerspective) {
+        const float fovDeg = std::isfinite(snapshot->camera.fovYDeg)
+                                 ? std::clamp(snapshot->camera.fovYDeg, 1.0f, 179.0f)
+                                 : 45.0f;
+        const float halfH = std::tan(0.5f * fovDeg * core::kDegToRad);
+        const float halfW = halfH * pixelCtx.aspect;
+        pixelCtx.camTopLeft =
+            pixelCtx.camForward - halfW * pixelCtx.camRight + halfH * pixelCtx.camUp;
+        pixelCtx.camStepU = (2.0f * halfW * pixelCtx.invWidth) * pixelCtx.camRight;
+        pixelCtx.camStepV = (-2.0f * halfH * pixelCtx.invHeight) * pixelCtx.camUp;
+    } else {
+        const float halfH = std::isfinite(snapshot->camera.orthoHalfHeight)
+                                ? std::max(snapshot->camera.orthoHalfHeight, core::kMinScale)
+                                : core::kMinScale;
+        const float halfW = halfH * pixelCtx.aspect;
+        const float orthoNear =
+            std::isfinite(snapshot->camera.orthoNear) ? snapshot->camera.orthoNear : -500.0f;
+        pixelCtx.camTopLeft = pixelCtx.camOrigin + pixelCtx.camForward * orthoNear -
+                              halfW * pixelCtx.camRight + halfH * pixelCtx.camUp;
+        pixelCtx.camStepU = (2.0f * halfW * pixelCtx.invWidth) * pixelCtx.camRight;
+        pixelCtx.camStepV = (-2.0f * halfH * pixelCtx.invHeight) * pixelCtx.camUp;
+    }
 
     if (config.samplePattern == scene::SamplePattern::Stratified ||
         config.samplePattern == scene::SamplePattern::UniformGrid) {
@@ -1238,23 +1348,46 @@ void WhittedCpuEngine::workerLoop(std::shared_ptr<const SceneSnapshot> snapshot,
     std::vector<glm::vec3> tileLinear;
     std::vector<FilmSample> pixelSamples;
     std::vector<LocalSplatPixel> localSplat;
-    std::vector<glm::vec3> resolvedRegion;
-    std::vector<uint8_t> writeMask;
+    std::vector<uint8_t> seamMask;
 
+    tileLinear.reserve(static_cast<size_t>(clampedTileSize) * static_cast<size_t>(clampedTileSize));
     if (useSplatting) {
         const size_t maxRegSide =
             static_cast<size_t>(clampedTileSize) + 2u * static_cast<size_t>(filterPad);
-        const size_t maxRegPixels = maxRegSide * maxRegSide;
         pixelSamples.reserve(pixelCtx.spp);
-        localSplat.reserve(maxRegPixels);
-        resolvedRegion.reserve(maxRegPixels);
-        writeMask.reserve(maxRegPixels);
-    } else {
-        tileLinear.reserve(static_cast<size_t>(clampedTileSize) *
-                           static_cast<size_t>(clampedTileSize));
+        localSplat.reserve(maxRegSide * maxRegSide);
+        seamMask.reserve(static_cast<size_t>(clampedTileSize) *
+                         static_cast<size_t>(clampedTileSize));
     }
 
     const uint32_t totalTiles = static_cast<uint32_t>(m_tiles.size());
+
+    // Phase 0 (splatting only): zero & fault FilmSplatBuffer pages in parallel across all workers.
+    if (useSplatting) {
+        constexpr size_t kClearChunkPixels = 32768u;
+        const size_t totalPixels = splatBuffer->pixelCount;
+        const uint32_t totalChunks =
+            (totalPixels > 0u)
+                ? static_cast<uint32_t>((totalPixels + kClearChunkPixels - 1u) / kClearChunkPixels)
+                : 0u;
+        while (!m_cancelRequested.load(std::memory_order_acquire)) {
+            const uint32_t chunkIdx = m_nextClearChunk.fetch_add(1, std::memory_order_relaxed);
+            if (chunkIdx >= totalChunks) {
+                break;
+            }
+            const size_t begin = static_cast<size_t>(chunkIdx) * kClearChunkPixels;
+            const size_t end = std::min(totalPixels, begin + kClearChunkPixels);
+            splatBuffer->zeroRange(begin, end);
+        }
+        if (m_phase0Remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            m_phase0Remaining.notify_all();
+        }
+        uint32_t rem0 = m_phase0Remaining.load(std::memory_order_acquire);
+        while (rem0 != 0u && !m_cancelRequested.load(std::memory_order_acquire)) {
+            m_phase0Remaining.wait(rem0, std::memory_order_acquire);
+            rem0 = m_phase0Remaining.load(std::memory_order_acquire);
+        }
+    }
 
     while (!m_cancelRequested.load(std::memory_order_acquire)) {
         const uint32_t tileIdx = m_nextTile.fetch_add(1, std::memory_order_relaxed);
@@ -1328,74 +1461,145 @@ void WhittedCpuEngine::workerLoop(std::shared_ptr<const SceneSnapshot> snapshot,
         }
 
         if (useSplatting) {
-            const size_t regCount = static_cast<size_t>(regW) * static_cast<size_t>(regH);
-            resolvedRegion.resize(regCount);
-            writeMask.assign(regCount, 0u);
-
-            std::scoped_lock splatLock(splatBuffer->mutex);
             const size_t imgWidth = static_cast<size_t>(splatBuffer->width);
+            const uint32_t padU = static_cast<uint32_t>(std::max(filterPad, 0));
 
-            // 1. Merge padded local splat buffer into shared associative int64 totals.
+            // Bounds of pixels strictly interior to this tile (unreachable by any neighbor tile).
+            const uint32_t intX0 = (tile.x0 > 0u) ? (tile.x0 + padU) : tile.x0;
+            const uint32_t intY0 = (tile.y0 > 0u) ? (tile.y0 + padU) : tile.y0;
+            const uint32_t intX1 = (tile.x0 + tile.width < config.width && tile.width > padU)
+                                       ? (tile.x0 + tile.width - padU)
+                                       : (tile.x0 + tile.width);
+            const uint32_t intY1 = (tile.y0 + tile.height < config.height && tile.height > padU)
+                                       ? (tile.y0 + tile.height - padU)
+                                       : (tile.y0 + tile.height);
+
+            // 1. Atomic-splat ONLY seam/halo pixels (~23%) into FilmSplatBuffer; the 77% interior
+            // is strictly owned by this tile and resolves straight out of L1 cache without atomics.
             for (uint32_t ly = 0; ly < regH; ++ly) {
+                const uint32_t py = ry0 + ly;
+                const bool yInterior = (py >= intY0 && py < intY1);
                 const size_t localRow = static_cast<size_t>(ly) * static_cast<size_t>(regW);
-                const size_t imgRow =
-                    static_cast<size_t>(ry0 + ly) * imgWidth + static_cast<size_t>(rx0);
+                const size_t imgRow = static_cast<size_t>(py) * imgWidth + static_cast<size_t>(rx0);
                 for (uint32_t lx = 0; lx < regW; ++lx) {
+                    const uint32_t px = rx0 + lx;
+                    if (yInterior && px >= intX0 && px < intX1) {
+                        continue;
+                    }
                     const LocalSplatPixel& src = localSplat[localRow + lx];
                     if (src.w == 0.0 && src.r == 0.0 && src.g == 0.0 && src.b == 0.0) {
                         continue;
                     }
-                    FilmSplatBuffer::FixedPixel& dst = splatBuffer->pixels[imgRow + lx];
-                    dst.r += static_cast<int64_t>(std::llround(src.r * kRgbFixedScale));
-                    dst.g += static_cast<int64_t>(std::llround(src.g * kRgbFixedScale));
-                    dst.b += static_cast<int64_t>(std::llround(src.b * kRgbFixedScale));
-                    dst.w += static_cast<int64_t>(std::llround(src.w * kWeightFixedScale));
+                    FilmSplatBuffer::AtomicFixedPixel& dst = splatBuffer->pixels[imgRow + lx];
+                    dst.r.fetch_add(static_cast<int64_t>(std::llround(src.r * kRgbFixedScale)),
+                                    std::memory_order_relaxed);
+                    dst.g.fetch_add(static_cast<int64_t>(std::llround(src.g * kRgbFixedScale)),
+                                    std::memory_order_relaxed);
+                    dst.b.fetch_add(static_cast<int64_t>(std::llround(src.b * kRgbFixedScale)),
+                                    std::memory_order_relaxed);
+                    dst.w.fetch_add(static_cast<int64_t>(std::llround(src.w * kWeightFixedScale)),
+                                    std::memory_order_relaxed);
                 }
             }
 
-            // 2. Mark this tile's own pixels rendered so progressive updates never expose
-            // unrendered neighbor pixels with only outer negative-lobe splats.
+            // 2. Resolve this tile's 32x32 core immediately (interior straight from L1 localSplat,
+            // seam pixels previewed from atomic splatBuffer and finalized in Phase 2).
+            tileLinear.resize(static_cast<size_t>(tile.width) * static_cast<size_t>(tile.height));
             for (uint32_t ty = 0; ty < tile.height; ++ty) {
+                const uint32_t py = tile.y0 + ty;
+                const bool yInterior = (py >= intY0 && py < intY1);
+                const size_t tileRow = static_cast<size_t>(ty) * static_cast<size_t>(tile.width);
+                const size_t localRow = static_cast<size_t>(py - ry0) * static_cast<size_t>(regW);
                 const size_t imgRow =
-                    static_cast<size_t>(tile.y0 + ty) * imgWidth + static_cast<size_t>(tile.x0);
+                    static_cast<size_t>(py) * imgWidth + static_cast<size_t>(tile.x0);
                 for (uint32_t tx = 0; tx < tile.width; ++tx) {
-                    splatBuffer->ownerRendered[imgRow + tx] = 1u;
+                    const uint32_t px = tile.x0 + tx;
+                    if (yInterior && px >= intX0 && px < intX1) {
+                        const LocalSplatPixel& src = localSplat[localRow + (px - rx0)];
+                        glm::vec3 color{0.0f};
+                        if (src.w > 1e-9) {
+                            const double invW = 1.0 / src.w;
+                            color = glm::max(glm::vec3{static_cast<float>(src.r * invW),
+                                                       static_cast<float>(src.g * invW),
+                                                       static_cast<float>(src.b * invW)},
+                                             glm::vec3{0.0f});
+                        }
+                        tileLinear[tileRow + tx] = color;
+                    } else {
+                        tileLinear[tileRow + tx] = splatBuffer->resolvePixel(imgRow + tx);
+                    }
                 }
             }
-
-            // 3. Resolve all rendered pixels inside [rx0, rx1) x [ry0, ry1) and commit under the
-            // same lock so overlapping tile seams never suffer stale out-of-order overwrites.
-            for (uint32_t ly = 0; ly < regH; ++ly) {
-                const size_t localRow = static_cast<size_t>(ly) * static_cast<size_t>(regW);
-                const size_t imgRow =
-                    static_cast<size_t>(ry0 + ly) * imgWidth + static_cast<size_t>(rx0);
-                for (uint32_t lx = 0; lx < regW; ++lx) {
-                    if (splatBuffer->ownerRendered[imgRow + lx] == 0u) {
-                        continue;
-                    }
-                    const FilmSplatBuffer::FixedPixel& dst = splatBuffer->pixels[imgRow + lx];
-                    const double totalW = static_cast<double>(dst.w) * kInvWeightFixedScale;
-                    glm::vec3 color{0.0f};
-                    if (totalW > 1e-9) {
-                        const double invW = kInvRgbFixedScale / totalW;
-                        color = glm::max(
-                            glm::vec3{static_cast<float>(static_cast<double>(dst.r) * invW),
-                                      static_cast<float>(static_cast<double>(dst.g) * invW),
-                                      static_cast<float>(static_cast<double>(dst.b) * invW)},
-                            glm::vec3{0.0f});
-                    }
-                    resolvedRegion[localRow + lx] = color;
-                    writeMask[localRow + lx] = 1u;
-                }
-            }
-
-            framebuffer->writeMaskedTile(rx0, ry0, regW, regH, resolvedRegion, writeMask,
-                                         config.exposure, config.acesToneMap);
+            framebuffer->writeTile(tile.x0, tile.y0, tile.width, tile.height, tileLinear,
+                                   config.exposure, config.acesToneMap);
         } else {
             framebuffer->writeTile(tile.x0, tile.y0, tile.width, tile.height, tileLinear,
                                    config.exposure, config.acesToneMap);
         }
         m_tilesCompleted.fetch_add(1, std::memory_order_release);
+    }
+
+    // Release Phase 1 barrier.
+    if (m_phase1Remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        m_phase1Remaining.notify_all();
+    }
+
+    // Phase 2 (splatting only): wait until all tiles have merged their atomic splats, then refresh
+    // only the thin 2-3px tile border bands in parallel so every cross-tile seam is bit-exact.
+    if (useSplatting && !m_cancelRequested.load(std::memory_order_acquire)) {
+        uint32_t rem = m_phase1Remaining.load(std::memory_order_acquire);
+        while (rem != 0u && !m_cancelRequested.load(std::memory_order_acquire)) {
+            m_phase1Remaining.wait(rem, std::memory_order_acquire);
+            rem = m_phase1Remaining.load(std::memory_order_acquire);
+        }
+
+        if (!m_cancelRequested.load(std::memory_order_acquire)) {
+            const size_t imgWidth = static_cast<size_t>(splatBuffer->width);
+            const uint32_t padU = static_cast<uint32_t>(std::max(filterPad, 0));
+
+            while (!m_cancelRequested.load(std::memory_order_acquire)) {
+                const uint32_t tileIdx = m_nextSeamTile.fetch_add(1, std::memory_order_relaxed);
+                if (tileIdx >= totalTiles) {
+                    break;
+                }
+
+                const TileRect tile = m_tiles[tileIdx];
+                const size_t tileCount =
+                    static_cast<size_t>(tile.width) * static_cast<size_t>(tile.height);
+                tileLinear.resize(tileCount);
+                seamMask.assign(tileCount, 0u);
+
+                const bool hasLeftSeam = tile.x0 > 0u;
+                const bool hasRightSeam = (tile.x0 + tile.width) < config.width;
+                const bool hasTopSeam = tile.y0 > 0u;
+                const bool hasBottomSeam = (tile.y0 + tile.height) < config.height;
+
+                bool anySeamPixel = false;
+                for (uint32_t ty = 0; ty < tile.height; ++ty) {
+                    const bool onVertSeam =
+                        (hasTopSeam && ty < padU) || (hasBottomSeam && (ty + padU >= tile.height));
+                    const size_t tileRow =
+                        static_cast<size_t>(ty) * static_cast<size_t>(tile.width);
+                    const size_t imgRow =
+                        static_cast<size_t>(tile.y0 + ty) * imgWidth + static_cast<size_t>(tile.x0);
+                    for (uint32_t tx = 0; tx < tile.width; ++tx) {
+                        const bool onHorizSeam = (hasLeftSeam && tx < padU) ||
+                                                 (hasRightSeam && (tx + padU >= tile.width));
+                        if (onVertSeam || onHorizSeam) {
+                            tileLinear[tileRow + tx] = splatBuffer->resolvePixel(imgRow + tx);
+                            seamMask[tileRow + tx] = 1u;
+                            anySeamPixel = true;
+                        }
+                    }
+                }
+
+                if (anySeamPixel) {
+                    framebuffer->writeMaskedTile(tile.x0, tile.y0, tile.width, tile.height,
+                                                 tileLinear, seamMask, config.exposure,
+                                                 config.acesToneMap);
+                }
+            }
+        }
     }
 
     // Last worker to finish records final timing/state before clearing m_running so any caller

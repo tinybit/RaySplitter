@@ -58,10 +58,15 @@ private:
     std::mutex m_lifecycleMutex;
     std::vector<std::thread> m_workers;
     std::vector<TileRect> m_tiles;
+    std::shared_ptr<FilmSplatBuffer> m_cachedSplatBuffer;
 
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_cancelRequested{false};
+    std::atomic<uint32_t> m_nextClearChunk{0};
+    std::atomic<uint32_t> m_phase0Remaining{0};
     std::atomic<uint32_t> m_nextTile{0};
+    std::atomic<uint32_t> m_nextSeamTile{0};
+    std::atomic<uint32_t> m_phase1Remaining{0};
     std::atomic<uint32_t> m_tilesCompleted{0};
     std::atomic<uint32_t> m_tilesTotal{0};
     std::atomic<uint32_t> m_activeWorkers{0};

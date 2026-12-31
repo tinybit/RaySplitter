@@ -1,8 +1,10 @@
 #include "scene/framebuffer.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <mutex>
 
 namespace rs::scene {
@@ -40,7 +42,10 @@ namespace {
     return glm::clamp(numerator / denominator, glm::vec3{0.0f}, glm::vec3{1.0f});
 }
 
-/// Standard IEC 61966-2-1 linear RGB to 8-bit sRGB transfer function with [0, 1] clamping.
+/// Fast, exact IEC 61966-2-1 linear-to-sRGB8 transfer using a sqrt-indexed 4096-entry L1 LUT.
+/// Because x^(1/2.4) = (sqrt(x))^(1/1.2) is nearly linear in sqrt(x), linear interpolation error is
+/// < 5e-7 (< 0.00013 of 1 sRGB LSB) while avoiding ~23M expensive std::powf() calls per 7.7MP
+/// frame.
 [[nodiscard]] uint8_t linearToSrgb8(float linear) noexcept {
     if (!std::isfinite(linear) || linear <= 0.0f) {
         return 0;
@@ -48,9 +53,28 @@ namespace {
     if (linear >= 1.0f) {
         return 255;
     }
-    const float srgb = (linear <= 0.0031308f) ? (12.92f * linear)
-                                              : (1.055f * std::pow(linear, 1.0f / 2.4f) - 0.055f);
-    return static_cast<uint8_t>(std::clamp(std::lround(srgb * 255.0f), 0L, 255L));
+    if (linear <= 0.0031308f) {
+        return static_cast<uint8_t>(std::lround(12.92f * linear * 255.0f));
+    }
+
+    constexpr size_t kLutSize = 4096;
+    static const auto kSrgbLut = []() {
+        std::array<float, kLutSize + 1> table{};
+        for (size_t i = 0; i <= kLutSize; ++i) {
+            const double s = static_cast<double>(i) / static_cast<double>(kLutSize);
+            const double x = s * s;
+            const double srgb =
+                (x <= 0.0031308) ? (12.92 * x) : (1.055 * std::pow(x, 1.0 / 2.4) - 0.055);
+            table[i] = static_cast<float>(std::clamp(srgb * 255.0, 0.0, 255.0));
+        }
+        return table;
+    }();
+
+    const float pos = std::sqrt(linear) * static_cast<float>(kLutSize);
+    const size_t idx = std::min(static_cast<size_t>(pos), kLutSize - 1u);
+    const float frac = pos - static_cast<float>(idx);
+    const float val = kSrgbLut[idx] + frac * (kSrgbLut[idx + 1u] - kSrgbLut[idx]);
+    return static_cast<uint8_t>(std::clamp(static_cast<int>(val + 0.5f), 0, 255));
 }
 
 [[nodiscard]] float sanitizeExposure(float exposure) noexcept {
@@ -76,6 +100,13 @@ Framebuffer::Framebuffer(uint32_t width, uint32_t height) {
 }
 
 void Framebuffer::resize(uint32_t width, uint32_t height) {
+    {
+        std::scoped_lock lock(m_mutex);
+        if (width == m_width && height == m_height) {
+            return;
+        }
+    }
+
     const uint64_t pixelCount64 = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
     if (pixelCount64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) / 4u) {
         throw std::bad_alloc();
@@ -97,20 +128,19 @@ void Framebuffer::resize(uint32_t width, uint32_t height) {
     bumpRevision();
 }
 
-void Framebuffer::clear(const glm::vec3& linearColor) {
+void Framebuffer::clear(const glm::vec3& linearColor, float exposure, bool acesToneMap) {
     std::scoped_lock lock(m_mutex);
     std::fill(m_linearRgb.begin(), m_linearRgb.end(), linearColor);
 
-    const uint8_t r = linearToSrgb8(linearColor.r);
-    const uint8_t g = linearToSrgb8(linearColor.g);
-    const uint8_t b = linearToSrgb8(linearColor.b);
+    uint8_t bgPixel[4]{0, 0, 0, 255};
+    encodePixelToRgba8(bgPixel, linearColor, sanitizeExposure(exposure), acesToneMap);
+    uint32_t packed = 0;
+    std::memcpy(&packed, bgPixel, sizeof(packed));
+
     const size_t pixelCount = m_linearRgb.size();
+    uint8_t* dst = m_rgba8.data();
     for (size_t i = 0; i < pixelCount; ++i) {
-        const size_t base = i * 4;
-        m_rgba8[base + 0] = r;
-        m_rgba8[base + 1] = g;
-        m_rgba8[base + 2] = b;
-        m_rgba8[base + 3] = 255;
+        std::memcpy(dst + i * 4u, &packed, sizeof(packed));
     }
     bumpRevision();
 }
@@ -134,33 +164,43 @@ void Framebuffer::setPixelLinear(uint32_t x, uint32_t y, const glm::vec3& linear
 void Framebuffer::writeTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uint32_t tileHeight,
                             std::span<const glm::vec3> linearTile, float exposure,
                             bool acesToneMap) {
+    if (tileWidth == 0 || tileHeight == 0 || linearTile.empty()) {
+        return;
+    }
+
+    // Perform tone mapping and sRGB encoding in parallel on the calling worker thread BEFORE
+    // acquiring m_mutex so workers never serialize on color conversion.
+    const size_t encodeCount = std::min(linearTile.size(), static_cast<size_t>(tileWidth) *
+                                                               static_cast<size_t>(tileHeight));
+    const float safeExposure = sanitizeExposure(exposure);
+    thread_local std::vector<uint8_t> encodedRgba;
+    encodedRgba.resize(encodeCount * 4u);
+    for (size_t i = 0; i < encodeCount; ++i) {
+        encodePixelToRgba8(&encodedRgba[i * 4u], linearTile[i], safeExposure, acesToneMap);
+    }
+
     std::scoped_lock lock(m_mutex);
-    if (tileWidth == 0 || tileHeight == 0 || m_width == 0 || m_height == 0 || x0 >= m_width ||
-        y0 >= m_height || linearTile.empty()) {
+    if (m_width == 0 || m_height == 0 || x0 >= m_width || y0 >= m_height) {
         return;
     }
 
     const uint32_t copyWidth = std::min(tileWidth, m_width - x0);
     const uint32_t copyHeight = std::min(tileHeight, m_height - y0);
-    const float safeExposure = sanitizeExposure(exposure);
 
     bool wroteAny = false;
     for (uint32_t ty = 0; ty < copyHeight; ++ty) {
         const size_t tileRowOffset = static_cast<size_t>(ty) * static_cast<size_t>(tileWidth);
-        if (tileRowOffset >= linearTile.size()) {
+        if (tileRowOffset >= encodeCount) {
             break;
         }
         const size_t maxCols =
-            std::min(static_cast<size_t>(copyWidth), linearTile.size() - tileRowOffset);
+            std::min(static_cast<size_t>(copyWidth), encodeCount - tileRowOffset);
         const size_t fbRowOffset =
             static_cast<size_t>(y0 + ty) * static_cast<size_t>(m_width) + static_cast<size_t>(x0);
-        for (size_t tx = 0; tx < maxCols; ++tx) {
-            const glm::vec3& linearRgb = linearTile[tileRowOffset + tx];
-            const size_t fbIdx = fbRowOffset + tx;
-            m_linearRgb[fbIdx] = linearRgb;
-            encodePixelToRgba8(&m_rgba8[fbIdx * 4], linearRgb, safeExposure, acesToneMap);
-            wroteAny = true;
-        }
+        std::memcpy(&m_linearRgb[fbRowOffset], &linearTile[tileRowOffset],
+                    maxCols * sizeof(glm::vec3));
+        std::memcpy(&m_rgba8[fbRowOffset * 4u], &encodedRgba[tileRowOffset * 4u], maxCols * 4u);
+        wroteAny = true;
     }
 
     if (wroteAny) {
@@ -172,35 +212,48 @@ void Framebuffer::writeMaskedTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, 
                                   std::span<const glm::vec3> linearTile,
                                   std::span<const uint8_t> writeMask, float exposure,
                                   bool acesToneMap) {
+    if (tileWidth == 0 || tileHeight == 0 || linearTile.empty() || writeMask.empty()) {
+        return;
+    }
+
+    const size_t encodeCount =
+        std::min({linearTile.size(), writeMask.size(),
+                  static_cast<size_t>(tileWidth) * static_cast<size_t>(tileHeight)});
+    const float safeExposure = sanitizeExposure(exposure);
+    thread_local std::vector<uint8_t> encodedRgba;
+    encodedRgba.resize(encodeCount * 4u);
+    for (size_t i = 0; i < encodeCount; ++i) {
+        if (writeMask[i] != 0u) {
+            encodePixelToRgba8(&encodedRgba[i * 4u], linearTile[i], safeExposure, acesToneMap);
+        }
+    }
+
     std::scoped_lock lock(m_mutex);
-    if (tileWidth == 0 || tileHeight == 0 || m_width == 0 || m_height == 0 || x0 >= m_width ||
-        y0 >= m_height || linearTile.empty() || writeMask.empty()) {
+    if (m_width == 0 || m_height == 0 || x0 >= m_width || y0 >= m_height) {
         return;
     }
 
     const uint32_t copyWidth = std::min(tileWidth, m_width - x0);
     const uint32_t copyHeight = std::min(tileHeight, m_height - y0);
-    const float safeExposure = sanitizeExposure(exposure);
 
     bool wroteAny = false;
     for (uint32_t ty = 0; ty < copyHeight; ++ty) {
         const size_t tileRowOffset = static_cast<size_t>(ty) * static_cast<size_t>(tileWidth);
-        if (tileRowOffset >= linearTile.size() || tileRowOffset >= writeMask.size()) {
+        if (tileRowOffset >= encodeCount) {
             break;
         }
         const size_t maxCols =
-            std::min({static_cast<size_t>(copyWidth), linearTile.size() - tileRowOffset,
-                      writeMask.size() - tileRowOffset});
+            std::min(static_cast<size_t>(copyWidth), encodeCount - tileRowOffset);
         const size_t fbRowOffset =
             static_cast<size_t>(y0 + ty) * static_cast<size_t>(m_width) + static_cast<size_t>(x0);
         for (size_t tx = 0; tx < maxCols; ++tx) {
-            if (writeMask[tileRowOffset + tx] == 0u) {
+            const size_t srcIdx = tileRowOffset + tx;
+            if (writeMask[srcIdx] == 0u) {
                 continue;
             }
-            const glm::vec3& linearRgb = linearTile[tileRowOffset + tx];
             const size_t fbIdx = fbRowOffset + tx;
-            m_linearRgb[fbIdx] = linearRgb;
-            encodePixelToRgba8(&m_rgba8[fbIdx * 4], linearRgb, safeExposure, acesToneMap);
+            m_linearRgb[fbIdx] = linearTile[srcIdx];
+            std::memcpy(&m_rgba8[fbIdx * 4u], &encodedRgba[srcIdx * 4u], 4u);
             wroteAny = true;
         }
     }
