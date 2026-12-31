@@ -18,10 +18,19 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 namespace rs::editor {
 
 namespace {
+
+struct MultiScaleSession {
+    bool active = false;
+    float factor = 1.0f;
+    glm::vec3 pivot{0.0f};
+};
+
+MultiScaleSession g_multiScaleSession{};
 
 [[nodiscard]] std::string utf8FilenameFromPath(std::string_view utf8Path) {
     if (utf8Path.empty()) {
@@ -36,7 +45,7 @@ namespace {
     return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
 }
 
-[[nodiscard]] std::string formatUnsignedWithCommas(uint32_t value) {
+[[nodiscard]] std::string formatUnsignedWithCommas(uint64_t value) {
     const std::string digits = std::to_string(value);
     std::string out;
     out.reserve(digits.size() + digits.size() / 3u);
@@ -48,6 +57,23 @@ namespace {
         out.push_back(digits[i]);
     }
     return out;
+}
+
+[[nodiscard]] std::string generateNextGroupName(const scene::Scene& scene) {
+    auto groupExists = [&](const std::string& candidate) {
+        for (const auto& obj : scene.objects()) {
+            if (obj.groupName == candidate) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    uint32_t idx = 1u;
+    while (groupExists("Group " + std::to_string(idx))) {
+        ++idx;
+    }
+    return "Group " + std::to_string(idx);
 }
 
 [[nodiscard]] const char* textureColorSpaceName(scene::TextureColorSpace colorSpace) noexcept {
@@ -72,11 +98,353 @@ namespace {
     return "Texture #" + std::to_string(tex.id.value);
 }
 
+template <typename FlushFn>
+bool drawMultiObjectInspector(scene::Scene& scene, const scene::Selection& selection,
+                              scene::UndoStack& undoStack,
+                              std::optional<scene::Scene>& activeEditSnapshot,
+                              std::string& activeEditLabel, FlushFn&& flushPendingEdit) {
+    bool mutated = false;
+
+    if (g_multiScaleSession.active && !activeEditSnapshot.has_value()) {
+        g_multiScaleSession = {};
+    }
+
+    const std::vector<core::ObjectId> selectedIds = selection.selectedObjectIds();
+    std::vector<scene::SceneObject*> selectedObjs;
+    selectedObjs.reserve(selectedIds.size());
+
+    core::Aabb combinedBounds{};
+    uint64_t totalTriangles = 0;
+    size_t meshObjectCount = 0;
+    size_t visibleCount = 0;
+    size_t groupedCount = 0;
+
+    for (const core::ObjectId oid : selectedIds) {
+        if (auto* obj = scene.findObject(oid)) {
+            selectedObjs.push_back(obj);
+            const core::Aabb wb = scene::computeObjectWorldBounds(scene, *obj);
+            if (wb.valid()) {
+                combinedBounds.expand(wb);
+            }
+            if (obj->visible) {
+                ++visibleCount;
+            }
+            if (!obj->groupName.empty()) {
+                ++groupedCount;
+            }
+            if (obj->primitive == scene::PrimitiveType::Mesh) {
+                ++meshObjectCount;
+                if (const auto mesh = scene.findMesh(obj->meshId)) {
+                    totalTriangles += mesh->triangleCount();
+                }
+            }
+        }
+    }
+
+    if (selectedObjs.empty()) {
+        return false;
+    }
+
+    const std::string countSuffix = std::to_string(selectedObjs.size()) + " Objects";
+
+    // Header: selection count, combined world dimensions, and total mesh triangles.
+    ImGui::Text("%zu Objects Selected", selectedObjs.size());
+    if (combinedBounds.valid()) {
+        const glm::vec3 ext = combinedBounds.extents();
+        ImGui::TextDisabled("Bounds: %.2f x %.2f x %.2f m", ext.x, ext.y, ext.z);
+    }
+    if (meshObjectCount > 0u) {
+        const std::string trisStr = formatUnsignedWithCommas(totalTriangles);
+        ImGui::TextDisabled("Triangles: %s  (%zu %s)", trisStr.c_str(), meshObjectCount,
+                            (meshObjectCount == 1u) ? "mesh" : "meshes");
+    }
+    ImGui::Separator();
+
+    // Group Transform section
+    if (ImGui::CollapsingHeader("Group Transform", ImGuiTreeNodeFlags_DefaultOpen)) {
+        // Rigid Center Position translation
+        {
+            glm::vec3 center = combinedBounds.valid() ? combinedBounds.center() : glm::vec3{0.0f};
+            const glm::vec3 prevCenter = center;
+            const bool edited = ImGui::DragFloat3("Center Position", glm::value_ptr(center), 0.05f,
+                                                  0.0f, 0.0f, "%.3f");
+            const bool activated = ImGui::IsItemActivated();
+            const bool deactivatedAfterEdit = ImGui::IsItemDeactivatedAfterEdit();
+            const bool deactivated = ImGui::IsItemDeactivated();
+
+            const std::string moveLabel = "Move " + countSuffix;
+            if (activated) {
+                flushPendingEdit();
+                activeEditSnapshot = scene;
+                activeEditLabel = moveLabel;
+            } else if (edited && !activeEditSnapshot.has_value()) {
+                activeEditSnapshot = scene;
+                activeEditLabel = moveLabel;
+            }
+
+            if (edited) {
+                const glm::vec3 delta = center - prevCenter;
+                if (glm::dot(delta, delta) > 0.0f) {
+                    for (scene::SceneObject* obj : selectedObjs) {
+                        obj->transform.position += delta;
+                    }
+                    if (combinedBounds.valid()) {
+                        combinedBounds.min += delta;
+                        combinedBounds.max += delta;
+                    }
+                    mutated = true;
+                }
+            }
+
+            if (deactivatedAfterEdit) {
+                if (activeEditSnapshot.has_value()) {
+                    if (*activeEditSnapshot != scene) {
+                        undoStack.pushUndoState(std::move(*activeEditSnapshot), activeEditLabel);
+                    }
+                    activeEditSnapshot.reset();
+                    activeEditLabel.clear();
+                }
+            } else if (deactivated) {
+                activeEditSnapshot.reset();
+                activeEditLabel.clear();
+            }
+        }
+
+        // Rigid Uniform Scale around combined world AABB center (live drag + quick multipliers)
+        {
+            const glm::vec3 currentPivot =
+                combinedBounds.valid() ? combinedBounds.center() : glm::vec3{0.0f};
+            float scaleFactor = g_multiScaleSession.active ? g_multiScaleSession.factor : 1.0f;
+
+            const bool edited =
+                ImGui::DragFloat("Scale Selected", &scaleFactor, 0.01f, 0.05f, 20.0f, "%.2fx");
+            const bool activated = ImGui::IsItemActivated();
+            const bool deactivatedAfterEdit = ImGui::IsItemDeactivatedAfterEdit();
+            const bool deactivated = ImGui::IsItemDeactivated();
+
+            const std::string scaleLabel = "Scale " + countSuffix;
+            if (activated) {
+                flushPendingEdit();
+                activeEditSnapshot = scene;
+                activeEditLabel = scaleLabel;
+                g_multiScaleSession.active = true;
+                g_multiScaleSession.factor = 1.0f;
+                g_multiScaleSession.pivot = currentPivot;
+            } else if (edited && !activeEditSnapshot.has_value()) {
+                activeEditSnapshot = scene;
+                activeEditLabel = scaleLabel;
+                g_multiScaleSession.active = true;
+                g_multiScaleSession.factor = 1.0f;
+                g_multiScaleSession.pivot = currentPivot;
+            }
+
+            if (edited && activeEditSnapshot.has_value()) {
+                const float clampedFactor = std::clamp(scaleFactor, 0.05f, 20.0f);
+                g_multiScaleSession.factor = clampedFactor;
+                for (const core::ObjectId oid : selectedIds) {
+                    const scene::SceneObject* origObj = activeEditSnapshot->findObject(oid);
+                    scene::SceneObject* dstObj = scene.findObject(oid);
+                    if (origObj == nullptr || dstObj == nullptr) {
+                        continue;
+                    }
+                    dstObj->transform.position =
+                        g_multiScaleSession.pivot +
+                        (origObj->transform.position - g_multiScaleSession.pivot) * clampedFactor;
+                    dstObj->transform.scale = origObj->transform.scale * clampedFactor;
+                    dstObj->transform.scale = dstObj->transform.safeScale();
+                }
+                mutated = true;
+            }
+
+            if (deactivatedAfterEdit) {
+                if (activeEditSnapshot.has_value()) {
+                    if (*activeEditSnapshot != scene) {
+                        undoStack.pushUndoState(std::move(*activeEditSnapshot), activeEditLabel);
+                    }
+                    activeEditSnapshot.reset();
+                    activeEditLabel.clear();
+                }
+                g_multiScaleSession = {};
+            } else if (deactivated) {
+                if (g_multiScaleSession.active && activeEditSnapshot.has_value() &&
+                    *activeEditSnapshot != scene) {
+                    for (const core::ObjectId oid : selectedIds) {
+                        const scene::SceneObject* origObj = activeEditSnapshot->findObject(oid);
+                        scene::SceneObject* dstObj = scene.findObject(oid);
+                        if (origObj != nullptr && dstObj != nullptr) {
+                            dstObj->transform = origObj->transform;
+                        }
+                    }
+                    mutated = true;
+                }
+                activeEditSnapshot.reset();
+                activeEditLabel.clear();
+                g_multiScaleSession = {};
+            }
+
+            // Quick uniform scale buttons
+            auto applyQuickScale = [&](float mult) {
+                flushPendingEdit();
+                undoStack.pushUndoState(scene, "Scale " + countSuffix);
+                const glm::vec3 pivot =
+                    combinedBounds.valid() ? combinedBounds.center() : glm::vec3{0.0f};
+                for (scene::SceneObject* obj : selectedObjs) {
+                    obj->transform.position = pivot + (obj->transform.position - pivot) * mult;
+                    obj->transform.scale = obj->transform.scale * mult;
+                    obj->transform.scale = obj->transform.safeScale();
+                }
+                mutated = true;
+            };
+
+            if (ImGui::SmallButton("0.5x")) {
+                applyQuickScale(0.5f);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("2x")) {
+                applyQuickScale(2.0f);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("5x")) {
+                applyQuickScale(5.0f);
+            }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("10x")) {
+                applyQuickScale(10.0f);
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip("Uniformly scale all selected objects around their center");
+            }
+        }
+    }
+
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("Visibility", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::TextDisabled("%zu of %zu visible", visibleCount, selectedObjs.size());
+        const bool allVisible = (visibleCount == selectedObjs.size());
+        const bool noneVisible = (visibleCount == 0u);
+
+        ImGui::BeginDisabled(allVisible);
+        if (ImGui::Button("Show All")) {
+            flushPendingEdit();
+            undoStack.pushUndoState(scene, "Show " + countSuffix);
+            for (scene::SceneObject* obj : selectedObjs) {
+                obj->visible = true;
+            }
+            mutated = true;
+        }
+        ImGui::EndDisabled();
+
+        ImGui::SameLine();
+        ImGui::BeginDisabled(noneVisible);
+        if (ImGui::Button("Hide All")) {
+            flushPendingEdit();
+            undoStack.pushUndoState(scene, "Hide " + countSuffix);
+            for (scene::SceneObject* obj : selectedObjs) {
+                obj->visible = false;
+            }
+            mutated = true;
+        }
+        ImGui::EndDisabled();
+    }
+
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("Grouping", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool allSameGroup = !selectedObjs.front()->groupName.empty();
+        const std::string& firstGroup = selectedObjs.front()->groupName;
+        for (const scene::SceneObject* obj : selectedObjs) {
+            if (obj->groupName != firstGroup) {
+                allSameGroup = false;
+                break;
+            }
+        }
+
+        if (allSameGroup) {
+            ImGui::TextDisabled("Group: %s", firstGroup.c_str());
+        } else if (groupedCount > 0u) {
+            ImGui::TextDisabled("Group: <Mixed>");
+        } else {
+            ImGui::TextDisabled("Group: Ungrouped");
+        }
+
+        if (ImGui::Button("Group Selected")) {
+            flushPendingEdit();
+            const std::string newGroupName = generateNextGroupName(scene);
+            undoStack.pushUndoState(scene, "Group " + countSuffix);
+            for (scene::SceneObject* obj : selectedObjs) {
+                obj->groupName = newGroupName;
+            }
+            mutated = true;
+        }
+
+        ImGui::SameLine();
+        ImGui::BeginDisabled(groupedCount == 0u);
+        if (ImGui::Button("Ungroup")) {
+            flushPendingEdit();
+            undoStack.pushUndoState(scene, "Ungroup " + countSuffix);
+            for (scene::SceneObject* obj : selectedObjs) {
+                obj->groupName.clear();
+            }
+            mutated = true;
+        }
+        ImGui::EndDisabled();
+    }
+
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("Material", ImGuiTreeNodeFlags_DefaultOpen)) {
+        bool allSameMat = true;
+        const core::MaterialId sharedMatId = selectedObjs.front()->materialId;
+        for (const scene::SceneObject* obj : selectedObjs) {
+            if (obj->materialId != sharedMatId) {
+                allSameMat = false;
+                break;
+            }
+        }
+
+        const scene::Material* sharedMat = allSameMat ? scene.findMaterial(sharedMatId) : nullptr;
+        const char* previewName =
+            !allSameMat ? "<Mixed Materials>"
+                        : (sharedMat != nullptr ? sharedMat->name.c_str() : "<Default Material>");
+
+        if (ImGui::BeginCombo("Shared Material", previewName)) {
+            for (const auto& mat : scene.materials()) {
+                const bool isSelected = allSameMat && (mat.id == sharedMatId);
+                char itemLabel[192]{};
+                std::snprintf(itemLabel, sizeof(itemLabel), "%s##multi_mat_%llu", mat.name.c_str(),
+                              static_cast<unsigned long long>(mat.id.value));
+                if (ImGui::Selectable(itemLabel, isSelected)) {
+                    bool anyDiff = false;
+                    for (const scene::SceneObject* obj : selectedObjs) {
+                        if (obj->materialId != mat.id) {
+                            anyDiff = true;
+                            break;
+                        }
+                    }
+                    if (anyDiff) {
+                        flushPendingEdit();
+                        undoStack.pushUndoState(scene, "Assign Material to " + countSuffix);
+                        for (scene::SceneObject* obj : selectedObjs) {
+                            obj->materialId = mat.id;
+                        }
+                        mutated = true;
+                    }
+                }
+                if (isSelected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+    }
+
+    return mutated;
+}
+
 } // namespace
 
 void InspectorPanel::resetPendingEdit(bool clearLastEntity) noexcept {
     m_activeEditSnapshot.reset();
     m_activeEditLabel.clear();
+    g_multiScaleSession = {};
     m_lastDrawnSelection = {};
     if (clearLastEntity) {
         m_lastEntitySelection = {};
@@ -92,10 +460,29 @@ void InspectorPanel::flushPendingEdit(const scene::Scene& currentScene,
         m_activeEditSnapshot.reset();
         m_activeEditLabel.clear();
     }
+    g_multiScaleSession = {};
 }
 
 glm::vec3 InspectorPanel::resolveCameraFocusTarget(const scene::Scene& scene) const noexcept {
     if (m_lastEntitySelection.kind == scene::SelectionKind::Object) {
+        if (m_lastEntitySelection.isMultiObject()) {
+            core::Aabb bounds{};
+            auto expandById = [&](uint64_t rawId) noexcept {
+                if (const auto* obj = scene.findObject(core::ObjectId{rawId})) {
+                    const core::Aabb wb = scene::computeObjectWorldBounds(scene, *obj);
+                    if (wb.valid()) {
+                        bounds.expand(wb);
+                    }
+                }
+            };
+            expandById(m_lastEntitySelection.id);
+            for (const uint64_t extra : m_lastEntitySelection.extraObjectIds) {
+                expandById(extra);
+            }
+            if (bounds.valid()) {
+                return bounds.center();
+            }
+        }
         if (const auto* obj = scene.findObject(core::ObjectId{m_lastEntitySelection.id})) {
             return obj->transform.position;
         }
@@ -135,13 +522,7 @@ bool InspectorPanel::draw(scene::Scene& scene, scene::Selection& selection,
     bool mutated = false;
 
     // Validate selection against current scene state (e.g., after Undo/Redo or external delete).
-    if (selection.kind == scene::SelectionKind::Object &&
-        scene.findObject(core::ObjectId{selection.id}) == nullptr) {
-        selection = {};
-    } else if (selection.kind == scene::SelectionKind::Light &&
-               scene.findLight(core::LightId{selection.id}) == nullptr) {
-        selection = {};
-    }
+    selection.pruneInvalid(scene);
 
     // If selection switched while a widget had a pending snapshot, flush it before switching UI.
     if (selection != m_lastDrawnSelection) {
@@ -156,7 +537,11 @@ bool InspectorPanel::draw(scene::Scene& scene, scene::Selection& selection,
 
     switch (selection.kind) {
     case scene::SelectionKind::Object:
-        if (auto* obj = scene.findObject(core::ObjectId{selection.id})) {
+        if (selection.isMultiObject()) {
+            mutated |= drawMultiObjectInspector(
+                scene, selection, undoStack, m_activeEditSnapshot, m_activeEditLabel,
+                [this, &scene, &undoStack]() { flushPendingEdit(scene, undoStack); });
+        } else if (auto* obj = scene.findObject(core::ObjectId{selection.id})) {
             mutated |= drawObjectInspector(scene, *obj, undoStack, outTextureBrowse);
         }
         break;
@@ -225,6 +610,9 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
     bool mutated = false;
 
     ImGui::Text("Object  #%llu", static_cast<unsigned long long>(obj.id.value));
+    if (!obj.groupName.empty()) {
+        ImGui::TextDisabled("Group: %s", obj.groupName.c_str());
+    }
     ImGui::Separator();
 
     // Name

@@ -20,6 +20,7 @@ namespace rs::scene {
 struct SceneObject {
     core::ObjectId id{};
     std::string name = "Object";
+    std::string groupName; // Optional collapsible Hierarchy group (e.g. multi-part imported model)
     PrimitiveType primitive = PrimitiveType::Sphere;
     core::MeshId meshId{}; // Valid when primitive == PrimitiveType::Mesh
     core::Transform transform{};

@@ -939,8 +939,7 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
             const glm::mat4 model = obj.transform.modelMatrix();
             const glm::mat3 normalMat = obj.transform.normalMatrix();
             const scene::Material& mat = scene.resolveMaterial(obj.materialId);
-            const bool selected = (request.selection.kind == scene::SelectionKind::Object &&
-                                   request.selection.id == obj.id.value);
+            const bool selected = request.selection.isObjectSelected(obj.id);
 
             // Odd negative scale flips triangle winding in screen space; match glFrontFace so
             // gl_FrontFacing agrees with outward normalMatrix directions.
@@ -1051,14 +1050,20 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
     }
     drawLines(viewProj, m_lineScratch);
 
-    // Draw crisp Maya-style accent parametric selection cage on the selected object in Shaded mode.
+    // Draw crisp Maya-style accent parametric selection cages on all selected objects in Shaded
+    // mode.
     if (request.shadingMode == ShadingMode::Shaded &&
         request.selection.kind == scene::SelectionKind::Object) {
-        if (const auto* selectedObj = scene.findObject(core::ObjectId{request.selection.id});
-            selectedObj != nullptr && selectedObj->visible) {
-            const scene::Material& mat = scene.resolveMaterial(selectedObj->materialId);
-            appendSelectedObjectCageLines(m_cageLineScratch, scene, *selectedObj, mat,
-                                          request.camera);
+        m_cageLineScratch.clear();
+        for (const core::ObjectId oid : request.selection.selectedObjectIds()) {
+            if (const auto* selectedObj = scene.findObject(oid);
+                selectedObj != nullptr && selectedObj->visible) {
+                const scene::Material& mat = scene.resolveMaterial(selectedObj->materialId);
+                appendSelectedObjectCageLines(m_cageLineScratch, scene, *selectedObj, mat,
+                                              request.camera);
+            }
+        }
+        if (!m_cageLineScratch.empty()) {
             const ImGuiIO& io = ImGui::GetIO();
             const float fbScale =
                 (io.DisplayFramebufferScale.x > 0.0f) ? io.DisplayFramebufferScale.x : 1.0f;

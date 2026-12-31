@@ -1,10 +1,14 @@
 #include "editor/transform_gizmo.hpp"
 
+#include "scene/picking.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <glm/gtc/matrix_transform.hpp>
 #include <imgui.h>
+#include <string>
 #include <vector>
 
 namespace rs::editor {
@@ -155,6 +159,7 @@ void drawShadowText(ImDrawList* drawList, ImVec2 pos, const char* text,
 
 struct TargetRef {
     scene::SceneObject* object = nullptr;
+    std::vector<scene::SceneObject*> objects;
     scene::Light* light = nullptr;
     bool isRenderCamera = false;
 
@@ -165,23 +170,43 @@ struct TargetRef {
     glm::vec3 camForward{0.0f, 0.0f, -1.0f};
     float camDist = 5.0f;
 
+    [[nodiscard]] bool isMultiObject() const noexcept { return objects.size() > 1u; }
+
     [[nodiscard]] bool valid() const noexcept {
-        return object != nullptr || light != nullptr || isRenderCamera;
+        return object != nullptr || !objects.empty() || light != nullptr || isRenderCamera;
     }
 };
 
 [[nodiscard]] TargetRef resolveTarget(scene::Scene& scene, const scene::Selection& selection) {
     TargetRef ref{};
     switch (selection.kind) {
-    case scene::SelectionKind::Object:
-        ref.object = scene.findObject(core::ObjectId{selection.id});
-        if (ref.object != nullptr) {
+    case scene::SelectionKind::Object: {
+        for (const core::ObjectId oid : selection.selectedObjectIds()) {
+            if (auto* obj = scene.findObject(oid)) {
+                ref.objects.push_back(obj);
+            }
+        }
+        if (ref.objects.size() == 1u) {
+            ref.object = ref.objects[0];
             ref.position = ref.object->transform.position;
             ref.rotationQuat = ref.object->transform.rotationQuat();
             ref.eulerDeg = ref.object->transform.rotationDeg;
             ref.scale = ref.object->transform.safeScale();
+        } else if (ref.objects.size() > 1u) {
+            core::Aabb combinedBounds{};
+            glm::vec3 sumPos{0.0f};
+            for (const scene::SceneObject* obj : ref.objects) {
+                combinedBounds.expand(scene::computeObjectWorldBounds(scene, *obj));
+                sumPos += obj->transform.position;
+            }
+            const glm::vec3 averagePos = sumPos / static_cast<float>(ref.objects.size());
+            ref.position = combinedBounds.valid() ? combinedBounds.center() : averagePos;
+            ref.rotationQuat = glm::quat{1.0f, 0.0f, 0.0f, 0.0f};
+            ref.eulerDeg = glm::vec3{0.0f};
+            ref.scale = glm::vec3{1.0f};
         }
         break;
+    }
     case scene::SelectionKind::Light:
         ref.light = scene.findLight(core::LightId{selection.id});
         if (ref.light != nullptr) {
@@ -214,15 +239,21 @@ void TransformGizmo::cancel() noexcept {
     m_dragTool = GizmoTool::Select;
     m_dragHandle = HandleKind::None;
     m_preDragSnapshot.reset();
+    m_startObjects.clear();
+    m_dragUndoLabel.clear();
 }
 
 void TransformGizmo::commitDragUndo(scene::Scene& scene, scene::UndoStack& undoStack) {
     if (m_preDragSnapshot.has_value()) {
         if (*m_preDragSnapshot != scene) {
-            undoStack.pushUndoState(std::move(*m_preDragSnapshot), "Transform");
+            undoStack.pushUndoState(std::move(*m_preDragSnapshot), m_dragUndoLabel.empty()
+                                                                       ? std::string{"Transform"}
+                                                                       : m_dragUndoLabel);
         }
         m_preDragSnapshot.reset();
     }
+    m_startObjects.clear();
+    m_dragUndoLabel.clear();
 }
 
 void TransformGizmo::finishFrame(scene::Scene& scene, scene::UndoStack& undoStack) {
@@ -252,6 +283,29 @@ bool TransformGizmo::drawForPane(const GizmoPaneContext& ctx, const GizmoSetting
     if (!target.valid()) {
         return false;
     }
+
+    // Keep the pivot steady across all viewports during an active multi-object Rotate or Scale
+    // drag (axis-aligned bounds centers can otherwise drift slightly as rotated boxes reshape).
+    if (m_active && !m_startObjects.empty() && m_dragTool != GizmoTool::Translate) {
+        target.position = m_startPos;
+    }
+
+    auto captureStartObjects = [&]() {
+        m_startObjects.clear();
+        if (target.isMultiObject()) {
+            m_startObjects.reserve(target.objects.size());
+            for (const scene::SceneObject* obj : target.objects) {
+                m_startObjects.push_back(StartObjectState{
+                    obj->id,
+                    obj->transform,
+                    obj->transform.modelMatrix(),
+                });
+            }
+            m_dragUndoLabel = "Transform " + std::to_string(m_startObjects.size()) + " Objects";
+        } else {
+            m_dragUndoLabel = "Transform";
+        }
+    };
 
     const float aspect = ctx.imageSize.x / ctx.imageSize.y;
     const glm::mat4 view = ctx.camera.viewMatrix();
@@ -459,6 +513,7 @@ bool TransformGizmo::drawForPane(const GizmoPaneContext& ctx, const GizmoSetting
             m_dragTool = settings.tool;
             m_dragHandle = hovered;
             m_preDragSnapshot = scene;
+            captureStartObjects();
             m_startPos = target.position;
             m_startQuat = target.rotationQuat;
             m_startEulerDeg = target.eulerDeg;
@@ -511,6 +566,7 @@ bool TransformGizmo::drawForPane(const GizmoPaneContext& ctx, const GizmoSetting
 
         // Update active drag
         float activeScaleFactor = 1.0f;
+        glm::vec3 multiScaleFactor{1.0f};
         glm::vec3 translateDelta{0.0f};
         if (m_active && m_ownerSlot == ctx.slot && m_dragTool == settings.tool) {
             if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
@@ -550,7 +606,17 @@ bool TransformGizmo::drawForPane(const GizmoPaneContext& ctx, const GizmoSetting
                     }
 
                     const glm::vec3 nextPos = m_startPos + translateDelta;
-                    if (target.object != nullptr) {
+                    if (!m_startObjects.empty()) {
+                        for (const StartObjectState& st : m_startObjects) {
+                            if (auto* obj = scene.findObject(st.id)) {
+                                const glm::vec3 objNextPos = st.transform.position + translateDelta;
+                                if (obj->transform.position != objNextPos) {
+                                    obj->transform.position = objNextPos;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    } else if (target.object != nullptr) {
                         if (target.object->transform.position != nextPos) {
                             target.object->transform.position = nextPos;
                             changed = true;
@@ -579,43 +645,94 @@ bool TransformGizmo::drawForPane(const GizmoPaneContext& ctx, const GizmoSetting
                     (normDelta >= 0.0f) ? (1.0f + normDelta) : std::exp(std::max(normDelta, -6.0f));
                 activeScaleFactor = std::clamp(activeScaleFactor, 0.01f, 100.0f);
 
-                glm::vec3 nextScale = m_startScale;
-                if (m_dragHandle >= HandleKind::AxisX && m_dragHandle <= HandleKind::AxisZ) {
-                    const int idx =
-                        static_cast<int>(m_dragHandle) - static_cast<int>(HandleKind::AxisX);
-                    nextScale[idx] = snapValue(m_startScale[idx] * activeScaleFactor,
-                                               settings.scaleSnap, settings.snapEnabled);
-                } else if (m_dragHandle >= HandleKind::PlaneYZ &&
-                           m_dragHandle <= HandleKind::PlaneXY) {
-                    const int n =
-                        static_cast<int>(m_dragHandle) - static_cast<int>(HandleKind::PlaneYZ);
-                    const int a = (n + 1) % 3;
-                    const int b = (n + 2) % 3;
-                    nextScale[a] = snapValue(m_startScale[a] * activeScaleFactor,
-                                             settings.scaleSnap, settings.snapEnabled);
-                    nextScale[b] = snapValue(m_startScale[b] * activeScaleFactor,
-                                             settings.scaleSnap, settings.snapEnabled);
-                } else {
-                    nextScale = glm::vec3{
-                        snapValue(m_startScale.x * activeScaleFactor, settings.scaleSnap,
-                                  settings.snapEnabled),
-                        snapValue(m_startScale.y * activeScaleFactor, settings.scaleSnap,
-                                  settings.snapEnabled),
-                        snapValue(m_startScale.z * activeScaleFactor, settings.scaleSnap,
-                                  settings.snapEnabled),
-                    };
-                }
+                if (!m_startObjects.empty()) {
+                    const float snappedFactor = std::clamp(
+                        snapValue(activeScaleFactor, settings.scaleSnap, settings.snapEnabled),
+                        0.01f, 100.0f);
+                    glm::vec3 factor{1.0f};
+                    if (m_dragHandle >= HandleKind::AxisX && m_dragHandle <= HandleKind::AxisZ) {
+                        const int idx =
+                            static_cast<int>(m_dragHandle) - static_cast<int>(HandleKind::AxisX);
+                        factor[idx] = snappedFactor;
+                    } else if (m_dragHandle >= HandleKind::PlaneYZ &&
+                               m_dragHandle <= HandleKind::PlaneXY) {
+                        const int n =
+                            static_cast<int>(m_dragHandle) - static_cast<int>(HandleKind::PlaneYZ);
+                        const int a = (n + 1) % 3;
+                        const int b = (n + 2) % 3;
+                        factor[a] = snappedFactor;
+                        factor[b] = snappedFactor;
+                    } else {
+                        factor = glm::vec3{snappedFactor};
+                    }
+                    factor = glm::clamp(factor, glm::vec3{0.01f}, glm::vec3{100.0f});
+                    multiScaleFactor = factor;
 
-                core::Transform* tf = target.object
-                                          ? &target.object->transform
-                                          : (target.light ? &target.light->transform : nullptr);
-                if (tf != nullptr) {
-                    core::Transform tmp = *tf;
-                    tmp.scale = nextScale;
-                    nextScale = tmp.safeScale();
-                    if (tf->scale != nextScale) {
-                        tf->scale = nextScale;
-                        changed = true;
+                    const bool isUniform = (m_dragHandle == HandleKind::Center) ||
+                                           (factor.x == factor.y && factor.y == factor.z);
+                    const glm::mat4 pivotScaleM =
+                        isUniform ? glm::mat4{1.0f}
+                                  : (glm::translate(glm::mat4{1.0f}, m_startPos) *
+                                     glm::scale(glm::mat4{1.0f}, factor) *
+                                     glm::translate(glm::mat4{1.0f}, -m_startPos));
+
+                    for (const StartObjectState& st : m_startObjects) {
+                        if (auto* obj = scene.findObject(st.id)) {
+                            core::Transform nextTf = st.transform;
+                            if (isUniform) {
+                                nextTf.position =
+                                    m_startPos + (st.transform.position - m_startPos) * factor.x;
+                                nextTf.scale = st.transform.safeScale() * factor.x;
+                                nextTf.scale = nextTf.safeScale();
+                            } else {
+                                const glm::mat4 worldM = pivotScaleM * st.modelMatrix;
+                                nextTf = core::Transform::fromMatrix(worldM);
+                            }
+                            if (obj->transform != nextTf) {
+                                obj->transform = nextTf;
+                                changed = true;
+                            }
+                        }
+                    }
+                } else {
+                    glm::vec3 nextScale = m_startScale;
+                    if (m_dragHandle >= HandleKind::AxisX && m_dragHandle <= HandleKind::AxisZ) {
+                        const int idx =
+                            static_cast<int>(m_dragHandle) - static_cast<int>(HandleKind::AxisX);
+                        nextScale[idx] = snapValue(m_startScale[idx] * activeScaleFactor,
+                                                   settings.scaleSnap, settings.snapEnabled);
+                    } else if (m_dragHandle >= HandleKind::PlaneYZ &&
+                               m_dragHandle <= HandleKind::PlaneXY) {
+                        const int n =
+                            static_cast<int>(m_dragHandle) - static_cast<int>(HandleKind::PlaneYZ);
+                        const int a = (n + 1) % 3;
+                        const int b = (n + 2) % 3;
+                        nextScale[a] = snapValue(m_startScale[a] * activeScaleFactor,
+                                                 settings.scaleSnap, settings.snapEnabled);
+                        nextScale[b] = snapValue(m_startScale[b] * activeScaleFactor,
+                                                 settings.scaleSnap, settings.snapEnabled);
+                    } else {
+                        nextScale = glm::vec3{
+                            snapValue(m_startScale.x * activeScaleFactor, settings.scaleSnap,
+                                      settings.snapEnabled),
+                            snapValue(m_startScale.y * activeScaleFactor, settings.scaleSnap,
+                                      settings.snapEnabled),
+                            snapValue(m_startScale.z * activeScaleFactor, settings.scaleSnap,
+                                      settings.snapEnabled),
+                        };
+                    }
+
+                    core::Transform* tf = target.object
+                                              ? &target.object->transform
+                                              : (target.light ? &target.light->transform : nullptr);
+                    if (tf != nullptr) {
+                        core::Transform tmp = *tf;
+                        tmp.scale = nextScale;
+                        nextScale = tmp.safeScale();
+                        if (tf->scale != nextScale) {
+                            tf->scale = nextScale;
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -768,9 +885,12 @@ bool TransformGizmo::drawForPane(const GizmoPaneContext& ctx, const GizmoSetting
                                   d.y, d.z);
                 }
             } else {
-                const glm::vec3 s = target.object ? target.object->transform.scale
-                                                  : (target.light ? target.light->transform.scale
-                                                                  : glm::vec3{1.0f});
+                const glm::vec3 s =
+                    !m_startObjects.empty()
+                        ? multiScaleFactor
+                        : (target.object
+                               ? target.object->transform.scale
+                               : (target.light ? target.light->transform.scale : glm::vec3{1.0f}));
                 if (m_dragHandle == HandleKind::AxisX) {
                     std::snprintf(readout, sizeof(readout), "X: %.2f", s.x);
                 } else if (m_dragHandle == HandleKind::AxisY) {
@@ -784,7 +904,9 @@ bool TransformGizmo::drawForPane(const GizmoPaneContext& ctx, const GizmoSetting
                 } else if (m_dragHandle == HandleKind::PlaneXY) {
                     std::snprintf(readout, sizeof(readout), "X: %.2f  Y: %.2f", s.x, s.y);
                 } else {
-                    std::snprintf(readout, sizeof(readout), "XYZ: %.2fx", activeScaleFactor);
+                    const float uniformFactor =
+                        !m_startObjects.empty() ? multiScaleFactor.x : activeScaleFactor;
+                    std::snprintf(readout, sizeof(readout), "XYZ: %.2fx", uniformFactor);
                 }
             }
             drawShadowText(drawList, ImVec2(centerScreen.x + 14.0f, centerScreen.y + 14.0f),
@@ -798,7 +920,8 @@ bool TransformGizmo::drawForPane(const GizmoPaneContext& ctx, const GizmoSetting
     // =========================================================================
     // ROTATE (Unified sharp rings in BOTH Perspective and Top/Front/Right Ortho!)
     // =========================================================================
-    const bool orthoWorldRotate = ctx.isOrtho && (settings.space == GizmoSpace::World);
+    const bool orthoWorldRotate =
+        ctx.isOrtho && (settings.space == GizmoSpace::World || target.isMultiObject());
     const float ringWorldRadius = worldRadius * 1.05f;
     const float outerScreenRingRadius = desiredScreenRadius * 1.15f;
 
@@ -907,6 +1030,7 @@ bool TransformGizmo::drawForPane(const GizmoPaneContext& ctx, const GizmoSetting
         m_dragTool = GizmoTool::Rotate;
         m_dragHandle = hovered;
         m_preDragSnapshot = scene;
+        captureStartObjects();
         m_startPos = target.position;
         m_startQuat = target.rotationQuat;
         m_startEulerDeg = target.eulerDeg;
@@ -1020,7 +1144,28 @@ bool TransformGizmo::drawForPane(const GizmoPaneContext& ctx, const GizmoSetting
                     return core::Transform::fromMatrix(glm::mat4_cast(qNew)).rotationDeg;
                 };
 
-                if (target.object != nullptr) {
+                if (!m_startObjects.empty()) {
+                    for (const StartObjectState& st : m_startObjects) {
+                        if (auto* obj = scene.findObject(st.id)) {
+                            core::Transform nextTf = st.transform;
+                            if (std::abs(appliedWorldRad) > 1e-6f) {
+                                const glm::vec3 nextPos =
+                                    m_startPos + (qDelta * (st.transform.position - m_startPos));
+                                const glm::quat nextQ =
+                                    glm::normalize(qDelta * st.transform.rotationQuat());
+                                const glm::mat4 nextM =
+                                    glm::translate(glm::mat4{1.0f}, nextPos) *
+                                    glm::mat4_cast(nextQ) *
+                                    glm::scale(glm::mat4{1.0f}, st.transform.safeScale());
+                                nextTf = core::Transform::fromMatrix(nextM);
+                            }
+                            if (obj->transform != nextTf) {
+                                obj->transform = nextTf;
+                                changed = true;
+                            }
+                        }
+                    }
+                } else if (target.object != nullptr) {
                     const glm::vec3 nextEuler = computeNextEuler();
                     if (target.object->transform.rotationDeg != nextEuler) {
                         target.object->transform.rotationDeg = nextEuler;

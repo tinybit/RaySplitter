@@ -73,6 +73,9 @@ private:
     void actionAddLight(scene::LightType type);
     void actionDuplicateSelected();
     void actionDeleteSelected();
+    void actionSelectAllObjects();
+    void actionGroupSelected();
+    void actionUngroupSelected();
     void actionUndo();
     void actionRedo();
     void initRecentFiles();

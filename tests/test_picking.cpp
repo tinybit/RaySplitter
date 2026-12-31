@@ -1,9 +1,14 @@
 #include "scene/framebuffer.hpp"
 #include "scene/picking.hpp"
 #include "scene/scene.hpp"
+#include "scene/triangle_mesh.hpp"
 
+#include <algorithm>
+#include <array>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <span>
+#include <vector>
 
 TEST_CASE("pickScene handles occlusion, visibility, proxies, and misses", "[picking]") {
     using rs::core::Ray;
@@ -156,4 +161,217 @@ TEST_CASE("Framebuffer linear-to-sRGB conversion and revision tracking", "[frame
     const uint64_t rev1 = fb.revision();
     fb.resolveToRgba8();
     CHECK(fb.revision() > rev1);
+}
+
+TEST_CASE("Selection multi-object API and pruneInvalid", "[picking][selection]") {
+    using rs::core::ObjectId;
+    using rs::scene::LightType;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+    using rs::scene::Selection;
+    using rs::scene::SelectionKind;
+
+    Scene scene;
+    const ObjectId id1 = scene.addObject(PrimitiveType::Sphere, "Obj 1");
+    const ObjectId id2 = scene.addObject(PrimitiveType::Box, "Obj 2");
+    const ObjectId id3 = scene.addObject(PrimitiveType::Cone, "Obj 3");
+    const auto lightId = scene.addLight(LightType::Point, "Point Light");
+
+    Selection sel{};
+    CHECK(sel.isEmpty());
+    CHECK(sel.selectedObjectCount() == 0u);
+    CHECK_FALSE(sel.isMultiObject());
+    CHECK(sel.selectedObjectIds().empty());
+
+    SECTION("setSingleObject, addObject, toggleObject, and removeObject") {
+        sel.setSingleObject(id1);
+        CHECK(sel.kind == SelectionKind::Object);
+        CHECK(sel.id == id1.value);
+        CHECK(sel.selectedObjectCount() == 1u);
+        CHECK_FALSE(sel.isMultiObject());
+        CHECK(sel.isObjectSelected(id1));
+        CHECK_FALSE(sel.isObjectSelected(id2));
+        CHECK(sel.selectedObjectIds() == std::vector<ObjectId>{id1});
+
+        // Invalid ID clears selection cleanly.
+        sel.setSingleObject(ObjectId{});
+        CHECK(sel.isEmpty());
+        CHECK(sel.selectedObjectCount() == 0u);
+
+        // addObject deduplicates and ignores invalid IDs.
+        sel.addObject(id1);
+        sel.addObject(id2);
+        sel.addObject(id2);
+        sel.addObject(ObjectId{});
+        CHECK(sel.kind == SelectionKind::Object);
+        CHECK(sel.selectedObjectCount() == 2u);
+        CHECK(sel.isMultiObject());
+        CHECK(sel.isObjectSelected(id1));
+        CHECK(sel.isObjectSelected(id2));
+        CHECK(sel.selectedObjectIds() == std::vector<ObjectId>{id1, id2});
+
+        // toggleObject adds unselected and removes selected IDs.
+        sel.toggleObject(id3);
+        CHECK(sel.selectedObjectCount() == 3u);
+        CHECK(sel.isObjectSelected(id3));
+
+        sel.toggleObject(id2);
+        CHECK(sel.selectedObjectCount() == 2u);
+        CHECK_FALSE(sel.isObjectSelected(id2));
+        CHECK(sel.isObjectSelected(id1));
+        CHECK(sel.isObjectSelected(id3));
+
+        // Removing the primary ID promotes a remaining extra ID.
+        sel.removeObject(id1);
+        CHECK(sel.kind == SelectionKind::Object);
+        CHECK(sel.selectedObjectCount() == 1u);
+        CHECK_FALSE(sel.isMultiObject());
+        CHECK(sel.isObjectSelected(id3));
+        CHECK_FALSE(sel.isObjectSelected(id1));
+
+        // Toggling off the last object returns to SelectionKind::None.
+        sel.toggleObject(id3);
+        CHECK(sel.isEmpty());
+        CHECK(sel.kind == SelectionKind::None);
+        CHECK(sel.selectedObjectCount() == 0u);
+    }
+
+    SECTION("setObjects replaces, deduplicates, and ignores invalid IDs") {
+        const std::array<ObjectId, 4> batch = {id3, ObjectId{}, id1, id3};
+        sel.setObjects(batch);
+        CHECK(sel.kind == SelectionKind::Object);
+        CHECK(sel.selectedObjectCount() == 2u);
+        CHECK(sel.isMultiObject());
+        CHECK(sel.selectedObjectIds() == std::vector<ObjectId>{id3, id1});
+
+        sel.setObjects(std::span<const ObjectId>{});
+        CHECK(sel.isEmpty());
+    }
+
+    SECTION("pruneInvalid drops deleted objects and lights cleanly") {
+        const std::array<ObjectId, 3> all = {id3, id1, id2};
+        sel.setObjects(all);
+        REQUIRE(sel.id == id3.value);
+
+        // Delete both the primary selected object and one extra object.
+        REQUIRE(scene.removeObject(id3));
+        REQUIRE(scene.removeObject(id2));
+        sel.pruneInvalid(scene);
+        CHECK(sel.kind == SelectionKind::Object);
+        CHECK(sel.selectedObjectCount() == 1u);
+        CHECK_FALSE(sel.isMultiObject());
+        CHECK(sel.isObjectSelected(id1));
+        CHECK(sel.selectedObjectIds() == std::vector<ObjectId>{id1});
+
+        // Deleting the last remaining selected object clears selection completely.
+        REQUIRE(scene.removeObject(id1));
+        sel.pruneInvalid(scene);
+        CHECK(sel.isEmpty());
+
+        // Light and RenderCamera pruning behavior.
+        sel = Selection{SelectionKind::Light, lightId.value};
+        sel.pruneInvalid(scene);
+        CHECK(sel.kind == SelectionKind::Light);
+        REQUIRE(scene.removeLight(lightId));
+        sel.pruneInvalid(scene);
+        CHECK(sel.isEmpty());
+
+        sel = Selection{SelectionKind::RenderCamera, 0};
+        sel.pruneInvalid(scene);
+        CHECK(sel.kind == SelectionKind::RenderCamera);
+    }
+}
+
+TEST_CASE("pickObjectsInScreenRect supports perspective, ortho, floor planes, and visibility",
+          "[picking][marquee]") {
+    using rs::core::ObjectId;
+    using rs::core::Transform;
+    using rs::scene::Camera;
+    using rs::scene::pickObjectsInScreenRect;
+    using rs::scene::PrimitiveType;
+    using rs::scene::ProjectionType;
+    using rs::scene::Scene;
+    using rs::scene::TriangleMesh;
+
+    constexpr float kAspect = 16.0f / 9.0f;
+
+    Scene scene;
+    const auto cubeMeshId = scene.addMesh(TriangleMesh::makeUnitCube());
+
+    // Large ground floor plane centered at world origin (projected to screen center (0.5, 0.5)).
+    const ObjectId floorId = scene.addObject(
+        PrimitiveType::Plane, "Ground Floor",
+        Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{20.0f, 1.0f, 20.0f}});
+
+    // Left cluster standing on the floor: a sphere + a triangle mesh + a hidden sphere.
+    const ObjectId sphereLeftId = scene.addObject(
+        PrimitiveType::Sphere, "Left Sphere",
+        Transform{glm::vec3{-2.2f, 0.5f, 0.0f}, glm::vec3{0.0f}, glm::vec3{0.6f, 0.6f, 0.6f}});
+    const ObjectId meshLeftId = scene.addMeshObject(
+        cubeMeshId, "Left Mesh",
+        Transform{glm::vec3{-1.2f, 0.5f, 0.0f}, glm::vec3{0.0f}, glm::vec3{0.6f, 0.6f, 0.6f}});
+    const ObjectId hiddenLeftId = scene.addObject(
+        PrimitiveType::Sphere, "Hidden Sphere",
+        Transform{glm::vec3{-1.7f, 0.5f, 0.0f}, glm::vec3{0.0f}, glm::vec3{0.6f, 0.6f, 0.6f}});
+    scene.findObject(hiddenLeftId)->visible = false;
+
+    // Right outlier outside the left-cluster marquee.
+    const ObjectId sphereRightId = scene.addObject(
+        PrimitiveType::Sphere, "Right Sphere",
+        Transform{glm::vec3{2.6f, 0.5f, 0.0f}, glm::vec3{0.0f}, glm::vec3{0.6f, 0.6f, 0.6f}});
+
+    auto contains = [](const std::vector<ObjectId>& ids, ObjectId target) {
+        return std::find(ids.begin(), ids.end(), target) != ids.end();
+    };
+
+    SECTION("Perspective camera marquee selects visible cluster without grabbing the floor plane") {
+        Camera persp;
+        persp.projection = ProjectionType::Perspective;
+        persp.position = glm::vec3{0.0f, 2.0f, 10.0f};
+        persp.target = glm::vec3{0.0f, 0.0f, 0.0f};
+        persp.up = glm::vec3{0.0f, 1.0f, 0.0f};
+        persp.fovYDeg = 45.0f;
+
+        // Marquee over the left cluster (floor center at (0.5, 0.5) lies outside).
+        const auto picked = pickObjectsInScreenRect(scene, persp, kAspect, glm::vec2{0.28f, 0.32f},
+                                                    glm::vec2{0.47f, 0.55f});
+        CHECK(picked.size() == 2u);
+        CHECK(contains(picked, sphereLeftId));
+        CHECK(contains(picked, meshLeftId));
+        CHECK_FALSE(contains(picked, floorId));
+        CHECK_FALSE(contains(picked, hiddenLeftId));
+        CHECK_FALSE(contains(picked, sphereRightId));
+
+        // Reversed marquee corners produce identical results.
+        const auto reversed = pickObjectsInScreenRect(
+            scene, persp, kAspect, glm::vec2{0.47f, 0.55f}, glm::vec2{0.28f, 0.32f});
+        CHECK(reversed == picked);
+
+        // Boxing over the floor's projected center (0.5, 0.5) explicitly selects the floor plane.
+        const auto pickedFloor = pickObjectsInScreenRect(
+            scene, persp, kAspect, glm::vec2{0.48f, 0.48f}, glm::vec2{0.52f, 0.52f});
+        CHECK(pickedFloor == std::vector<ObjectId>{floorId});
+    }
+
+    SECTION("Orthographic camera marquee selects visible cluster without grabbing the floor") {
+        Camera ortho;
+        ortho.projection = ProjectionType::Orthographic;
+        ortho.position = glm::vec3{0.0f, 0.0f, 10.0f};
+        ortho.target = glm::vec3{0.0f, 0.0f, 0.0f};
+        ortho.up = glm::vec3{0.0f, 1.0f, 0.0f};
+        ortho.orthoHalfHeight = 4.0f;
+
+        const auto picked = pickObjectsInScreenRect(scene, ortho, kAspect, glm::vec2{0.28f, 0.32f},
+                                                    glm::vec2{0.47f, 0.55f});
+        CHECK(picked.size() == 2u);
+        CHECK(contains(picked, sphereLeftId));
+        CHECK(contains(picked, meshLeftId));
+        CHECK_FALSE(contains(picked, floorId));
+        CHECK_FALSE(contains(picked, hiddenLeftId));
+        CHECK_FALSE(contains(picked, sphereRightId));
+
+        const auto pickedFloor = pickObjectsInScreenRect(
+            scene, ortho, kAspect, glm::vec2{0.48f, 0.48f}, glm::vec2{0.52f, 0.52f});
+        CHECK(pickedFloor == std::vector<ObjectId>{floorId});
+    }
 }

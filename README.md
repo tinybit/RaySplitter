@@ -69,10 +69,12 @@ build\windows-release\raysplitter.exe
 | Toggle World / Local gizmo space | `X` |
 | Maximize active viewport / Quad view | `Alt+W` |
 | Frame selected object (active / all views) | `F` / `Shift+F` |
-| Pick object / light / Render Camera | 1-finger click / Left-click in any viewport |
-| Pan / translate viewport (all 4 views) | 1-finger click-drag (outside gizmo) or Middle-drag |
-| Orbit Perspective / Render Camera (pan Ortho) | 2-finger click-drag / Right-drag (or `Alt+Left-drag` in Perspective) |
+| Pick object / light / Render Camera | Left-click in any viewport (`Shift` adds, `Cmd`/`Ctrl` toggles) |
+| Marquee box-select multiple objects | Left-click-drag in any viewport (`Shift` adds, `Cmd`/`Ctrl` toggles) |
+| Pan / translate viewport (all views) | `Option` (`Alt`) + Left-drag (1-finger) or `Space` + Left-drag |
+| Orbit / rotate 3D views (Perspective & Render Camera) | Right-drag (2-finger click-drag) or Middle-drag *(Ortho stays flat)* |
 | Zoom (cursor-anchored in Ortho views) | 2-finger trackpad pinch or Scroll wheel |
+| Select All / Group / Ungroup | `Cmd+A` / `Cmd+G` / `Shift+Cmd+G` (`Ctrl+A` / `Ctrl+G` / `Ctrl+Shift+G` on Win/Linux) |
 | Live in-viewport ray-traced preview (IPR) | Click green **`Render Preview`** beside `Render Camera` dropdown |
 | First-person **Fly Mode** (Render Camera & Perspective) | Click **`Fly Mode`** → `WASD` walk, `E`/`Space` up, `Q`/`C` down, `Shift` sprint, `Alt` slow, Scroll speed, 1-finger Trackpad/Mouse look, `Esc` exit |
 | Fit rendered image in `Render Output` | Double-click image or click `Fit` |

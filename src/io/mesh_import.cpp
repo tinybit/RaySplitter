@@ -296,6 +296,35 @@ void applyImportTransformOptions(scene::Scene& scene,
     }
 }
 
+void assignImportGroupName(scene::Scene& scene, const std::vector<core::ObjectId>& addedObjects,
+                           const std::filesystem::path& sourcePath) {
+    if (addedObjects.size() < 2u) {
+        return;
+    }
+    std::string baseName = RecentFiles::pathToUtf8(sourcePath.stem());
+    if (baseName.empty()) {
+        baseName = "Imported Model";
+    }
+    auto groupExists = [&](const std::string& candidate) {
+        for (const auto& obj : scene.objects()) {
+            if (obj.groupName == candidate) {
+                return true;
+            }
+        }
+        return false;
+    };
+    std::string uniqueName = baseName;
+    uint32_t suffix = 2u;
+    while (groupExists(uniqueName)) {
+        uniqueName = baseName + " (" + std::to_string(suffix++) + ")";
+    }
+    for (const core::ObjectId objId : addedObjects) {
+        if (auto* obj = scene.findObject(objId)) {
+            obj->groupName = uniqueName;
+        }
+    }
+}
+
 struct FileTextureCacheKey {
     std::string canonicalPath;
     scene::TextureColorSpace colorSpace = scene::TextureColorSpace::Srgb;
@@ -1440,6 +1469,7 @@ core::Result<MeshImportSummary> importObjIntoScene(const std::filesystem::path& 
         }
 
         applyImportTransformOptions(scene, summary.addedObjects, options);
+        assignImportGroupName(scene, summary.addedObjects, path);
         return core::Result<MeshImportSummary>::ok(std::move(summary));
     } catch (const std::exception& ex) {
         return core::Result<MeshImportSummary>::err(std::string("Failed to import OBJ model: ") +
@@ -1602,6 +1632,7 @@ core::Result<MeshImportSummary> importGltfIntoScene(const std::filesystem::path&
         }
 
         applyImportTransformOptions(scene, summary.addedObjects, options);
+        assignImportGroupName(scene, summary.addedObjects, path);
         return core::Result<MeshImportSummary>::ok(std::move(summary));
     } catch (const std::exception& ex) {
         return core::Result<MeshImportSummary>::err(std::string("Failed to import glTF model: ") +

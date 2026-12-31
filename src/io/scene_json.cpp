@@ -599,6 +599,9 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     Json out = Json::object();
     out["id"] = object.id.value;
     out["name"] = object.name;
+    if (!object.groupName.empty()) {
+        out["groupName"] = object.groupName;
+    }
     out["primitive"] = primitiveToString(object.primitive);
     if (object.meshId.valid()) {
         out["meshId"] = object.meshId.value;
@@ -1519,6 +1522,9 @@ parseTexture(const Json& obj, size_t index, const std::filesystem::path& baseDir
         sceneObj.id = core::ObjectId{idRes.value()};
     }
     if (auto res = readOptionalString(obj, "name", sceneObj.name, ctx); !res) {
+        return core::Result<scene::SceneObject>::err(res.error());
+    }
+    if (auto res = readOptionalString(obj, "groupName", sceneObj.groupName, ctx); !res) {
         return core::Result<scene::SceneObject>::err(res.error());
     }
 
