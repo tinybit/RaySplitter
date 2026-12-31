@@ -73,7 +73,7 @@ public:
     void toggleAllGrids() noexcept;
 
     [[nodiscard]] bool isGizmoActive() const noexcept {
-        return m_gizmoWasUsing || m_orthoRotDragging;
+        return m_gizmoWasUsing || m_orthoRotDragging || m_scaleDragging;
     }
 
     /// Cancels any active ImGuizmo or locked-camera drag and discards pending pre-drag snapshots.
@@ -103,6 +103,10 @@ private:
                                 glm::vec2 imageSize, scene::Scene& scene,
                                 const scene::Selection& selection, scene::UndoStack& undoStack,
                                 bool allowInteraction, bool& outGizmoHovered);
+    bool drawScaleGizmo(uint32_t slot, const ViewportPaneState& pane,
+                        const scene::Camera& activeCam, glm::vec2 imageMin, glm::vec2 imageSize,
+                        scene::Scene& scene, const scene::Selection& selection,
+                        scene::UndoStack& undoStack, bool allowInteraction, bool& outGizmoHovered);
 
     std::array<ViewportPaneState, 4> m_panes;
     uint32_t m_activeSlot = 3;
@@ -141,6 +145,15 @@ private:
     glm::vec3 m_orthoRotStartEulerDeg{0.0f};
     glm::vec3 m_orthoRotStartCamForward{0.0f, 0.0f, -1.0f};
     float m_orthoRotCamDist = 5.0f;
+
+    // Native fixed-size 3D/2D scale gizmo state (constant screen size, never stretches with object)
+    bool m_scaleDragging = false;
+    uint32_t m_scaleOwnerSlot = 0;
+    int m_scaleDragAxis = -1; // 0=X, 1=Y, 2=Z, 3=Uniform XYZ
+    glm::vec2 m_scaleDragStartMouse{0.0f};
+    glm::vec2 m_scaleDragAxisDir2D{1.0f, 0.0f};
+    float m_scaleDragAxisLenPx = 60.0f;
+    glm::vec3 m_scaleDragStartScale{1.0f};
 
     bool m_renderCamDragging = false;
     std::optional<scene::Scene> m_renderCamDragSnapshot;
