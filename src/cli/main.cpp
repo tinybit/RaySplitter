@@ -8,12 +8,14 @@
 #include "scene/scene.hpp"
 
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <locale>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -34,10 +36,115 @@ struct CliOptions {
     std::optional<uint32_t> maxDepth;
     std::optional<uint32_t> threadCount;
 
+    std::optional<rs::scene::SamplePattern> samplePattern;
+    std::optional<rs::scene::ReconstructionFilter> reconstructionFilter;
+    std::optional<float> filterRadius;
+    std::optional<bool> adaptiveSampling;
+    std::optional<uint32_t> minAdaptiveSamples;
+    std::optional<float> adaptiveThreshold;
+    bool showSampleHeatmap = false;
+    bool enableDof = false;
+    std::optional<float> aperture;
+    std::optional<float> focusDistance;
+
     bool enableFog = false;
     bool disableSky = false;
     bool showHelp = false;
 };
+
+[[nodiscard]] std::string toLowerAscii(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (const char ch : text) {
+        if (ch >= 'A' && ch <= 'Z') {
+            out.push_back(static_cast<char>(ch - 'A' + 'a'));
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] std::string_view samplePatternName(rs::scene::SamplePattern pattern) noexcept {
+    switch (pattern) {
+    case rs::scene::SamplePattern::R2QuasiRandom:
+        return "r2";
+    case rs::scene::SamplePattern::Stratified:
+        return "stratified";
+    case rs::scene::SamplePattern::UniformGrid:
+        return "uniform_grid";
+    case rs::scene::SamplePattern::Random:
+        return "random";
+    }
+    return "r2";
+}
+
+[[nodiscard]] rs::core::Result<rs::scene::SamplePattern>
+parseSamplePatternArg(std::string_view value) {
+    const std::string lower = toLowerAscii(value);
+    if (lower == "r2") {
+        return rs::core::Result<rs::scene::SamplePattern>::ok(
+            rs::scene::SamplePattern::R2QuasiRandom);
+    }
+    if (lower == "stratified") {
+        return rs::core::Result<rs::scene::SamplePattern>::ok(rs::scene::SamplePattern::Stratified);
+    }
+    if (lower == "uniform_grid") {
+        return rs::core::Result<rs::scene::SamplePattern>::ok(
+            rs::scene::SamplePattern::UniformGrid);
+    }
+    if (lower == "random") {
+        return rs::core::Result<rs::scene::SamplePattern>::ok(rs::scene::SamplePattern::Random);
+    }
+    return rs::core::Result<rs::scene::SamplePattern>::err(
+        "Invalid value for '--pattern': '" + std::string(value) +
+        "' (expected r2, stratified, uniform_grid, or random)");
+}
+
+[[nodiscard]] std::string_view
+reconstructionFilterName(rs::scene::ReconstructionFilter filter) noexcept {
+    switch (filter) {
+    case rs::scene::ReconstructionFilter::Mitchell:
+        return "mitchell";
+    case rs::scene::ReconstructionFilter::BlackmanHarris:
+        return "blackman_harris";
+    case rs::scene::ReconstructionFilter::Gaussian:
+        return "gaussian";
+    case rs::scene::ReconstructionFilter::Tent:
+        return "tent";
+    case rs::scene::ReconstructionFilter::Box:
+        return "box";
+    }
+    return "mitchell";
+}
+
+[[nodiscard]] rs::core::Result<rs::scene::ReconstructionFilter>
+parseReconstructionFilterArg(std::string_view value) {
+    const std::string lower = toLowerAscii(value);
+    if (lower == "mitchell") {
+        return rs::core::Result<rs::scene::ReconstructionFilter>::ok(
+            rs::scene::ReconstructionFilter::Mitchell);
+    }
+    if (lower == "blackman_harris") {
+        return rs::core::Result<rs::scene::ReconstructionFilter>::ok(
+            rs::scene::ReconstructionFilter::BlackmanHarris);
+    }
+    if (lower == "gaussian") {
+        return rs::core::Result<rs::scene::ReconstructionFilter>::ok(
+            rs::scene::ReconstructionFilter::Gaussian);
+    }
+    if (lower == "tent") {
+        return rs::core::Result<rs::scene::ReconstructionFilter>::ok(
+            rs::scene::ReconstructionFilter::Tent);
+    }
+    if (lower == "box") {
+        return rs::core::Result<rs::scene::ReconstructionFilter>::ok(
+            rs::scene::ReconstructionFilter::Box);
+    }
+    return rs::core::Result<rs::scene::ReconstructionFilter>::err(
+        "Invalid value for '--filter': '" + std::string(value) +
+        "' (expected mitchell, blackman_harris, gaussian, tent, or box)");
+}
 
 [[nodiscard]] std::string pathToUtf8(const std::filesystem::path& path) {
     if (path.empty()) {
@@ -56,22 +163,35 @@ struct CliOptions {
 }
 
 void printUsage(std::string_view programName) {
-    std::cout << "RaySplitter Headless CLI Renderer\n\n"
-              << "Usage:\n"
-              << "  " << programName << " [scene.scene.json] [options]\n\n"
-              << "If [scene.scene.json] is omitted, renders the built-in default starter scene.\n\n"
-              << "Options:\n"
-              << "  -o, --output <file.png>  Output PNG file path (default: render.png)\n"
-              << "      --engine <id>        Ray-tracing engine ID (default: whitted_cpu)\n"
-              << "      --width <N>          Override output image width in pixels\n"
-              << "      --height <N>         Override output image height in pixels\n"
-              << "      --spp <N>            Override samples per pixel\n"
-              << "      --depth <N>          Override maximum ray recursion depth\n"
-              << "      --threads <N>        Override worker thread count (0 = auto)\n"
-              << "      --fog                Enable exponential distance fog\n"
-              << "      --no-sky             Disable sky gradient background\n"
-              << "  -h, --help               Show this help message and available engines\n\n"
-              << "Available engines:\n";
+    std::cout
+        << "RaySplitter Headless CLI Renderer\n\n"
+        << "Usage:\n"
+        << "  " << programName << " [scene.scene.json] [options]\n\n"
+        << "If [scene.scene.json] is omitted, renders the built-in default starter scene.\n\n"
+        << "Options:\n"
+        << "  -o, --output <file.png>      Output PNG file path (default: render.png)\n"
+        << "      --engine <id>            Ray-tracing engine ID (default: whitted_cpu)\n"
+        << "      --width <N>              Override output image width in pixels\n"
+        << "      --height <N>             Override output image height in pixels\n"
+        << "      --spp <N>                Override samples per pixel\n"
+        << "      --depth <N>              Override maximum ray recursion depth\n"
+        << "      --threads <N>            Override worker thread count (0 = auto)\n"
+        << "      --pattern <name>         Sample pattern: r2|stratified|uniform_grid|random\n"
+        << "      --filter <name>          Reconstruction filter:\n"
+        << "                               mitchell|blackman_harris|gaussian|tent|box\n"
+        << "      --filter-radius <float>  Reconstruction filter radius in pixels (> 0)\n"
+        << "      --adaptive               Enable adaptive variance-based sampling\n"
+        << "      --no-adaptive            Disable adaptive sampling (fixed --spp)\n"
+        << "      --min-spp <N>            Minimum samples per pixel before adaptive stop\n"
+        << "      --threshold <float>      Adaptive noise convergence threshold (>= 0)\n"
+        << "      --heatmap                Output per-pixel adaptive sample count heatmap\n"
+        << "      --dof                    Enable thin-lens Depth of Field\n"
+        << "      --aperture <float>       Thin-lens aperture radius (>= 0)\n"
+        << "      --focus <float>          Thin-lens focus distance (> 0)\n"
+        << "      --fog                    Enable exponential distance fog\n"
+        << "      --no-sky                 Disable sky gradient background\n"
+        << "  -h, --help                   Show this help message and available engines\n\n"
+        << "Available engines:\n";
 
     const auto engines = rs::render::availableRenderEngines();
     if (engines.empty()) {
@@ -106,6 +226,41 @@ void printUsage(std::string_view programName) {
     return rs::core::Result<uint32_t>::ok(parsed);
 }
 
+[[nodiscard]] rs::core::Result<float> parseFloatArg(std::string_view flag, std::string_view value,
+                                                    float minValue, bool inclusiveMin) {
+    if (value.empty()) {
+        return rs::core::Result<float>::err("Option '" + std::string(flag) +
+                                            "' requires a numeric value");
+    }
+    if (value.front() == ' ' || value.front() == '\t' || value.back() == ' ' ||
+        value.back() == '\t') {
+        return rs::core::Result<float>::err("Invalid number for '" + std::string(flag) + "': '" +
+                                            std::string(value) + "'");
+    }
+
+    std::istringstream iss{std::string(value)};
+    iss.imbue(std::locale::classic());
+    double parsedDouble = 0.0;
+    char trailing = '\0';
+    if (!(iss >> parsedDouble) || (iss >> trailing) || !std::isfinite(parsedDouble)) {
+        return rs::core::Result<float>::err("Invalid number for '" + std::string(flag) + "': '" +
+                                            std::string(value) + "'");
+    }
+
+    const float parsed = static_cast<float>(parsedDouble);
+    if (!std::isfinite(parsed)) {
+        return rs::core::Result<float>::err("Number out of range for '" + std::string(flag) +
+                                            "': '" + std::string(value) + "'");
+    }
+    if (inclusiveMin ? (parsed < minValue) : (parsed <= minValue)) {
+        return rs::core::Result<float>::err("Option '" + std::string(flag) + "' must be " +
+                                            (inclusiveMin ? "at least " : "greater than ") +
+                                            std::to_string(minValue) + " (got '" +
+                                            std::string(value) + "')");
+    }
+    return rs::core::Result<float>::ok(parsed);
+}
+
 [[nodiscard]] rs::core::Result<CliOptions> parseArgs(const std::vector<std::string>& args) {
     CliOptions opts{};
     bool positionalOnly = false;
@@ -130,6 +285,26 @@ void printUsage(std::string_view programName) {
 
         if (!positionalOnly && arg == "--no-sky") {
             opts.disableSky = true;
+            continue;
+        }
+
+        if (!positionalOnly && arg == "--adaptive") {
+            opts.adaptiveSampling = true;
+            continue;
+        }
+
+        if (!positionalOnly && arg == "--no-adaptive") {
+            opts.adaptiveSampling = false;
+            continue;
+        }
+
+        if (!positionalOnly && arg == "--heatmap") {
+            opts.showSampleHeatmap = true;
+            continue;
+        }
+
+        if (!positionalOnly && arg == "--dof") {
+            opts.enableDof = true;
             continue;
         }
 
@@ -246,6 +421,97 @@ void printUsage(std::string_view programName) {
             continue;
         }
 
+        if (!positionalOnly && flag == "--pattern") {
+            auto valRes = readValue(flag, inlineValue);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseSamplePatternArg(valRes.value());
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.samplePattern = parsed.value();
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--filter") {
+            auto valRes = readValue(flag, inlineValue);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseReconstructionFilterArg(valRes.value());
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.reconstructionFilter = parsed.value();
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--filter-radius") {
+            auto valRes = readValue(flag, inlineValue);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseFloatArg(flag, valRes.value(), 0.0f, false);
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.filterRadius = parsed.value();
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--min-spp") {
+            auto valRes = readValue(flag, inlineValue);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseUInt32Arg(flag, valRes.value(), 1);
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.minAdaptiveSamples = parsed.value();
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--threshold") {
+            auto valRes = readValue(flag, inlineValue);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseFloatArg(flag, valRes.value(), 0.0f, true);
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.adaptiveThreshold = parsed.value();
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--aperture") {
+            auto valRes = readValue(flag, inlineValue);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseFloatArg(flag, valRes.value(), 0.0f, true);
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.aperture = parsed.value();
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--focus") {
+            auto valRes = readValue(flag, inlineValue);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseFloatArg(flag, valRes.value(), 0.0f, false);
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.focusDistance = parsed.value();
+            continue;
+        }
+
         if (!positionalOnly && arg.starts_with('-')) {
             return rs::core::Result<CliOptions>::err("Unknown option '" + std::string(arg) +
                                                      "' (use --help for usage)");
@@ -336,6 +602,36 @@ int runCli(const std::vector<std::string>& args) {
         if (opts.threadCount.has_value()) {
             config.threadCount = *opts.threadCount;
         }
+        if (opts.samplePattern.has_value()) {
+            config.samplePattern = *opts.samplePattern;
+        }
+        if (opts.reconstructionFilter.has_value()) {
+            config.reconstructionFilter = *opts.reconstructionFilter;
+        }
+        if (opts.filterRadius.has_value()) {
+            config.filterRadius = *opts.filterRadius;
+        }
+        if (opts.adaptiveSampling.has_value()) {
+            config.adaptiveSampling = *opts.adaptiveSampling;
+        }
+        if (opts.minAdaptiveSamples.has_value()) {
+            config.minAdaptiveSamples = *opts.minAdaptiveSamples;
+        }
+        if (opts.adaptiveThreshold.has_value()) {
+            config.adaptiveThreshold = *opts.adaptiveThreshold;
+        }
+        if (opts.showSampleHeatmap) {
+            config.showSampleHeatmap = true;
+        }
+        if (opts.enableDof) {
+            config.enableDof = true;
+        }
+        if (opts.aperture.has_value()) {
+            config.aperture = *opts.aperture;
+        }
+        if (opts.focusDistance.has_value()) {
+            config.focusDistance = *opts.focusDistance;
+        }
         if (opts.enableFog) {
             config.enableFog = true;
         }
@@ -375,10 +671,20 @@ int runCli(const std::vector<std::string>& args) {
         {
             std::ostringstream startMsg;
             startMsg << "Rendering " << config.width << "x" << config.height << " @ "
-                     << config.samplesPerPixel << " spp (depth " << config.maxDepth << ", threads "
+                     << (config.adaptiveSampling ? "up to " : "") << config.samplesPerPixel
+                     << " spp (pattern=" << samplePatternName(config.samplePattern)
+                     << ", filter=" << reconstructionFilterName(config.reconstructionFilter)
+                     << ", depth=" << config.maxDepth << ", threads="
                      << (config.threadCount == 0 ? std::string("auto")
                                                  : std::to_string(config.threadCount))
-                     << ", engine=" << engine->id() << ")";
+                     << ", engine=" << engine->id();
+            if (config.enableDof) {
+                startMsg << ", dof=on";
+            }
+            if (config.showSampleHeatmap) {
+                startMsg << ", heatmap=on";
+            }
+            startMsg << ")";
             rs::core::logInfo("cli", startMsg.str());
         }
 
@@ -412,10 +718,16 @@ int runCli(const std::vector<std::string>& args) {
 
         {
             std::ostringstream summary;
-            summary << std::fixed << std::setprecision(2) << "Completed " << config.width << "x"
-                    << config.height << " @ " << config.samplesPerPixel << " spp in "
-                    << progress.elapsedMs << " ms | " << progress.raysCast << " rays ("
-                    << mRaysPerSec << " MRays/s)";
+            summary << std::fixed << "Completed " << config.width << "x" << config.height << " @ "
+                    << config.samplesPerPixel << " spp";
+            if (config.adaptiveSampling) {
+                const float avgSpp = progress.pixelsCompleted > 0
+                                         ? progress.avgSamplesPerPixel()
+                                         : static_cast<float>(config.samplesPerPixel);
+                summary << " (avg " << std::setprecision(1) << avgSpp << " spp)";
+            }
+            summary << std::setprecision(2) << " in " << progress.elapsedMs << " ms | "
+                    << progress.raysCast << " rays (" << mRaysPerSec << " MRays/s)";
             rs::core::logInfo("cli", summary.str());
         }
 

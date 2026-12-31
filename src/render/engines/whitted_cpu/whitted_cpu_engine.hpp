@@ -64,6 +64,8 @@ private:
     std::atomic<uint32_t> m_tilesTotal{0};
     std::atomic<uint32_t> m_activeWorkers{0};
     std::atomic<uint64_t> m_raysCast{0};
+    std::atomic<uint64_t> m_samplesEvaluated{0};
+    std::atomic<uint64_t> m_pixelsCompleted{0};
 
     mutable std::mutex m_stateMutex;
     RenderState m_state = RenderState::Idle;

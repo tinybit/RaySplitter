@@ -1,5 +1,6 @@
 #include "io/scene_json.hpp"
 
+#include <array>
 #include <atomic>
 #include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -37,6 +38,20 @@ void requireSceneEquivalent(const rs::scene::Scene& actual, const rs::scene::Sce
     REQUIRE(actualSettings.samplesPerPixel == expectedSettings.samplesPerPixel);
     REQUIRE(actualSettings.maxDepth == expectedSettings.maxDepth);
     requireVec3Near(actualSettings.backgroundColor, expectedSettings.backgroundColor);
+    REQUIRE(actualSettings.samplePattern == expectedSettings.samplePattern);
+    REQUIRE(actualSettings.reconstructionFilter == expectedSettings.reconstructionFilter);
+    REQUIRE(actualSettings.filterRadius ==
+            Catch::Approx(expectedSettings.filterRadius).margin(kFloatMargin));
+    REQUIRE(actualSettings.adaptiveSampling == expectedSettings.adaptiveSampling);
+    REQUIRE(actualSettings.minAdaptiveSamples == expectedSettings.minAdaptiveSamples);
+    REQUIRE(actualSettings.adaptiveThreshold ==
+            Catch::Approx(expectedSettings.adaptiveThreshold).margin(kFloatMargin));
+    REQUIRE(actualSettings.showSampleHeatmap == expectedSettings.showSampleHeatmap);
+    REQUIRE(actualSettings.enableDof == expectedSettings.enableDof);
+    REQUIRE(actualSettings.aperture ==
+            Catch::Approx(expectedSettings.aperture).margin(kFloatMargin));
+    REQUIRE(actualSettings.focusDistance ==
+            Catch::Approx(expectedSettings.focusDistance).margin(kFloatMargin));
     REQUIRE(actualSettings.useSkyGradient == expectedSettings.useSkyGradient);
     REQUIRE(actualSettings.ambientStrength ==
             Catch::Approx(expectedSettings.ambientStrength).margin(kFloatMargin));
@@ -167,6 +182,16 @@ TEST_CASE("Scene JSON round-trips all primitives, lights, and orthographic camer
     settings.samplesPerPixel = 16;
     settings.maxDepth = 8;
     settings.backgroundColor = {0.15f, 0.25f, 0.35f};
+    settings.samplePattern = rs::scene::SamplePattern::Stratified;
+    settings.reconstructionFilter = rs::scene::ReconstructionFilter::BlackmanHarris;
+    settings.filterRadius = 2.25f;
+    settings.adaptiveSampling = false;
+    settings.minAdaptiveSamples = 8;
+    settings.adaptiveThreshold = 0.004f;
+    settings.showSampleHeatmap = true;
+    settings.enableDof = true;
+    settings.aperture = 0.22f;
+    settings.focusDistance = 11.25f;
     settings.useSkyGradient = false;
     settings.ambientStrength = 0.25f;
     settings.enableShadows = false;
@@ -552,6 +577,18 @@ TEST_CASE("Legacy v1 renderSettings JSON loads cleanly with Epic 2 defaults", "[
     REQUIRE(loaded.maxDepth == 4);
     requireVec3Near(loaded.backgroundColor, glm::vec3{0.1f, 0.2f, 0.3f});
 
+    REQUIRE(loaded.samplePattern == rs::scene::SamplePattern::R2QuasiRandom);
+    REQUIRE(loaded.reconstructionFilter == rs::scene::ReconstructionFilter::Mitchell);
+    REQUIRE(loaded.filterRadius == Catch::Approx(defaults.filterRadius).margin(kFloatMargin));
+    REQUIRE(loaded.adaptiveSampling == true);
+    REQUIRE(loaded.minAdaptiveSamples == defaults.minAdaptiveSamples);
+    REQUIRE(loaded.adaptiveThreshold ==
+            Catch::Approx(defaults.adaptiveThreshold).margin(kFloatMargin));
+    REQUIRE(loaded.showSampleHeatmap == false);
+    REQUIRE(loaded.enableDof == false);
+    REQUIRE(loaded.aperture == Catch::Approx(defaults.aperture).margin(kFloatMargin));
+    REQUIRE(loaded.focusDistance == Catch::Approx(defaults.focusDistance).margin(kFloatMargin));
+
     REQUIRE(loaded.useSkyGradient == defaults.useSkyGradient);
     REQUIRE(loaded.ambientStrength == Catch::Approx(defaults.ambientStrength).margin(kFloatMargin));
     REQUIRE(loaded.enableShadows == defaults.enableShadows);
@@ -578,4 +615,81 @@ TEST_CASE("Legacy v1 renderSettings JSON loads cleanly with Epic 2 defaults", "[
                     R"({"schemaVersion": 1, "renderSettings": {"exposure": 1e50}})")
                     .isErr());
     }
+
+    SECTION("Invalid samplePattern and reconstructionFilter values are rejected cleanly") {
+        const auto badPattern = rs::io::deserializeSceneFromJson(
+            R"({"schemaVersion": 1, "renderSettings": {"samplePattern": "halton"}})");
+        REQUIRE(badPattern.isErr());
+        REQUIRE_FALSE(badPattern.error().empty());
+
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "renderSettings": {"samplePattern": 42}})")
+                    .isErr());
+
+        const auto badFilter = rs::io::deserializeSceneFromJson(
+            R"({"schemaVersion": 1, "renderSettings": {"reconstructionFilter": "lanczos"}})");
+        REQUIRE(badFilter.isErr());
+        REQUIRE_FALSE(badFilter.error().empty());
+
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "renderSettings": {"reconstructionFilter": true}})")
+                    .isErr());
+
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "renderSettings": {"adaptiveSampling": "true"}})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "renderSettings": {"minAdaptiveSamples": -1}})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "renderSettings": {"filterRadius": 1e50}})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "renderSettings": {"enableDof": 1}})")
+                    .isErr());
+    }
+}
+
+TEST_CASE("SamplePattern and ReconstructionFilter enums round-trip and parse case-insensitively",
+          "[io][scene_json]") {
+    constexpr std::array<rs::scene::SamplePattern, 4> kPatterns = {
+        rs::scene::SamplePattern::R2QuasiRandom,
+        rs::scene::SamplePattern::Stratified,
+        rs::scene::SamplePattern::UniformGrid,
+        rs::scene::SamplePattern::Random,
+    };
+    constexpr std::array<rs::scene::ReconstructionFilter, 5> kFilters = {
+        rs::scene::ReconstructionFilter::Mitchell, rs::scene::ReconstructionFilter::BlackmanHarris,
+        rs::scene::ReconstructionFilter::Gaussian, rs::scene::ReconstructionFilter::Tent,
+        rs::scene::ReconstructionFilter::Box,
+    };
+
+    for (const auto pattern : kPatterns) {
+        for (const auto filter : kFilters) {
+            rs::scene::Scene scene;
+            scene.renderSettings().samplePattern = pattern;
+            scene.renderSettings().reconstructionFilter = filter;
+
+            const auto serialized = rs::io::serializeSceneToJson(scene);
+            REQUIRE(serialized.isOk());
+
+            const auto loaded = rs::io::deserializeSceneFromJson(serialized.value());
+            REQUIRE(loaded.isOk());
+            REQUIRE(loaded.value().renderSettings().samplePattern == pattern);
+            REQUIRE(loaded.value().renderSettings().reconstructionFilter == filter);
+        }
+    }
+
+    constexpr std::string_view kCaseInsensitiveJson = R"({
+        "schemaVersion": 1,
+        "renderSettings": {
+            "samplePattern": "UNIFORM_GRID",
+            "reconstructionFilter": "Blackman_Harris"
+        }
+    })";
+    const auto parsed = rs::io::deserializeSceneFromJson(kCaseInsensitiveJson);
+    REQUIRE(parsed.isOk());
+    REQUIRE(parsed.value().renderSettings().samplePattern == rs::scene::SamplePattern::UniformGrid);
+    REQUIRE(parsed.value().renderSettings().reconstructionFilter ==
+            rs::scene::ReconstructionFilter::BlackmanHarris);
 }

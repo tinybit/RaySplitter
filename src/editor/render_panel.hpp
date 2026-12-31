@@ -8,6 +8,7 @@
 #include "scene/scene.hpp"
 #include "scene/undo_stack.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -44,6 +45,14 @@ public:
 
     /// Discards any pending coalesced Render Options undo snapshot (called on New/Open/Undo/Redo).
     void resetPendingEdit() noexcept;
+
+    /// Updates the detected physical pixel resolution of the host display (for the Native preset).
+    void setNativeDisplaySize(uint32_t pixelWidth, uint32_t pixelHeight) noexcept {
+        if (pixelWidth > 0 && pixelHeight > 0) {
+            m_nativeDisplayWidth = pixelWidth;
+            m_nativeDisplayHeight = pixelHeight;
+        }
+    }
 
     /// Exports the current rendered framebuffer to PNG on disk.
     [[nodiscard]] core::Result<void> savePngToDisk(const std::filesystem::path& path) const;
@@ -88,6 +97,12 @@ private:
     float m_zoom = 1.0f;
     glm::vec2 m_panOffset{0.0f};
     std::string m_lastError;
+
+    // Resolution UX & high-res preview upload throttling
+    uint32_t m_nativeDisplayWidth = 3840;
+    uint32_t m_nativeDisplayHeight = 2160;
+    bool m_lockAspect = false;
+    std::chrono::steady_clock::time_point m_lastTextureUploadTime{};
 };
 
 } // namespace rs::editor

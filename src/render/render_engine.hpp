@@ -26,12 +26,23 @@ enum class RenderState {
 };
 
 struct RenderConfig {
-    uint32_t width = 1280;
-    uint32_t height = 720;
-    uint32_t samplesPerPixel = 4;
+    uint32_t width = 3840;
+    uint32_t height = 2160;
+    uint32_t samplesPerPixel = 16;
     uint32_t maxDepth = 5;
     uint32_t tileSize = 32;
     uint32_t threadCount = 0; // 0 = auto (hardware_concurrency)
+
+    scene::SamplePattern samplePattern = scene::SamplePattern::R2QuasiRandom;
+    scene::ReconstructionFilter reconstructionFilter = scene::ReconstructionFilter::Mitchell;
+    float filterRadius = 1.5f;
+    bool adaptiveSampling = true;
+    uint32_t minAdaptiveSamples = 4;
+    float adaptiveThreshold = 0.015f;
+    bool showSampleHeatmap = false;
+    bool enableDof = false;
+    float aperture = 0.08f;
+    float focusDistance = 7.5f;
 
     glm::vec3 backgroundColor{0.08f, 0.09f, 0.11f};
     bool useSkyGradient = true;
@@ -55,6 +66,16 @@ struct RenderConfig {
         cfg.samplesPerPixel = s.samplesPerPixel;
         cfg.maxDepth = s.maxDepth;
         cfg.threadCount = s.threadCount;
+        cfg.samplePattern = s.samplePattern;
+        cfg.reconstructionFilter = s.reconstructionFilter;
+        cfg.filterRadius = s.filterRadius;
+        cfg.adaptiveSampling = s.adaptiveSampling;
+        cfg.minAdaptiveSamples = s.minAdaptiveSamples;
+        cfg.adaptiveThreshold = s.adaptiveThreshold;
+        cfg.showSampleHeatmap = s.showSampleHeatmap;
+        cfg.enableDof = s.enableDof;
+        cfg.aperture = s.aperture;
+        cfg.focusDistance = s.focusDistance;
         cfg.backgroundColor = s.backgroundColor;
         cfg.useSkyGradient = s.useSkyGradient;
         cfg.ambientStrength = s.ambientStrength;
@@ -75,6 +96,8 @@ struct RenderProgress {
     uint32_t tilesCompleted = 0;
     uint32_t tilesTotal = 0;
     uint64_t raysCast = 0;
+    uint64_t samplesEvaluated = 0;
+    uint64_t pixelsCompleted = 0;
     double elapsedMs = 0.0;
     std::string errorMessage;
 
@@ -83,6 +106,14 @@ struct RenderProgress {
             return state == RenderState::Completed ? 1.0f : 0.0f;
         }
         return static_cast<float>(tilesCompleted) / static_cast<float>(tilesTotal);
+    }
+
+    [[nodiscard]] float avgSamplesPerPixel() const noexcept {
+        if (pixelsCompleted == 0) {
+            return 0.0f;
+        }
+        return static_cast<float>(static_cast<double>(samplesEvaluated) /
+                                  static_cast<double>(pixelsCompleted));
     }
 };
 

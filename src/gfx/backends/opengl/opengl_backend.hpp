@@ -63,6 +63,7 @@ private:
     SDL_Window* m_window = nullptr;
     SDL_GLContext m_glContext = nullptr;
     bool m_initialized = false;
+    GLint m_maxTextureSize = 8192;
 
     GlShaderProgram m_meshShader;
     GlShaderProgram m_lineShader;

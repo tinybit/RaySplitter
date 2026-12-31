@@ -46,6 +46,7 @@ private:
     void drawStatusBar();
     void processCompletedFileDialogs();
     void updateWindowTitle();
+    [[nodiscard]] glm::uvec2 queryNativeDisplayResolution() const noexcept;
 
     void actionNewScene();
     void actionOpenSceneDialog();

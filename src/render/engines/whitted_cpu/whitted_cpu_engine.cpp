@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <limits>
+#include <numbers>
 #include <utility>
 
 namespace rs::render::whitted {
@@ -16,9 +18,14 @@ constexpr float kAabbParallelEps = 1e-12f;
 constexpr float kZeroNormalSqEps = 1e-12f;
 constexpr uint32_t kMinTileSize = 8;
 constexpr uint32_t kMaxTileSize = 128;
-constexpr uint32_t kMaxSamplesPerPixel = 256;
+constexpr uint32_t kMaxSamplesPerPixel = 1024;
 constexpr uint32_t kHardMaxDepth = 32;
 constexpr int kMaxGlassShadowInterfaces = 4;
+constexpr float kMinFilterRadius = 0.5f;
+constexpr float kMaxFilterRadius = 3.0f;
+constexpr float kMinFocusDistance = 0.05f;
+constexpr float kMaxAperture = 5.0f;
+constexpr uint32_t kLensSeedOffset = 9973u;
 
 struct SceneHit {
     bool hit = false;
@@ -36,18 +43,274 @@ struct SceneHit {
     return (word >> 22u) ^ word;
 }
 
+[[nodiscard]] uint32_t pixelHash(uint32_t px, uint32_t py) noexcept {
+    return pcgHash(px ^ pcgHash(py + 0x9e3779b9u));
+}
+
 /// Maps a 32-bit hash uniformly into [0, 1) using the top 24 bits to match float mantissa width.
 [[nodiscard]] float hashToUnitFloat(uint32_t hash) noexcept {
     return static_cast<float>(hash >> 8u) * (1.0f / 16777216.0f);
 }
 
-[[nodiscard]] glm::vec2 sampleJitter(uint32_t x, uint32_t y, uint32_t sampleIndex) noexcept {
+/// Wraps a double to its fractional part strictly inside [0, 1) as float.
+[[nodiscard]] float fractDoubleToUnitFloat(double value) noexcept {
+    const double frac = value - std::floor(value);
+    const float result = static_cast<float>(frac);
+    return (result >= 1.0f) ? 0.0f : std::max(result, 0.0f);
+}
+
+[[nodiscard]] glm::vec2 samplePcg2D(uint32_t px, uint32_t py, uint32_t sampleIndex) noexcept {
     const uint32_t seed =
-        pcgHash(x ^ pcgHash(y + 0x9e3779b9u) ^ pcgHash(sampleIndex + 0x85ebca6bu));
+        pcgHash(px ^ pcgHash(py + 0x9e3779b9u) ^ pcgHash(sampleIndex + 0x85ebca6bu));
     return glm::vec2{
         hashToUnitFloat(pcgHash(seed)),
         hashToUnitFloat(pcgHash(seed + 1u)),
     };
+}
+
+struct SamplerGrid {
+    uint32_t gridX = 1;
+    uint32_t gridY = 1;
+    float invGridX = 1.0f;
+    float invGridY = 1.0f;
+    std::vector<uint32_t> progressiveCells;
+};
+
+/// Builds a 2D van der Corput / Morton bit-reversed ordering over [0, gridX) x [0, gridY) so
+/// early-stopped adaptive Stratified/UniformGrid samples cover all quadrants instead of one corner.
+[[nodiscard]] std::vector<uint32_t> buildProgressiveGridOrder(uint32_t gridX, uint32_t gridY) {
+    const uint32_t maxDim = std::max(gridX, gridY);
+    uint32_t pow2 = 1u;
+    uint32_t bits = 0u;
+    while (pow2 < maxDim) {
+        pow2 <<= 1u;
+        ++bits;
+    }
+
+    const uint32_t totalCells = gridX * gridY;
+    std::vector<uint32_t> order;
+    order.reserve(totalCells);
+
+    const uint32_t totalPow2 = 1u << (2u * bits);
+    for (uint32_t k = 0; k < totalPow2; ++k) {
+        uint32_t sx = 0u;
+        uint32_t sy = 0u;
+        for (uint32_t b = 0; b < bits; ++b) {
+            const uint32_t destBit = 1u << (bits - 1u - b);
+            if (((k >> (2u * b)) & 1u) != 0u) {
+                sx |= destBit;
+            }
+            if (((k >> (2u * b + 1u)) & 1u) != 0u) {
+                sy |= destBit;
+            }
+        }
+        if (sx < gridX && sy < gridY) {
+            order.push_back(sy * gridX + sx);
+        }
+    }
+    return order;
+}
+
+[[nodiscard]] SamplerGrid buildSamplerGrid(uint32_t maxSpp) {
+    SamplerGrid grid{};
+    grid.gridX = (maxSpp > 1u)
+                     ? static_cast<uint32_t>(std::ceil(std::sqrt(static_cast<double>(maxSpp))))
+                     : 1u;
+    grid.gridY = (maxSpp > 1u) ? ((maxSpp + grid.gridX - 1u) / grid.gridX) : 1u;
+    grid.invGridX = 1.0f / static_cast<float>(grid.gridX);
+    grid.invGridY = 1.0f / static_cast<float>(grid.gridY);
+    grid.progressiveCells = buildProgressiveGridOrder(grid.gridX, grid.gridY);
+    return grid;
+}
+
+/// Deterministic 2D sub-pixel sample in [0, 1)^2 for all 4 supported SamplePattern modes.
+[[nodiscard]] glm::vec2 generatePixelSample(scene::SamplePattern pattern, uint32_t px, uint32_t py,
+                                            uint32_t sampleIdx, const SamplerGrid& grid) noexcept {
+    switch (pattern) {
+    case scene::SamplePattern::R2QuasiRandom: {
+        // Martin Roberts' 2D R2 plastic-constant sequence with per-pixel Cranley-Patterson
+        // shift.
+        constexpr double kR2Plastic = 1.32471795724474602596;
+        constexpr double kR2Alpha1 = 1.0 / kR2Plastic;
+        constexpr double kR2Alpha2 = 1.0 / (kR2Plastic * kR2Plastic);
+        const uint32_t h0 = pixelHash(px, py);
+        const uint32_t h1 = pcgHash(h0 + 0x85ebca6bu);
+        const double shiftX = static_cast<double>(hashToUnitFloat(h0));
+        const double shiftY = static_cast<double>(hashToUnitFloat(h1));
+        const double n = static_cast<double>(sampleIdx + 1u);
+        return glm::vec2{
+            fractDoubleToUnitFloat(shiftX + n * kR2Alpha1),
+            fractDoubleToUnitFloat(shiftY + n * kR2Alpha2),
+        };
+    }
+    case scene::SamplePattern::Stratified: {
+        const uint32_t totalCells = static_cast<uint32_t>(grid.progressiveCells.size());
+        if (totalCells == 0u) {
+            return glm::vec2{0.5f, 0.5f};
+        }
+        const uint32_t baseCell = grid.progressiveCells[sampleIdx % totalCells];
+        const uint32_t h = pixelHash(px, py);
+        const uint32_t sx = (baseCell % grid.gridX + h % grid.gridX) % grid.gridX;
+        const uint32_t sy =
+            (baseCell / grid.gridX + pcgHash(h + 0x517cc1b7u) % grid.gridY) % grid.gridY;
+        const glm::vec2 jitter = samplePcg2D(px, py, sampleIdx);
+        return glm::vec2{
+            (static_cast<float>(sx) + jitter.x) * grid.invGridX,
+            (static_cast<float>(sy) + jitter.y) * grid.invGridY,
+        };
+    }
+    case scene::SamplePattern::UniformGrid: {
+        const uint32_t totalCells = static_cast<uint32_t>(grid.progressiveCells.size());
+        if (totalCells == 0u) {
+            return glm::vec2{0.5f, 0.5f};
+        }
+        const uint32_t baseCell = grid.progressiveCells[sampleIdx % totalCells];
+        const uint32_t h = pixelHash(px, py);
+        const uint32_t sx = (baseCell % grid.gridX + h % grid.gridX) % grid.gridX;
+        const uint32_t sy =
+            (baseCell / grid.gridX + pcgHash(h + 0x517cc1b7u) % grid.gridY) % grid.gridY;
+        return glm::vec2{
+            (static_cast<float>(sx) + 0.5f) * grid.invGridX,
+            (static_cast<float>(sy) + 0.5f) * grid.invGridY,
+        };
+    }
+    case scene::SamplePattern::Random:
+        return samplePcg2D(px, py, sampleIdx);
+    }
+    return samplePcg2D(px, py, sampleIdx);
+}
+
+/// Independent low-discrepancy 2D lens sample in [0, 1)^2, algebraically decorrelated from R2's
+/// cubic plastic constant and base-2 stratified grids, with a per-pixel Cranley-Patterson shift.
+[[nodiscard]] glm::vec2 sampleLens2D(uint32_t px, uint32_t py, uint32_t sampleIdx) noexcept {
+    constexpr double kInvPhi = 0.61803398874989484820;
+    constexpr double kSqrt2Frac = 0.41421356237309504880;
+    const uint32_t seed = pcgHash(px ^ pcgHash(py + 0x27d4eb2du) ^ pcgHash(kLensSeedOffset));
+    const double shiftU = static_cast<double>(hashToUnitFloat(seed));
+    const double shiftV = static_cast<double>(hashToUnitFloat(pcgHash(seed + 0x85ebca6bu)));
+    const double n = static_cast<double>(sampleIdx + kLensSeedOffset);
+    return glm::vec2{
+        fractDoubleToUnitFloat(shiftU + n * kInvPhi),
+        fractDoubleToUnitFloat(shiftV + n * kSqrt2Frac),
+    };
+}
+
+/// Shirley-Chiu area-preserving concentric mapping from [0, 1)^2 to the unit disk.
+[[nodiscard]] glm::vec2 sampleConcentricDisk(glm::vec2 u01) noexcept {
+    const float sx = 2.0f * u01.x - 1.0f;
+    const float sy = 2.0f * u01.y - 1.0f;
+    if (sx == 0.0f && sy == 0.0f) {
+        return glm::vec2{0.0f, 0.0f};
+    }
+
+    constexpr float kPiOver4 = std::numbers::pi_v<float> * 0.25f;
+    constexpr float kPiOver2 = std::numbers::pi_v<float> * 0.5f;
+
+    float r = 0.0f;
+    float theta = 0.0f;
+    if (std::abs(sx) > std::abs(sy)) {
+        r = sx;
+        theta = kPiOver4 * (sy / sx);
+    } else {
+        r = sy;
+        theta = kPiOver2 - kPiOver4 * (sx / sy);
+    }
+    return glm::vec2{r * std::cos(theta), r * std::sin(theta)};
+}
+
+/// Perturbs a perspective pinhole ray through a thin circular aperture focused on a flat focal
+/// plane at distance `focusDist` along `camForward`.
+[[nodiscard]] core::Ray applyThinLensDof(const core::Ray& primary, glm::vec2 disk, float aperture,
+                                         float focusDist, const glm::vec3& camForward,
+                                         const glm::vec3& camRight,
+                                         const glm::vec3& camUp) noexcept {
+    const float cosAngle = std::max(glm::dot(primary.dir, camForward), 1e-4f);
+    const glm::vec3 focalPoint = primary.origin + primary.dir * (focusDist / cosAngle);
+    const glm::vec3 lensOffset = (disk.x * camRight + disk.y * camUp) * aperture;
+    const glm::vec3 dofOrigin = primary.origin + lensOffset;
+    return core::Ray{dofOrigin, glm::normalize(focalPoint - dofOrigin)};
+}
+
+[[nodiscard]] float effectiveFilterRadius(scene::ReconstructionFilter filter,
+                                          float requestedRadius) noexcept {
+    if (filter == scene::ReconstructionFilter::Box) {
+        return 0.5f;
+    }
+    const float safeRadius = std::isfinite(requestedRadius) ? requestedRadius : 1.5f;
+    return std::clamp(safeRadius, kMinFilterRadius, kMaxFilterRadius);
+}
+
+/// Evaluates the 1D separable pixel reconstruction kernel at signed offset `d` within `radius`.
+[[nodiscard]] float evalFilter1D(scene::ReconstructionFilter filter, float d,
+                                 float radius) noexcept {
+    const float ad = std::abs(d);
+    if (filter == scene::ReconstructionFilter::Box) {
+        return (ad <= 0.5f) ? 1.0f : 0.0f;
+    }
+
+    const float r = std::clamp(radius, kMinFilterRadius, kMaxFilterRadius);
+    if (ad > r) {
+        return 0.0f;
+    }
+
+    const float t = ad / r;
+    switch (filter) {
+    case scene::ReconstructionFilter::Box:
+        return (ad <= 0.5f) ? 1.0f : 0.0f;
+    case scene::ReconstructionFilter::Tent:
+        return std::max(0.0f, 1.0f - t);
+    case scene::ReconstructionFilter::Gaussian: {
+        const float falloff = std::exp(-2.0f * t * t * 2.0f) - std::exp(-4.0f);
+        return std::max(0.0f, falloff);
+    }
+    case scene::ReconstructionFilter::BlackmanHarris: {
+        constexpr float kPi = std::numbers::pi_v<float>;
+        const float w = 0.35875f + 0.48829f * std::cos(kPi * t) +
+                        0.14128f * std::cos(2.0f * kPi * t) + 0.01168f * std::cos(3.0f * kPi * t);
+        return std::max(0.0f, w);
+    }
+    case scene::ReconstructionFilter::Mitchell: {
+        // Mitchell-Netravali cubic (B = 1/3, C = 1/3) mapped onto x in [0, 2].
+        constexpr float kB = 1.0f / 3.0f;
+        constexpr float kC = 1.0f / 3.0f;
+        const float x = 2.0f * t;
+        const float x2 = x * x;
+        const float x3 = x2 * x;
+        if (x < 1.0f) {
+            return ((12.0f - 9.0f * kB - 6.0f * kC) * x3 + (-18.0f + 12.0f * kB + 6.0f * kC) * x2 +
+                    (6.0f - 2.0f * kB)) *
+                   (1.0f / 6.0f);
+        }
+        if (x < 2.0f) {
+            return ((-kB - 6.0f * kC) * x3 + (6.0f * kB + 30.0f * kC) * x2 +
+                    (-12.0f * kB - 48.0f * kC) * x + (8.0f * kB + 24.0f * kC)) *
+                   (1.0f / 6.0f);
+        }
+        return 0.0f;
+    }
+    }
+    return 0.0f;
+}
+
+[[nodiscard]] float rec709Luminance(const glm::vec3& rgb) noexcept {
+    return glm::dot(rgb, glm::vec3{0.2126f, 0.7152f, 0.0722f});
+}
+
+/// Maps adaptive sample ratio in [0, 1] to a linear-RGB false-color Viridis/Turbo-style ramp.
+[[nodiscard]] glm::vec3 evaluateSampleHeatmap(float ratio) noexcept {
+    const float t = std::clamp(ratio, 0.0f, 1.0f);
+    constexpr glm::vec3 kNavy{0.04f, 0.08f, 0.25f};
+    constexpr glm::vec3 kCyan{0.05f, 0.55f, 0.75f};
+    constexpr glm::vec3 kGold{0.95f, 0.75f, 0.10f};
+    constexpr glm::vec3 kCrimson{0.95f, 0.15f, 0.12f};
+
+    if (t <= 0.35f) {
+        return glm::mix(kNavy, kCyan, t / 0.35f);
+    }
+    if (t <= 0.70f) {
+        return glm::mix(kCyan, kGold, (t - 0.35f) / 0.35f);
+    }
+    return glm::mix(kGold, kCrimson, (t - 0.70f) / 0.30f);
 }
 
 /// Slab ray-AABB early-out test over [tMin, tMax]; guards axis-parallel rays against 0*Inf NaNs.
@@ -410,6 +673,137 @@ struct SceneHit {
     return color;
 }
 
+struct PixelRenderContext {
+    const SceneSnapshot* snapshot = nullptr;
+    const RenderConfig* config = nullptr;
+    const std::atomic<bool>* cancelFlag = nullptr;
+    SamplerGrid samplerGrid{};
+    uint32_t spp = 1;
+    uint32_t effectiveMaxDepth = 1;
+    float invWidth = 1.0f;
+    float invHeight = 1.0f;
+    float aspect = 1.0f;
+    float filterRadius = 0.5f;
+    bool adaptiveActive = false;
+    uint32_t minSamples = 1;
+    float adaptiveThreshold = 0.015f;
+    bool dofActive = false;
+    float focusDist = 7.5f;
+    float clampedAperture = 0.0f;
+    glm::vec3 camForward{0.0f, 0.0f, -1.0f};
+    glm::vec3 camRight{1.0f, 0.0f, 0.0f};
+    glm::vec3 camUp{0.0f, 1.0f, 0.0f};
+};
+
+struct PixelResult {
+    glm::vec3 color{0.0f};
+    uint32_t samplesTaken = 0;
+    bool aborted = false;
+};
+
+[[nodiscard]] PixelResult renderPixel(const PixelRenderContext& ctx, uint32_t px, uint32_t py,
+                                      uint64_t& rayCount) noexcept {
+    PixelResult out{};
+    const SceneSnapshot& snapshot = *ctx.snapshot;
+    const RenderConfig& config = *ctx.config;
+
+    if (ctx.spp == 1u && !ctx.dofActive) {
+        const glm::vec2 uv{(static_cast<float>(px) + 0.5f) * ctx.invWidth,
+                           (static_cast<float>(py) + 0.5f) * ctx.invHeight};
+        const core::Ray primary = snapshot.camera.screenPointToRay(uv, ctx.aspect);
+        const glm::vec3 sampleColor = shadeRay(snapshot, primary, config, 0, ctx.effectiveMaxDepth,
+                                               1.0f, *ctx.cancelFlag, rayCount);
+        if (std::isfinite(sampleColor.r) && std::isfinite(sampleColor.g) &&
+            std::isfinite(sampleColor.b)) {
+            out.color = glm::max(sampleColor, glm::vec3{0.0f});
+        }
+        out.samplesTaken = 1u;
+    } else {
+        glm::vec3 weightedSum{0.0f};
+        float weightSum = 0.0f;
+        glm::vec3 unweightedSum{0.0f};
+        uint32_t validSamples = 0u;
+
+        uint32_t lumCount = 0u;
+        double lumMean = 0.0;
+        double lumM2 = 0.0;
+
+        for (uint32_t s = 0; s < ctx.spp; ++s) {
+            if (ctx.cancelFlag->load(std::memory_order_relaxed)) {
+                out.aborted = true;
+                return out;
+            }
+
+            const glm::vec2 sub =
+                generatePixelSample(config.samplePattern, px, py, s, ctx.samplerGrid);
+            const float dx = (sub.x - 0.5f) * 2.0f * ctx.filterRadius;
+            const float dy = (sub.y - 0.5f) * 2.0f * ctx.filterRadius;
+            const glm::vec2 uv{(static_cast<float>(px) + 0.5f + dx) * ctx.invWidth,
+                               (static_cast<float>(py) + 0.5f + dy) * ctx.invHeight};
+
+            core::Ray primary = snapshot.camera.screenPointToRay(uv, ctx.aspect);
+            if (ctx.dofActive) {
+                const glm::vec2 disk = sampleConcentricDisk(sampleLens2D(px, py, s));
+                primary = applyThinLensDof(primary, disk, ctx.clampedAperture, ctx.focusDist,
+                                           ctx.camForward, ctx.camRight, ctx.camUp);
+            }
+
+            const glm::vec3 sampleColor =
+                shadeRay(snapshot, primary, config, 0, ctx.effectiveMaxDepth, 1.0f, *ctx.cancelFlag,
+                         rayCount);
+            ++out.samplesTaken;
+
+            if (std::isfinite(sampleColor.r) && std::isfinite(sampleColor.g) &&
+                std::isfinite(sampleColor.b)) {
+                const glm::vec3 clampedColor = glm::max(sampleColor, glm::vec3{0.0f});
+                const float wx = evalFilter1D(config.reconstructionFilter, dx, ctx.filterRadius);
+                const float wy = evalFilter1D(config.reconstructionFilter, dy, ctx.filterRadius);
+                const float w = wx * wy;
+                weightedSum += w * clampedColor;
+                weightSum += w;
+                unweightedSum += clampedColor;
+                ++validSamples;
+
+                if (ctx.adaptiveActive) {
+                    const double lum = static_cast<double>(rec709Luminance(clampedColor));
+                    ++lumCount;
+                    const double delta = lum - lumMean;
+                    lumMean += delta / static_cast<double>(lumCount);
+                    const double delta2 = lum - lumMean;
+                    lumM2 += delta * delta2;
+                }
+            }
+
+            if (ctx.adaptiveActive && out.samplesTaken >= ctx.minSamples &&
+                out.samplesTaken < ctx.spp && ((out.samplesTaken - ctx.minSamples) % 4u) == 0u &&
+                lumCount >= 2u) {
+                const float variance =
+                    static_cast<float>(lumM2 / static_cast<double>(lumCount - 1u));
+                const float meanLum = static_cast<float>(lumMean);
+                const float sem =
+                    std::sqrt(std::max(variance, 0.0f) / static_cast<float>(lumCount)) /
+                    std::max(meanLum, 0.05f);
+                if (sem < ctx.adaptiveThreshold) {
+                    break;
+                }
+            }
+        }
+
+        if (weightSum > 1e-5f) {
+            out.color = glm::max(weightedSum / weightSum, glm::vec3{0.0f});
+        } else if (validSamples > 0u) {
+            out.color = unweightedSum / static_cast<float>(validSamples);
+        }
+    }
+
+    if (config.showSampleHeatmap) {
+        const float ratio = static_cast<float>(out.samplesTaken) / static_cast<float>(ctx.spp);
+        out.color = evaluateSampleHeatmap(ratio);
+    }
+
+    return out;
+}
+
 } // namespace
 
 WhittedCpuEngine::~WhittedCpuEngine() {
@@ -504,6 +898,8 @@ core::Result<void> WhittedCpuEngine::startRender(std::shared_ptr<const SceneSnap
             m_tilesCompleted.store(0, std::memory_order_relaxed);
             m_tilesTotal.store(static_cast<uint32_t>(m_tiles.size()), std::memory_order_release);
             m_raysCast.store(0, std::memory_order_relaxed);
+            m_samplesEvaluated.store(0, std::memory_order_relaxed);
+            m_pixelsCompleted.store(0, std::memory_order_relaxed);
             m_state = RenderState::Running;
             m_startTime = std::chrono::steady_clock::now();
             m_finalElapsedMs = 0.0;
@@ -568,28 +964,51 @@ RenderProgress WhittedCpuEngine::progress() const {
             out.elapsedMs = m_finalElapsedMs;
         }
         // Reading atomic progress counters after acquiring m_stateMutex guarantees that once
-        // state == Completed, all final tile and ray counts from every worker are visible.
+        // state == Completed, all final tile, ray, and sample counts from every worker are visible.
         out.tilesCompleted = m_tilesCompleted.load(std::memory_order_acquire);
         out.tilesTotal = m_tilesTotal.load(std::memory_order_acquire);
         out.raysCast = m_raysCast.load(std::memory_order_acquire);
+        out.samplesEvaluated = m_samplesEvaluated.load(std::memory_order_acquire);
+        out.pixelsCompleted = m_pixelsCompleted.load(std::memory_order_acquire);
     }
     return out;
 }
 
 void WhittedCpuEngine::workerLoop(std::shared_ptr<const SceneSnapshot> snapshot,
                                   RenderConfig config, scene::Framebuffer* framebuffer) {
-    const uint32_t spp = std::clamp(config.samplesPerPixel, 1u, kMaxSamplesPerPixel);
-    const uint32_t gridX =
-        (spp > 1u) ? static_cast<uint32_t>(std::ceil(std::sqrt(static_cast<double>(spp)))) : 1u;
-    const uint32_t gridY = (spp > 1u) ? ((spp + gridX - 1u) / gridX) : 1u;
-    const float invGridX = 1.0f / static_cast<float>(gridX);
-    const float invGridY = 1.0f / static_cast<float>(gridY);
-    const float invSpp = 1.0f / static_cast<float>(spp);
+    PixelRenderContext pixelCtx{};
+    pixelCtx.snapshot = snapshot.get();
+    pixelCtx.config = &config;
+    pixelCtx.cancelFlag = &m_cancelRequested;
+    pixelCtx.spp = std::clamp(config.samplesPerPixel, 1u, kMaxSamplesPerPixel);
+    pixelCtx.effectiveMaxDepth = std::min(config.maxDepth, kHardMaxDepth);
+    pixelCtx.invWidth = 1.0f / static_cast<float>(config.width);
+    pixelCtx.invHeight = 1.0f / static_cast<float>(config.height);
+    pixelCtx.aspect = static_cast<float>(config.width) / static_cast<float>(config.height);
+    pixelCtx.filterRadius = effectiveFilterRadius(config.reconstructionFilter, config.filterRadius);
+    pixelCtx.adaptiveActive = config.adaptiveSampling && pixelCtx.spp > 1u;
+    pixelCtx.minSamples = pixelCtx.adaptiveActive
+                              ? std::clamp(config.minAdaptiveSamples, 2u, pixelCtx.spp)
+                              : pixelCtx.spp;
+    pixelCtx.adaptiveThreshold = std::isfinite(config.adaptiveThreshold)
+                                     ? std::max(config.adaptiveThreshold, 1e-5f)
+                                     : 0.015f;
+    pixelCtx.dofActive = config.enableDof && std::isfinite(config.aperture) &&
+                         config.aperture > 1e-5f &&
+                         snapshot->camera.projection == scene::ProjectionType::Perspective;
+    pixelCtx.focusDist = std::isfinite(config.focusDistance)
+                             ? std::max(config.focusDistance, kMinFocusDistance)
+                             : 7.5f;
+    pixelCtx.clampedAperture =
+        std::isfinite(config.aperture) ? std::clamp(config.aperture, 0.0f, kMaxAperture) : 0.0f;
+    pixelCtx.camForward = snapshot->camera.forward();
+    pixelCtx.camRight = snapshot->camera.right();
+    pixelCtx.camUp = snapshot->camera.orthoUp();
 
-    const float invWidth = 1.0f / static_cast<float>(config.width);
-    const float invHeight = 1.0f / static_cast<float>(config.height);
-    const float aspect = static_cast<float>(config.width) / static_cast<float>(config.height);
-    const uint32_t effectiveMaxDepth = std::min(config.maxDepth, kHardMaxDepth);
+    if (config.samplePattern == scene::SamplePattern::Stratified ||
+        config.samplePattern == scene::SamplePattern::UniformGrid) {
+        pixelCtx.samplerGrid = buildSamplerGrid(pixelCtx.spp);
+    }
 
     const uint32_t clampedTileSize = std::clamp(config.tileSize, kMinTileSize, kMaxTileSize);
     std::vector<glm::vec3> tileLinear;
@@ -607,6 +1026,8 @@ void WhittedCpuEngine::workerLoop(std::shared_ptr<const SceneSnapshot> snapshot,
         tileLinear.resize(static_cast<size_t>(tile.width) * static_cast<size_t>(tile.height));
 
         uint64_t tileRays = 0;
+        uint64_t tileSamples = 0;
+        uint64_t tilePixels = 0;
         bool aborted = false;
 
         for (uint32_t ty = 0; ty < tile.height; ++ty) {
@@ -620,51 +1041,23 @@ void WhittedCpuEngine::workerLoop(std::shared_ptr<const SceneSnapshot> snapshot,
 
             for (uint32_t tx = 0; tx < tile.width; ++tx) {
                 const uint32_t px = tile.x0 + tx;
-                glm::vec3 accum{0.0f};
-
-                if (spp == 1u) {
-                    const glm::vec2 uv{(static_cast<float>(px) + 0.5f) * invWidth,
-                                       (static_cast<float>(py) + 0.5f) * invHeight};
-                    const core::Ray primary = snapshot->camera.screenPointToRay(uv, aspect);
-                    const glm::vec3 sampleColor =
-                        shadeRay(*snapshot, primary, config, 0, effectiveMaxDepth, 1.0f,
-                                 m_cancelRequested, tileRays);
-                    if (std::isfinite(sampleColor.r) && std::isfinite(sampleColor.g) &&
-                        std::isfinite(sampleColor.b)) {
-                        accum = glm::max(sampleColor, glm::vec3{0.0f});
-                    }
-                } else {
-                    const uint32_t totalCells = gridX * gridY;
-                    const uint32_t cellOffset =
-                        pcgHash(px * 374761393u ^ py * 668265263u ^ 0x517cc1b7u) % totalCells;
-                    for (uint32_t s = 0; s < spp; ++s) {
-                        // Rotate stratum index per pixel so non-square SPP counts (e.g. 3, 5, 8)
-                        // cover the full pixel area without systematic top-left bias.
-                        const uint32_t cell = (s + cellOffset) % totalCells;
-                        const uint32_t sx = cell % gridX;
-                        const uint32_t sy = cell / gridX;
-                        const glm::vec2 jitter = sampleJitter(px, py, s);
-                        const float subX = (static_cast<float>(sx) + jitter.x) * invGridX;
-                        const float subY = (static_cast<float>(sy) + jitter.y) * invGridY;
-                        const glm::vec2 uv{(static_cast<float>(px) + subX) * invWidth,
-                                           (static_cast<float>(py) + subY) * invHeight};
-                        const core::Ray primary = snapshot->camera.screenPointToRay(uv, aspect);
-                        const glm::vec3 sampleColor =
-                            shadeRay(*snapshot, primary, config, 0, effectiveMaxDepth, 1.0f,
-                                     m_cancelRequested, tileRays);
-                        if (std::isfinite(sampleColor.r) && std::isfinite(sampleColor.g) &&
-                            std::isfinite(sampleColor.b)) {
-                            accum += glm::max(sampleColor, glm::vec3{0.0f});
-                        }
-                    }
-                    accum *= invSpp;
+                const PixelResult pxResult = renderPixel(pixelCtx, px, py, tileRays);
+                if (pxResult.aborted) {
+                    aborted = true;
+                    break;
                 }
-
-                tileLinear[rowOffset + tx] = accum;
+                tileLinear[rowOffset + tx] = pxResult.color;
+                tileSamples += static_cast<uint64_t>(pxResult.samplesTaken);
+                ++tilePixels;
+            }
+            if (aborted) {
+                break;
             }
         }
 
         m_raysCast.fetch_add(tileRays, std::memory_order_release);
+        m_samplesEvaluated.fetch_add(tileSamples, std::memory_order_release);
+        m_pixelsCompleted.fetch_add(tilePixels, std::memory_order_release);
         if (aborted) {
             break;
         }
