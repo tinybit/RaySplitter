@@ -5,6 +5,7 @@
 #include "editor/hierarchy_panel.hpp"
 #include "editor/inspector_panel.hpp"
 #include "editor/quad_viewport.hpp"
+#include "editor/render_panel.hpp"
 #include "gfx/viewport_backend.hpp"
 #include "scene/picking.hpp"
 #include "scene/scene.hpp"
@@ -43,7 +44,6 @@ private:
     void drawMainMenuBar();
     void drawDockspaceAndPanels();
     void drawStatusBar();
-    void drawRenderStubModal();
     void processCompletedFileDialogs();
     void updateWindowTitle();
 
@@ -51,6 +51,8 @@ private:
     void actionOpenSceneDialog();
     void actionSaveScene();
     void actionSaveSceneAsDialog();
+    void actionSavePngDialog();
+    void actionRenderScene();
     void actionDuplicateSelected();
     void actionDeleteSelected();
     void actionUndo();
@@ -70,11 +72,11 @@ private:
     bool m_dirty = false;
     std::optional<std::filesystem::path> m_currentFilePath;
     std::string m_statusMessage = "Ready";
-    bool m_showRenderStubModal = false;
 
     QuadViewport m_quadViewport;
     HierarchyPanel m_hierarchyPanel;
     InspectorPanel m_inspectorPanel;
+    RenderPanel m_renderPanel;
     FileDialogs m_fileDialogs;
 };
 

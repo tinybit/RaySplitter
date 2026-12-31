@@ -19,6 +19,12 @@ constexpr SDL_DialogFileFilter kSceneFilters[] = {
 };
 constexpr int kSceneFilterCount = static_cast<int>(std::size(kSceneFilters));
 
+constexpr SDL_DialogFileFilter kPngFilters[] = {
+    {"PNG Image", "png"},
+    {"All Files", "*"},
+};
+constexpr int kPngFilterCount = static_cast<int>(std::size(kPngFilters));
+
 [[nodiscard]] std::string pathToUtf8(const std::filesystem::path& path) {
     if (path.empty()) {
         return {};
@@ -35,11 +41,20 @@ constexpr int kSceneFilterCount = static_cast<int>(std::size(kSceneFilters));
     return std::filesystem::path(std::u8string_view(u8));
 }
 
-[[nodiscard]] bool hasJsonExtension(const std::filesystem::path& path) {
+[[nodiscard]] bool hasExtensionInsensitive(const std::filesystem::path& path,
+                                           std::string_view expectedLowerExt) {
     std::string ext = pathToUtf8(path.extension());
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-    return ext == ".json";
+    return ext == expectedLowerExt;
+}
+
+[[nodiscard]] bool hasJsonExtension(const std::filesystem::path& path) {
+    return hasExtensionInsensitive(path, ".json");
+}
+
+[[nodiscard]] bool hasPngExtension(const std::filesystem::path& path) {
+    return hasExtensionInsensitive(path, ".png");
 }
 
 } // namespace
@@ -80,6 +95,20 @@ void FileDialogs::requestSaveScene(SDL_Window* window, const std::filesystem::pa
                            kSceneFilterCount, defaultLocationPtr);
 }
 
+void FileDialogs::requestSavePng(SDL_Window* window, const std::filesystem::path& defaultPath) {
+    auto ctx = std::make_unique<CallbackContext>();
+    ctx->state = m_state;
+    ctx->action = FileDialogAction::SavePng;
+
+    const std::string defaultLocation = pathToUtf8(defaultPath);
+    const char* defaultLocationPtr = defaultLocation.empty() ? nullptr : defaultLocation.c_str();
+
+    // Ownership transfers to onDialogComplete, which always reclaims CallbackContext via
+    // unique_ptr.
+    SDL_ShowSaveFileDialog(&FileDialogs::onDialogComplete, ctx.release(), window, kPngFilters,
+                           kPngFilterCount, defaultLocationPtr);
+}
+
 std::optional<FileDialogResult> FileDialogs::pollResult() {
     std::scoped_lock lock(m_state->mutex);
     if (m_state->results.empty()) {
@@ -117,6 +146,9 @@ void SDLCALL FileDialogs::onDialogComplete(void* userData, const char* const* fi
         if (result.action == FileDialogAction::SaveScene && !result.path.empty() &&
             !hasJsonExtension(result.path)) {
             result.path += ".scene.json";
+        } else if (result.action == FileDialogAction::SavePng && !result.path.empty() &&
+                   !hasPngExtension(result.path)) {
+            result.path += ".png";
         }
         result.accepted = !result.path.empty();
     }

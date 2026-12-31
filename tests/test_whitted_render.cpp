@@ -1,0 +1,854 @@
+#include "render/registry.hpp"
+#include "render/render_engine.hpp"
+#include "scene/framebuffer.hpp"
+#include "scene/scene.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <limits>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+
+[[nodiscard]] float luminance(const glm::vec3& rgb) noexcept {
+    return 0.2126f * rgb.r + 0.7152f * rgb.g + 0.0722f * rgb.b;
+}
+
+[[nodiscard]] rs::render::RenderProgress renderBlocking(const rs::scene::Scene& scene,
+                                                        const rs::render::RenderConfig& config,
+                                                        rs::scene::Framebuffer& framebuffer) {
+    auto engineResult = rs::render::createRenderEngine("whitted_cpu");
+    REQUIRE(engineResult.isOk());
+    auto engine = std::move(engineResult.value());
+
+    const auto snapshot = rs::render::SceneSnapshot::buildFromScene(scene);
+    const auto startResult = engine->startRender(snapshot, config, framebuffer);
+    REQUIRE(startResult.isOk());
+
+    engine->wait();
+    REQUIRE_FALSE(engine->isRunning());
+    return engine->progress();
+}
+
+} // namespace
+
+TEST_CASE("SceneSnapshot filters visibility/lights, resolves materials, and builds valid AABBs",
+          "[render][snapshot]") {
+    using rs::core::Transform;
+    using rs::render::SceneSnapshot;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+
+    Scene scene;
+
+    Material redMat;
+    redMat.name = "Red";
+    redMat.albedo = glm::vec3{0.9f, 0.1f, 0.1f};
+    const auto redMatId = scene.addMaterial(redMat);
+
+    const auto visibleSphereId = scene.addObject(
+        PrimitiveType::Sphere, "Visible Sphere",
+        Transform{glm::vec3{2.0f, 1.0f, -3.0f}, glm::vec3{0.0f}, glm::vec3{2.0f, 4.0f, 2.0f}},
+        redMatId);
+    const auto hiddenBoxId =
+        scene.addObject(PrimitiveType::Box, "Hidden Box",
+                        Transform{glm::vec3{0.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}}, redMatId);
+    scene.findObject(hiddenBoxId)->visible = false;
+
+    const auto planeId = scene.addObject(
+        PrimitiveType::Plane, "Flat Ground",
+        Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{10.0f, 1.0f, 6.0f}},
+        redMatId);
+
+    const auto enabledLightId =
+        scene.addLight(LightType::Point, "Enabled Key",
+                       Transform{glm::vec3{0.0f, 5.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+    const auto disabledLightId =
+        scene.addLight(LightType::Directional, "Disabled Fill",
+                       Transform{glm::vec3{0.0f, 5.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+    scene.findLight(disabledLightId)->enabled = false;
+
+    scene.renderCamera().position = glm::vec3{1.0f, 2.0f, 8.0f};
+    scene.renderCamera().target = glm::vec3{0.0f, 0.5f, 0.0f};
+
+    const auto snapshot = SceneSnapshot::buildFromScene(scene);
+    REQUIRE(snapshot != nullptr);
+    CHECK(snapshot->camera == scene.renderCamera());
+    REQUIRE(snapshot->objects.size() == 2);
+    REQUIRE(snapshot->lights.size() == 1);
+    CHECK(snapshot->lights[0].id == enabledLightId);
+
+    // Mutating the scene afterward must not affect the immutable snapshot.
+    scene.findMaterial(redMatId)->albedo = glm::vec3{0.0f, 0.0f, 1.0f};
+    scene.findObject(visibleSphereId)->transform.position.x = 99.0f;
+    CHECK(snapshot->objects[0].material.albedo.r == Catch::Approx(0.9f));
+    CHECK(snapshot->objects[0].material.albedo.b == Catch::Approx(0.1f));
+
+    // Check tight AABB on scaled sphere: center (2, 1, -3), half-extents (1, 2, 1).
+    const auto& sphereBox = snapshot->objects[0].worldAabb;
+    REQUIRE(sphereBox.valid());
+    CHECK(sphereBox.min.x == Catch::Approx(1.0f).margin(1e-4f));
+    CHECK(sphereBox.max.x == Catch::Approx(3.0f).margin(1e-4f));
+    CHECK(sphereBox.min.y == Catch::Approx(-1.0f).margin(1e-4f));
+    CHECK(sphereBox.max.y == Catch::Approx(3.0f).margin(1e-4f));
+    CHECK(sphereBox.min.z == Catch::Approx(-4.0f).margin(1e-4f));
+    CHECK(sphereBox.max.z == Catch::Approx(-2.0f).margin(1e-4f));
+
+    // Check flat Plane AABB has non-zero Y padding so slab intersection never misses it.
+    (void)planeId;
+    const auto& planeBox = snapshot->objects[1].worldAabb;
+    REQUIRE(planeBox.valid());
+    CHECK(planeBox.min.x == Catch::Approx(-5.0f).margin(1e-4f));
+    CHECK(planeBox.max.x == Catch::Approx(5.0f).margin(1e-4f));
+    CHECK(planeBox.min.z == Catch::Approx(-3.0f).margin(1e-4f));
+    CHECK(planeBox.max.z == Catch::Approx(3.0f).margin(1e-4f));
+    CHECK(planeBox.min.y < 0.0f);
+    CHECK(planeBox.max.y > 0.0f);
+}
+
+TEST_CASE("Render engine registry lists and instantiates whitted_cpu and rejects unknown IDs",
+          "[render][registry]") {
+    const auto engines = rs::render::availableRenderEngines();
+    REQUIRE(engines.size() == 1);
+    CHECK(engines[0].id == "whitted_cpu");
+    CHECK(engines[0].displayName == "Whitted CPU (Blinn-Phong)");
+
+    auto engineRes = rs::render::createRenderEngine("whitted_cpu");
+    REQUIRE(engineRes.isOk());
+    REQUIRE(engineRes.value() != nullptr);
+    CHECK(std::string{engineRes.value()->id()} == "whitted_cpu");
+    CHECK(std::string{engineRes.value()->displayName()} == "Whitted CPU (Blinn-Phong)");
+    CHECK_FALSE(engineRes.value()->isRunning());
+
+    auto upperRes = rs::render::createRenderEngine("WHITTED_CPU");
+    REQUIRE(upperRes.isOk());
+
+    auto unknownRes = rs::render::createRenderEngine("nonexistent_gpu_engine");
+    REQUIRE(unknownRes.isErr());
+    CHECK_FALSE(unknownRes.error().empty());
+
+    // Validate startRender input error guards.
+    rs::scene::Framebuffer fb;
+    rs::render::RenderConfig cfg;
+    cfg.width = 16;
+    cfg.height = 16;
+    CHECK(engineRes.value()->startRender(nullptr, cfg, fb).isErr());
+
+    const auto snap = rs::render::SceneSnapshot::buildFromScene(rs::scene::Scene{});
+    cfg.width = 0;
+    CHECK(engineRes.value()->startRender(snap, cfg, fb).isErr());
+}
+
+TEST_CASE("WhittedCpuEngine determinism: 1 thread vs 4 threads are bit-for-bit identical",
+          "[render][whitted][determinism]") {
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::scene::Framebuffer;
+    using rs::scene::Scene;
+
+    const Scene scene = Scene::createDefaultScene();
+
+    RenderConfig cfg;
+    cfg.width = 48;
+    cfg.height = 36;
+    cfg.samplesPerPixel = 4;
+    cfg.maxDepth = 4;
+    cfg.tileSize = 16;
+
+    cfg.threadCount = 1;
+    Framebuffer fb1;
+    const auto prog1 = renderBlocking(scene, cfg, fb1);
+    CHECK(prog1.state == RenderState::Completed);
+    CHECK(prog1.tilesTotal > 0);
+    CHECK(prog1.tilesCompleted == prog1.tilesTotal);
+    CHECK(prog1.raysCast > 0);
+
+    cfg.threadCount = 4;
+    Framebuffer fb4;
+    const auto prog4 = renderBlocking(scene, cfg, fb4);
+    CHECK(prog4.state == RenderState::Completed);
+    CHECK(prog4.tilesCompleted == prog4.tilesTotal);
+    CHECK(prog4.raysCast == prog1.raysCast);
+
+    std::vector<uint8_t> rgba1;
+    std::vector<uint8_t> rgba4;
+    uint32_t w1 = 0;
+    uint32_t h1 = 0;
+    uint32_t w4 = 0;
+    uint32_t h4 = 0;
+    REQUIRE(fb1.copyRgba8(rgba1, w1, h1));
+    REQUIRE(fb4.copyRgba8(rgba4, w4, h4));
+    REQUIRE(w1 == 48);
+    REQUIRE(h1 == 36);
+    REQUIRE(w4 == w1);
+    REQUIRE(h4 == h1);
+    CHECK(rgba1 == rgba4);
+}
+
+TEST_CASE("WhittedCpuEngine hard shadows darken occluded plane relative to lit neighbor",
+          "[render][whitted][shadows]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+
+    Scene scene;
+
+    Material whiteMat;
+    whiteMat.name = "Matte White";
+    whiteMat.albedo = glm::vec3{0.85f, 0.85f, 0.85f};
+    whiteMat.specular = glm::vec3{0.0f};
+    const auto whiteId = scene.addMaterial(whiteMat);
+
+    // Ground plane at y = 0.
+    scene.addObject(
+        PrimitiveType::Plane, "Ground",
+        Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{12.0f, 1.0f, 12.0f}},
+        whiteId);
+
+    // Blocker sphere hovering at (0, 2.5, 0) casts shadow directly onto (0, 0, 0).
+    const auto blockerId = scene.addObject(
+        PrimitiveType::Sphere, "Blocker",
+        Transform{glm::vec3{0.0f, 2.5f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.2f, 1.2f, 1.2f}},
+        whiteId);
+
+    const auto keyId =
+        scene.addLight(LightType::Point, "Overhead Light",
+                       Transform{glm::vec3{0.0f, 6.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+    scene.findLight(keyId)->intensity = 8.0f;
+
+    // Camera looks at the ground plane at an angle so (0, 0, 0) is visible underneath the hovering
+    // blocker sphere and (2.5, 0, 0) to the right is directly lit.
+    scene.renderCamera().position = glm::vec3{0.0f, 1.5f, 5.0f};
+    scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+    scene.renderCamera().fovYDeg = 45.0f;
+
+    RenderConfig cfg;
+    cfg.width = 64;
+    cfg.height = 64;
+    cfg.samplesPerPixel = 1;
+    cfg.maxDepth = 2;
+    cfg.useSkyGradient = false;
+    cfg.ambientStrength = 0.05f;
+    cfg.enableShadows = true;
+    cfg.acesToneMap = false;
+    cfg.threadCount = 2;
+
+    Framebuffer fbShadowsOn;
+    const auto progOn = renderBlocking(scene, cfg, fbShadowsOn);
+    REQUIRE(progOn.state == RenderState::Completed);
+
+    // Center pixel hits (0, 0, 0) directly inside the shadow; right-side pixel hits lit ground.
+    const auto shadowedOpt = fbShadowsOn.sampleLinearPixel(32, 32);
+    const auto litOpt = fbShadowsOn.sampleLinearPixel(52, 32);
+    REQUIRE(shadowedOpt.has_value());
+    REQUIRE(litOpt.has_value());
+
+    const float shadowedLum = luminance(*shadowedOpt);
+    const float litLum = luminance(*litOpt);
+    CHECK(litLum > 0.25f);
+    CHECK(shadowedLum < litLum * 0.35f);
+
+    // Disabling shadows must restore direct lighting at the center pixel.
+    cfg.enableShadows = false;
+    Framebuffer fbShadowsOff;
+    const auto progOff = renderBlocking(scene, cfg, fbShadowsOff);
+    REQUIRE(progOff.state == RenderState::Completed);
+
+    const auto unshadowedOpt = fbShadowsOff.sampleLinearPixel(32, 32);
+    REQUIRE(unshadowedOpt.has_value());
+    CHECK(luminance(*unshadowedOpt) > shadowedLum * 3.0f);
+
+    // Transmissive glass blocker must cast a luminous tinted shadow brighter than opaque blocker.
+    Material glassMat;
+    glassMat.name = "Clear Glass Blocker";
+    glassMat.albedo = glm::vec3{0.95f, 0.98f, 1.0f};
+    glassMat.transmission = 0.9f;
+    glassMat.ior = 1.5f;
+    const auto glassId = scene.addMaterial(glassMat);
+    scene.findObject(blockerId)->materialId = glassId;
+
+    cfg.enableShadows = true;
+    Framebuffer fbGlassShadow;
+    REQUIRE(renderBlocking(scene, cfg, fbGlassShadow).state == RenderState::Completed);
+    const auto glassShadowOpt = fbGlassShadow.sampleLinearPixel(32, 32);
+    REQUIRE(glassShadowOpt.has_value());
+    const float glassShadowLum = luminance(*glassShadowOpt);
+    CHECK(glassShadowLum > shadowedLum * 3.0f);
+    CHECK(glassShadowLum < litLum);
+}
+
+TEST_CASE("WhittedCpuEngine mirror reflection reflects red sphere in 100% reflective ground plane",
+          "[render][whitted][reflection]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::scene::Framebuffer;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+
+    Scene scene;
+
+    Material mirrorMat;
+    mirrorMat.name = "Pure Mirror";
+    mirrorMat.albedo = glm::vec3{0.0f, 0.0f, 0.0f};
+    mirrorMat.specular = glm::vec3{0.0f};
+    mirrorMat.reflectivity = 1.0f;
+    const auto mirrorId = scene.addMaterial(mirrorMat);
+
+    Material redEmitterMat;
+    redEmitterMat.name = "Pure Red";
+    redEmitterMat.albedo = glm::vec3{1.0f, 0.0f, 0.0f};
+    redEmitterMat.emission = glm::vec3{1.5f, 0.0f, 0.0f};
+    const auto redId = scene.addMaterial(redEmitterMat);
+
+    // 100% reflective ground plane at y = 0.
+    scene.addObject(
+        PrimitiveType::Plane, "Mirror Plane",
+        Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{16.0f, 1.0f, 16.0f}},
+        mirrorId);
+
+    // Pure red sphere positioned at the exact mirror reflection point of camera (0, 2, 4)
+    // looking at origin (0, 0, 0): incident dir (0, -2, -4) reflects to (0, +2, -4).
+    scene.addObject(
+        PrimitiveType::Sphere, "Red Sphere",
+        Transform{glm::vec3{0.0f, 2.0f, -4.0f}, glm::vec3{0.0f}, glm::vec3{2.0f, 2.0f, 2.0f}},
+        redId);
+
+    scene.renderCamera().position = glm::vec3{0.0f, 2.0f, 4.0f};
+    scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+    scene.renderCamera().fovYDeg = 40.0f;
+
+    RenderConfig cfg;
+    cfg.width = 41;
+    cfg.height = 41;
+    cfg.samplesPerPixel = 1;
+    cfg.maxDepth = 3;
+    cfg.backgroundColor = glm::vec3{0.0f, 0.0f, 0.0f};
+    cfg.useSkyGradient = false;
+    cfg.enableReflections = true;
+    cfg.acesToneMap = false;
+    cfg.threadCount = 2;
+
+    Framebuffer fb;
+    const auto prog = renderBlocking(scene, cfg, fb);
+    REQUIRE(prog.state == RenderState::Completed);
+
+    // Center pixel (20, 20) of 41x41 hits mirror plane at (0, 0, 0) and reflects red sphere.
+    const auto centerPixel = fb.sampleLinearPixel(20, 20);
+    REQUIRE(centerPixel.has_value());
+    CHECK(centerPixel->r > 1.0f);
+    CHECK(centerPixel->g < 0.05f);
+    CHECK(centerPixel->b < 0.05f);
+
+    // Disabling reflections turns the black mirror plane dark.
+    cfg.enableReflections = false;
+    Framebuffer fbNoRefl;
+    REQUIRE(renderBlocking(scene, cfg, fbNoRefl).state == RenderState::Completed);
+    const auto centerNoRefl = fbNoRefl.sampleLinearPixel(20, 20);
+    REQUIRE(centerNoRefl.has_value());
+    CHECK(centerNoRefl->r < 0.05f);
+}
+
+TEST_CASE("WhittedCpuEngine dielectric glass refraction transmits bright green backdrop",
+          "[render][whitted][refraction]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::scene::Framebuffer;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+
+    Scene scene;
+
+    Material glassMat;
+    glassMat.name = "Test Glass";
+    glassMat.albedo = glm::vec3{1.0f, 1.0f, 1.0f};
+    glassMat.specular = glm::vec3{0.0f};
+    glassMat.reflectivity = 0.0f;
+    glassMat.transmission = 0.95f;
+    glassMat.ior = 1.5f;
+    const auto glassId = scene.addMaterial(glassMat);
+
+    Material greenBackdropMat;
+    greenBackdropMat.name = "Emissive Green";
+    greenBackdropMat.albedo = glm::vec3{0.0f, 1.0f, 0.0f};
+    greenBackdropMat.emission = glm::vec3{0.0f, 2.0f, 0.0f};
+    const auto greenId = scene.addMaterial(greenBackdropMat);
+
+    // Glass sphere centered at origin (diameter 2).
+    scene.addObject(
+        PrimitiveType::Sphere, "Glass Sphere",
+        Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{2.0f, 2.0f, 2.0f}},
+        glassId);
+
+    // Bright emissive green backdrop box behind the glass sphere.
+    scene.addObject(
+        PrimitiveType::Box, "Green Backdrop",
+        Transform{glm::vec3{0.0f, 0.0f, -4.0f}, glm::vec3{0.0f}, glm::vec3{10.0f, 10.0f, 1.0f}},
+        greenId);
+
+    scene.renderCamera().position = glm::vec3{0.0f, 0.0f, 4.0f};
+    scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+    scene.renderCamera().fovYDeg = 45.0f;
+
+    RenderConfig cfg;
+    cfg.width = 41;
+    cfg.height = 41;
+    cfg.samplesPerPixel = 1;
+    cfg.maxDepth = 5;
+    cfg.backgroundColor = glm::vec3{0.0f, 0.0f, 0.0f};
+    cfg.useSkyGradient = false;
+    cfg.ambientStrength = 0.0f;
+    cfg.enableRefractions = true;
+    cfg.acesToneMap = false;
+    cfg.threadCount = 2;
+
+    Framebuffer fb;
+    const auto prog = renderBlocking(scene, cfg, fb);
+    REQUIRE(prog.state == RenderState::Completed);
+
+    // Center ray enters front of glass sphere, exits back, and hits emissive green backdrop.
+    const auto centerPixel = fb.sampleLinearPixel(20, 20);
+    REQUIRE(centerPixel.has_value());
+    CHECK(centerPixel->g > 1.0f);
+    CHECK(centerPixel->r < 0.05f);
+    CHECK(centerPixel->b < 0.05f);
+
+    // Off-center ray (non-normal incidence) bends via Snell's law and still transmits green
+    // backdrop.
+    const auto offCenterPixel = fb.sampleLinearPixel(24, 20);
+    REQUIRE(offCenterPixel.has_value());
+    CHECK(offCenterPixel->g > 0.5f);
+    CHECK(offCenterPixel->g > offCenterPixel->r * 5.0f);
+}
+
+TEST_CASE("WhittedCpuEngine exponential distance fog shifts distant geometry toward fogColor",
+          "[render][whitted][fog]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::scene::Framebuffer;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+
+    Scene scene;
+
+    Material redMat;
+    redMat.name = "Emissive Red";
+    redMat.albedo = glm::vec3{1.0f, 0.0f, 0.0f};
+    redMat.emission = glm::vec3{1.0f, 0.0f, 0.0f};
+    const auto redId = scene.addMaterial(redMat);
+
+    // Box front face sits at z = -10 (distance 15 from camera at z = +5).
+    scene.addObject(
+        PrimitiveType::Box, "Distant Wall",
+        Transform{glm::vec3{0.0f, 0.0f, -10.5f}, glm::vec3{0.0f}, glm::vec3{20.0f, 20.0f, 1.0f}},
+        redId);
+
+    scene.renderCamera().position = glm::vec3{0.0f, 0.0f, 5.0f};
+    scene.renderCamera().target = glm::vec3{0.0f, 0.0f, -10.0f};
+
+    RenderConfig cfg;
+    cfg.width = 25;
+    cfg.height = 25;
+    cfg.samplesPerPixel = 1;
+    cfg.maxDepth = 1;
+    cfg.useSkyGradient = false;
+    cfg.ambientStrength = 0.0f;
+    cfg.enableFog = false;
+    cfg.fogDensity = 0.20f;
+    cfg.fogColor = glm::vec3{0.1f, 0.3f, 0.9f};
+    cfg.acesToneMap = false;
+    cfg.threadCount = 1;
+
+    Framebuffer fbClear;
+    REQUIRE(renderBlocking(scene, cfg, fbClear).state == RenderState::Completed);
+    const auto clearPixel = fbClear.sampleLinearPixel(12, 12);
+    REQUIRE(clearPixel.has_value());
+    CHECK(clearPixel->r == Catch::Approx(1.0f).margin(1e-3f));
+    CHECK(clearPixel->b == Catch::Approx(0.0f).margin(1e-3f));
+
+    cfg.enableFog = true;
+    Framebuffer fbFog;
+    REQUIRE(renderBlocking(scene, cfg, fbFog).state == RenderState::Completed);
+    const auto fogPixel = fbFog.sampleLinearPixel(12, 12);
+    REQUIRE(fogPixel.has_value());
+
+    const float expectedFogFactor = 1.0f - std::exp(-cfg.fogDensity * 15.0f);
+    const glm::vec3 expectedColor = glm::mix(*clearPixel, cfg.fogColor, expectedFogFactor);
+    CHECK(fogPixel->r == Catch::Approx(expectedColor.r).margin(1e-2f));
+    CHECK(fogPixel->g == Catch::Approx(expectedColor.g).margin(1e-2f));
+    CHECK(fogPixel->b == Catch::Approx(expectedColor.b).margin(1e-2f));
+    CHECK(fogPixel->b > 0.7f);
+    CHECK(fogPixel->r < 0.3f);
+}
+
+TEST_CASE("WhittedCpuEngine orthographic Render Camera matches ortho framing without distortion",
+          "[render][whitted][orthographic]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::scene::Framebuffer;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::ProjectionType;
+    using rs::scene::Scene;
+
+    Scene scene;
+
+    Material redMat;
+    redMat.emission = glm::vec3{1.0f, 0.0f, 0.0f};
+    const auto redId = scene.addMaterial(redMat);
+
+    Material blueMat;
+    blueMat.emission = glm::vec3{0.0f, 0.0f, 1.0f};
+    const auto blueId = scene.addMaterial(blueMat);
+
+    // Two unit-scale spheres at identical X offsets (-1, +1) but very different Z depths.
+    // Under orthographic projection both project to exact symmetric X screen positions.
+    scene.addObject(PrimitiveType::Sphere, "Near Left Red",
+                    Transform{glm::vec3{-1.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}},
+                    redId);
+    scene.addObject(PrimitiveType::Sphere, "Far Right Blue",
+                    Transform{glm::vec3{1.0f, 0.0f, -12.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}},
+                    blueId);
+
+    auto& cam = scene.renderCamera();
+    cam.projection = ProjectionType::Orthographic;
+    cam.position = glm::vec3{0.0f, 0.0f, 5.0f};
+    cam.target = glm::vec3{0.0f, 0.0f, 0.0f};
+    cam.orthoHalfHeight = 2.0f; // Square aspect => X spans [-2, +2], so x = +/-1 is u = 0.25/0.75.
+
+    RenderConfig cfg;
+    cfg.width = 64;
+    cfg.height = 64;
+    cfg.samplesPerPixel = 1;
+    cfg.maxDepth = 1;
+    cfg.backgroundColor = glm::vec3{0.0f};
+    cfg.useSkyGradient = false;
+    cfg.ambientStrength = 0.0f;
+    cfg.acesToneMap = false;
+    cfg.threadCount = 2;
+
+    Framebuffer fb;
+    const auto prog = renderBlocking(scene, cfg, fb);
+    REQUIRE(prog.state == RenderState::Completed);
+
+    // u = 0.25 -> x = 16 hits Near Left Red; u = 0.75 -> x = 48 hits Far Right Blue; center misses.
+    const auto leftPixel = fb.sampleLinearPixel(16, 32);
+    const auto centerPixel = fb.sampleLinearPixel(32, 32);
+    const auto rightPixel = fb.sampleLinearPixel(48, 32);
+    REQUIRE(leftPixel.has_value());
+    REQUIRE(centerPixel.has_value());
+    REQUIRE(rightPixel.has_value());
+
+    CHECK(leftPixel->r > 0.9f);
+    CHECK(leftPixel->b < 0.05f);
+    CHECK(luminance(*centerPixel) < 0.05f);
+    CHECK(rightPixel->b > 0.9f);
+    CHECK(rightPixel->r < 0.05f);
+}
+
+TEST_CASE("WhittedCpuEngine cooperative cancellation exits cleanly and allows restart",
+          "[render][whitted][cancel]") {
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::Scene;
+
+    const Scene scene = Scene::createDefaultScene();
+    const auto snapshot = SceneSnapshot::buildFromScene(scene);
+
+    Framebuffer fb;
+    auto engineRes = rs::render::createRenderEngine("whitted_cpu");
+    REQUIRE(engineRes.isOk());
+    auto engine = std::move(engineRes.value());
+
+    RenderConfig heavyCfg;
+    heavyCfg.width = 512;
+    heavyCfg.height = 512;
+    heavyCfg.samplesPerPixel = 16;
+    heavyCfg.maxDepth = 6;
+    heavyCfg.tileSize = 16;
+
+    REQUIRE(engine->startRender(snapshot, heavyCfg, fb).isOk());
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    engine->cancel();
+    engine->wait();
+
+    CHECK_FALSE(engine->isRunning());
+    const auto prog = engine->progress();
+    CHECK((prog.state == RenderState::Cancelled || prog.state == RenderState::Completed));
+
+    // Engine must cleanly accept a subsequent render after cancellation.
+    RenderConfig smallCfg;
+    smallCfg.width = 32;
+    smallCfg.height = 24;
+    smallCfg.samplesPerPixel = 1;
+    smallCfg.maxDepth = 2;
+    smallCfg.threadCount = 2;
+    REQUIRE(engine->startRender(snapshot, smallCfg, fb).isOk());
+    engine->wait();
+    CHECK_FALSE(engine->isRunning());
+    CHECK(engine->progress().state == RenderState::Completed);
+}
+
+TEST_CASE("Framebuffer writeTile, copyRgba8, sampleLinearPixel thread safety and ACES tone mapping",
+          "[framebuffer][render]") {
+    using rs::scene::Framebuffer;
+
+    SECTION("ACES filmic tone mapping preserves HDR highlight roll-off and guards NaN/negative") {
+        Framebuffer fb{4, 1};
+        const std::vector<glm::vec3> hdrRow = {
+            glm::vec3{0.5f, 0.5f, 0.5f},
+            glm::vec3{1.0f, 1.0f, 1.0f},
+            glm::vec3{4.0f, 4.0f, 4.0f},
+            glm::vec3{std::numeric_limits<float>::quiet_NaN(), -2.0f,
+                      std::numeric_limits<float>::infinity()},
+        };
+
+        fb.writeTile(0, 0, 4, 1, hdrRow, 1.0f, true);
+
+        std::vector<uint8_t> rgba;
+        uint32_t w = 0;
+        uint32_t h = 0;
+        REQUIRE(fb.copyRgba8(rgba, w, h));
+        REQUIRE(w == 4);
+        REQUIRE(h == 1);
+
+        // ACES must compress HDR smoothly: 0.5 < 1.0 < 4.0 without premature hard clip at 1.0.
+        CHECK(rgba[0] > 0);
+        CHECK(rgba[4] > rgba[0]);
+        CHECK(rgba[4] < 245);
+        CHECK(rgba[8] > rgba[4]);
+        CHECK(rgba[8] <= 255);
+
+        // NaN, negative, and Inf inputs must guard cleanly to 0 with opaque alpha.
+        CHECK(rgba[12] == 0);
+        CHECK(rgba[13] == 0);
+        CHECK(rgba[14] == 0);
+        CHECK(rgba[15] == 255);
+
+        // Exposure scaling changes resolved output cleanly.
+        fb.resolveToRgba8(2.0f, true);
+        std::vector<uint8_t> brighter;
+        REQUIRE(fb.copyRgba8(brighter, w, h));
+        CHECK(brighter[0] > rgba[0]);
+    }
+
+    SECTION("writeTile clips out-of-bounds rectangles safely without corrupting memory") {
+        Framebuffer fb{8, 8};
+        fb.clear(glm::vec3{0.0f});
+        const uint64_t revBefore = fb.revision();
+
+        // Completely out of bounds -> ignored cleanly.
+        const std::vector<glm::vec3> tile(16, glm::vec3{1.0f, 0.0f, 0.0f});
+        fb.writeTile(10, 10, 4, 4, tile, 1.0f, false);
+        CHECK(fb.revision() == revBefore);
+
+        // Partially overhanging right and bottom edges -> clips to [6..7] x [6..7].
+        fb.writeTile(6, 6, 4, 4, tile, 1.0f, false);
+        CHECK(fb.revision() > revBefore);
+
+        const auto inside = fb.sampleLinearPixel(7, 7);
+        const auto outside = fb.sampleLinearPixel(5, 5);
+        REQUIRE(inside.has_value());
+        REQUIRE(outside.has_value());
+        CHECK(inside->r == Catch::Approx(1.0f));
+        CHECK(outside->r == Catch::Approx(0.0f));
+        CHECK_FALSE(fb.sampleLinearPixel(8, 0).has_value());
+    }
+
+    SECTION("Concurrent writeTile writers and copyRgba8/sampleLinearPixel readers are race-free") {
+        constexpr uint32_t kSize = 64;
+        constexpr uint32_t kTile = 16;
+        Framebuffer fb{kSize, kSize};
+        fb.clear(glm::vec3{0.0f});
+
+        std::atomic<bool> writersDone{false};
+        std::vector<std::thread> writers;
+        std::vector<std::thread> readers;
+
+        // 4 writer threads each own a horizontal band of four 16x16 tiles.
+        for (uint32_t band = 0; band < 4; ++band) {
+            writers.emplace_back([&fb, band]() {
+                const uint32_t y0 = band * kTile;
+                std::vector<glm::vec3> tile(static_cast<size_t>(kTile) * kTile);
+                for (uint32_t tx = 0; tx < 4; ++tx) {
+                    const uint32_t x0 = tx * kTile;
+                    const glm::vec3 color{
+                        static_cast<float>(tx + 1) * 0.2f,
+                        static_cast<float>(band + 1) * 0.2f,
+                        0.5f,
+                    };
+                    std::fill(tile.begin(), tile.end(), color);
+                    fb.writeTile(x0, y0, kTile, kTile, tile, 1.0f, true);
+                }
+            });
+        }
+
+        // 2 reader threads continuously snapshot RGBA8 and sample linear pixels concurrently.
+        // Record validation in atomics (Catch2 CHECK macros are not safe to invoke concurrently).
+        std::atomic<bool> readersValid{true};
+        for (uint32_t r = 0; r < 2; ++r) {
+            readers.emplace_back([&fb, &writersDone, &readersValid, r]() {
+                std::vector<uint8_t> scratch;
+                uint32_t w = 0;
+                uint32_t h = 0;
+                uint32_t iter = 0;
+                while (!writersDone.load(std::memory_order_acquire) || iter < 16u) {
+                    if (fb.copyRgba8(scratch, w, h)) {
+                        if (w != kSize || h != kSize ||
+                            scratch.size() != static_cast<size_t>(kSize) * kSize * 4) {
+                            readersValid.store(false, std::memory_order_relaxed);
+                        }
+                    } else {
+                        readersValid.store(false, std::memory_order_relaxed);
+                    }
+                    const auto px = fb.sampleLinearPixel((r * 17u) % kSize, (iter * 7u) % kSize);
+                    if (!px.has_value()) {
+                        readersValid.store(false, std::memory_order_relaxed);
+                    }
+                    ++iter;
+                }
+            });
+        }
+
+        for (auto& t : writers) {
+            t.join();
+        }
+        writersDone.store(true, std::memory_order_release);
+        for (auto& t : readers) {
+            t.join();
+        }
+        CHECK(readersValid.load(std::memory_order_acquire));
+
+        // Verify all 16 tiles landed accurately.
+        for (uint32_t band = 0; band < 4; ++band) {
+            for (uint32_t tx = 0; tx < 4; ++tx) {
+                const auto px = fb.sampleLinearPixel(tx * kTile + 8, band * kTile + 8);
+                REQUIRE(px.has_value());
+                CHECK(px->r == Catch::Approx(static_cast<float>(tx + 1) * 0.2f));
+                CHECK(px->g == Catch::Approx(static_cast<float>(band + 1) * 0.2f));
+                CHECK(px->b == Catch::Approx(0.5f));
+            }
+        }
+    }
+}
+
+TEST_CASE("WhittedCpuEngine sky gradient is continuous across the horizon y = 0", "[render]") {
+    using rs::render::RenderConfig;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::Scene;
+
+    Scene scene;
+    scene.objects().clear();
+    scene.lights().clear();
+    scene.renderCamera().position = glm::vec3{0.0f, 0.0f, 0.0f};
+    scene.renderCamera().target = glm::vec3{0.0f, 0.0f, -1.0f};
+    scene.renderCamera().fovYDeg = 40.0f;
+
+    const auto snapshot = SceneSnapshot::buildFromScene(scene);
+
+    Framebuffer fb;
+    auto engineRes = rs::render::createRenderEngine("whitted_cpu");
+    REQUIRE(engineRes.isOk());
+    auto engine = std::move(engineRes.value());
+
+    RenderConfig cfg;
+    cfg.width = 16;
+    cfg.height = 64;
+    cfg.samplesPerPixel = 1;
+    cfg.useSkyGradient = true;
+    cfg.acesToneMap = false;
+    cfg.threadCount = 2;
+
+    REQUIRE(engine->startRender(snapshot, cfg, fb).isOk());
+    engine->wait();
+
+    // Pixels straddling the horizontal midline (y = 31 just above horizon, y = 32 just below)
+    // must transition smoothly with no step discontinuity.
+    const auto justAbove = fb.sampleLinearPixel(8, 31);
+    const auto justBelow = fb.sampleLinearPixel(8, 32);
+    REQUIRE(justAbove.has_value());
+    REQUIRE(justBelow.has_value());
+    CHECK(glm::length(*justAbove - *justBelow) < 0.05f);
+}
+
+TEST_CASE("WhittedCpuEngine preserves self-emission on reflective surfaces and rejects oversized",
+          "[render]") {
+    using rs::render::RenderConfig;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+
+    Scene scene;
+    scene.objects().clear();
+    scene.lights().clear();
+    scene.renderCamera().position = glm::vec3{0.0f, 0.0f, 3.0f};
+    scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+
+    Material emissiveMirror{};
+    emissiveMirror.name = "Emissive Mirror";
+    emissiveMirror.albedo = glm::vec3{0.0f};
+    emissiveMirror.reflectivity = 1.0f;
+    emissiveMirror.emission = glm::vec3{0.0f, 0.9f, 0.2f};
+    const auto matId = scene.addMaterial(emissiveMirror);
+    scene.addObject(PrimitiveType::Sphere, "Glow",
+                    rs::core::Transform{{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {2.0f, 2.0f, 2.0f}},
+                    matId);
+
+    const auto snapshot = SceneSnapshot::buildFromScene(scene);
+
+    Framebuffer fb;
+    auto engineRes = rs::render::createRenderEngine("whitted_cpu");
+    REQUIRE(engineRes.isOk());
+    auto engine = std::move(engineRes.value());
+
+    RenderConfig cfg;
+    cfg.width = 16;
+    cfg.height = 16;
+    cfg.samplesPerPixel = 1;
+    cfg.useSkyGradient = false;
+    cfg.backgroundColor = glm::vec3{0.0f};
+    cfg.acesToneMap = false;
+    cfg.threadCount = 1;
+
+    REQUIRE(engine->startRender(snapshot, cfg, fb).isOk());
+    engine->wait();
+
+    const auto center = fb.sampleLinearPixel(8, 8);
+    REQUIRE(center.has_value());
+    CHECK(center->g == Catch::Approx(0.9f).margin(1e-3f));
+    CHECK(center->b == Catch::Approx(0.2f).margin(1e-3f));
+
+    // Oversized resolution (> 16384) must fail gracefully via Result::err without throwing.
+    RenderConfig huge = cfg;
+    huge.width = 32768;
+    huge.height = 32768;
+    CHECK(engine->startRender(snapshot, huge, fb).isErr());
+    CHECK_FALSE(engine->isRunning());
+}

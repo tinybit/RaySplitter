@@ -1,0 +1,75 @@
+#pragma once
+
+#include "render/render_engine.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace rs::render::whitted {
+
+/// Multithreaded CPU Whitted-style ray tracer with Blinn-Phong shading, hard shadows (with
+/// transmissive shadow attenuation), recursive mirror reflections, dielectric Snell + Schlick
+/// Fresnel glass refraction, deterministic stratified supersampling, and optional distance fog.
+class WhittedCpuEngine final : public IRenderEngine {
+public:
+    WhittedCpuEngine() = default;
+    ~WhittedCpuEngine() override;
+
+    WhittedCpuEngine(const WhittedCpuEngine&) = delete;
+    WhittedCpuEngine& operator=(const WhittedCpuEngine&) = delete;
+
+    [[nodiscard]] const char* id() const noexcept override { return "whitted_cpu"; }
+    [[nodiscard]] const char* displayName() const noexcept override {
+        return "Whitted CPU (Blinn-Phong)";
+    }
+
+    [[nodiscard]] core::Result<void> startRender(std::shared_ptr<const SceneSnapshot> snapshot,
+                                                 const RenderConfig& config,
+                                                 scene::Framebuffer& targetFramebuffer) override;
+
+    void cancel() noexcept override;
+    void wait() override;
+
+    [[nodiscard]] RenderProgress progress() const override;
+    [[nodiscard]] bool isRunning() const noexcept override {
+        return m_running.load(std::memory_order_acquire);
+    }
+
+private:
+    struct TileRect {
+        uint32_t x0 = 0;
+        uint32_t y0 = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+    };
+
+    void workerLoop(std::shared_ptr<const SceneSnapshot> snapshot, RenderConfig config,
+                    scene::Framebuffer* framebuffer);
+    void joinWorkersLocked();
+
+    std::mutex m_lifecycleMutex;
+    std::vector<std::thread> m_workers;
+    std::vector<TileRect> m_tiles;
+
+    std::atomic<bool> m_running{false};
+    std::atomic<bool> m_cancelRequested{false};
+    std::atomic<uint32_t> m_nextTile{0};
+    std::atomic<uint32_t> m_tilesCompleted{0};
+    std::atomic<uint32_t> m_tilesTotal{0};
+    std::atomic<uint32_t> m_activeWorkers{0};
+    std::atomic<uint64_t> m_raysCast{0};
+
+    mutable std::mutex m_stateMutex;
+    RenderState m_state = RenderState::Idle;
+    std::chrono::steady_clock::time_point m_startTime{};
+    double m_finalElapsedMs = 0.0;
+    std::string m_errorMessage;
+};
+
+} // namespace rs::render::whitted

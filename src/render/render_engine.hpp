@@ -1,0 +1,137 @@
+#pragma once
+
+#include "core/math.hpp"
+#include "core/result.hpp"
+#include "scene/camera.hpp"
+#include "scene/framebuffer.hpp"
+#include "scene/light.hpp"
+#include "scene/material.hpp"
+#include "scene/primitive.hpp"
+#include "scene/scene.hpp"
+
+#include <cstdint>
+#include <glm/glm.hpp>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace rs::render {
+
+enum class RenderState {
+    Idle,
+    Running,
+    Completed,
+    Cancelled,
+    Failed,
+};
+
+struct RenderConfig {
+    uint32_t width = 1280;
+    uint32_t height = 720;
+    uint32_t samplesPerPixel = 4;
+    uint32_t maxDepth = 5;
+    uint32_t tileSize = 32;
+    uint32_t threadCount = 0; // 0 = auto (hardware_concurrency)
+
+    glm::vec3 backgroundColor{0.08f, 0.09f, 0.11f};
+    bool useSkyGradient = true;
+    float ambientStrength = 0.12f;
+
+    bool enableShadows = true;
+    bool enableReflections = true;
+    bool enableRefractions = true;
+
+    bool enableFog = false;
+    float fogDensity = 0.04f;
+    glm::vec3 fogColor{0.10f, 0.12f, 0.16f};
+
+    float exposure = 1.0f;
+    bool acesToneMap = true;
+
+    [[nodiscard]] static RenderConfig fromSceneSettings(const scene::RenderSettings& s) noexcept {
+        RenderConfig cfg{};
+        cfg.width = s.width;
+        cfg.height = s.height;
+        cfg.samplesPerPixel = s.samplesPerPixel;
+        cfg.maxDepth = s.maxDepth;
+        cfg.threadCount = s.threadCount;
+        cfg.backgroundColor = s.backgroundColor;
+        cfg.useSkyGradient = s.useSkyGradient;
+        cfg.ambientStrength = s.ambientStrength;
+        cfg.enableShadows = s.enableShadows;
+        cfg.enableReflections = s.enableReflections;
+        cfg.enableRefractions = s.enableRefractions;
+        cfg.enableFog = s.enableFog;
+        cfg.fogDensity = s.fogDensity;
+        cfg.fogColor = s.fogColor;
+        cfg.exposure = s.exposure;
+        cfg.acesToneMap = s.acesToneMap;
+        return cfg;
+    }
+};
+
+struct RenderProgress {
+    RenderState state = RenderState::Idle;
+    uint32_t tilesCompleted = 0;
+    uint32_t tilesTotal = 0;
+    uint64_t raysCast = 0;
+    double elapsedMs = 0.0;
+    std::string errorMessage;
+
+    [[nodiscard]] float fraction() const noexcept {
+        if (tilesTotal == 0) {
+            return state == RenderState::Completed ? 1.0f : 0.0f;
+        }
+        return static_cast<float>(tilesCompleted) / static_cast<float>(tilesTotal);
+    }
+};
+
+/// Precompiled renderable primitive with cached inverse/normal matrices, world AABB, and resolved
+/// material so ray traversal avoids per-ray matrix inversions and material lookups.
+struct CompiledObject {
+    scene::PrimitiveType primitive = scene::PrimitiveType::Sphere;
+    glm::mat4 modelMatrix{1.0f};
+    glm::mat4 invModelMatrix{1.0f};
+    glm::mat3 normalMatrix{1.0f};
+    core::Aabb worldAabb{};
+    scene::Material material{};
+};
+
+/// Immutable, self-contained render scene frozen when clicking Render.
+/// Safe to read concurrently across worker threads while the user continues browsing the editor.
+struct SceneSnapshot {
+    scene::Camera camera{};
+    std::vector<CompiledObject> objects;
+    std::vector<scene::Light> lights;
+
+    [[nodiscard]] static std::shared_ptr<const SceneSnapshot>
+    buildFromScene(const scene::Scene& scene);
+};
+
+/// Pluggable ray-tracing engine boundary (Render-Delegate seam).
+/// Zero SDL, ImGui, or viewport GPU dependencies; writes tiles asynchronously into a Framebuffer.
+class IRenderEngine {
+public:
+    virtual ~IRenderEngine() = default;
+
+    [[nodiscard]] virtual const char* id() const noexcept = 0;
+    [[nodiscard]] virtual const char* displayName() const noexcept = 0;
+
+    /// Launches an asynchronous render into `targetFramebuffer` (which must outlive the render
+    /// until `wait()` completes). Returns error if inputs are invalid or a render is already
+    /// active.
+    [[nodiscard]] virtual core::Result<void>
+    startRender(std::shared_ptr<const SceneSnapshot> snapshot, const RenderConfig& config,
+                scene::Framebuffer& targetFramebuffer) = 0;
+
+    /// Requests cooperative cancellation of an active render (non-blocking).
+    virtual void cancel() noexcept = 0;
+
+    /// Blocks until any active worker threads finish and joins them cleanly.
+    virtual void wait() = 0;
+
+    [[nodiscard]] virtual RenderProgress progress() const = 0;
+    [[nodiscard]] virtual bool isRunning() const noexcept = 0;
+};
+
+} // namespace rs::render
