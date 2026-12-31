@@ -1268,3 +1268,113 @@ TEST_CASE("WhittedCpuEngine thin-lens Depth of Field blurs out-of-focus edge and
     CHECK(outOfFocusDiff > 1.0f);
     CHECK(outOfFocusDiff > inFocusDiff * 5.0f);
 }
+
+TEST_CASE("WhittedCpuEngine Film-Tile Splatting eliminates Mitchell negative-lobe speckles and "
+          "stays bit-exact across threads",
+          "[render][whitted][aa][splat]") {
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::scene::Framebuffer;
+    using rs::scene::ReconstructionFilter;
+    using rs::scene::SamplePattern;
+    using rs::scene::Scene;
+
+    const Scene scene = Scene::createDefaultScene();
+
+    RenderConfig cfg;
+    cfg.width = 320;
+    cfg.height = 200;
+    cfg.samplesPerPixel = 16;
+    cfg.samplePattern = SamplePattern::R2QuasiRandom;
+    cfg.reconstructionFilter = ReconstructionFilter::Mitchell;
+    cfg.filterRadius = 1.5f;
+    cfg.adaptiveSampling = true;
+    cfg.minAdaptiveSamples = 4;
+    cfg.adaptiveThreshold = 0.015f;
+    cfg.maxDepth = 5;
+    cfg.tileSize = 16; // Force many cross-tile filter seams.
+    cfg.threadCount = 4;
+
+    Framebuffer fb4;
+    const auto prog4 = renderBlocking(scene, cfg, fb4);
+    REQUIRE(prog4.state == RenderState::Completed);
+
+    // 1. Verify bit-for-bit determinism across 1 thread vs 4 threads with cross-tile splatting.
+    cfg.threadCount = 1;
+    Framebuffer fb1;
+    const auto prog1 = renderBlocking(scene, cfg, fb1);
+    REQUIRE(prog1.state == RenderState::Completed);
+    CHECK(prog1.raysCast == prog4.raysCast);
+
+    std::vector<uint8_t> rgba1;
+    std::vector<uint8_t> rgba4;
+    uint32_t w1 = 0, h1 = 0, w4 = 0, h4 = 0;
+    REQUIRE(fb1.copyRgba8(rgba1, w1, h1));
+    REQUIRE(fb4.copyRgba8(rgba4, w4, h4));
+    CHECK(w1 == w4);
+    CHECK(h1 == h4);
+    CHECK(rgba1 == rgba4);
+
+    // 2. Verify ZERO isolated single-pixel speckle dots inside smooth regions under Mitchell +
+    // Adaptive AA (previously caused catastrophic weightSum cancellation on ~0.1% of pixels).
+    uint32_t smoothSpeckles = 0;
+    for (uint32_t y = 1; y + 1 < h4; ++y) {
+        for (uint32_t x = 1; x + 1 < w4; ++x) {
+            const size_t o = (static_cast<size_t>(y) * w4 + x) * 4u;
+            const size_t oL = o - 4u;
+            const size_t oR = o + 4u;
+            const size_t oU = o - static_cast<size_t>(w4) * 4u;
+            const size_t oD = o + static_cast<size_t>(w4) * 4u;
+
+            int nbSpread = 0;
+            for (size_t ch = 0; ch < 3; ++ch) {
+                const int a = rgba4[oL + ch];
+                const int b = rgba4[oR + ch];
+                const int c = rgba4[oU + ch];
+                const int d = rgba4[oD + ch];
+                const int sp = std::max({a, b, c, d}) - std::min({a, b, c, d});
+                nbSpread = std::max(nbSpread, sp);
+            }
+            if (nbSpread <= 15) {
+                float maxDev = 0.0f;
+                for (size_t ch = 0; ch < 3; ++ch) {
+                    const float avg = 0.25f * static_cast<float>(rgba4[oL + ch] + rgba4[oR + ch] +
+                                                                 rgba4[oU + ch] + rgba4[oD + ch]);
+                    maxDev = std::max(maxDev, std::abs(static_cast<float>(rgba4[o + ch]) - avg));
+                }
+                if (maxDev > 25.0f) {
+                    ++smoothSpeckles;
+                }
+            }
+        }
+    }
+    CHECK(smoothSpeckles == 0u);
+
+    // 3. Verify exact constant-color reproduction across borders & corners under Mitchell.
+    Scene flatScene;
+    RenderConfig flatCfg;
+    flatCfg.width = 48;
+    flatCfg.height = 48;
+    flatCfg.samplesPerPixel = 8;
+    flatCfg.reconstructionFilter = ReconstructionFilter::Mitchell;
+    flatCfg.filterRadius = 1.5f;
+    flatCfg.adaptiveSampling = true;
+    flatCfg.minAdaptiveSamples = 4;
+    flatCfg.useSkyGradient = false;
+    flatCfg.backgroundColor = glm::vec3{0.25f, 0.50f, 0.75f};
+    flatCfg.acesToneMap = false;
+    flatCfg.tileSize = 16;
+    flatCfg.threadCount = 4;
+
+    Framebuffer fbFlat;
+    REQUIRE(renderBlocking(flatScene, flatCfg, fbFlat).state == RenderState::Completed);
+    for (uint32_t y = 0; y < flatCfg.height; ++y) {
+        for (uint32_t x = 0; x < flatCfg.width; ++x) {
+            const auto px = fbFlat.sampleLinearPixel(x, y);
+            REQUIRE(px.has_value());
+            CHECK(px->r == Catch::Approx(0.25f).margin(1e-4f));
+            CHECK(px->g == Catch::Approx(0.50f).margin(1e-4f));
+            CHECK(px->b == Catch::Approx(0.75f).margin(1e-4f));
+        }
+    }
+}

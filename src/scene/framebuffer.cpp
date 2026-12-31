@@ -168,6 +168,48 @@ void Framebuffer::writeTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uint32
     }
 }
 
+void Framebuffer::writeMaskedTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uint32_t tileHeight,
+                                  std::span<const glm::vec3> linearTile,
+                                  std::span<const uint8_t> writeMask, float exposure,
+                                  bool acesToneMap) {
+    std::scoped_lock lock(m_mutex);
+    if (tileWidth == 0 || tileHeight == 0 || m_width == 0 || m_height == 0 || x0 >= m_width ||
+        y0 >= m_height || linearTile.empty() || writeMask.empty()) {
+        return;
+    }
+
+    const uint32_t copyWidth = std::min(tileWidth, m_width - x0);
+    const uint32_t copyHeight = std::min(tileHeight, m_height - y0);
+    const float safeExposure = sanitizeExposure(exposure);
+
+    bool wroteAny = false;
+    for (uint32_t ty = 0; ty < copyHeight; ++ty) {
+        const size_t tileRowOffset = static_cast<size_t>(ty) * static_cast<size_t>(tileWidth);
+        if (tileRowOffset >= linearTile.size() || tileRowOffset >= writeMask.size()) {
+            break;
+        }
+        const size_t maxCols =
+            std::min({static_cast<size_t>(copyWidth), linearTile.size() - tileRowOffset,
+                      writeMask.size() - tileRowOffset});
+        const size_t fbRowOffset =
+            static_cast<size_t>(y0 + ty) * static_cast<size_t>(m_width) + static_cast<size_t>(x0);
+        for (size_t tx = 0; tx < maxCols; ++tx) {
+            if (writeMask[tileRowOffset + tx] == 0u) {
+                continue;
+            }
+            const glm::vec3& linearRgb = linearTile[tileRowOffset + tx];
+            const size_t fbIdx = fbRowOffset + tx;
+            m_linearRgb[fbIdx] = linearRgb;
+            encodePixelToRgba8(&m_rgba8[fbIdx * 4], linearRgb, safeExposure, acesToneMap);
+            wroteAny = true;
+        }
+    }
+
+    if (wroteAny) {
+        bumpRevision();
+    }
+}
+
 void Framebuffer::resolveToRgba8(float exposure, bool acesToneMap) {
     std::scoped_lock lock(m_mutex);
     const float safeExposure = sanitizeExposure(exposure);
