@@ -161,9 +161,82 @@ core::Result<void> EditorApp::init(const AppLaunchOptions& options) {
 
     m_running = true;
 
+    // Install synchronous event watch so live OS window resizing on macOS/Windows renders frames
+    // continuously while SDL_PollEvent() is blocked in AppKit/Win32's modal resize loop.
+    m_eventWatchRegistered = SDL_AddEventWatch(&EditorApp::onSdlEventWatch, this);
+
     core::logInfo("Editor",
                   std::string("Initialized RaySplitter with backend: ") + m_backend->name());
     return core::Result<void>::ok();
+}
+
+bool SDLCALL EditorApp::onSdlEventWatch(void* userdata, SDL_Event* event) {
+    auto* self = static_cast<EditorApp*>(userdata);
+    if (self == nullptr || event == nullptr || !self->m_running || self->m_inFrame ||
+        !SDL_IsMainThread()) {
+        return true;
+    }
+
+    switch (event->type) {
+    case SDL_EVENT_WINDOW_MOVED:
+    case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
+        if (self->m_backend) {
+            self->m_backend->processEvent(*event);
+        }
+        break;
+
+    case SDL_EVENT_WINDOW_RESIZED:
+        if (self->m_backend) {
+            self->m_backend->processEvent(*event);
+        }
+        self->renderFrame(true);
+        break;
+
+    case SDL_EVENT_WINDOW_EXPOSED:
+        // SDL3 emits EXPOSED with data1 == 1 at 60 Hz during modal OS live resize / drag loops
+        // on macOS and Windows while SDL_PollEvent() is blocked.
+        if (event->window.data1 == 1) {
+            self->renderFrame(true);
+        }
+        break;
+
+    default:
+        break;
+    }
+
+    return true;
+}
+
+void EditorApp::renderFrame(bool isLiveResize) {
+    if (!m_running || !m_backend || m_window == nullptr || m_inFrame) {
+        return;
+    }
+
+    // Pause rendering only when the main window is minimized and no separate Render Output
+    // window is open (so minimizing the editor never freezes a detached Render Output window).
+    if ((SDL_GetWindowFlags(m_window) & SDL_WINDOW_MINIMIZED) != 0 && !m_renderPanel.isOpen()) {
+        if (!isLiveResize) {
+            SDL_Delay(16);
+        }
+        return;
+    }
+
+    m_inFrame = true;
+    m_backend->beginFrame();
+
+    if (!isLiveResize) {
+        processNativeMenuCommands();
+        handleGlobalShortcuts();
+    }
+    drawMainMenuBar();
+    drawDockspaceAndPanels();
+    drawStatusBar();
+    if (!isLiveResize) {
+        syncNativeMenuState();
+    }
+
+    m_backend->endFrame();
+    m_inFrame = false;
 }
 
 int EditorApp::run() {
@@ -178,24 +251,7 @@ int EditorApp::run() {
         }
 
         processCompletedFileDialogs();
-
-        // Pause rendering only when the main window is minimized and no separate Render Output
-        // window is open (so minimizing the editor never freezes a detached Render Output window).
-        if ((SDL_GetWindowFlags(m_window) & SDL_WINDOW_MINIMIZED) != 0 && !m_renderPanel.isOpen()) {
-            SDL_Delay(16);
-            continue;
-        }
-
-        m_backend->beginFrame();
-
-        processNativeMenuCommands();
-        handleGlobalShortcuts();
-        drawMainMenuBar();
-        drawDockspaceAndPanels();
-        drawStatusBar();
-        syncNativeMenuState();
-
-        m_backend->endFrame();
+        renderFrame(false);
     }
 
     return 0;
@@ -203,6 +259,10 @@ int EditorApp::run() {
 
 void EditorApp::shutdown() {
     m_running = false;
+    if (m_eventWatchRegistered) {
+        SDL_RemoveEventWatch(&EditorApp::onSdlEventWatch, this);
+        m_eventWatchRegistered = false;
+    }
     m_nativeMenu.shutdown();
     // Stop and join ray-tracer worker threads before tearing down the viewport backend / GPU.
     m_renderPanel.shutdown();

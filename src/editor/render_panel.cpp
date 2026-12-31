@@ -13,6 +13,7 @@
 #include <glm/gtc/type_ptr.hpp>
 #include <imgui.h>
 #include <optional>
+#include <SDL3/SDL.h>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -21,12 +22,15 @@ namespace rs::editor {
 
 namespace {
 
-constexpr float kMinZoom = 0.1f;
+constexpr float kMinZoom = 0.02f;
+constexpr float kMinFitScale = 0.005f;
 constexpr float kMaxZoom = 16.0f;
 constexpr float kZoomStepBase = 1.15f;
 constexpr float kCanvasPaddingPx = 16.0f;
 constexpr float kMinVisibleImageMarginPx = 32.0f;
 constexpr float kPixelHighlightMinScale = 4.0f;
+constexpr int kMinRenderWindowWidth = 600;
+constexpr int kMinRenderWindowHeight = 400;
 constexpr int kMinRenderDim = 16;
 constexpr int kMaxRenderDim = 16384;
 constexpr int64_t kLiveUploadIntervalMs = 65;
@@ -823,6 +827,7 @@ void RenderPanel::shutdown() {
     }
     m_displayTexture = {};
     m_uploadedRevision = 0;
+    m_configuredWindowId = 0;
     m_lastTextureUploadTime = {};
 }
 
@@ -907,6 +912,7 @@ bool RenderPanel::draw(scene::Scene& scene, scene::UndoStack& undoStack,
                        gfx::IViewportBackend& backend, bool& outRequestSavePng) {
     outRequestSavePng = false;
     if (!m_open) {
+        m_configuredWindowId = 0;
         flushPendingUndo(scene, undoStack);
         return false;
     }
@@ -938,9 +944,26 @@ bool RenderPanel::draw(scene::Scene& scene, scene::UndoStack& undoStack,
     if (!ImGui::Begin("Render Output", &m_open, windowFlags)) {
         ImGui::End();
         if (!m_open) {
+            m_configuredWindowId = 0;
             flushPendingUndo(scene, undoStack);
         }
         return false;
+    }
+
+    // Enforce a clean OS-level minimum window size on the detached Render Output window so
+    // shrinking never collapses or overlaps the toolbar controls.
+    if (multiViewport) {
+        const ImGuiViewport* vp = ImGui::GetWindowViewport();
+        if (vp != nullptr && vp != ImGui::GetMainViewport() && vp->PlatformHandle != nullptr) {
+            const auto windowId =
+                static_cast<SDL_WindowID>(reinterpret_cast<intptr_t>(vp->PlatformHandle));
+            if (windowId != 0 && windowId != m_configuredWindowId) {
+                if (SDL_Window* sdlWin = SDL_GetWindowFromID(windowId)) {
+                    SDL_SetWindowMinimumSize(sdlWin, kMinRenderWindowWidth, kMinRenderWindowHeight);
+                    m_configuredWindowId = windowId;
+                }
+            }
+        }
     }
 
     syncTextureIfNeeded(backend);
@@ -1074,14 +1097,16 @@ bool RenderPanel::draw(scene::Scene& scene, scene::UndoStack& undoStack,
             const float imgH = static_cast<float>(m_textureHeight);
             const float padW = std::max(1.0f, canvasW - kCanvasPaddingPx);
             const float padH = std::max(1.0f, canvasH - kCanvasPaddingPx);
+            // Uniform aspect-ratio-locked scale so complete or partially rendered images fit
+            // cleanly inside any window size (from 320x240 up to 16K) without distortion.
             const float fitScale =
-                std::clamp(std::min(padW / imgW, padH / imgH), kMinZoom, kMaxZoom);
+                std::clamp(std::min(padW / imgW, padH / imgH), kMinFitScale, kMaxZoom);
 
             if (m_fitToWindow) {
                 m_zoom = fitScale;
                 m_panOffset = glm::vec2{0.0f};
             } else {
-                m_zoom = std::clamp(m_zoom, kMinZoom, kMaxZoom);
+                m_zoom = std::clamp(m_zoom, std::min(kMinZoom, fitScale), kMaxZoom);
             }
 
             // Capture pointer events inside the canvas so Left/Middle drag pans the image rather
@@ -1096,7 +1121,8 @@ bool RenderPanel::draw(scene::Scene& scene, scene::UndoStack& undoStack,
             if (canvasHovered && std::abs(io.MouseWheel) > 1e-4f) {
                 const float prevScale = m_fitToWindow ? fitScale : m_zoom;
                 const float zoomFactor = std::pow(kZoomStepBase, io.MouseWheel);
-                const float nextScale = std::clamp(prevScale * zoomFactor, kMinZoom, kMaxZoom);
+                const float nextScale =
+                    std::clamp(prevScale * zoomFactor, std::min(kMinZoom, fitScale), kMaxZoom);
 
                 // Keep the pixel beneath the cursor stationary as zoom changes.
                 const glm::vec2 prevPan = m_fitToWindow ? glm::vec2{0.0f} : m_panOffset;

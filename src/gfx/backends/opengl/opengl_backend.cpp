@@ -1,6 +1,7 @@
 #include "gfx/backends/opengl/opengl_backend.hpp"
 
 #include "core/log.hpp"
+#include "gfx/backends/opengl/gl_live_resize.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +23,32 @@ namespace {
 
 constexpr size_t kMaxPreviewLights = 8;
 constexpr size_t kInitialLineBufferCapacity = 4096;
+
+using PlatformCreateWindowFn = void (*)(ImGuiViewport*);
+using PlatformRenderWindowFn = void (*)(ImGuiViewport*, void*);
+
+PlatformCreateWindowFn sOrigPlatformCreateWindow = nullptr;
+PlatformRenderWindowFn sOrigPlatformRenderWindow = nullptr;
+
+void wrappedPlatformCreateWindow(ImGuiViewport* viewport) {
+    if (sOrigPlatformCreateWindow != nullptr) {
+        sOrigPlatformCreateWindow(viewport);
+    }
+    if (viewport != nullptr && viewport->PlatformHandle != nullptr) {
+        const auto windowId =
+            static_cast<SDL_WindowID>(reinterpret_cast<intptr_t>(viewport->PlatformHandle));
+        if (SDL_Window* sdlWindow = SDL_GetWindowFromID(windowId)) {
+            configureWindowForLiveResize(sdlWindow);
+        }
+    }
+}
+
+void wrappedPlatformRenderWindow(ImGuiViewport* viewport, void* renderArg) {
+    if (sOrigPlatformRenderWindow != nullptr) {
+        sOrigPlatformRenderWindow(viewport, renderArg);
+    }
+    flushCurrentGlContextUpdate();
+}
 
 constexpr std::string_view kMeshVertexShader = R"GLSL(
 #version 410 core
@@ -486,6 +513,14 @@ core::Result<void> OpenGLBackend::init(SDL_Window* window) {
         shutdown();
         return core::Result<void>::err("ImGui_ImplSDL3_InitForOpenGL failed");
     }
+    configureWindowForLiveResize(m_window);
+    if ((io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0) {
+        ImGuiPlatformIO& platformIo = ImGui::GetPlatformIO();
+        sOrigPlatformCreateWindow = platformIo.Platform_CreateWindow;
+        sOrigPlatformRenderWindow = platformIo.Platform_RenderWindow;
+        platformIo.Platform_CreateWindow = wrappedPlatformCreateWindow;
+        platformIo.Platform_RenderWindow = wrappedPlatformRenderWindow;
+    }
     if (!ImGui_ImplOpenGL3_Init("#version 410 core")) {
         shutdown();
         return core::Result<void>::err("ImGui_ImplOpenGL3_Init failed");
@@ -573,6 +608,8 @@ void OpenGLBackend::shutdown() {
         if (io.BackendPlatformUserData != nullptr) {
             ImGui_ImplSDL3_Shutdown();
         }
+        sOrigPlatformCreateWindow = nullptr;
+        sOrigPlatformRenderWindow = nullptr;
         ImGui::DestroyContext();
     }
 
@@ -617,6 +654,7 @@ void OpenGLBackend::endFrame() {
 
     if (mainVisible) {
         SDL_GL_MakeCurrent(m_window, m_glContext);
+        flushCurrentGlContextUpdate();
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         glDisable(GL_SCISSOR_TEST);
         glViewport(0, 0, pixelWidth, pixelHeight);

@@ -40,6 +40,9 @@ public:
     void shutdown();
 
 private:
+    static bool SDLCALL onSdlEventWatch(void* userdata, SDL_Event* event);
+
+    void renderFrame(bool isLiveResize);
     void handleSdlEvent(const SDL_Event& event);
     void handleGlobalShortcuts();
     void processNativeMenuCommands();
@@ -69,7 +72,9 @@ private:
     SDL_Window* m_window = nullptr;
     std::unique_ptr<gfx::IViewportBackend> m_backend;
     bool m_sdlInitialized = false;
+    bool m_eventWatchRegistered = false;
     bool m_running = false;
+    bool m_inFrame = false;
     bool m_dockLayoutInitialized = false;
 
     scene::Scene m_scene;

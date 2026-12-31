@@ -277,11 +277,19 @@ add_library(rs_imgui_opengl3 STATIC
 )
 target_link_libraries(rs_imgui_opengl3 PUBLIC rs_imgui)
 
+set(RS_GFX_OPENGL_PLATFORM_SOURCES)
+if(APPLE)
+    list(APPEND RS_GFX_OPENGL_PLATFORM_SOURCES src/gfx/backends/opengl/macos_gl_resize.mm)
+else()
+    list(APPEND RS_GFX_OPENGL_PLATFORM_SOURCES src/gfx/backends/opengl/gl_live_resize_stub.cpp)
+endif()
+
 add_library(rs_gfx_opengl STATIC
     src/gfx/backends/opengl/gl_resources.cpp
     src/gfx/backends/opengl/primitive_meshes.cpp
     src/gfx/backends/opengl/opengl_backend.cpp
     src/gfx/factory.cpp
+    ${RS_GFX_OPENGL_PLATFORM_SOURCES}
 )
 target_link_libraries(rs_gfx_opengl PUBLIC
     rs_gfx_api
@@ -291,6 +299,10 @@ target_link_libraries(rs_gfx_opengl PUBLIC
     OpenGL::GL
 )
 if(APPLE)
+    set_source_files_properties(src/gfx/backends/opengl/macos_gl_resize.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
+    )
+    target_link_libraries(rs_gfx_opengl PRIVATE "-framework Cocoa")
     target_compile_definitions(rs_gfx_opengl PRIVATE GL_SILENCE_DEPRECATION)
 endif()
 rs_apply_warnings(rs_gfx_opengl)

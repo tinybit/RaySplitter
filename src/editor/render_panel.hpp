@@ -78,6 +78,7 @@ private:
 
     bool m_open = false;
     bool m_requestFocus = false;
+    uint32_t m_configuredWindowId = 0;
     std::vector<render::RenderEngineInfo> m_engines;
     size_t m_selectedEngineIndex = 0;
 
