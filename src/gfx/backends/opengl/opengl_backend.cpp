@@ -959,7 +959,7 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
             const float fbScale =
                 (io.DisplayFramebufferScale.x > 0.0f) ? io.DisplayFramebufferScale.x : 1.0f;
             drawThickLines(viewProj, m_cageLineScratch, target.width(), target.height(),
-                           2.2f * fbScale);
+                           2.0f * fbScale);
         }
     }
 
@@ -1360,15 +1360,18 @@ void OpenGLBackend::appendSelectedObjectCageLines(std::vector<LineVertex>& lines
     switch (obj.primitive) {
     case scene::PrimitiveType::Box: {
         constexpr float h = 0.5015f;
+        // Keep bottom y flush at -0.4995 so a box resting on y=0 never clips beneath Ground Plane.
+        constexpr float yBot = -0.4995f;
+        constexpr float yTop = 0.5010f;
         const std::array<glm::vec3, 8> c = {{
-            {-h, -h, -h},
-            {h, -h, -h},
-            {h, -h, h},
-            {-h, -h, h},
-            {-h, h, -h},
-            {h, h, -h},
-            {h, h, h},
-            {-h, h, h},
+            {-h, yBot, -h},
+            {h, yBot, -h},
+            {h, yBot, h},
+            {-h, yBot, h},
+            {-h, yTop, -h},
+            {h, yTop, -h},
+            {h, yTop, h},
+            {-h, yTop, h},
         }};
         // 12 crisp outer edges
         for (int i = 0; i < 4; ++i) {
@@ -1380,20 +1383,20 @@ void OpenGLBackend::appendSelectedObjectCageLines(std::vector<LineVertex>& lines
         }
         // Clean 2x2 center crosshairs on all 6 faces (3 orthogonal loops: x=0, y=0, z=0) so Top,
         // Front, Right, and Perspective views clearly show interior structure and rotation.
-        pushLocalLine({0, -h, -h}, {0, -h, h}, kSecondary);
-        pushLocalLine({0, h, -h}, {0, h, h}, kSecondary);
-        pushLocalLine({0, -h, -h}, {0, h, -h}, kSecondary);
-        pushLocalLine({0, -h, h}, {0, h, h}, kSecondary);
+        pushLocalLine({0, yBot, -h}, {0, yBot, h}, kSecondary);
+        pushLocalLine({0, yTop, -h}, {0, yTop, h}, kSecondary);
+        pushLocalLine({0, yBot, -h}, {0, yTop, -h}, kSecondary);
+        pushLocalLine({0, yBot, h}, {0, yTop, h}, kSecondary);
 
         pushLocalLine({-h, 0, -h}, {h, 0, -h}, kSecondary);
         pushLocalLine({h, 0, -h}, {h, 0, h}, kSecondary);
         pushLocalLine({h, 0, h}, {-h, 0, h}, kSecondary);
         pushLocalLine({-h, 0, h}, {-h, 0, -h}, kSecondary);
 
-        pushLocalLine({-h, -h, 0}, {h, -h, 0}, kSecondary);
-        pushLocalLine({-h, h, 0}, {h, h, 0}, kSecondary);
-        pushLocalLine({-h, -h, 0}, {-h, h, 0}, kSecondary);
-        pushLocalLine({h, -h, 0}, {h, h, 0}, kSecondary);
+        pushLocalLine({-h, yBot, 0}, {h, yBot, 0}, kSecondary);
+        pushLocalLine({-h, yTop, 0}, {h, yTop, 0}, kSecondary);
+        pushLocalLine({-h, yBot, 0}, {-h, yTop, 0}, kSecondary);
+        pushLocalLine({h, yBot, 0}, {h, yTop, 0}, kSecondary);
         break;
     }
 
@@ -1434,46 +1437,50 @@ void OpenGLBackend::appendSelectedObjectCageLines(std::vector<LineVertex>& lines
     }
 
     case scene::PrimitiveType::Cylinder: {
-        constexpr float r = 0.502f;
-        constexpr float h = 0.5015f;
+        constexpr float r = 0.503f;
+        constexpr float yBot = -0.4995f;
+        constexpr float yTop = 0.5010f;
         constexpr int kSegs = 48;
         // Top, bottom, and equator circles
-        pushLocalCircle({0, h, 0}, {1, 0, 0}, {0, 0, 1}, r, kSegs, kPrimary);
-        pushLocalCircle({0, -h, 0}, {1, 0, 0}, {0, 0, 1}, r, kSegs, kPrimary);
+        pushLocalCircle({0, yTop, 0}, {1, 0, 0}, {0, 0, 1}, r, kSegs, kPrimary);
+        pushLocalCircle({0, yBot, 0}, {1, 0, 0}, {0, 0, 1}, r, kSegs, kPrimary);
         pushLocalCircle({0, 0, 0}, {1, 0, 0}, {0, 0, 1}, r, kSegs, kSecondary);
         // 8 clean vertical ribs
         for (int i = 0; i < 8; ++i) {
             const float ang = (2.0f * core::kPi * static_cast<float>(i)) / 8.0f;
             const float x = std::cos(ang) * r;
             const float z = std::sin(ang) * r;
-            pushLocalLine({x, -h, z}, {x, h, z}, (i % 2 == 0) ? kPrimary : kSecondary);
+            pushLocalLine({x, yBot, z}, {x, yTop, z}, (i % 2 == 0) ? kPrimary : kSecondary);
         }
         // Cap diameter crosshairs so Y-axis spin is unmistakable in Top orthographic view
-        pushLocalLine({-r, h, 0}, {r, h, 0}, kSecondary);
-        pushLocalLine({0, h, -r}, {0, h, r}, kSecondary);
-        pushLocalLine({-r, -h, 0}, {r, -h, 0}, kSecondary);
-        pushLocalLine({0, -h, -r}, {0, -h, r}, kSecondary);
+        pushLocalLine({-r, yTop, 0}, {r, yTop, 0}, kSecondary);
+        pushLocalLine({0, yTop, -r}, {0, yTop, r}, kSecondary);
+        pushLocalLine({-r, yBot, 0}, {r, yBot, 0}, kSecondary);
+        pushLocalLine({0, yBot, -r}, {0, yBot, r}, kSecondary);
         break;
     }
 
     case scene::PrimitiveType::Cone: {
-        constexpr float r = 0.502f;
-        constexpr float h = 0.5015f;
+        constexpr float r = 0.504f;
+        // Keep base y slightly above -0.5 so a cone resting on Ground Plane (y=0) stays visible in
+        // Top and Perspective views instead of being depth-occluded beneath the floor.
+        constexpr float yBot = -0.499f;
+        constexpr float yTop = 0.502f;
         constexpr int kSegs = 48;
-        const glm::vec3 apex{0.0f, h, 0.0f};
+        const glm::vec3 apex{0.0f, yTop, 0.0f};
         // Base circle + mid-height circle
-        pushLocalCircle({0, -h, 0}, {1, 0, 0}, {0, 0, 1}, r, kSegs, kPrimary);
+        pushLocalCircle({0, yBot, 0}, {1, 0, 0}, {0, 0, 1}, r, kSegs, kPrimary);
         pushLocalCircle({0, 0.0f, 0}, {1, 0, 0}, {0, 0, 1}, r * 0.5f, kSegs, kSecondary);
         // 8 slant ribs from base to apex (clearly show spin in Top & side views)
         for (int i = 0; i < 8; ++i) {
             const float ang = (2.0f * core::kPi * static_cast<float>(i)) / 8.0f;
             const float x = std::cos(ang) * r;
             const float z = std::sin(ang) * r;
-            pushLocalLine({x, -h, z}, apex, (i % 2 == 0) ? kPrimary : kSecondary);
+            pushLocalLine({x, yBot, z}, apex, (i % 2 == 0) ? kPrimary : kSecondary);
         }
         // Base crosshairs
-        pushLocalLine({-r, -h, 0}, {r, -h, 0}, kSecondary);
-        pushLocalLine({0, -h, -r}, {0, -h, r}, kSecondary);
+        pushLocalLine({-r, yBot, 0}, {r, yBot, 0}, kSecondary);
+        pushLocalLine({0, yBot, -r}, {0, yBot, r}, kSecondary);
         break;
     }
     }
