@@ -259,6 +259,8 @@ void QuadViewport::cancelActiveInteractions() noexcept {
     }
     m_gizmoWasUsing = false;
     m_orthoRotDragging = false;
+    m_scaleDragging = false;
+    m_scaleDragAxis = -1;
     m_preDragSnapshot.reset();
     m_leftPanArmedSlot.reset();
     m_leftPanActive = false;
@@ -421,6 +423,17 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
 
     if (m_orthoRotDragging && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
         m_orthoRotDragging = false;
+        if (m_preDragSnapshot.has_value()) {
+            if (*m_preDragSnapshot != scene) {
+                undoStack.pushUndoState(std::move(*m_preDragSnapshot), "Transform");
+            }
+            m_preDragSnapshot.reset();
+        }
+    }
+
+    if (m_scaleDragging && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        m_scaleDragging = false;
+        m_scaleDragAxis = -1;
         if (m_preDragSnapshot.has_value()) {
             if (*m_preDragSnapshot != scene) {
                 undoStack.pushUndoState(std::move(*m_preDragSnapshot), "Transform");
@@ -608,8 +621,10 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
 
     bool sceneMutated = false;
 
-    const bool gizmoActiveBefore = m_gizmoWasUsing || m_orthoRotDragging;
-    const uint32_t activeGizmoOwner = m_orthoRotDragging ? m_orthoRotOwnerSlot : m_gizmoOwnerSlot;
+    const bool gizmoActiveBefore = m_gizmoWasUsing || m_orthoRotDragging || m_scaleDragging;
+    const uint32_t activeGizmoOwner =
+        m_scaleDragging ? m_scaleOwnerSlot
+                        : (m_orthoRotDragging ? m_orthoRotOwnerSlot : m_gizmoOwnerSlot);
     const bool leftPanOwnsOtherPane =
         m_leftPanActive && m_leftPanArmedSlot.has_value() && (*m_leftPanArmedSlot != slot);
     // Strictly one pane owns gizmo interaction at a time (hovered pane when idle, or active drag
@@ -629,8 +644,9 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
                                          allowGizmoInteraction, gizmoOver);
     }
 
-    const bool gizmoUsing = gizmoDrawn && (ImGuizmo::IsUsingAny() || m_orthoRotDragging);
-    const bool gizmoActiveAfter = m_gizmoWasUsing || m_orthoRotDragging;
+    const bool gizmoUsing =
+        gizmoDrawn && (ImGuizmo::IsUsingAny() || m_orthoRotDragging || m_scaleDragging);
+    const bool gizmoActiveAfter = m_gizmoWasUsing || m_orthoRotDragging || m_scaleDragging;
 
     // Arm 1-finger Left-drag viewport pan when a clean click starts inside this pane outside any
     // gizmo handle. Short clicks (< 4 px) fall through to CPU ray-picking on release.
@@ -905,6 +921,14 @@ bool QuadViewport::drawGizmoForPane(uint32_t slot, const ViewportPaneState& pane
     if (selection.kind == scene::SelectionKind::RenderCamera &&
         ((slot == 3 && pane.lockToRenderCamera) || m_tool == GizmoTool::Scale)) {
         return false;
+    }
+
+    // Use our native fixed-size Scale gizmo across all viewports so handles stay a constant,
+    // predictable screen length (never stretching off-screen or exploding when grabbed near
+    // center).
+    if (m_tool == GizmoTool::Scale) {
+        return drawScaleGizmo(slot, pane, activeCam, imageMin, imageSize, scene, selection,
+                              undoStack, allowInteraction, outGizmoHovered);
     }
 
     // Use our native 2D in-plane rotation ring for World-space Orthographic views (Top/Front/Right)
@@ -1333,6 +1357,289 @@ bool QuadViewport::drawOrthoRotationGizmo(uint32_t slot, const ViewportPaneState
     const ImVec2 labelPos(centerScreen.x + ringRadius + 6.0f, centerScreen.y - 8.0f);
     drawList->AddText(ImVec2(labelPos.x + 1.0f, labelPos.y + 1.0f), IM_COL32(0, 0, 0, 200), label);
     drawList->AddText(labelPos, ringColor, label);
+
+    drawList->PopClipRect();
+    return changed;
+}
+
+bool QuadViewport::drawScaleGizmo(uint32_t slot, const ViewportPaneState& pane,
+                                  const scene::Camera& activeCam, glm::vec2 imageMin,
+                                  glm::vec2 imageSize, scene::Scene& scene,
+                                  const scene::Selection& selection, scene::UndoStack& undoStack,
+                                  bool allowInteraction, bool& outGizmoHovered) {
+    outGizmoHovered = false;
+
+    core::Transform* targetTransform = nullptr;
+    if (selection.kind == scene::SelectionKind::Object) {
+        if (auto* obj = scene.findObject(core::ObjectId{selection.id})) {
+            targetTransform = &obj->transform;
+        }
+    } else if (selection.kind == scene::SelectionKind::Light) {
+        if (auto* light = scene.findLight(core::LightId{selection.id})) {
+            targetTransform = &light->transform;
+        }
+    }
+    if (targetTransform == nullptr) {
+        return false;
+    }
+
+    const float aspect = imageSize.y > 0.0f ? (imageSize.x / imageSize.y) : 1.0f;
+    const glm::mat4 vp = activeCam.projectionMatrixZO(aspect) * activeCam.viewMatrix();
+    const glm::vec3 worldPos = targetTransform->position;
+
+    auto projectToScreen = [&](const glm::vec3& p, ImVec2& outScreen) noexcept -> bool {
+        const glm::vec4 clip = vp * glm::vec4{p, 1.0f};
+        if (!pane.isOrtho && clip.w <= 1e-4f) {
+            return false;
+        }
+        if (std::abs(clip.w) < 1e-6f) {
+            return false;
+        }
+        const glm::vec3 ndc = glm::vec3{clip} / clip.w;
+        outScreen = ImVec2(imageMin.x + (ndc.x * 0.5f + 0.5f) * imageSize.x,
+                           imageMin.y + (0.5f - ndc.y * 0.5f) * imageSize.y);
+        return true;
+    };
+
+    ImVec2 centerScreen{};
+    if (!projectToScreen(worldPos, centerScreen)) {
+        return false;
+    }
+
+    // Scale always operates in the object's local orthonormal basis to avoid shearing.
+    const glm::mat3 localRot = glm::mat3_cast(targetTransform->rotationQuat());
+    const std::array<glm::vec3, 3> localAxes = {
+        glm::normalize(localRot[0]),
+        glm::normalize(localRot[1]),
+        glm::normalize(localRot[2]),
+    };
+    const glm::vec3 camForward = activeCam.forward();
+    const float camDist = std::max(0.5f, glm::length(worldPos - activeCam.position));
+    const float probeStep = pane.isOrtho ? 0.25f : (0.04f * camDist);
+    const float axisLenPx = std::clamp(std::min(imageSize.x, imageSize.y) * 0.16f, 44.0f, 82.0f);
+
+    struct AxisScreenInfo {
+        bool visible = false;
+        glm::vec2 dir2D{1.0f, 0.0f};
+        ImVec2 tipScreen{};
+    };
+    std::array<AxisScreenInfo, 3> axisInfo{};
+    for (int i = 0; i < 3; ++i) {
+        if (pane.isOrtho &&
+            std::abs(glm::dot(localAxes[static_cast<size_t>(i)], camForward)) > 0.96f) {
+            continue;
+        }
+        ImVec2 probeScreen{};
+        if (!projectToScreen(worldPos + localAxes[static_cast<size_t>(i)] * probeStep,
+                             probeScreen)) {
+            continue;
+        }
+        const glm::vec2 delta{probeScreen.x - centerScreen.x, probeScreen.y - centerScreen.y};
+        const float len = glm::length(delta);
+        if (len < 1.5f) {
+            continue;
+        }
+        const glm::vec2 unitDir = delta / len;
+        axisInfo[static_cast<size_t>(i)].visible = true;
+        axisInfo[static_cast<size_t>(i)].dir2D = unitDir;
+        axisInfo[static_cast<size_t>(i)].tipScreen =
+            ImVec2(centerScreen.x + unitDir.x * axisLenPx, centerScreen.y + unitDir.y * axisLenPx);
+    }
+
+    // Hit-test center uniform square first, then closest visible axis shaft / tip cube.
+    const ImGuiIO& io = ImGui::GetIO();
+    const glm::vec2 mousePos{io.MousePos.x, io.MousePos.y};
+    const glm::vec2 centerVec{centerScreen.x, centerScreen.y};
+    int hoveredAxis = -1;
+
+    if (allowInteraction && !m_scaleDragging && !m_gizmoWasUsing && !m_orthoRotDragging) {
+        constexpr float kCenterHitHalfPx = 11.0f;
+        if (std::abs(mousePos.x - centerVec.x) <= kCenterHitHalfPx &&
+            std::abs(mousePos.y - centerVec.y) <= kCenterHitHalfPx) {
+            hoveredAxis = 3; // Uniform XYZ scale
+        } else {
+            constexpr float kShaftHitPx = 10.0f;
+            float bestDist = kShaftHitPx;
+            for (int i = 0; i < 3; ++i) {
+                const auto& info = axisInfo[static_cast<size_t>(i)];
+                if (!info.visible) {
+                    continue;
+                }
+                const glm::vec2 segStart = centerVec + info.dir2D * 10.0f;
+                const glm::vec2 segEnd{info.tipScreen.x, info.tipScreen.y};
+                const glm::vec2 seg = segEnd - segStart;
+                const float segLenSq = glm::dot(seg, seg);
+                const float t =
+                    (segLenSq > 1e-4f)
+                        ? std::clamp(glm::dot(mousePos - segStart, seg) / segLenSq, 0.0f, 1.0f)
+                        : 0.0f;
+                const glm::vec2 closest = segStart + seg * t;
+                const float dist = glm::length(mousePos - closest);
+                const float tipDist = glm::length(mousePos - segEnd);
+                const float effectiveDist = std::min(dist, tipDist * 0.85f);
+                if (effectiveDist <= bestDist) {
+                    bestDist = effectiveDist;
+                    hoveredAxis = i;
+                }
+            }
+        }
+    }
+
+    const bool ownsDrag = m_scaleDragging && (m_scaleOwnerSlot == slot);
+    outGizmoHovered = ownsDrag || (hoveredAxis >= 0);
+
+    bool changed = false;
+
+    // Begin scale drag on left-click over a handle.
+    if (hoveredAxis >= 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+        !ImGui::IsAnyItemHovered() && !ImGui::IsAnyItemActive()) {
+        m_scaleDragging = true;
+        m_scaleOwnerSlot = slot;
+        m_scaleDragAxis = hoveredAxis;
+        m_scaleDragStartMouse = mousePos;
+        m_scaleDragAxisDir2D = (hoveredAxis < 3) ? axisInfo[static_cast<size_t>(hoveredAxis)].dir2D
+                                                 : glm::vec2{0.70710678f, -0.70710678f};
+        m_scaleDragAxisLenPx = axisLenPx;
+        m_scaleDragStartScale = targetTransform->safeScale();
+        m_preDragSnapshot = scene;
+        outGizmoHovered = true;
+    }
+
+    float currentFactor = 1.0f;
+    if (m_scaleDragging && m_scaleOwnerSlot == slot) {
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            m_scaleDragging = false;
+            m_scaleDragAxis = -1;
+            if (m_preDragSnapshot.has_value()) {
+                if (*m_preDragSnapshot != scene) {
+                    undoStack.pushUndoState(std::move(*m_preDragSnapshot), "Transform");
+                }
+                m_preDragSnapshot.reset();
+            }
+        } else {
+            const glm::vec2 mouseDelta = mousePos - m_scaleDragStartMouse;
+            const float projPx = glm::dot(mouseDelta, m_scaleDragAxisDir2D);
+            const float normDelta = projPx / std::max(m_scaleDragAxisLenPx, 20.0f);
+            // C^1-continuous across 1.0x: linear growth outward (+1 handle length = 2x), smooth
+            // exponential shrink inward so pulling back never slams violently into zero/flip.
+            currentFactor =
+                (normDelta >= 0.0f) ? (1.0f + normDelta) : std::exp(std::max(normDelta, -6.0f));
+            currentFactor = std::clamp(currentFactor, 0.01f, 100.0f);
+
+            glm::vec3 nextScale = m_scaleDragStartScale;
+            auto snapComp = [&](float v) noexcept -> float {
+                if (m_snapEnabled && m_scaleSnap > 1e-4f) {
+                    v = std::round(v / m_scaleSnap) * m_scaleSnap;
+                }
+                return v;
+            };
+
+            if (m_scaleDragAxis >= 0 && m_scaleDragAxis < 3) {
+                nextScale[m_scaleDragAxis] =
+                    snapComp(m_scaleDragStartScale[m_scaleDragAxis] * currentFactor);
+            } else if (m_scaleDragAxis == 3) {
+                nextScale = glm::vec3{
+                    snapComp(m_scaleDragStartScale.x * currentFactor),
+                    snapComp(m_scaleDragStartScale.y * currentFactor),
+                    snapComp(m_scaleDragStartScale.z * currentFactor),
+                };
+            }
+
+            core::Transform tmp = *targetTransform;
+            tmp.scale = nextScale;
+            nextScale = tmp.safeScale();
+            if (targetTransform->scale != nextScale) {
+                targetTransform->scale = nextScale;
+                changed = true;
+            }
+        }
+    }
+
+    // Draw constant-size studio Scale gizmo (shafts + square cube caps + center uniform square).
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    drawList->PushClipRect(ImVec2(imageMin.x, imageMin.y),
+                           ImVec2(imageMin.x + imageSize.x, imageMin.y + imageSize.y), true);
+
+    const bool isDraggingThis = m_scaleDragging && (m_scaleOwnerSlot == slot);
+    const std::array<ImU32, 3> axisColors = {
+        IM_COL32(236, 86, 86, 240),  // X = Red
+        IM_COL32(82, 208, 96, 240),  // Y = Green
+        IM_COL32(82, 158, 250, 240), // Z = Blue
+    };
+    const std::array<const char*, 3> axisNames = {"X", "Y", "Z"};
+    const ImU32 activeHighlight = IM_COL32(252, 210, 68, 255);
+    const ImU32 inactiveColor = IM_COL32(150, 155, 165, 120);
+    const ImU32 outlineColor = IM_COL32(0, 0, 0, 165);
+
+    for (int i = 0; i < 3; ++i) {
+        const auto& info = axisInfo[static_cast<size_t>(i)];
+        if (!info.visible) {
+            continue;
+        }
+        const bool isActiveAxis =
+            (isDraggingThis && (m_scaleDragAxis == i || m_scaleDragAxis == 3)) ||
+            (!isDraggingThis && hoveredAxis == i);
+        const ImU32 col =
+            isActiveAxis ? activeHighlight
+                         : (allowInteraction ? axisColors[static_cast<size_t>(i)] : inactiveColor);
+        const float thickness = isActiveAxis ? 4.5f : 3.4f;
+        const float capHalf = isActiveAxis ? 6.0f : 5.0f;
+
+        // Subtle dark halo + colored fixed-length shaft
+        drawList->AddLine(centerScreen, info.tipScreen, outlineColor, thickness + 2.0f);
+        drawList->AddLine(centerScreen, info.tipScreen, col, thickness);
+
+        // Square cube-cap handle at the tip
+        const ImVec2 capMin(info.tipScreen.x - capHalf, info.tipScreen.y - capHalf);
+        const ImVec2 capMax(info.tipScreen.x + capHalf, info.tipScreen.y + capHalf);
+        drawList->AddRectFilled(ImVec2(capMin.x - 1.0f, capMin.y - 1.0f),
+                                ImVec2(capMax.x + 1.0f, capMax.y + 1.0f), outlineColor, 1.5f);
+        drawList->AddRectFilled(capMin, capMax, col, 1.5f);
+
+        // Small axis letter beside tip when idle
+        if (!isDraggingThis) {
+            const ImVec2 txtPos(info.tipScreen.x + info.dir2D.x * 10.0f - 3.0f,
+                                info.tipScreen.y + info.dir2D.y * 10.0f - 7.0f);
+            drawList->AddText(ImVec2(txtPos.x + 1.0f, txtPos.y + 1.0f), outlineColor,
+                              axisNames[static_cast<size_t>(i)]);
+            drawList->AddText(txtPos, col, axisNames[static_cast<size_t>(i)]);
+        }
+    }
+
+    // Center uniform XYZ scale square
+    const bool centerActive =
+        (isDraggingThis && m_scaleDragAxis == 3) || (!isDraggingThis && hoveredAxis == 3);
+    const ImU32 centerCol = centerActive
+                                ? activeHighlight
+                                : (allowInteraction ? IM_COL32(242, 244, 248, 240) : inactiveColor);
+    const float centerHalf = centerActive ? 7.0f : 6.0f;
+    drawList->AddRectFilled(
+        ImVec2(centerScreen.x - centerHalf - 1.5f, centerScreen.y - centerHalf - 1.5f),
+        ImVec2(centerScreen.x + centerHalf + 1.5f, centerScreen.y + centerHalf + 1.5f),
+        outlineColor, 2.0f);
+    drawList->AddRectFilled(ImVec2(centerScreen.x - centerHalf, centerScreen.y - centerHalf),
+                            ImVec2(centerScreen.x + centerHalf, centerScreen.y + centerHalf),
+                            centerCol, 1.5f);
+
+    // Live numeric readout while actively scaling
+    if (isDraggingThis) {
+        char readout[64]{};
+        if (m_scaleDragAxis >= 0 && m_scaleDragAxis < 3) {
+            std::snprintf(readout, sizeof(readout), "%s: %.2f (%.2fx)",
+                          axisNames[static_cast<size_t>(m_scaleDragAxis)],
+                          targetTransform->scale[m_scaleDragAxis], currentFactor);
+        } else {
+            std::snprintf(readout, sizeof(readout), "XYZ: %.2fx (%.2f, %.2f, %.2f)", currentFactor,
+                          targetTransform->scale.x, targetTransform->scale.y,
+                          targetTransform->scale.z);
+        }
+        const ImVec2 pillPos(centerScreen.x + 16.0f, centerScreen.y + 16.0f);
+        const ImVec2 txtSz = ImGui::CalcTextSize(readout);
+        drawList->AddRectFilled(ImVec2(pillPos.x - 5.0f, pillPos.y - 3.0f),
+                                ImVec2(pillPos.x + txtSz.x + 5.0f, pillPos.y + txtSz.y + 3.0f),
+                                IM_COL32(18, 20, 24, 215), 4.0f);
+        drawList->AddText(pillPos, activeHighlight, readout);
+    }
 
     drawList->PopClipRect();
     return changed;
