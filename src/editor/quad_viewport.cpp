@@ -277,6 +277,12 @@ void QuadViewport::syncPerspectiveOrbitCamera(ViewportPaneState& pane) const {
 
 bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
                         scene::UndoStack& undoStack, gfx::IViewportBackend& backend) {
+    // Hide the redundant single-tab "Viewports" tab bar so the 4 viewports sit cleanly edge-to-edge
+    // directly beneath the top studio toolbar (still reappears if another panel is tabbed onto it).
+    ImGuiWindowClass viewportWindowClass{};
+    viewportWindowClass.DockNodeFlagsOverrideSet = ImGuiDockNodeFlags_AutoHideTabBar;
+    ImGui::SetNextWindowClass(&viewportWindowClass);
+
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4.0f, 4.0f));
     constexpr ImGuiWindowFlags windowFlags =
         ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
