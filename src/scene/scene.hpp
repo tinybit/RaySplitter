@@ -89,6 +89,8 @@ struct RenderSettings {
     bool enableNextEventEstimation = true;
     bool enableHdriImportanceSampling = true;
     bool enableDenoise = false;
+    float denoiseStrength = 1.0f; // [0.25, 2.5] edge-stopping multiplier (1.0 = balanced)
+    uint32_t denoisePasses = 3u;  // [1, 5] multi-scale A-Trous bilateral iterations
 
     [[nodiscard]] float aspectRatio() const noexcept {
         return height > 0 ? static_cast<float>(width) / static_cast<float>(height) : 16.0f / 9.0f;

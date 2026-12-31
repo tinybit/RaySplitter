@@ -928,6 +928,56 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                 ImGui::PopStyleVar(2);
             }
 
+            propertyRow("Denoise",
+                        "3x3 firefly despeckler + multi-scale edge-preserving A-Trous bilateral "
+                        "denoiser applied on render completion");
+            {
+                bool denoise = rs.enableDenoise;
+                if (ImGui::Checkbox("##PtDenoise", &denoise)) {
+                    flushPendingUndo(scene, undoStack);
+                    undoStack.pushUndoState(scene, denoise ? "Enable Edge-Preserving Denoise"
+                                                           : "Disable Edge-Preserving Denoise");
+                    rs.enableDenoise = denoise;
+                    mutated = true;
+                }
+            }
+
+            if (rs.enableDenoise) {
+                propertyRow("Denoise Strength",
+                            "Edge-stopping sensitivity (0.5x = subtle/crisp, 1.0x = balanced, "
+                            "2.0x = smoother)");
+                {
+                    const float prevStrength = rs.denoiseStrength;
+                    float strength = std::clamp(rs.denoiseStrength, 0.25f, 2.5f);
+                    const bool edited =
+                        ImGui::SliderFloat("##PtDenoiseStrength", &strength, 0.25f, 2.5f, "%.2fx");
+                    if (edited) {
+                        rs.denoiseStrength = std::clamp(strength, 0.25f, 2.5f);
+                        mutated = true;
+                    }
+                    trackLazyOptionUndo(scene, edited, undoStack, "Edit Denoise Strength",
+                                        [prevStrength](scene::Scene& snap) {
+                                            snap.renderSettings().denoiseStrength = prevStrength;
+                                        });
+                }
+
+                propertyRow("Denoise Passes",
+                            "Number of multi-scale A-Trous bilateral filter iterations (1-5)");
+                {
+                    const uint32_t prevPasses = rs.denoisePasses;
+                    int passes = std::clamp(static_cast<int>(rs.denoisePasses), 1, 5);
+                    const bool edited = ImGui::SliderInt("##PtDenoisePasses", &passes, 1, 5);
+                    if (edited) {
+                        rs.denoisePasses = static_cast<uint32_t>(std::clamp(passes, 1, 5));
+                        mutated = true;
+                    }
+                    trackLazyOptionUndo(scene, edited, undoStack, "Edit Denoise Passes",
+                                        [prevPasses](scene::Scene& snap) {
+                                            snap.renderSettings().denoisePasses = prevPasses;
+                                        });
+                }
+            }
+
             propertyRow("GI Max Bounces",
                         "Maximum Monte Carlo path bounce depth for global illumination");
             {
@@ -1008,21 +1058,6 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
                 ImGui::SetTooltip(
                     "2D luminance-weighted CDF sampling of equirectangular HDRI environment maps");
-            }
-        }
-
-        {
-            bool denoise = rs.enableDenoise;
-            if (ImGui::Checkbox("Edge-Preserving Denoise", &denoise)) {
-                flushPendingUndo(scene, undoStack);
-                undoStack.pushUndoState(scene, denoise ? "Enable Edge-Preserving Denoise"
-                                                       : "Disable Edge-Preserving Denoise");
-                rs.enableDenoise = denoise;
-                mutated = true;
-            }
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-                ImGui::SetTooltip(
-                    "Fast linear-HDR bilateral / A-Trous denoising pass on render completion");
             }
         }
 

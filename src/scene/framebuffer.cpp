@@ -380,8 +380,8 @@ void Framebuffer::resolveToRgba8(float exposure, bool acesToneMap) {
     bumpRevision();
 }
 
-void Framebuffer::applyEdgePreservingDenoise(float exposure, bool acesToneMap,
-                                             uint32_t iterations) {
+void Framebuffer::applyEdgePreservingDenoise(float exposure, bool acesToneMap, uint32_t iterations,
+                                             float strength) {
     auto guard = m_gate.lockExclusive();
     if (m_width == 0u || m_height == 0u || m_linearRgb.empty()) {
         return;
@@ -491,7 +491,8 @@ void Framebuffer::applyEdgePreservingDenoise(float exposure, bool acesToneMap,
     std::vector<glm::vec3> dst(pixelCount);
     std::vector<glm::vec3> mapped(pixelCount);
 
-    float sigmaC = 0.065f;
+    const float safeStrength = std::isfinite(strength) ? std::clamp(strength, 0.25f, 3.0f) : 1.0f;
+    float sigmaC = 0.065f * safeStrength;
     for (uint32_t pass = 0u; pass < passCount; ++pass) {
         runRowRange([&](size_t yBegin, size_t yEnd) {
             for (size_t y = yBegin; y < yEnd; ++y) {

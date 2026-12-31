@@ -77,7 +77,7 @@ public:
     /// Applies a fast edge-preserving À-Trous / bilateral denoiser in linear HDR space, then
     /// re-resolves to sRGB RGBA8 and bumps the revision counter (great for 16-32 SPP path traces).
     void applyEdgePreservingDenoise(float exposure = 1.0f, bool acesToneMap = true,
-                                    uint32_t iterations = 3u);
+                                    uint32_t iterations = 3u, float strength = 1.0f);
 
     /// Thread-safely copies the current RGBA8 buffer and dimensions for UI upload or PNG export.
     /// Returns false if the framebuffer is empty (width == 0 || height == 0).
