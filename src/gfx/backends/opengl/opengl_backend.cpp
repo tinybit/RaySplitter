@@ -968,7 +968,7 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
         if (const auto* selectedObj = scene.findObject(core::ObjectId{request.selection.id});
             selectedObj != nullptr && selectedObj->visible) {
             const scene::Material& mat = scene.resolveMaterial(selectedObj->materialId);
-            appendSelectedObjectCageLines(m_cageLineScratch, *selectedObj, mat);
+            appendSelectedObjectCageLines(m_cageLineScratch, *selectedObj, mat, request.camera);
             const ImGuiIO& io = ImGui::GetIO();
             const float fbScale =
                 (io.DisplayFramebufferScale.x > 0.0f) ? io.DisplayFramebufferScale.x : 1.0f;
@@ -1338,7 +1338,8 @@ void OpenGLBackend::appendCameraFrustumLines(std::vector<LineVertex>& lines,
 
 void OpenGLBackend::appendSelectedObjectCageLines(std::vector<LineVertex>& lines,
                                                   const scene::SceneObject& obj,
-                                                  const scene::Material& mat) const {
+                                                  const scene::Material& mat,
+                                                  const scene::Camera& camera) const {
     const glm::mat4 model = obj.transform.modelMatrix();
     const auto toWorld = [&](float x, float y, float z) noexcept -> glm::vec3 {
         return glm::vec3{model * glm::vec4{x, y, z, 1.0f}};
@@ -1417,14 +1418,40 @@ void OpenGLBackend::appendSelectedObjectCageLines(std::vector<LineVertex>& lines
 
     case scene::PrimitiveType::Plane: {
         constexpr float h = 0.5f;
-        // Clean outer border + single subtle center cross (avoids double-grid clash with viewport
-        // grid while clearly marking orientation and center pivot).
-        pushLocalLine({-h, 0.0f, -h}, {h, 0.0f, -h}, kPrimary);
-        pushLocalLine({h, 0.0f, -h}, {h, 0.0f, h}, kPrimary);
-        pushLocalLine({h, 0.0f, h}, {-h, 0.0f, h}, kPrimary);
-        pushLocalLine({-h, 0.0f, h}, {-h, 0.0f, -h}, kPrimary);
-        pushLocalLine({0.0f, 0.0f, -h}, {0.0f, 0.0f, h}, kSecondary);
-        pushLocalLine({-h, 0.0f, 0.0f}, {h, 0.0f, 0.0f}, kSecondary);
+        // Offset a hair toward the camera along the plane's local Y normal so lines stay 100%
+        // unbroken across large maximized ortho planes without z-fighting.
+        const glm::vec3 planeNormalWorld = glm::normalize(glm::vec3{model[1]});
+        const glm::vec3 toCam = (camera.projection == scene::ProjectionType::Orthographic)
+                                    ? (-camera.forward())
+                                    : (camera.position - glm::vec3{model[3]});
+        const float yBias = (glm::dot(planeNormalWorld, toCam) >= 0.0f) ? 0.001f : -0.001f;
+
+        // Dynamic subdivision density scaled independently to X and Z world dimensions (~1 cell per
+        // 1.75 m, clamped to 2..16 divisions per axis) so small quads stay minimal, a 14m floor
+        // gets a crisp ~8x8 square grid, and non-uniform rectangles keep clean square cells.
+        const float worldSpanX = glm::length(glm::vec3{model[0]});
+        const float worldSpanZ = glm::length(glm::vec3{model[2]});
+        constexpr float kTargetCellMeters = 1.75f;
+        const int divsX =
+            std::clamp(static_cast<int>(std::lround(worldSpanX / kTargetCellMeters)), 2, 16);
+        const int divsZ =
+            std::clamp(static_cast<int>(std::lround(worldSpanZ / kTargetCellMeters)), 2, 16);
+
+        // Crisp outer border
+        pushLocalLine({-h, yBias, -h}, {h, yBias, -h}, kPrimary);
+        pushLocalLine({h, yBias, -h}, {h, yBias, h}, kPrimary);
+        pushLocalLine({h, yBias, h}, {-h, yBias, h}, kPrimary);
+        pushLocalLine({-h, yBias, h}, {-h, yBias, -h}, kPrimary);
+
+        // Dynamic interior quad lines
+        for (int ix = 1; ix < divsX; ++ix) {
+            const float x = -h + (static_cast<float>(ix) / static_cast<float>(divsX)) * (2.0f * h);
+            pushLocalLine({x, yBias, -h}, {x, yBias, h}, kSecondary);
+        }
+        for (int iz = 1; iz < divsZ; ++iz) {
+            const float z = -h + (static_cast<float>(iz) / static_cast<float>(divsZ)) * (2.0f * h);
+            pushLocalLine({-h, yBias, z}, {h, yBias, z}, kSecondary);
+        }
         break;
     }
 
