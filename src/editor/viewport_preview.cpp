@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <thread>
 #include <utility>
 
 namespace rs::editor {
@@ -13,16 +14,20 @@ namespace {
 
 constexpr uint32_t kPreviewImageSlot = 1u;
 constexpr uint32_t kMinPreviewDim = 16u;
-constexpr uint32_t kMaxGpuRefinedDim = 2560u;
-constexpr uint32_t kMaxCpuRefinedDim = 1440u;
-constexpr uint32_t kMaxGpuDraftDim = 1280u;
-constexpr uint32_t kMaxCpuDraftDim = 640u;
+constexpr uint32_t kMaxGpuWhittedDim = 2560u;
+constexpr uint32_t kMaxGpuPathTracerDim = 1600u;
+constexpr uint32_t kMaxCpuWhittedDim = 1280u;
+constexpr uint32_t kMaxCpuPathTracerDim = 960u;
+constexpr uint32_t kMaxGpuDraftDim = 1024u;
+constexpr uint32_t kMaxCpuDraftDim = 512u;
+constexpr uint32_t kMaxGpuPathTracerPreviewSpp = 64u;
+constexpr uint32_t kMaxCpuPathTracerPreviewSpp = 16u;
 constexpr uint32_t kResizeDeadzonePx = 4u;
 
 constexpr int64_t kProgressiveRevealThresholdMs = 90;
-constexpr int64_t kProgressiveUploadIntervalMs = 40;
-constexpr int64_t kRefineSettleDelayMs = 45;
-constexpr int64_t kResizeSettleDelayMs = 90;
+constexpr int64_t kProgressiveUploadIntervalMs = 45;
+constexpr int64_t kRefineSettleDelayMs = 60;
+constexpr int64_t kResizeSettleDelayMs = 110;
 
 struct Dim2 {
     uint32_t width = kMinPreviewDim;
@@ -98,6 +103,50 @@ std::string ViewportPreview::shortEngineLabel() const {
     return "Ray Tracer";
 }
 
+void ViewportPreview::recordFailure(std::string reason, uint64_t sceneVersion, uint32_t targetW,
+                                    uint32_t targetH) {
+    m_hasFailedPass = true;
+    m_failedSceneVersion = sceneVersion;
+    m_failedTargetW = targetW;
+    m_failedTargetH = targetH;
+    m_failedEngineId = m_activeEngineId;
+    m_lastError = std::move(reason);
+    if (!m_lastError.empty()) {
+        core::logError("ViewportPreview", m_lastError);
+    }
+}
+
+bool ViewportPreview::matchesRecordedFailure(uint64_t sceneVersion, uint32_t targetW,
+                                             uint32_t targetH) const noexcept {
+    return m_hasFailedPass && m_failedSceneVersion == sceneVersion &&
+           m_failedEngineId == m_activeEngineId &&
+           !dimsDifferSignificantly(m_failedTargetW, m_failedTargetH, targetW, targetH);
+}
+
+void ViewportPreview::clearFailure() noexcept {
+    m_hasFailedPass = false;
+    m_failedSceneVersion = 0;
+    m_failedTargetW = 0;
+    m_failedTargetH = 0;
+    m_failedEngineId.clear();
+    m_lastError.clear();
+}
+
+ViewportPreviewStatus ViewportPreview::buildStatus(bool paused) const {
+    ViewportPreviewStatus status{};
+    status.texture = m_displayTexture;
+    status.hasTexture = m_displayTexture.valid();
+    status.isRendering = m_inFlight && m_engine && m_engine->isRunning();
+    status.isDraft = status.isRendering ? m_inFlightIsDraft : m_completedIsDraft;
+    status.isPaused = paused && !status.isRendering;
+    status.hasError = m_hasFailedPass && !status.isRendering;
+    status.progress = status.isRendering ? m_engine->progress().fraction() : 1.0f;
+    status.lastRenderMs = m_lastRenderMs;
+    status.engineShortName = shortEngineLabel();
+    status.lastError = m_lastError;
+    return status;
+}
+
 void ViewportPreview::ensureEngine(std::string_view preferredEngineId) {
     std::string targetId{preferredEngineId};
     if (targetId.empty()) {
@@ -139,6 +188,7 @@ void ViewportPreview::ensureEngine(std::string_view preferredEngineId) {
     m_activeEngineId = std::move(targetId);
     m_inFlight = false;
     m_hasCompletedPass = false;
+    clearFailure();
 }
 
 void ViewportPreview::syncCompletedOrProgressiveTexture(gfx::IViewportBackend& backend) {
@@ -171,11 +221,19 @@ void ViewportPreview::syncCompletedOrProgressiveTexture(gfx::IViewportBackend& b
                     m_completedTargetH = m_inFlightTargetH;
                     m_lastRenderMs = prog.elapsedMs;
                     m_lastUploadTime = std::chrono::steady_clock::now();
+                    clearFailure();
+                } else {
+                    recordFailure("Preview framebuffer copy returned empty image",
+                                  m_inFlightSceneVersion, m_inFlightTargetW, m_inFlightTargetH);
                 }
             } catch (const std::exception& ex) {
-                core::logError("ViewportPreview",
-                               std::string("Preview upload failed: ") + ex.what());
+                recordFailure(std::string("Preview upload failed: ") + ex.what(),
+                              m_inFlightSceneVersion, m_inFlightTargetW, m_inFlightTargetH);
             }
+        } else if (prog.state == render::RenderState::Failed) {
+            recordFailure(prog.errorMessage.empty() ? "Preview render engine failed"
+                                                    : prog.errorMessage,
+                          m_inFlightSceneVersion, m_inFlightTargetW, m_inFlightTargetH);
         }
         return;
     }
@@ -253,6 +311,14 @@ void ViewportPreview::launchRender(const scene::Scene& scene, uint64_t sceneVers
     const bool gpu = isGpuEngine();
     const bool pathTracer = isPathTracerEngine(m_activeEngineId);
 
+    // Keep CPU interactive viewport previews polite so half the host cores stay free for smooth UI
+    // and never overload the machine (final Render Output still uses 100% of configured cores).
+    if (!gpu) {
+        const uint32_t hwThreads = std::max(1u, std::thread::hardware_concurrency());
+        const uint32_t politeCap = std::max(1u, hwThreads / 2u);
+        cfg.threadCount = (cfg.threadCount > 0u) ? std::min(cfg.threadCount, politeCap) : politeCap;
+    }
+
     if (draft) {
         const Dim2 dim =
             computeAspectLockedDim(framePixelWidth, framePixelHeight, targetAspect,
@@ -273,17 +339,26 @@ void ViewportPreview::launchRender(const scene::Scene& scene, uint64_t sceneVers
             }
         }
     } else {
-        const Dim2 dim = computeAspectLockedDim(framePixelWidth, framePixelHeight, targetAspect,
-                                                1.0f, gpu ? kMaxGpuRefinedDim : kMaxCpuRefinedDim);
+        const uint32_t maxDim = gpu ? (pathTracer ? kMaxGpuPathTracerDim : kMaxGpuWhittedDim)
+                                    : (pathTracer ? kMaxCpuPathTracerDim : kMaxCpuWhittedDim);
+        const Dim2 dim =
+            computeAspectLockedDim(framePixelWidth, framePixelHeight, targetAspect, 1.0f, maxDim);
         cfg.width = dim.width;
         cfg.height = dim.height;
+        if (pathTracer) {
+            // Cap live viewport preview SPP so setting 512-4096 SPP for final Render Output never
+            // locks up the interactive viewport preview.
+            const uint32_t maxPreviewSpp =
+                gpu ? kMaxGpuPathTracerPreviewSpp : kMaxCpuPathTracerPreviewSpp;
+            cfg.samplesPerPixel = std::min<uint32_t>(cfg.samplesPerPixel, maxPreviewSpp);
+        }
     }
 
     auto snapshot = render::SceneSnapshot::buildFromScene(scene);
     const uint64_t preStartRev = m_framebuffer.revision();
     const auto startRes = m_engine->startRender(std::move(snapshot), cfg, m_framebuffer);
     if (startRes.isErr()) {
-        core::logError("ViewportPreview", startRes.error());
+        recordFailure(startRes.error(), sceneVersion, framePixelWidth, framePixelHeight);
         return;
     }
 
@@ -297,19 +372,25 @@ void ViewportPreview::launchRender(const scene::Scene& scene, uint64_t sceneVers
     m_lastUploadTime = {};
 }
 
+ViewportPreviewStatus ViewportPreview::pollStatus(gfx::IViewportBackend& backend) {
+    syncCompletedOrProgressiveTexture(backend);
+    return buildStatus(false);
+}
+
 ViewportPreviewStatus ViewportPreview::update(const scene::Scene& scene, uint64_t sceneVersion,
                                               std::string_view preferredEngineId,
                                               uint32_t framePixelWidth, uint32_t framePixelHeight,
-                                              bool interacting, gfx::IViewportBackend& backend) {
+                                              bool interacting, bool paused,
+                                              gfx::IViewportBackend& backend) {
     const auto now = std::chrono::steady_clock::now();
     const uint32_t safeW = std::max(kMinPreviewDim, framePixelWidth);
     const uint32_t safeH = std::max(kMinPreviewDim, framePixelHeight);
 
     // If re-enabling preview after the scene changed while preview was OFF, drop any stale texture
-    // from an earlier camera angle so OpenGL shows cleanly for the few ms until the fresh pass
-    // lands.
+    // from an earlier camera angle and clear prior failures so the user gets a clean retry.
     if (!m_wasActiveLastFrame) {
         m_wasActiveLastFrame = true;
+        clearFailure();
         if (m_hasCompletedPass && m_completedSceneVersion != sceneVersion) {
             m_displayTexture = {};
             m_textureWidth = 0;
@@ -330,13 +411,22 @@ ViewportPreviewStatus ViewportPreview::update(const scene::Scene& scene, uint64_
         m_lastSizeChangeTime = now;
     }
 
-    // 1. Harvest any finished render or stream slow refined tiles.
+    // 1. Harvest any finished render or stream progressive tiles.
     syncCompletedOrProgressiveTexture(backend);
 
-    // 2. Ensure the engine matches Render Settings' currently selected engine.
+    // 2. While detached Render Output is actively rendering, pause live viewport preview so we
+    // never run two concurrent Path Tracers (zero 36-thread CPU overload or Metal GPU contention).
+    if (paused) {
+        if (m_engine && m_engine->isRunning()) {
+            m_engine->cancel();
+        }
+        return buildStatus(true);
+    }
+
+    // 3. Ensure the engine matches Render Settings' currently selected engine.
     ensureEngine(preferredEngineId);
 
-    // 3. Decide whether to cancel an outdated refined render or start a new Draft / Refined pass.
+    // 4. Decide whether to cancel an outdated refined render or start a new Draft / Refined pass.
     if (m_engine) {
         const bool engineMismatch =
             !preferredEngineId.empty() && m_activeEngineId != preferredEngineId;
@@ -350,7 +440,8 @@ ViewportPreviewStatus ViewportPreview::update(const scene::Scene& scene, uint64_
             if (engineMismatch || (!m_inFlightIsDraft && (sceneOutdated || sizeOutdated))) {
                 m_engine->cancel();
             }
-        } else if (!engineMismatch) {
+        } else if (!engineMismatch && !m_engine->isRunning() &&
+                   !matchesRecordedFailure(sceneVersion, safeW, safeH)) {
             const bool sceneChanged =
                 !m_hasCompletedPass || m_completedSceneVersion != sceneVersion;
             const bool sizeChanged =
@@ -386,26 +477,28 @@ ViewportPreviewStatus ViewportPreview::update(const scene::Scene& scene, uint64_
         }
     }
 
-    ViewportPreviewStatus status{};
-    status.texture = m_displayTexture;
-    status.hasTexture = m_displayTexture.valid();
-    status.isRendering = m_inFlight && m_engine && m_engine->isRunning();
-    status.isDraft = status.isRendering ? m_inFlightIsDraft : m_completedIsDraft;
-    status.progress = status.isRendering ? m_engine->progress().fraction() : 1.0f;
-    status.lastRenderMs = m_lastRenderMs;
-    status.engineShortName = shortEngineLabel();
-    return status;
+    return buildStatus(false);
 }
 
 void ViewportPreview::deactivate() noexcept {
     m_wasActiveLastFrame = false;
-    if (m_engine && m_engine->isRunning()) {
-        m_engine->cancel();
+    clearFailure();
+    if (m_engine) {
+        if (m_engine->isRunning()) {
+            m_engine->cancel();
+        } else if (m_inFlight) {
+            try {
+                m_engine->wait();
+            } catch (...) {
+            }
+            m_inFlight = false;
+        }
     }
 }
 
 void ViewportPreview::shutdown() {
     m_wasActiveLastFrame = false;
+    clearFailure();
     if (m_engine) {
         m_engine->cancel();
         m_engine->wait();

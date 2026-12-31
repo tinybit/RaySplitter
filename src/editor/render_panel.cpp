@@ -176,7 +176,8 @@ void formatRayCount(uint64_t rays, char* buf, size_t bufSize) {
 void drawTelemetryBar(const render::RenderProgress& prog, uint32_t textureWidth,
                       uint32_t textureHeight, const render::RenderConfig& frozenConfig,
                       bool hasFrozenConfig, bool isPathTracer, const HoveredPixelInfo& hoveredPixel,
-                      const std::string& errorText) {
+                      const std::string& errorText, const std::string& exportMessage,
+                      bool exportMessageIsError) {
     char progressText[128]{};
     const float fraction = std::clamp(prog.fraction(), 0.0f, 1.0f);
     switch (prog.state) {
@@ -260,6 +261,10 @@ void drawTelemetryBar(const render::RenderProgress& prog, uint32_t textureWidth,
 
     if (!errorText.empty()) {
         ImGui::TextColored(ImVec4(0.95f, 0.32f, 0.32f, 1.0f), "Error: %s", errorText.c_str());
+    } else if (!exportMessage.empty()) {
+        const ImVec4 col = exportMessageIsError ? ImVec4(0.98f, 0.36f, 0.36f, 1.0f)
+                                                : ImVec4(0.28f, 0.86f, 0.52f, 1.0f);
+        ImGui::TextColored(col, "%s", exportMessage.c_str());
     }
 }
 
@@ -1448,7 +1453,7 @@ void RenderPanel::ensureEngineSelected() {
 
 void RenderPanel::startRender(const scene::Scene& scene) {
     m_open = true;
-    m_requestFocus = true;
+    m_pendingRaiseFrames = 3;
     ensureEngineSelected();
 
     if (!m_engine) {
@@ -1470,6 +1475,8 @@ void RenderPanel::startRender(const scene::Scene& scene) {
         render::RenderConfig::fromSceneSettings(scene.renderSettings());
 
     m_lastError.clear();
+    m_exportMessage.clear();
+    m_exportMessageIsError = false;
     m_uploadedRevision = 0;
     m_lastTextureUploadTime = {};
     m_lastRenderConfig = config;
@@ -1504,6 +1511,11 @@ void RenderPanel::shutdown() {
 
 core::Result<void> RenderPanel::savePngToDisk(const std::filesystem::path& path) const {
     return io::saveFramebufferToPng(m_framebuffer, path);
+}
+
+void RenderPanel::setExportFeedback(std::string message, bool isError) {
+    m_exportMessage = std::move(message);
+    m_exportMessageIsError = isError;
 }
 
 void RenderPanel::syncTextureIfNeeded(gfx::IViewportBackend& backend) {
@@ -1621,9 +1633,8 @@ bool RenderPanel::drawSettingsWindow(scene::Scene& scene, const scene::Selection
                                 ImGuiCond_FirstUseEver);
     }
 
-    if (m_requestSettingsFocus) {
+    if (m_pendingSettingsRaiseFrames > 0) {
         ImGui::SetNextWindowFocus();
-        m_requestSettingsFocus = false;
     }
 
     ImGui::SetNextWindowSize(ImVec2(kInitW, kInitH), ImGuiCond_FirstUseEver);
@@ -1631,6 +1642,7 @@ bool RenderPanel::drawSettingsWindow(scene::Scene& scene, const scene::Selection
         ImGui::End();
         if (!m_settingsWindowOpen) {
             m_configuredSettingsWindowId = 0;
+            m_pendingSettingsRaiseFrames = 0;
             flushPendingUndo(scene, undoStack);
         }
         return false;
@@ -1641,14 +1653,22 @@ bool RenderPanel::drawSettingsWindow(scene::Scene& scene, const scene::Selection
         if (vp != nullptr && vp != ImGui::GetMainViewport() && vp->PlatformHandle != nullptr) {
             const auto windowId =
                 static_cast<SDL_WindowID>(reinterpret_cast<intptr_t>(vp->PlatformHandle));
-            if (windowId != 0 && windowId != m_configuredSettingsWindowId) {
+            if (windowId != 0) {
                 if (SDL_Window* sdlWin = SDL_GetWindowFromID(windowId)) {
-                    SDL_SetWindowMinimumSize(sdlWin, kMinSettingsWindowWidth,
-                                             kMinSettingsWindowHeight);
-                    m_configuredSettingsWindowId = windowId;
+                    if (windowId != m_configuredSettingsWindowId) {
+                        SDL_SetWindowMinimumSize(sdlWin, kMinSettingsWindowWidth,
+                                                 kMinSettingsWindowHeight);
+                        m_configuredSettingsWindowId = windowId;
+                    }
+                    if (m_pendingSettingsRaiseFrames > 0) {
+                        SDL_RaiseWindow(sdlWin);
+                        --m_pendingSettingsRaiseFrames;
+                    }
                 }
             }
         }
+    } else if (m_pendingSettingsRaiseFrames > 0) {
+        m_pendingSettingsRaiseFrames = 0;
     }
 
     bool mutated = false;
@@ -1735,9 +1755,8 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
                                 ImGuiCond_FirstUseEver);
     }
 
-    if (m_requestFocus) {
+    if (m_pendingRaiseFrames > 0) {
         ImGui::SetNextWindowFocus();
-        m_requestFocus = false;
     }
 
     ImGui::SetNextWindowSize(ImVec2(1180.0f, 740.0f), ImGuiCond_FirstUseEver);
@@ -1745,6 +1764,7 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         ImGui::End();
         if (!m_open) {
             m_configuredWindowId = 0;
+            m_pendingRaiseFrames = 0;
             if (!m_settingsWindowOpen) {
                 flushPendingUndo(scene, undoStack);
             }
@@ -1752,20 +1772,30 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         return mutated;
     }
 
-    // Enforce a clean OS-level minimum window size on the detached Render Output window so
-    // shrinking never collapses or overlaps the toolbar or sidebar.
+    // Enforce a clean OS-level minimum window size on the detached Render Output window and
+    // raise it explicitly across the multi-viewport transition frames so closing Render Settings
+    // on macOS AppKit never bounces focus back to the main window behind Render Output.
     if (multiViewport) {
         const ImGuiViewport* vp = ImGui::GetWindowViewport();
         if (vp != nullptr && vp != ImGui::GetMainViewport() && vp->PlatformHandle != nullptr) {
             const auto windowId =
                 static_cast<SDL_WindowID>(reinterpret_cast<intptr_t>(vp->PlatformHandle));
-            if (windowId != 0 && windowId != m_configuredWindowId) {
+            if (windowId != 0) {
                 if (SDL_Window* sdlWin = SDL_GetWindowFromID(windowId)) {
-                    SDL_SetWindowMinimumSize(sdlWin, kMinRenderWindowWidth, kMinRenderWindowHeight);
-                    m_configuredWindowId = windowId;
+                    if (windowId != m_configuredWindowId) {
+                        SDL_SetWindowMinimumSize(sdlWin, kMinRenderWindowWidth,
+                                                 kMinRenderWindowHeight);
+                        m_configuredWindowId = windowId;
+                    }
+                    if (m_pendingRaiseFrames > 0) {
+                        SDL_RaiseWindow(sdlWin);
+                        --m_pendingRaiseFrames;
+                    }
                 }
             }
         }
+    } else if (m_pendingRaiseFrames > 0) {
+        m_pendingRaiseFrames = 0;
     }
 
     syncTextureIfNeeded(backend);
@@ -2070,7 +2100,8 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
 
         const bool isPtEngine = selectedEngineId().starts_with("pathtracer_");
         drawTelemetryBar(prog, m_textureWidth, m_textureHeight, m_lastRenderConfig,
-                         m_hasRenderConfig, isPtEngine, hoveredPixel, errorText);
+                         m_hasRenderConfig, isPtEngine, hoveredPixel, errorText, m_exportMessage,
+                         m_exportMessageIsError);
     }
     ImGui::EndChild();
 

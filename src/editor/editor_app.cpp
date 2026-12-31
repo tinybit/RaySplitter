@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <imgui.h>
 #include <imgui_internal.h>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -934,9 +935,14 @@ void EditorApp::handleGlobalShortcuts() {
 
     if (ImGui::IsKeyPressed(ImGuiKey_F9, false)) {
         actionRenderScene();
-    } else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false) && m_renderPanel.isRendering()) {
-        m_renderPanel.cancelRender();
-        m_statusMessage = "Cancelling render...";
+    } else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        if (m_renderPanel.isRendering()) {
+            m_renderPanel.cancelRender();
+            m_statusMessage = "Cancelling render...";
+        } else if (m_quadViewport.isPreviewRendering()) {
+            m_quadViewport.stopAllPreviews();
+            m_statusMessage = "Stopped live viewport preview";
+        }
     } else if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) ||
                ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) {
         actionDeleteSelected();
@@ -1302,7 +1308,7 @@ void EditorApp::drawDockspaceAndPanels() {
         sceneMutated = true;
     }
     if (m_quadViewport.draw(m_scene, m_selection, m_undoStack, *m_backend, m_sceneVersion,
-                            m_renderPanel.selectedEngineId())) {
+                            m_renderPanel.selectedEngineId(), m_renderPanel.isRendering())) {
         sceneMutated = true;
     }
     if (m_showInspectorPanel &&
@@ -1433,9 +1439,17 @@ void EditorApp::processCompletedFileDialogs() {
             const auto saveResult = m_renderPanel.savePngToDisk(pngPath);
             if (saveResult.isErr()) {
                 core::logError("ImageIO", saveResult.error());
-                m_statusMessage = "PNG export failed: " + saveResult.error();
+                const std::string msg = "PNG export failed: " + saveResult.error();
+                m_statusMessage = msg;
+                m_renderPanel.setExportFeedback(msg, true);
+                showErrorDialog("Failed to Save PNG", saveResult.error());
             } else {
+                if (!pngPath.parent_path().empty()) {
+                    m_lastExportDir = pngPath.parent_path();
+                }
+                const std::string msg = "Saved PNG: " + pathToUtf8String(pngPath);
                 m_statusMessage = "Saved PNG: " + pathToUtf8String(pngPath.filename());
+                m_renderPanel.setExportFeedback(msg, false);
             }
             break;
         }
@@ -1518,22 +1532,71 @@ void EditorApp::actionNewScene() {
     updateWindowTitle();
 }
 
-std::filesystem::path EditorApp::defaultAssetDirectory() const {
-    if (!m_lastAssetDir.empty()) {
-        return m_lastAssetDir;
-    }
-    if (m_currentFilePath.has_value()) {
-        return m_currentFilePath->parent_path();
+namespace {
+
+[[nodiscard]] std::filesystem::path
+resolveWritableUserFolder(std::initializer_list<SDL_Folder> candidates) {
+    for (const SDL_Folder folder : candidates) {
+        if (const char* raw = SDL_GetUserFolder(folder); raw != nullptr && raw[0] != '\0') {
+            std::filesystem::path p = io::RecentFiles::utf8ToPath(raw);
+            std::error_code ec;
+            if (!p.empty() && std::filesystem::is_directory(p, ec) && !ec) {
+                return p;
+            }
+        }
     }
     return {};
 }
 
-void EditorApp::actionOpenSceneDialog() {
-    std::filesystem::path defaultDir;
-    if (m_currentFilePath.has_value()) {
-        defaultDir = m_currentFilePath->parent_path();
+} // namespace
+
+void EditorApp::showErrorDialog(const char* title, const std::string& message) const noexcept {
+    if (title == nullptr || message.empty()) {
+        return;
     }
-    m_fileDialogs.requestOpenScene(m_window, defaultDir);
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, message.c_str(), m_window);
+}
+
+std::filesystem::path EditorApp::defaultSceneDirectory() const {
+    std::error_code ec;
+    if (m_currentFilePath.has_value() && !m_currentFilePath->parent_path().empty() &&
+        std::filesystem::is_directory(m_currentFilePath->parent_path(), ec) && !ec) {
+        return m_currentFilePath->parent_path();
+    }
+    if (!m_lastSceneDir.empty() && std::filesystem::is_directory(m_lastSceneDir, ec) && !ec) {
+        return m_lastSceneDir;
+    }
+    return resolveWritableUserFolder({SDL_FOLDER_DOCUMENTS, SDL_FOLDER_DESKTOP, SDL_FOLDER_HOME});
+}
+
+std::filesystem::path EditorApp::defaultExportDirectory() const {
+    std::error_code ec;
+    if (!m_lastExportDir.empty() && std::filesystem::is_directory(m_lastExportDir, ec) && !ec) {
+        return m_lastExportDir;
+    }
+    if (m_currentFilePath.has_value() && !m_currentFilePath->parent_path().empty() &&
+        std::filesystem::is_directory(m_currentFilePath->parent_path(), ec) && !ec) {
+        return m_currentFilePath->parent_path();
+    }
+    return resolveWritableUserFolder(
+        {SDL_FOLDER_DESKTOP, SDL_FOLDER_PICTURES, SDL_FOLDER_DOCUMENTS, SDL_FOLDER_HOME});
+}
+
+std::filesystem::path EditorApp::defaultAssetDirectory() const {
+    std::error_code ec;
+    if (!m_lastAssetDir.empty() && std::filesystem::is_directory(m_lastAssetDir, ec) && !ec) {
+        return m_lastAssetDir;
+    }
+    if (m_currentFilePath.has_value() && !m_currentFilePath->parent_path().empty() &&
+        std::filesystem::is_directory(m_currentFilePath->parent_path(), ec) && !ec) {
+        return m_currentFilePath->parent_path();
+    }
+    return resolveWritableUserFolder(
+        {SDL_FOLDER_DOCUMENTS, SDL_FOLDER_DOWNLOADS, SDL_FOLDER_DESKTOP, SDL_FOLDER_HOME});
+}
+
+void EditorApp::actionOpenSceneDialog() {
+    m_fileDialogs.requestOpenScene(m_window, defaultSceneDirectory());
 }
 
 void EditorApp::actionImportModelDialog() {
@@ -1561,14 +1624,19 @@ void EditorApp::actionSaveScene() {
 }
 
 void EditorApp::actionSaveSceneAsDialog() {
-    const std::filesystem::path defaultPath = m_currentFilePath.has_value()
-                                                  ? *m_currentFilePath
-                                                  : std::filesystem::path("untitled.scene.json");
+    std::filesystem::path defaultPath;
+    if (m_currentFilePath.has_value()) {
+        defaultPath = *m_currentFilePath;
+    } else {
+        const std::filesystem::path dir = defaultSceneDirectory();
+        defaultPath = dir.empty() ? std::filesystem::path("untitled.scene.json")
+                                  : (dir / "untitled.scene.json");
+    }
     m_fileDialogs.requestSaveScene(m_window, defaultPath);
 }
 
 void EditorApp::actionSavePngDialog() {
-    std::filesystem::path defaultPath("render.png");
+    std::filesystem::path pngName("render.png");
     if (m_currentFilePath.has_value()) {
         std::filesystem::path stem = m_currentFilePath->stem();
         // Strip the ".scene" suffix from "*.scene.json" so "demo.scene.json" -> "demo.png".
@@ -1576,13 +1644,12 @@ void EditorApp::actionSavePngDialog() {
             stem = stem.stem();
         }
         if (!stem.empty()) {
-            std::filesystem::path pngName = stem;
+            pngName = stem;
             pngName += ".png";
-            defaultPath = m_currentFilePath->parent_path().empty()
-                              ? pngName
-                              : (m_currentFilePath->parent_path() / pngName);
         }
     }
+    const std::filesystem::path exportDir = defaultExportDirectory();
+    const std::filesystem::path defaultPath = exportDir.empty() ? pngName : (exportDir / pngName);
     m_fileDialogs.requestSavePng(m_window, defaultPath);
 }
 
@@ -1924,6 +1991,9 @@ bool EditorApp::loadSceneFromDisk(const std::filesystem::path& path) {
     ++m_sceneVersion;
     m_undoStack.clear();
     m_currentFilePath = path;
+    if (!path.parent_path().empty()) {
+        m_lastSceneDir = path.parent_path();
+    }
     m_dirty = false;
     recordRecentFile(path);
     m_statusMessage = "Loaded " + pathToUtf8String(path.filename());
@@ -1936,10 +2006,14 @@ void EditorApp::saveSceneToDisk(const std::filesystem::path& path) {
     if (saveResult.isErr()) {
         core::logError("SceneIO", saveResult.error());
         m_statusMessage = "Save failed: " + saveResult.error();
+        showErrorDialog("Failed to Save Scene", saveResult.error());
         return;
     }
 
     m_currentFilePath = path;
+    if (!path.parent_path().empty()) {
+        m_lastSceneDir = path.parent_path();
+    }
     m_dirty = false;
     recordRecentFile(path);
     m_statusMessage = "Saved " + pathToUtf8String(path.filename());
@@ -1973,6 +2047,7 @@ bool EditorApp::openModelAsNewScene(const std::filesystem::path& path) {
     if (auto* key = studio.findLight(keyId)) {
         key->color = glm::vec3{1.0f, 0.96f, 0.90f};
         key->intensity = 28.0f;
+        key->radius = 0.75f;
     }
 
     const core::LightId fillId =
@@ -1982,6 +2057,7 @@ bool EditorApp::openModelAsNewScene(const std::filesystem::path& path) {
     if (auto* fill = studio.findLight(fillId)) {
         fill->color = glm::vec3{0.78f, 0.86f, 1.0f};
         fill->intensity = 1.15f;
+        fill->angularRadiusDeg = 6.0f;
     }
 
     io::MeshImportOptions opts{};
