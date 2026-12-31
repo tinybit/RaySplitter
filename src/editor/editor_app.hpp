@@ -57,6 +57,9 @@ private:
     void syncFlyMouseCapture() noexcept;
     [[nodiscard]] glm::uvec2 queryNativeDisplayResolution() const noexcept;
     [[nodiscard]] std::filesystem::path defaultAssetDirectory() const;
+    [[nodiscard]] std::filesystem::path defaultSceneDirectory() const;
+    [[nodiscard]] std::filesystem::path defaultExportDirectory() const;
+    void showErrorDialog(const char* title, const std::string& message) const noexcept;
 
     void actionNewScene();
     void actionOpenSceneDialog();
@@ -107,6 +110,8 @@ private:
     bool m_showInspectorPanel = true;
     bool m_relativeMouseCaptured = false;
     std::optional<std::filesystem::path> m_currentFilePath;
+    std::filesystem::path m_lastSceneDir;
+    std::filesystem::path m_lastExportDir;
     std::filesystem::path m_lastAssetDir;
     std::filesystem::path m_recentFilesStorePath;
     io::RecentFiles m_recentFiles;

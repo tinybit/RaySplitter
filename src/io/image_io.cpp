@@ -1,5 +1,6 @@
 #include "io/image_io.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -7,6 +8,7 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -138,10 +140,15 @@ core::Result<void> saveRgba8ToPng(uint32_t width, uint32_t height, std::span<con
         tempPath += ".tmp";
 
         {
+            errno = 0;
             std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
             if (!out.is_open()) {
+                const int errCode = errno;
+                const std::string osReason = (errCode != 0)
+                                                 ? (": " + std::generic_category().message(errCode))
+                                                 : std::string{};
                 return core::Result<void>::err("Failed to open temporary PNG file for writing: '" +
-                                               pathToUtf8(tempPath) + "'");
+                                               pathToUtf8(tempPath) + "'" + osReason);
             }
 
             StreamWriteContext ctx{&out, false};

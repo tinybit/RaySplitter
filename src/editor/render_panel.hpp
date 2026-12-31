@@ -74,6 +74,9 @@ public:
     /// Exports the current rendered framebuffer to PNG on disk.
     [[nodiscard]] core::Result<void> savePngToDisk(const std::filesystem::path& path) const;
 
+    /// Displays an export confirmation or error notice right inside the Render Output window.
+    void setExportFeedback(std::string message, bool isError);
+
     /// Draws the Render Output window when open.
     /// Sets `outRequestSavePng = true` when the user clicks "Save PNG...".
     /// Sets `*outRequestOpenHdri = true` when the user clicks Browse for an Environment Map.
@@ -132,6 +135,8 @@ private:
     float m_zoom = 1.0f;
     glm::vec2 m_panOffset{0.0f};
     std::string m_lastError;
+    std::string m_exportMessage;
+    bool m_exportMessageIsError = false;
 
     // Resolution UX & high-res preview upload throttling
     uint32_t m_nativeDisplayWidth = 3840;

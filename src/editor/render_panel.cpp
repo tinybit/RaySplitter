@@ -176,7 +176,8 @@ void formatRayCount(uint64_t rays, char* buf, size_t bufSize) {
 void drawTelemetryBar(const render::RenderProgress& prog, uint32_t textureWidth,
                       uint32_t textureHeight, const render::RenderConfig& frozenConfig,
                       bool hasFrozenConfig, bool isPathTracer, const HoveredPixelInfo& hoveredPixel,
-                      const std::string& errorText) {
+                      const std::string& errorText, const std::string& exportMessage,
+                      bool exportMessageIsError) {
     char progressText[128]{};
     const float fraction = std::clamp(prog.fraction(), 0.0f, 1.0f);
     switch (prog.state) {
@@ -260,6 +261,10 @@ void drawTelemetryBar(const render::RenderProgress& prog, uint32_t textureWidth,
 
     if (!errorText.empty()) {
         ImGui::TextColored(ImVec4(0.95f, 0.32f, 0.32f, 1.0f), "Error: %s", errorText.c_str());
+    } else if (!exportMessage.empty()) {
+        const ImVec4 col = exportMessageIsError ? ImVec4(0.98f, 0.36f, 0.36f, 1.0f)
+                                                : ImVec4(0.28f, 0.86f, 0.52f, 1.0f);
+        ImGui::TextColored(col, "%s", exportMessage.c_str());
     }
 }
 
@@ -1470,6 +1475,8 @@ void RenderPanel::startRender(const scene::Scene& scene) {
         render::RenderConfig::fromSceneSettings(scene.renderSettings());
 
     m_lastError.clear();
+    m_exportMessage.clear();
+    m_exportMessageIsError = false;
     m_uploadedRevision = 0;
     m_lastTextureUploadTime = {};
     m_lastRenderConfig = config;
@@ -1504,6 +1511,11 @@ void RenderPanel::shutdown() {
 
 core::Result<void> RenderPanel::savePngToDisk(const std::filesystem::path& path) const {
     return io::saveFramebufferToPng(m_framebuffer, path);
+}
+
+void RenderPanel::setExportFeedback(std::string message, bool isError) {
+    m_exportMessage = std::move(message);
+    m_exportMessageIsError = isError;
 }
 
 void RenderPanel::syncTextureIfNeeded(gfx::IViewportBackend& backend) {
@@ -2070,7 +2082,8 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
 
         const bool isPtEngine = selectedEngineId().starts_with("pathtracer_");
         drawTelemetryBar(prog, m_textureWidth, m_textureHeight, m_lastRenderConfig,
-                         m_hasRenderConfig, isPtEngine, hoveredPixel, errorText);
+                         m_hasRenderConfig, isPtEngine, hoveredPixel, errorText, m_exportMessage,
+                         m_exportMessageIsError);
     }
     ImGui::EndChild();
 
