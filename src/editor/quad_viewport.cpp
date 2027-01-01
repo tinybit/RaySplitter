@@ -577,16 +577,7 @@ void drawRenderCameraFramingGuides(ImDrawList* drawList, ImVec2 imageMin, float 
                                 IM_COL32(46, 232, 134, 240));
     }
 
-    char resLabel[48]{};
-    std::snprintf(resLabel, sizeof(resLabel), "%ux%u", settings.width, settings.height);
     if (previewActive) {
-        const ImVec2 resSz = ImGui::CalcTextSize(resLabel);
-        const ImVec2 pMin(frame.min.x + 5.0f, frame.min.y + 4.0f);
-        const ImVec2 pMax(pMin.x + resSz.x + 10.0f, pMin.y + resSz.y + 4.0f);
-        drawList->AddRectFilled(pMin, pMax, IM_COL32(12, 16, 18, 175), 3.0f);
-        drawList->AddText(ImVec2(pMin.x + 5.0f, pMin.y + 2.0f), IM_COL32(250, 214, 102, 235),
-                          resLabel);
-
         // Top-right live ray-trace telemetry pill
         char liveBuf[96]{};
         if (previewStatus.isPaused) {
@@ -613,7 +604,7 @@ void drawRenderCameraFramingGuides(ImDrawList* drawList, ImVec2 imageMin, float 
         const float pillH = liveSz.y + 4.0f;
         const ImVec2 lpMax(frame.max.x - 5.0f, frame.min.y + 4.0f + pillH);
         const ImVec2 lpMin(lpMax.x - pillW, frame.min.y + 4.0f);
-        if (lpMin.x > pMax.x + 8.0f) {
+        if (lpMin.x > frame.min.x + 5.0f) {
             drawList->AddRectFilled(lpMin, lpMax, IM_COL32(10, 24, 17, 195), 3.0f);
             drawList->AddRect(lpMin, lpMax, IM_COL32(46, 224, 128, 165), 3.0f, 0, 1.0f);
             drawList->AddCircleFilled(ImVec2(lpMin.x + 8.0f + kDotR, (lpMin.y + lpMax.y) * 0.5f),
@@ -622,6 +613,8 @@ void drawRenderCameraFramingGuides(ImDrawList* drawList, ImVec2 imageMin, float 
                               IM_COL32(215, 252, 230, 245), liveBuf);
         }
     } else {
+        char resLabel[48]{};
+        std::snprintf(resLabel, sizeof(resLabel), "%ux%u", settings.width, settings.height);
         drawList->AddText(ImVec2(frame.min.x + 6.0f, frame.min.y + 4.0f),
                           IM_COL32(250, 214, 102, 220), resLabel);
     }
