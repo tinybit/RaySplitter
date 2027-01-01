@@ -266,3 +266,56 @@ TEST_CASE("Camera::zoomOrthographicAt keeps world point under cursor stationary"
     cam.zoomOrthographicAt(0.5f, cursorUv, aspect, 0.5f, 200.0f);
     checkVec3Near(cam.position, posClamped, 1e-6f);
 }
+
+TEST_CASE("Audit Wave 1: Camera precision at large coordinates, sanitized ortho clip planes, and "
+          "out-of-range zoom anchoring",
+          "[camera][audit]") {
+    using rs::scene::Camera;
+    using rs::scene::ProjectionType;
+
+    SECTION("C1-023: viewMatrix stays finite and accurate at position = 5e7") {
+        Camera cam;
+        cam.position = glm::vec3{5e7f, 0.0f, 0.0f};
+        cam.target = glm::vec3{5e7f, 0.0f, -10.0f};
+        cam.up = glm::vec3{0.0f, 1.0f, 0.0f};
+
+        const glm::mat4 v = cam.viewMatrix();
+        REQUIRE(isFiniteMat4(v));
+        const glm::vec4 viewTarget = v * glm::vec4{cam.target, 1.0f};
+        CHECK(viewTarget.x == Catch::Approx(0.0f).margin(1e-2f));
+        CHECK(viewTarget.y == Catch::Approx(0.0f).margin(1e-2f));
+        CHECK(viewTarget.z == Catch::Approx(-10.0f).margin(1e-2f));
+    }
+
+    SECTION("C1-023: screenPointToRay sanitizes NaN orthoNear and reversed ortho clip planes") {
+        Camera cam;
+        cam.projection = ProjectionType::Orthographic;
+        cam.position = glm::vec3{0.0f, 0.0f, 10.0f};
+        cam.target = glm::vec3{0.0f, 0.0f, 0.0f};
+        cam.orthoNear = std::numeric_limits<float>::quiet_NaN();
+        cam.orthoFar = 500.0f;
+
+        const auto ray = cam.screenPointToRay({0.5f, 0.5f}, 1.0f);
+        CHECK(isFiniteVec3(ray.origin));
+        CHECK(isFiniteVec3(ray.dir));
+    }
+
+    SECTION("C1-023: zoomOrthographicAt starting above maxHalfHeight keeps cursor world point "
+            "stationary") {
+        Camera cam;
+        cam.projection = ProjectionType::Orthographic;
+        cam.position = glm::vec3{0.0f, 50.0f, 0.0f};
+        cam.target = glm::vec3{0.0f, 0.0f, 0.0f};
+        cam.up = glm::vec3{0.0f, 0.0f, -1.0f};
+        cam.orthoHalfHeight = 300.0f; // Starts above maxHalfHeight = 200.0f
+
+        const glm::vec2 uv{0.8f, 0.25f};
+        auto groundAt = [&](const Camera& c) {
+            const auto ray = c.screenPointToRay(uv, 1.5f);
+            return ray.at(-ray.origin.y / ray.dir.y);
+        };
+        const glm::vec3 before = groundAt(cam);
+        cam.zoomOrthographicAt(0.5f, uv, 1.5f, 0.1f, 200.0f);
+        checkVec3Near(groundAt(cam), before, 1e-3f);
+    }
+}

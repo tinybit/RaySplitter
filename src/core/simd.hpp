@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <glm/glm.hpp>
+#include <limits>
 
 #if defined(__aarch64__) || defined(_M_ARM64)
 #define RS_SIMD_NEON 1
@@ -215,6 +216,10 @@ struct Float4 {
 
 /// Structure-of-Arrays packet of 4 AABBs tested simultaneously via 4-wide SIMD.
 /// `validMask` has bit `i` set for each populated lane (empty lanes hold finite `0.0f` bounds).
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 struct alignas(32) Aabb4Block {
     alignas(16) float minX[4];
     alignas(16) float maxX[4];
@@ -224,6 +229,12 @@ struct alignas(32) Aabb4Block {
     alignas(16) float maxZ[4];
     uint32_t validMask = 0u;
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
+/// PBRT v4 watertightness error margin for float32 slab arithmetic: >= 2 * gamma(3) (~3.58e-7f).
+inline constexpr float kSlabExitPadEps = 4.8e-7f;
 
 /// Intersects one ray against 4 SoA AABBs simultaneously using 4-wide SIMD (NEON/SSE2).
 /// Returns a 4-bit hit mask masked by `validMask` (bit `i` = lane `i` hit) and writes entry
@@ -234,8 +245,14 @@ struct alignas(32) Aabb4Block {
                                               const float* maxY, const float* minZ,
                                               const float* maxZ, uint32_t validMask, float tMin,
                                               float tMax, float outTNear[4]) noexcept {
-    // PBRT v4 watertightness factor for float32 slab arithmetic: 1 + 2*gamma(3).
-    constexpr float kRobustExitPad = 1.00000024f;
+    if ((zeroAxisMask & 0x80u) != 0u || validMask == 0u || !std::isfinite(origin.x) ||
+        !std::isfinite(origin.y) || !std::isfinite(origin.z) || !std::isfinite(invDir.x) ||
+        !std::isfinite(invDir.y) || !std::isfinite(invDir.z) || !std::isfinite(tMin) ||
+        std::isnan(tMax) || tMin > tMax) {
+        return 0u;
+    }
+
+    constexpr float kMaxFinite = std::numeric_limits<float>::max();
 
     if (zeroAxisMask == 0u) {
         const Float4 ox = Float4::splat(origin.x);
@@ -265,7 +282,12 @@ struct alignas(32) Aabb4Block {
         tExit = Float4::min(tExit, Float4::max(tz0, tz1));
 
         tEnter.store(outTNear);
-        return Float4::movemaskLe(tEnter, tExit * Float4::splat(kRobustExitPad)) & validMask;
+        // Symmetric exit padding expands both positive and negative tExit intervals outward;
+        // rejecting tEnter > FLT_MAX eliminates +Inf <= +Inf false hits when tMax == +Inf.
+        const Float4 paddedExit =
+            Float4::fma(Float4::abs(tExit), Float4::splat(kSlabExitPadEps), tExit);
+        return Float4::movemaskLe(tEnter, paddedExit) &
+               Float4::movemaskLe(tEnter, Float4::splat(kMaxFinite)) & validMask;
     }
 
     // Exact NaN-free fallback for cardinal axis-parallel rays.
@@ -292,13 +314,15 @@ struct alignas(32) Aabb4Block {
             const float t1 = (bMax[axis] - origin[axis]) * invDir[axis];
             tEnter = std::max(tEnter, std::min(t0, t1));
             tExit = std::min(tExit, std::max(t0, t1));
-            if (tEnter > tExit * kRobustExitPad) {
+            const float paddedExit = tExit + std::abs(tExit) * kSlabExitPadEps;
+            if (!(tEnter <= paddedExit) || tEnter > kMaxFinite) {
                 hit = false;
                 break;
             }
         }
         outTNear[lane] = tEnter;
-        if (hit && tEnter <= tExit * kRobustExitPad) {
+        const float finalPaddedExit = tExit + std::abs(tExit) * kSlabExitPadEps;
+        if (hit && tEnter <= finalPaddedExit && tEnter <= kMaxFinite) {
             mask |= (1u << lane);
         }
     }
@@ -307,6 +331,10 @@ struct alignas(32) Aabb4Block {
 
 /// Structure-of-Arrays packet of 4 triangles tested simultaneously via 4-wide SIMD Möller-Trumbore.
 /// Stores `v0`, `e1 = v1 - v0`, and `e2 = v2 - v0` precomputed for minimal register pressure.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 struct alignas(64) Tri4Block {
     alignas(16) float v0x[4]{};
     alignas(16) float v0y[4]{};
@@ -321,6 +349,9 @@ struct alignas(64) Tri4Block {
     uint32_t validMask = 0u;
     uint32_t padding[3]{};
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 /// Intersects one ray (unnormalized direction allowed) against 4 SoA triangles simultaneously
 /// using 4-wide SIMD Möller-Trumbore (ARM64 NEON / x86-64 SSE2 / scalar fallback).
@@ -329,8 +360,15 @@ struct alignas(64) Tri4Block {
                                                   const Tri4Block& block, float tMin, float tMax,
                                                   float outT[4], float outU[4],
                                                   float outV[4]) noexcept {
-    constexpr float kDetEps = 1e-10f;
+    if (block.validMask == 0u || !std::isfinite(origin.x) || !std::isfinite(origin.y) ||
+        !std::isfinite(origin.z) || !std::isfinite(dir.x) || !std::isfinite(dir.y) ||
+        !std::isfinite(dir.z) || !std::isfinite(tMin) || std::isnan(tMax) || tMin > tMax) {
+        return 0u;
+    }
+
+    constexpr float kMinAbsDet = 1e-30f;
     constexpr float kBaryEps = 1e-6f;
+    constexpr float kMaxFinite = std::numeric_limits<float>::max();
 
     const Float4 ox = Float4::splat(origin.x);
     const Float4 oy = Float4::splat(origin.y);
@@ -346,6 +384,17 @@ struct alignas(64) Tri4Block {
     const Float4 e2y = Float4::load(block.e2y);
     const Float4 e2z = Float4::load(block.e2z);
 
+    // Scale-relative determinant epsilon handles small-unit meshes cleanly while still rejecting
+    // collinear zero-area triangles under FMA rounding.
+    const float maxAbsD = std::max({std::abs(dir.x), std::abs(dir.y), std::abs(dir.z)});
+    const Float4 maxAbsE1 =
+        Float4::max(Float4::max(Float4::abs(e1x), Float4::abs(e1y)), Float4::abs(e1z));
+    const Float4 maxAbsE2 =
+        Float4::max(Float4::max(Float4::abs(e2x), Float4::abs(e2y)), Float4::abs(e2z));
+    const Float4 detScale = (maxAbsE1 * Float4::splat(1e-3f)) * (maxAbsE2 * Float4::splat(5e-4f)) *
+                            Float4::splat(maxAbsD);
+    const Float4 detEps = Float4::max(Float4::splat(kMinAbsDet), detScale);
+
     // pvec = cross(dir, e2)
     const Float4 px = dy * e2z - dz * e2y;
     const Float4 py = dz * e2x - dx * e2z;
@@ -354,8 +403,9 @@ struct alignas(64) Tri4Block {
     // det = dot(e1, pvec)
     const Float4 det = Float4::fma(e1x, px, Float4::fma(e1y, py, e1z * pz));
     const Float4 absDet = Float4::abs(det);
-    const Float4 detEps = Float4::splat(kDetEps);
-    uint32_t mask = block.validMask & Float4::movemaskGt(absDet, detEps);
+    const Float4 maxFiniteVec = Float4::splat(kMaxFinite);
+    uint32_t mask = block.validMask & Float4::movemaskGt(absDet, detEps) &
+                    Float4::movemaskLe(absDet, maxFiniteVec);
     if (mask == 0u) {
         return 0u;
     }
@@ -389,7 +439,9 @@ struct alignas(64) Tri4Block {
     }
 
     const Float4 t = Float4::fma(e2x, qx, Float4::fma(e2y, qy, e2z * qz)) * invDet;
-    mask &= Float4::movemaskGe(t, Float4::splat(tMin)) & Float4::movemaskLe(t, Float4::splat(tMax));
+    const float clampedTMax = std::min(tMax, kMaxFinite);
+    mask &= Float4::movemaskGe(t, Float4::splat(tMin)) &
+            Float4::movemaskLe(t, Float4::splat(clampedTMax));
     if (mask == 0u) {
         return 0u;
     }
@@ -414,8 +466,8 @@ struct alignas(64) Tri4Block {
     const __m128 vy = _mm_rsqrt_ss(vx);
     const __m128 half = _mm_set_ss(0.5f);
     const __m128 three = _mm_set_ss(3.0f);
-    // y = y * 0.5 * (3 - x * y * y)
-    const __m128 xyy = _mm_mul_ss(vx, _mm_mul_ss(vy, vy));
+    // y = y * 0.5 * (3 - (x * y) * y) — associate (x * y) first to prevent y * y overflow/underflow
+    const __m128 xyy = _mm_mul_ss(_mm_mul_ss(vx, vy), vy);
     const __m128 refined = _mm_mul_ss(vy, _mm_mul_ss(half, _mm_sub_ss(three, xyy)));
     return _mm_cvtss_f32(refined);
 #else
@@ -443,9 +495,12 @@ struct alignas(64) Tri4Block {
 }
 
 /// Fast branchless `2^x` for `x <= 0` using IEEE-754 exponent construction (`std::bit_cast`) +
-/// centered 5th-order polynomial on `f in [-0.5, +0.5]` (< 1e-6 relative error, zero libm call).
+/// centered 5th-order polynomial on `f in [-0.5, +0.5]` (< 1e-6 relative error across [-126, 0]).
 [[nodiscard]] inline float fastExp2NonPos(float x) noexcept {
-    if (x <= -24.0f) {
+    if (!std::isfinite(x)) {
+        return (x > 0.0f) ? 1.0f : 0.0f;
+    }
+    if (x <= -126.0f) {
         return 0.0f;
     }
     if (x >= 0.0f) {
@@ -466,17 +521,24 @@ struct alignas(64) Tri4Block {
     return fastExp2NonPos(-x * kLog2E);
 }
 
-/// Fast branchless `x^p` for `x in (0, 1]` and `p > 0` (fractional Blinn-Phong shininess).
+/// Fast branchless `x^p` for `x in (0, 1]` and `p >= 0` (fractional Blinn-Phong shininess).
 /// Uses `std::bit_cast` IEEE-754 `log2(x)` + `fastExp2NonPos(p * log2(x))` (< 5e-5 max error).
 [[nodiscard]] inline float fastPowUnit(float x, float p) noexcept {
-    if (x <= 0.0f) {
+    if (!std::isfinite(x) || !std::isfinite(p) || x <= 0.0f) {
         return 0.0f;
     }
-    if (x >= 1.0f) {
+    if (p <= 0.0f || x >= 1.0f) {
         return 1.0f;
     }
-    const uint32_t bits = std::bit_cast<uint32_t>(x);
-    int32_t expInt = static_cast<int32_t>(bits >> 23u) - 127;
+    uint32_t bits = std::bit_cast<uint32_t>(x);
+    int32_t expBias = 127;
+    if (bits < 0x00800000u) {
+        // Normalize subnormal inputs by scaling up by 2^23.
+        x *= 8388608.0f;
+        bits = std::bit_cast<uint32_t>(x);
+        expBias = 150;
+    }
+    int32_t expInt = static_cast<int32_t>(bits >> 23u) - expBias;
     const uint32_t mantissaBits = (bits & 0x007FFFFFu) | 0x3F800000u;
     float m = std::bit_cast<float>(mantissaBits); // m in [1, 2)
     // Range-reduce m into [sqrt(0.5), sqrt(2)] so |u| <= 0.1716 (128x smaller residual error).

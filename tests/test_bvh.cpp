@@ -513,3 +513,76 @@ TEST_CASE("4-wide SIMD Bvh4 matches brute-force oracle across 500 spheres, cuts 
         REQUIRE(bvh4Occluded == oracleOccluded);
     }
 }
+
+TEST_CASE("Audit Wave 1: Bvh/Bvh4 stack depth, >65535 coincident leaves, NaN/Inf slab rays, and "
+          "negative-tExit slab padding",
+          "[scene][bvh][bvh4][audit]") {
+    using rs::core::Aabb;
+    using rs::core::Ray;
+    using rs::scene::Bvh;
+    using rs::scene::Bvh4;
+
+    SECTION("C1-006: >65,535 coincident-centroid primitives never truncate in Bvh4") {
+        constexpr uint32_t kCount = 70000u;
+        std::vector<Aabb> boxes(kCount, Aabb{glm::vec3{-1.0f}, glm::vec3{1.0f}});
+        Bvh bvh2;
+        bvh2.build(boxes);
+        Bvh4 bvh4;
+        bvh4.buildFromBvh2(bvh2);
+
+        REQUIRE(bvh2.stats().primitiveCount == kCount);
+        REQUIRE(bvh4.stats().primitiveCount == kCount);
+
+        uint32_t visited = 0u;
+        float bestT = 100.0f;
+        bvh4.traverseClosest(Ray{{0.0f, 0.0f, 5.0f}, {0.0f, 0.0f, -1.0f}}, 1e-4f, bestT,
+                             [&](uint32_t, float&) { ++visited; });
+        CHECK(visited == kCount);
+    }
+
+    SECTION("C1-016 & C1-025: NaN rays never false-hit AABBs and negative tExit intervals expand") {
+        const float kNan = std::numeric_limits<float>::quiet_NaN();
+        const float kInf = std::numeric_limits<float>::infinity();
+        const Ray nanRay{glm::vec3{kNan, 0.0f, 0.0f}, glm::vec3{0.0f, 0.0f, -1.0f}};
+        const Bvh::RaySlabData nanSlab = Bvh::makeRaySlabData(nanRay);
+        float tNear = 0.0f;
+        CHECK_FALSE(
+            Bvh::intersectAabb(nanSlab, glm::vec3{-1.0f}, glm::vec3{1.0f}, 0.0f, 100.0f, tNear));
+
+        alignas(16) const float minX[4] = {-1.0f, 0.0f, 0.0f, 0.0f};
+        alignas(16) const float maxX[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        alignas(16) const float minY[4] = {-1.0f, 0.0f, 0.0f, 0.0f};
+        alignas(16) const float maxY[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        alignas(16) const float minZ[4] = {-1.0f, 0.0f, 0.0f, 0.0f};
+        alignas(16) const float maxZ[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        alignas(16) float outT[4]{};
+        CHECK(rs::core::simd::intersect4Aabbs(nanSlab.origin, nanSlab.invDir, nanSlab.zeroAxisMask,
+                                              minX, maxX, minY, maxY, minZ, maxZ, 0b0001u, 0.0f,
+                                              100.0f, outT) == 0u);
+
+        // +Inf tEnter must not false-hit when tMax == +Inf.
+        const Ray overflowRay{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{1e-14f, 1e-14f, 1e-14f}};
+        const Bvh::RaySlabData overflowSlab = Bvh::makeRaySlabData(overflowRay);
+        CHECK_FALSE(Bvh::intersectAabb(overflowSlab, glm::vec3{1e30f}, glm::vec3{2e30f}, 0.0f, kInf,
+                                       tNear));
+
+        // Negative-tExit exact-touching box must not shrink inward and miss!
+        const Ray negRay{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{1.0f, 1.0f, 1.0f}};
+        const Bvh::RaySlabData negSlab = Bvh::makeRaySlabData(negRay);
+        CHECK(
+            Bvh::intersectAabb(negSlab, glm::vec3{-2.0f}, glm::vec3{-2.0f}, -10.0f, -1.0f, tNear));
+    }
+
+    SECTION("C1-007: Bvh::build handles extreme finite coordinates without SAH binning UB") {
+        std::vector<Aabb> extremeBoxes = {
+            Aabb{glm::vec3{-2e38f, -1.0f, -1.0f}, glm::vec3{-1e38f, 1.0f, 1.0f}},
+            Aabb{glm::vec3{1e38f, -1.0f, -1.0f}, glm::vec3{2e38f, 1.0f, 1.0f}},
+            Aabb{glm::vec3{-1.0f}, glm::vec3{1.0f}},
+            Aabb{glm::vec3{2.0f, -1.0f, -1.0f}, glm::vec3{3.0f, 1.0f, 1.0f}},
+            Aabb{glm::vec3{4.0f, -1.0f, -1.0f}, glm::vec3{5.0f, 1.0f, 1.0f}},
+        };
+        Bvh bvh;
+        bvh.build(extremeBoxes, rs::scene::BvhBuildOptions{.maxLeafPrimitives = 1u});
+        REQUIRE(bvh.stats().primitiveCount == 5u);
+    }
+}

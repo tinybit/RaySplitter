@@ -65,17 +65,32 @@ void buildRecursive(BuilderContext& ctx, uint32_t start, uint32_t end, uint32_t 
         ++ctx.leafCount;
     };
 
-    if (count <= ctx.options.maxLeafPrimitives || depth >= kMaxBuildDepth) {
+    constexpr uint32_t kMaxLeafForBvh4 = 65535u;
+    constexpr uint32_t kBalancedReserveDepth = 16u; // 65535 * 2^16 > UINT32_MAX
+
+    if (count <= ctx.options.maxLeafPrimitives ||
+        (depth >= kMaxBuildDepth && count <= kMaxLeafForBvh4)) {
         makeLeaf();
         return;
     }
 
+    // Guarantee every leaf fits in Bvh4Node::leafCount (uint16_t) AND depth <= kMaxBuildDepth,
+    // even for >65,535 coincident-centroid primitives or deeply unbalanced SAH chains.
+    const bool forceBalancedSplit =
+        (count > kMaxLeafForBvh4) && (depth >= kMaxBuildDepth - kBalancedReserveDepth);
+
     const float parentArea = nodeBounds.surfaceArea();
-    const glm::vec3 centroidExtent = centroidBounds.extents();
-    const bool degenerateCentroids =
-        (centroidExtent.x < kMinCentroidExtent && centroidExtent.y < kMinCentroidExtent &&
-         centroidExtent.z < kMinCentroidExtent);
-    if (degenerateCentroids || parentArea <= 0.0f) {
+    const double extentX =
+        static_cast<double>(centroidBounds.max.x) - static_cast<double>(centroidBounds.min.x);
+    const double extentY =
+        static_cast<double>(centroidBounds.max.y) - static_cast<double>(centroidBounds.min.y);
+    const double extentZ =
+        static_cast<double>(centroidBounds.max.z) - static_cast<double>(centroidBounds.min.z);
+    const std::array<double, 3> centroidExtentD = {extentX, extentY, extentZ};
+    const bool degenerateCentroids = (extentX < kMinCentroidExtent &&
+                                      extentY < kMinCentroidExtent && extentZ < kMinCentroidExtent);
+    if ((degenerateCentroids || !std::isfinite(parentArea) || parentArea <= 0.0f) &&
+        count <= kMaxLeafForBvh4) {
         makeLeaf();
         return;
     }
@@ -92,80 +107,91 @@ void buildRecursive(BuilderContext& ctx, uint32_t start, uint32_t end, uint32_t 
     std::array<uint32_t, kMaxBins> leftCount{};
 
     // Evaluate Binned SAH across all 3 axes to pick the globally lowest-cost partition.
-    for (int axis = 0; axis < 3; ++axis) {
-        const float extent = centroidExtent[axis];
-        if (extent < kMinCentroidExtent) {
-            continue;
-        }
-
-        for (uint32_t b = 0; b < numBins; ++b) {
-            bins[b] = SahBin{};
-        }
-
-        const float minC = centroidBounds.min[axis];
-        const float scale = static_cast<float>(numBins) / extent;
-        for (uint32_t i = start; i < end; ++i) {
-            const float rel = (ctx.primitives[i].centroid[axis] - minC) * scale;
-            const uint32_t b = static_cast<uint32_t>(
-                std::clamp(static_cast<int>(rel), 0, static_cast<int>(numBins) - 1));
-            bins[b].bounds.expand(ctx.primitives[i].bounds);
-            ++bins[b].count;
-        }
-
-        // Prefix sweep: left subtree bounds & counts for each split plane.
-        core::Aabb runLeftBounds{};
-        uint32_t runLeftCount = 0;
-        for (uint32_t s = 0; s < numSplits; ++s) {
-            runLeftBounds.expand(bins[s].bounds);
-            runLeftCount += bins[s].count;
-            leftCount[s] = runLeftCount;
-            leftArea[s] = (runLeftCount > 0u) ? runLeftBounds.surfaceArea() : 0.0f;
-        }
-
-        // Suffix sweep: right subtree bounds & exact SAH cost evaluation.
-        core::Aabb runRightBounds{};
-        uint32_t runRightCount = 0;
-        for (uint32_t s = numSplits; s > 0u; --s) {
-            const uint32_t splitIdx = s - 1u;
-            runRightBounds.expand(bins[s].bounds);
-            runRightCount += bins[s].count;
-
-            if (leftCount[splitIdx] == 0u || runRightCount == 0u) {
+    if (!forceBalancedSplit && !degenerateCentroids && std::isfinite(parentArea) &&
+        parentArea > 0.0f) {
+        for (int axis = 0; axis < 3; ++axis) {
+            const double extent = centroidExtentD[static_cast<size_t>(axis)];
+            if (!std::isfinite(extent) || extent < static_cast<double>(kMinCentroidExtent)) {
                 continue;
             }
-            const float rightArea = runRightBounds.surfaceArea();
-            const float weightedArea =
-                (leftArea[splitIdx] * static_cast<float>(leftCount[splitIdx]) +
-                 rightArea * static_cast<float>(runRightCount)) /
-                parentArea;
-            const float cost =
-                ctx.options.traversalCost + weightedArea * ctx.options.intersectionCost;
-            if (cost < bestCost) {
-                bestCost = cost;
-                bestAxis = axis;
-                bestSplit = splitIdx;
+
+            for (uint32_t b = 0; b < numBins; ++b) {
+                bins[b] = SahBin{};
+            }
+
+            const double minC = static_cast<double>(centroidBounds.min[axis]);
+            const double scale = static_cast<double>(numBins) / extent;
+            for (uint32_t i = start; i < end; ++i) {
+                double rel = (static_cast<double>(ctx.primitives[i].centroid[axis]) - minC) * scale;
+                if (!std::isfinite(rel)) {
+                    rel = 0.0;
+                }
+                const uint32_t b =
+                    static_cast<uint32_t>(std::clamp(rel, 0.0, static_cast<double>(numBins - 1u)));
+                bins[b].bounds.expand(ctx.primitives[i].bounds);
+                ++bins[b].count;
+            }
+
+            // Prefix sweep: left subtree bounds & counts for each split plane.
+            core::Aabb runLeftBounds{};
+            uint32_t runLeftCount = 0;
+            for (uint32_t s = 0; s < numSplits; ++s) {
+                runLeftBounds.expand(bins[s].bounds);
+                runLeftCount += bins[s].count;
+                leftCount[s] = runLeftCount;
+                leftArea[s] = (runLeftCount > 0u) ? runLeftBounds.surfaceArea() : 0.0f;
+            }
+
+            // Suffix sweep: right subtree bounds & exact SAH cost evaluation.
+            core::Aabb runRightBounds{};
+            uint32_t runRightCount = 0;
+            for (uint32_t s = numSplits; s > 0u; --s) {
+                const uint32_t splitIdx = s - 1u;
+                runRightBounds.expand(bins[s].bounds);
+                runRightCount += bins[s].count;
+
+                if (leftCount[splitIdx] == 0u || runRightCount == 0u) {
+                    continue;
+                }
+                const float rightArea = runRightBounds.surfaceArea();
+                const float weightedArea =
+                    (leftArea[splitIdx] * static_cast<float>(leftCount[splitIdx]) +
+                     rightArea * static_cast<float>(runRightCount)) /
+                    parentArea;
+                const float cost =
+                    ctx.options.traversalCost + weightedArea * ctx.options.intersectionCost;
+                if (cost < bestCost) {
+                    bestCost = cost;
+                    bestAxis = axis;
+                    bestSplit = splitIdx;
+                }
             }
         }
     }
 
     const float leafCost = static_cast<float>(count) * ctx.options.intersectionCost;
-    if ((bestAxis < 0 && count <= 65535u) ||
-        (bestAxis >= 0 && bestCost >= leafCost && count <= ctx.options.maxLeafPrimitives * 2u)) {
+    if ((bestAxis < 0 && count <= kMaxLeafForBvh4) ||
+        (bestAxis >= 0 && bestCost >= leafCost && count <= ctx.options.maxLeafPrimitives * 2u &&
+         count <= kMaxLeafForBvh4)) {
         makeLeaf();
         return;
     }
 
     uint32_t mid = start + count / 2u;
     if (bestAxis >= 0) {
-        const float minC = centroidBounds.min[bestAxis];
-        const float scale = static_cast<float>(numBins) / centroidExtent[bestAxis];
+        const double minC = static_cast<double>(centroidBounds.min[bestAxis]);
+        const double scale =
+            static_cast<double>(numBins) / centroidExtentD[static_cast<size_t>(bestAxis)];
         const auto midIt = std::partition(
             ctx.primitives.begin() + static_cast<std::ptrdiff_t>(start),
             ctx.primitives.begin() + static_cast<std::ptrdiff_t>(end),
             [bestAxis, bestSplit, minC, scale, numBins](const BuildPrimitive& p) noexcept {
-                const float rel = (p.centroid[bestAxis] - minC) * scale;
-                const uint32_t b = static_cast<uint32_t>(
-                    std::clamp(static_cast<int>(rel), 0, static_cast<int>(numBins) - 1));
+                double rel = (static_cast<double>(p.centroid[bestAxis]) - minC) * scale;
+                if (!std::isfinite(rel)) {
+                    rel = 0.0;
+                }
+                const uint32_t b =
+                    static_cast<uint32_t>(std::clamp(rel, 0.0, static_cast<double>(numBins - 1u)));
                 return b <= bestSplit;
             });
 

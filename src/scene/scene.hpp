@@ -174,8 +174,16 @@ public:
     [[nodiscard]] const RenderSettings& renderSettings() const noexcept { return m_renderSettings; }
 
     /// Synchronizes monotonic ID counters above all existing entity IDs (called after
-    /// deserialization).
+    /// deserialization). Never wraps past UINT64_MAX or shrinks below previously issued counters.
     void syncIdCounters() noexcept;
+
+    /// Raises monotonic ID counters to at least `other`'s counters (keeps IDs unique across
+    /// Undo/Redo history branching).
+    void raiseIdCountersFrom(const Scene& other) noexcept;
+
+    /// Removes unreferenced meshes and textures (keeps all materials intact so material library
+    /// slots remain available). Returns total number of pruned assets.
+    size_t pruneUnreferencedAssets();
 
     [[nodiscard]] bool operator==(const Scene& other) const noexcept;
 

@@ -720,3 +720,157 @@ TEST_CASE("Scene mesh/texture CRUD, duplicateObject zero-copy instancing, syncId
     CHECK_FALSE(rs::scene::intersectUnitPrimitiveShadow(PrimitiveType::Mesh, rotRay, 1e-4f, 100.0f,
                                                         shadowT, shadowFront));
 }
+
+TEST_CASE("Audit Wave 1: Tiny triangles, watertight far origins, silhouette normals, finalize "
+          "idempotency, icosphere UV seam, checkerboard overflow, and Scene ID safety",
+          "[scene][mesh][texture][audit]") {
+    using rs::core::Ray;
+    using rs::scene::Scene;
+    using rs::scene::Texture;
+    using rs::scene::TriangleMesh;
+
+    SECTION("C1-002: Small-unit triangles (1e-4 edges) hit cleanly in scalar & SIMD, Inf det "
+            "rejected") {
+        TriangleMesh tiny;
+        tiny.positions = {
+            {0.0f, 0.0f, 0.0f},
+            {1e-4f, 0.0f, 0.0f},
+            {0.0f, 1e-4f, 0.0f},
+        };
+        tiny.indices = {0u, 1u, 2u};
+        tiny.finalize();
+
+        const Ray ray{glm::vec3{2e-5f, 2e-5f, 1.0f}, glm::vec3{0.0f, 0.0f, -1.0f}};
+        float t = 0.0f, u = 0.0f, v = 0.0f;
+        REQUIRE(TriangleMesh::intersectTriangle(ray, tiny.positions[0], tiny.positions[1],
+                                                tiny.positions[2], 1e-5f, 10.0f, t, u, v));
+        CHECK(t == Catch::Approx(1.0f).margin(1e-5f));
+
+        const auto hit = tiny.intersectLocalClosest(ray, 1e-5f, 10.0f);
+        REQUIRE(hit.hit);
+        CHECK(hit.t == Catch::Approx(1.0f).margin(1e-5f));
+        CHECK(hit.geometricNormal.z == Catch::Approx(1.0f).margin(1e-4f));
+
+        // Infinite ray direction must never fabricate a hit at t == 0.
+        const float kInf = std::numeric_limits<float>::infinity();
+        const Ray infRay{glm::vec3{0.0f, 0.0f, 1.0f}, glm::vec3{0.0f, 0.0f, -kInf}};
+        CHECK_FALSE(tiny.intersectLocalClosest(infRay, 0.0f, 10.0f).hit);
+    }
+
+    SECTION(
+        "C1-012: Shared triangle edge stays watertight from far orthographic origin (z = 5000)") {
+        // Two coplanar triangles sharing diagonal x == y on z = 0.
+        TriangleMesh quad;
+        quad.positions = {
+            {-1.0f, -1.0f, 0.0f},
+            {1.0f, -1.0f, 0.0f},
+            {1.0f, 1.0f, 0.0f},
+            {-1.0f, 1.0f, 0.0f},
+        };
+        quad.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+        quad.finalize();
+
+        for (int i = -10; i <= 10; ++i) {
+            const float c = static_cast<float>(i) * 0.073f;
+            const Ray farRay{glm::vec3{c, c, 5000.0f}, glm::vec3{0.0f, 0.0f, -1.0f}};
+            const auto hit = quad.intersectLocalClosest(farRay, 1e-4f, 10000.0f);
+            REQUIRE(hit.hit);
+            CHECK(hit.t == Catch::Approx(5000.0f).margin(1e-2f));
+        }
+    }
+
+    SECTION(
+        "C1-020: Grazing silhouette shading normal is bent rather than flipped inside surface") {
+        TriangleMesh tri;
+        tri.positions = {
+            {0.0f, 0.0f, 0.0f},
+            {1.0f, 0.0f, 0.0f},
+            {0.0f, 1.0f, 0.0f},
+        };
+        // Geometric normal is +Z; smooth vertex normals tilt strongly toward +X (+0.85, 0, +0.527).
+        const glm::vec3 tilted = glm::normalize(glm::vec3{0.9f, 0.0f, 0.4359f});
+        tri.normals = {tilted, tilted, tilted};
+        tri.indices = {0u, 1u, 2u};
+        tri.finalize();
+
+        // Grazing ray coming from (-X, +Z) toward (+X, -Z): dot(ray.dir, geomN) < 0 (front face!),
+        // but dot(ray.dir, tilted) > 0! Bent shading normal must still face +Z (dot(shadeN, geomN)
+        // > 0).
+        const Ray grazing{glm::vec3{-2.0f, 0.25f, 0.4f},
+                          glm::normalize(glm::vec3{2.25f, 0.0f, -0.4f})};
+        const auto hit = tri.intersectLocalClosest(grazing, 1e-4f, 100.0f);
+        REQUIRE(hit.hit);
+        CHECK(hit.frontFace);
+        CHECK(glm::dot(hit.shadingNormal, grazing.dir) <= 1e-5f);
+        CHECK(glm::dot(hit.shadingNormal, hit.geometricNormal) > 0.0f);
+    }
+
+    SECTION("C1-027: TriangleMesh::finalize() is strictly idempotent") {
+        TriangleMesh noUv;
+        noUv.positions = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+        noUv.indices = {0u, 1u, 2u};
+        noUv.finalize();
+        REQUIRE_FALSE(noUv.hasTexCoords);
+        REQUIRE_FALSE(noUv.hasTangents);
+
+        noUv.finalize();
+        CHECK_FALSE(noUv.hasTexCoords);
+        CHECK_FALSE(noUv.hasTangents);
+    }
+
+    SECTION(
+        "C1-028: makeIcosphere splits longitude UV seam cleanly (no triangle spans > 0.5 in U)") {
+        const TriangleMesh ico = TriangleMesh::makeIcosphere(2u);
+        for (uint32_t t = 0u; t < ico.triangleCount(); ++t) {
+            const float u0 = ico.texCoords[ico.indices[t * 3u + 0u]].x;
+            const float u1 = ico.texCoords[ico.indices[t * 3u + 1u]].x;
+            const float u2 = ico.texCoords[ico.indices[t * 3u + 2u]].x;
+            const float span = std::max({u0, u1, u2}) - std::min({u0, u1, u2});
+            CHECK(span <= 0.55f);
+        }
+    }
+
+    SECTION("C1-009: Texture::makeCheckerboard guards width*height*4 multiplication overflow") {
+        const Texture overflowed = Texture::makeCheckerboard(0x80000000u, 0x80000000u, 8u);
+        CHECK_FALSE(overflowed.valid());
+    }
+
+    SECTION("C1-008: Scene guards UINT64_MAX ID wrap, scrubs dangling refs on remove, and prunes "
+            "orphaned assets") {
+        Scene scene;
+        rs::scene::SceneObject maxObj;
+        maxObj.id = rs::core::ObjectId{std::numeric_limits<uint64_t>::max()};
+        maxObj.name = "MaxID";
+        scene.addObjectWithId(maxObj);
+        scene.syncIdCounters();
+
+        const auto nextId = scene.addObject(rs::scene::PrimitiveType::Sphere, "AfterMax");
+        CHECK(nextId.valid());
+        CHECK(nextId.value != 0u);
+        CHECK(nextId != maxObj.id);
+
+        // Removing a texture must scrub references on materials & environment map so ID cannot
+        // hijack.
+        const auto texId = scene.addTexture(Texture::makeCheckerboard(4u, 4u, 2u));
+        scene.materials().front().albedoTextureId = texId;
+        scene.renderSettings().environmentTextureId = texId;
+        REQUIRE(scene.removeTexture(texId));
+        CHECK_FALSE(scene.materials().front().albedoTextureId.valid());
+        CHECK_FALSE(scene.renderSettings().environmentTextureId.valid());
+
+        // pruneUnreferencedAssets reclaims orphaned meshes & textures while keeping live assets.
+        const auto liveMeshId = scene.addMesh(TriangleMesh::makeUnitCube());
+        const auto orphanMeshId = scene.addMesh(TriangleMesh::makeUnitCube());
+        const auto liveTexId = scene.addTexture(Texture::makeCheckerboard(4u, 4u, 2u));
+        const auto orphanTexId = scene.addTexture(Texture::makeCheckerboard(4u, 4u, 2u));
+        scene.addMeshObject(liveMeshId, "LiveMesh");
+        scene.materials().front().albedoTextureId = liveTexId;
+
+        const size_t pruned = scene.pruneUnreferencedAssets();
+        CHECK(pruned == 2u);
+        CHECK(scene.findMesh(liveMeshId) != nullptr);
+        CHECK(scene.findMesh(orphanMeshId) == nullptr);
+        CHECK(scene.findTexture(liveTexId) != nullptr);
+        CHECK(scene.findTexture(orphanTexId) == nullptr);
+    }
+}

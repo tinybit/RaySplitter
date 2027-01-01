@@ -12,12 +12,41 @@ namespace {
 constexpr float kHalfExtent = 0.5f;
 constexpr float kRadius = 0.5f;
 constexpr float kRadiusSq = kRadius * kRadius;
-constexpr float kParallelEps = 1e-8f;
+constexpr float kParallelEps = 1e-12f;
 constexpr float kMinDirSqEps = 1e-30f; // Allows unnormalized rays across extreme object scales.
-constexpr float kZeroNormalSqEps = 1e-12f;
+constexpr float kZeroNormalSqEps = 1e-30f;
+
+[[nodiscard]] inline bool isFiniteVec3(const glm::vec3& v) noexcept {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+[[nodiscard]] inline bool isValidRayInterval(const core::Ray& ray, float tMin,
+                                             float tMax) noexcept {
+    return isFiniteVec3(ray.origin) && isFiniteVec3(ray.dir) && std::isfinite(tMin) &&
+           !std::isnan(tMax) && tMin <= tMax;
+}
 
 [[nodiscard]] inline float maxAbsComponent(const glm::vec3& v) noexcept {
     return std::max({std::abs(v.x), std::abs(v.y), std::abs(v.z)});
+}
+
+[[nodiscard]] inline glm::vec3 safeNormalizeNormal(const glm::vec3& v) noexcept {
+    if (!isFiniteVec3(v)) {
+        return glm::vec3{0.0f, 1.0f, 0.0f};
+    }
+    const float lenSq = glm::dot(v, v);
+    if (lenSq > kZeroNormalSqEps && std::isfinite(lenSq)) {
+        return v / std::sqrt(lenSq);
+    }
+    const float maxC = maxAbsComponent(v);
+    if (maxC > 0.0f && std::isfinite(maxC)) {
+        const glm::vec3 scaled = v / maxC;
+        const float sLenSq = glm::dot(scaled, scaled);
+        if (sLenSq > 0.0f && std::isfinite(sLenSq)) {
+            return scaled / std::sqrt(sLenSq);
+        }
+    }
+    return glm::vec3{0.0f, 1.0f, 0.0f};
 }
 
 [[nodiscard]] LocalHit makeFaceHit(const core::Ray& ray, float t,
@@ -43,21 +72,24 @@ constexpr float kZeroNormalSqEps = 1e-12f;
     const float tc = -glm::dot(ray.origin, ray.dir) * invA;
     const glm::vec3 closest = ray.origin + tc * ray.dir;
     const float q = kRadiusSq - glm::dot(closest, closest);
-    if (q < 0.0f) {
+    if (!(q >= 0.0f)) {
         return {};
     }
 
     const float dt = std::sqrt(q * invA);
+    float signedDt = -dt;
     float t = tc - dt;
-    if (t < tMin || t > tMax) {
+    if (!std::isfinite(t) || t < tMin || t > tMax) {
+        signedDt = dt;
         t = tc + dt;
-        if (t < tMin || t > tMax) {
+        if (!std::isfinite(t) || t < tMin || t > tMax) {
             return {};
         }
     }
 
-    // Canonical unit sphere has radius 0.5 centered at origin => outward unit normal is p * 2.
-    const glm::vec3 outward = ray.at(t) * 2.0f;
+    // Reconstruct hit point relative to `closest` so far-origin rays (|origin| ~ 2^24) keep full
+    // float32 normal precision instead of cancelling origin + tc * dir.
+    const glm::vec3 outward = safeNormalizeNormal(closest + signedDt * ray.dir);
     return makeFaceHit(ray, t, outward);
 }
 
@@ -71,19 +103,19 @@ constexpr float kZeroNormalSqEps = 1e-12f;
     const float tc = -glm::dot(ray.origin, ray.dir) * invA;
     const glm::vec3 closest = ray.origin + tc * ray.dir;
     const float q = kRadiusSq - glm::dot(closest, closest);
-    if (q < 0.0f) {
+    if (!(q >= 0.0f)) {
         return false;
     }
 
     const float dt = std::sqrt(q * invA);
     const float t0 = tc - dt;
-    if (t0 >= tMin && t0 <= tMax) {
+    if (std::isfinite(t0) && t0 >= tMin && t0 <= tMax) {
         outT = t0;
-        outFrontFace = true;
+        outFrontFace = (dt > 0.0f);
         return true;
     }
     const float t1 = tc + dt;
-    if (t1 >= tMin && t1 <= tMax) {
+    if (std::isfinite(t1) && t1 >= tMin && t1 <= tMax) {
         outT = t1;
         outFrontFace = false;
         return true;
@@ -227,7 +259,7 @@ constexpr float kZeroNormalSqEps = 1e-12f;
 
     // Cylindrical side wall via 2D XZ closest-approach discriminant.
     const float a = ray.dir.x * ray.dir.x + ray.dir.z * ray.dir.z;
-    if (a > kZeroNormalSqEps * dirLenSq) {
+    if (a > 1e-24f * dirLenSq) {
         const float invA = 1.0f / a;
         const float tc = -(ray.origin.x * ray.dir.x + ray.origin.z * ray.dir.z) * invA;
         const float cx = ray.origin.x + tc * ray.dir.x;
@@ -235,17 +267,17 @@ constexpr float kZeroNormalSqEps = 1e-12f;
         const float q = kRadiusSq - (cx * cx + cz * cz);
         if (q >= 0.0f) {
             const float dt = std::sqrt(q * invA);
-            const float roots[2] = {tc - dt, tc + dt};
-            for (const float t : roots) {
-                if (t < tMin || (found ? t >= bestT : t > bestT)) {
+            const float signedDts[2] = {-dt, dt};
+            for (const float signedDt : signedDts) {
+                const float t = tc + signedDt;
+                if (!std::isfinite(t) || t < tMin || (found ? t >= bestT : t > bestT)) {
                     continue;
                 }
                 const float y = ray.origin.y + t * ray.dir.y;
                 if (y >= -kHalfExtent && y <= kHalfExtent) {
-                    // Canonical unit cylinder has radius 0.5 => radial unit normal is {2x, 0, 2z}.
-                    const float px = ray.origin.x + t * ray.dir.x;
-                    const float pz = ray.origin.z + t * ray.dir.z;
-                    tryCandidate(t, glm::vec3{px * 2.0f, 0.0f, pz * 2.0f});
+                    const float px = cx + signedDt * ray.dir.x;
+                    const float pz = cz + signedDt * ray.dir.z;
+                    tryCandidate(t, safeNormalizeNormal(glm::vec3{px, 0.0f, pz}));
                 }
             }
         }
@@ -288,7 +320,7 @@ constexpr float kZeroNormalSqEps = 1e-12f;
     bool bestFront = true;
 
     const float a = ray.dir.x * ray.dir.x + ray.dir.z * ray.dir.z;
-    if (a > kZeroNormalSqEps * dirLenSq) {
+    if (a > 1e-24f * dirLenSq) {
         const float invA = 1.0f / a;
         const float tc = -(ray.origin.x * ray.dir.x + ray.origin.z * ray.dir.z) * invA;
         const float cx = ray.origin.x + tc * ray.dir.x;
@@ -299,15 +331,15 @@ constexpr float kZeroNormalSqEps = 1e-12f;
             const float roots[2] = {tc - dt, tc + dt};
             for (int r = 0; r < 2; ++r) {
                 const float t = roots[r];
-                if (t < tMin || (found ? t >= bestT : t > bestT)) {
+                if (!std::isfinite(t) || t < tMin || (found ? t >= bestT : t > bestT)) {
                     continue;
                 }
                 const float y = ray.origin.y + t * ray.dir.y;
                 if (y >= -kHalfExtent && y <= kHalfExtent) {
                     found = true;
                     bestT = t;
-                    // Entry root (r == 0) is front-facing; exit root (r == 1) is back-facing.
-                    bestFront = (r == 0);
+                    // Entry root (r == 0) is front-facing when non-tangent; exit root is back.
+                    bestFront = (r == 0 && dt > 0.0f);
                 }
             }
         }
@@ -339,8 +371,8 @@ constexpr float kZeroNormalSqEps = 1e-12f;
 }
 
 /// Unit cone: apex at (0, +0.5, 0), base disk radius 0.5 at y = -0.5 (slope k = R/H = 0.5).
-/// Evaluates the indefinite side-wall quadratic in double precision to eliminate float32
-/// cancellation for far orthographic rays while staying scale-invariant for unnormalized dirs.
+/// Evaluates the indefinite side-wall quadratic and hit-point radial normal in double precision
+/// to eliminate float32 cancellation near the apex and for far orthographic rays.
 [[nodiscard]] LocalHit intersectCone(const core::Ray& ray, float tMin, float tMax) noexcept {
     const float dirLenSq = glm::dot(ray.dir, ray.dir);
     if (dirLenSq < kMinDirSqEps || !std::isfinite(dirLenSq)) {
@@ -348,80 +380,98 @@ constexpr float kZeroNormalSqEps = 1e-12f;
     }
     const float dirScale = maxAbsComponent(ray.dir);
 
-    constexpr float kSlope = kRadius / (2.0f * kHalfExtent); // 0.5
     constexpr double kSlopeSqD = 0.25;
+    constexpr double kConeNormalYD = 0.44721359549995793;     // 1 / sqrt(5)
+    constexpr double kConeRadialScaleD = 0.89442719099991586; // 2 / sqrt(5)
+    constexpr double kApexRadiusEpsD = 1e-7;
+    constexpr double kQuadLinearEpsD = 1e-14;
 
     bool found = false;
-    float bestT = tMax;
+    double bestTd = static_cast<double>(tMax);
     glm::vec3 bestOutward{0.0f, 1.0f, 0.0f};
 
-    auto tryCandidate = [&](float t, const glm::vec3& outward) noexcept {
-        if (t >= tMin && (found ? t < bestT : t <= bestT)) {
+    auto tryCandidate = [&](double td, const glm::vec3& outward) noexcept {
+        if (std::isfinite(td) && td >= static_cast<double>(tMin) &&
+            (found ? td < bestTd : td <= bestTd)) {
             found = true;
-            bestT = t;
+            bestTd = td;
             bestOutward = outward;
         }
     };
 
-    auto testSideRoot = [&](double td) noexcept {
-        const float t = static_cast<float>(td);
-        if (t < tMin || (found ? t >= bestT : t > bestT)) {
-            return;
-        }
-        const glm::vec3 p = ray.at(t);
-        if (p.y < -kHalfExtent || p.y > kHalfExtent) {
-            return;
-        }
-        // On canonical cone (slope = 0.5), r = 0.5 * (0.5 - y) and |(px, 0.5*r, pz)| = r*sqrt(5)/2,
-        // so outward normal = (2 / (r * sqrt(5))) * (px, 0, pz) + (0, 1 / sqrt(5), 0) — zero sqrt!
-        constexpr float kConeNormalY = 0.4472135955f;     // 1 / sqrt(5)
-        constexpr float kConeRadialScale = 0.8944271910f; // 2 / sqrt(5)
-        const float r = kSlope * (kHalfExtent - p.y);
-        glm::vec3 outward{0.0f, 1.0f, 0.0f};
-        if (r > 1e-6f) {
-            const float invRadial = kConeRadialScale / r;
-            outward = glm::vec3{p.x * invRadial, kConeNormalY, p.z * invRadial};
-        }
-        tryCandidate(t, outward);
-    };
-
     const double ox = static_cast<double>(ray.origin.x);
-    const double oyFromApex = static_cast<double>(ray.origin.y) - 0.5;
+    const double oy = static_cast<double>(ray.origin.y);
+    const double oyFromApex = oy - 0.5;
     const double oz = static_cast<double>(ray.origin.z);
     const double dx = static_cast<double>(ray.dir.x);
     const double dy = static_cast<double>(ray.dir.y);
     const double dz = static_cast<double>(ray.dir.z);
+
+    auto testSideRoot = [&](double td) noexcept {
+        if (!std::isfinite(td) || td < static_cast<double>(tMin) ||
+            (found ? td >= bestTd : td > bestTd)) {
+            return;
+        }
+        const double pyD = oy + td * dy;
+        if (pyD < -0.5 || pyD > 0.5) {
+            return;
+        }
+        const double pxD = ox + td * dx;
+        const double pzD = oz + td * dz;
+        const double rD = std::hypot(pxD, pzD);
+        glm::vec3 outward{0.0f, 1.0f, 0.0f};
+        if (rD > kApexRadiusEpsD) {
+            const double invR = kConeRadialScaleD / rD;
+            outward = glm::vec3{static_cast<float>(pxD * invR), static_cast<float>(kConeNormalYD),
+                                static_cast<float>(pzD * invR)};
+        }
+        tryCandidate(td, outward);
+    };
 
     const double a = dx * dx + dz * dz - kSlopeSqD * dy * dy;
     const double h = ox * dx + oz * dz - kSlopeSqD * oyFromApex * dy;
     const double c = ox * ox + oz * oz - kSlopeSqD * oyFromApex * oyFromApex;
     const double dirLenSqD = dx * dx + dy * dy + dz * dz;
 
-    if (std::abs(a) < static_cast<double>(kParallelEps) * dirLenSqD) {
-        if (std::abs(h) > static_cast<double>(kParallelEps) * std::sqrt(dirLenSqD)) {
+    if (std::abs(a) <= kQuadLinearEpsD * dirLenSqD) {
+        if (std::abs(h) > kQuadLinearEpsD * std::sqrt(dirLenSqD)) {
             testSideRoot(-c / (2.0 * h));
         }
     } else {
         const double disc = h * h - a * c;
         if (disc >= 0.0) {
             const double sqrtDisc = std::sqrt(disc);
-            testSideRoot((-h - sqrtDisc) / a);
-            testSideRoot((-h + sqrtDisc) / a);
+            // Citardauq stable quadratic roots preserve both near and far roots cleanly even when
+            // `a` is tiny (near-generatrix rays).
+            const double q = -h - ((h >= 0.0) ? sqrtDisc : -sqrtDisc);
+            if (std::abs(q) > 0.0) {
+                testSideRoot(q / a);
+                testSideRoot(c / q);
+            } else {
+                const double root = std::sqrt(std::max(0.0, -c / a));
+                testSideRoot(-root);
+                testSideRoot(root);
+            }
         }
     }
 
     if (std::abs(ray.dir.y) > kParallelEps * dirScale) {
-        const float t = (-kHalfExtent - ray.origin.y) / ray.dir.y;
-        if (t >= tMin && (found ? t < bestT : t <= bestT)) {
-            const float x = ray.origin.x + t * ray.dir.x;
-            const float z = ray.origin.z + t * ray.dir.z;
-            if (x * x + z * z <= kRadiusSq) {
-                tryCandidate(t, glm::vec3{0.0f, -1.0f, 0.0f});
+        const double td = (-0.5 - oy) / dy;
+        if (std::isfinite(td) && td >= static_cast<double>(tMin) &&
+            (found ? td < bestTd : td <= bestTd)) {
+            const double x = ox + td * dx;
+            const double z = oz + td * dz;
+            if (x * x + z * z <= static_cast<double>(kRadiusSq)) {
+                tryCandidate(td, glm::vec3{0.0f, -1.0f, 0.0f});
             }
         }
     }
 
     if (!found) {
+        return {};
+    }
+    const float bestT = static_cast<float>(bestTd);
+    if (!std::isfinite(bestT) || bestT < tMin || bestT > tMax) {
         return {};
     }
     return makeFaceHit(ray, bestT, bestOutward);
@@ -435,72 +485,87 @@ constexpr float kZeroNormalSqEps = 1e-12f;
     }
     const float dirScale = maxAbsComponent(ray.dir);
 
-    constexpr float kSlope = kRadius / (2.0f * kHalfExtent); // 0.5
+    constexpr double kSlopeD = 0.5;
     constexpr double kSlopeSqD = 0.25;
+    constexpr double kApexRadiusEpsD = 1e-7;
+    constexpr double kQuadLinearEpsD = 1e-14;
 
     bool found = false;
-    float bestT = tMax;
+    double bestTd = static_cast<double>(tMax);
     bool bestFront = true;
 
-    auto testSideRoot = [&](double td) noexcept {
-        const float t = static_cast<float>(td);
-        if (t < tMin || (found ? t >= bestT : t > bestT)) {
-            return;
-        }
-        const float py = ray.origin.y + t * ray.dir.y;
-        if (py < -kHalfExtent || py > kHalfExtent) {
-            return;
-        }
-        const float px = ray.origin.x + t * ray.dir.x;
-        const float pz = ray.origin.z + t * ray.dir.z;
-        const float r = std::sqrt(px * px + pz * pz);
-        // Unnormalized outward normal dot ray.dir has identical sign to normalized normal dot dir.
-        const float dotOut =
-            (r > 1e-7f) ? (ray.dir.x * px + ray.dir.y * (kSlope * r) + ray.dir.z * pz) : ray.dir.y;
-        found = true;
-        bestT = t;
-        bestFront = dotOut < 0.0f;
-    };
-
     const double ox = static_cast<double>(ray.origin.x);
-    const double oyFromApex = static_cast<double>(ray.origin.y) - 0.5;
+    const double oy = static_cast<double>(ray.origin.y);
+    const double oyFromApex = oy - 0.5;
     const double oz = static_cast<double>(ray.origin.z);
     const double dx = static_cast<double>(ray.dir.x);
     const double dy = static_cast<double>(ray.dir.y);
     const double dz = static_cast<double>(ray.dir.z);
+
+    auto testSideRoot = [&](double td) noexcept {
+        if (!std::isfinite(td) || td < static_cast<double>(tMin) ||
+            (found ? td >= bestTd : td > bestTd)) {
+            return;
+        }
+        const double pyD = oy + td * dy;
+        if (pyD < -0.5 || pyD > 0.5) {
+            return;
+        }
+        const double pxD = ox + td * dx;
+        const double pzD = oz + td * dz;
+        const double rD = std::hypot(pxD, pzD);
+        // Unnormalized outward normal dot ray.dir has identical sign to normalized normal dot dir.
+        const double dotOut =
+            (rD > kApexRadiusEpsD) ? (dx * pxD + dy * (kSlopeD * rD) + dz * pzD) : dy;
+        found = true;
+        bestTd = td;
+        bestFront = dotOut < 0.0;
+    };
 
     const double a = dx * dx + dz * dz - kSlopeSqD * dy * dy;
     const double h = ox * dx + oz * dz - kSlopeSqD * oyFromApex * dy;
     const double c = ox * ox + oz * oz - kSlopeSqD * oyFromApex * oyFromApex;
     const double dirLenSqD = dx * dx + dy * dy + dz * dz;
 
-    if (std::abs(a) < static_cast<double>(kParallelEps) * dirLenSqD) {
-        if (std::abs(h) > static_cast<double>(kParallelEps) * std::sqrt(dirLenSqD)) {
+    if (std::abs(a) <= kQuadLinearEpsD * dirLenSqD) {
+        if (std::abs(h) > kQuadLinearEpsD * std::sqrt(dirLenSqD)) {
             testSideRoot(-c / (2.0 * h));
         }
     } else {
         const double disc = h * h - a * c;
         if (disc >= 0.0) {
             const double sqrtDisc = std::sqrt(disc);
-            testSideRoot((-h - sqrtDisc) / a);
-            testSideRoot((-h + sqrtDisc) / a);
+            const double q = -h - ((h >= 0.0) ? sqrtDisc : -sqrtDisc);
+            if (std::abs(q) > 0.0) {
+                testSideRoot(q / a);
+                testSideRoot(c / q);
+            } else {
+                const double root = std::sqrt(std::max(0.0, -c / a));
+                testSideRoot(-root);
+                testSideRoot(root);
+            }
         }
     }
 
     if (std::abs(ray.dir.y) > kParallelEps * dirScale) {
-        const float t = (-kHalfExtent - ray.origin.y) / ray.dir.y;
-        if (t >= tMin && (found ? t < bestT : t <= bestT)) {
-            const float x = ray.origin.x + t * ray.dir.x;
-            const float z = ray.origin.z + t * ray.dir.z;
-            if (x * x + z * z <= kRadiusSq) {
+        const double td = (-0.5 - oy) / dy;
+        if (std::isfinite(td) && td >= static_cast<double>(tMin) &&
+            (found ? td < bestTd : td <= bestTd)) {
+            const double x = ox + td * dx;
+            const double z = oz + td * dz;
+            if (x * x + z * z <= static_cast<double>(kRadiusSq)) {
                 found = true;
-                bestT = t;
+                bestTd = td;
                 bestFront = ray.dir.y > 0.0f; // Base cap outward normal is (0, -1, 0).
             }
         }
     }
 
     if (!found) {
+        return false;
+    }
+    const float bestT = static_cast<float>(bestTd);
+    if (!std::isfinite(bestT) || bestT < tMin || bestT > tMax) {
         return false;
     }
     outT = bestT;
@@ -511,16 +576,18 @@ constexpr float kZeroNormalSqEps = 1e-12f;
 /// Unit plane: finite quad y = 0, x,z in [-0.5, +0.5], canonical normal (0, +1, 0).
 [[nodiscard]] LocalHit intersectPlane(const core::Ray& ray, float tMin, float tMax) noexcept {
     const float dirScale = maxAbsComponent(ray.dir);
-    if (dirScale <= 0.0f || std::abs(ray.dir.y) < kParallelEps * dirScale) {
+    if (dirScale <= 0.0f || !std::isfinite(dirScale) ||
+        std::abs(ray.dir.y) < kParallelEps * dirScale) {
         return {};
     }
     const float t = -ray.origin.y / ray.dir.y;
-    if (t < tMin || t > tMax) {
+    if (!std::isfinite(t) || t < tMin || t > tMax) {
         return {};
     }
     const float x = ray.origin.x + t * ray.dir.x;
     const float z = ray.origin.z + t * ray.dir.z;
-    if (std::abs(x) > kHalfExtent || std::abs(z) > kHalfExtent) {
+    if (!std::isfinite(x) || !std::isfinite(z) || std::abs(x) > kHalfExtent ||
+        std::abs(z) > kHalfExtent) {
         return {};
     }
     return makeFaceHit(ray, t, glm::vec3{0.0f, 1.0f, 0.0f});
@@ -529,16 +596,18 @@ constexpr float kZeroNormalSqEps = 1e-12f;
 [[nodiscard]] bool intersectPlaneShadow(const core::Ray& ray, float tMin, float tMax, float& outT,
                                         bool& outFrontFace) noexcept {
     const float dirScale = maxAbsComponent(ray.dir);
-    if (dirScale <= 0.0f || std::abs(ray.dir.y) < kParallelEps * dirScale) {
+    if (dirScale <= 0.0f || !std::isfinite(dirScale) ||
+        std::abs(ray.dir.y) < kParallelEps * dirScale) {
         return false;
     }
     const float t = -ray.origin.y / ray.dir.y;
-    if (t < tMin || t > tMax) {
+    if (!std::isfinite(t) || t < tMin || t > tMax) {
         return false;
     }
     const float x = ray.origin.x + t * ray.dir.x;
     const float z = ray.origin.z + t * ray.dir.z;
-    if (std::abs(x) > kHalfExtent || std::abs(z) > kHalfExtent) {
+    if (!std::isfinite(x) || !std::isfinite(z) || std::abs(x) > kHalfExtent ||
+        std::abs(z) > kHalfExtent) {
         return false;
     }
     outT = t;
@@ -550,7 +619,7 @@ constexpr float kZeroNormalSqEps = 1e-12f;
 
 LocalHit intersectUnitPrimitive(PrimitiveType type, const core::Ray& localRay, float tMin,
                                 float tMax) noexcept {
-    if (tMin > tMax) {
+    if (!isValidRayInterval(localRay, tMin, tMax)) {
         return {};
     }
     switch (type) {
@@ -572,7 +641,7 @@ LocalHit intersectUnitPrimitive(PrimitiveType type, const core::Ray& localRay, f
 
 bool intersectUnitPrimitiveShadow(PrimitiveType type, const core::Ray& localRay, float tMin,
                                   float tMax, float& outT, bool& outFrontFace) noexcept {
-    if (tMin > tMax) {
+    if (!isValidRayInterval(localRay, tMin, tMax)) {
         return false;
     }
     switch (type) {
@@ -594,6 +663,10 @@ bool intersectUnitPrimitiveShadow(PrimitiveType type, const core::Ray& localRay,
 
 WorldHit intersectTransformedPrimitive(PrimitiveType type, const core::Transform& transform,
                                        const core::Ray& worldRay, float tMin, float tMax) noexcept {
+    if (!isValidRayInterval(worldRay, tMin, tMax)) {
+        return {};
+    }
+
     const glm::mat4 invModel = transform.invModelMatrix();
 
     // Unnormalized local ray preserves the exact world-space t parameter directly (all primitive
@@ -603,7 +676,7 @@ WorldHit intersectTransformedPrimitive(PrimitiveType type, const core::Transform
     const core::Ray localRay{localOrigin, localDir};
 
     const LocalHit localHit = intersectUnitPrimitive(type, localRay, tMin, tMax);
-    if (!localHit.hit || localHit.t < tMin || localHit.t > tMax) {
+    if (!localHit.hit || !std::isfinite(localHit.t) || localHit.t < tMin || localHit.t > tMax) {
         return {};
     }
 
@@ -614,10 +687,7 @@ WorldHit intersectTransformedPrimitive(PrimitiveType type, const core::Transform
     worldHit.frontFace = localHit.frontFace;
 
     const glm::vec3 transformedNormal = transform.normalMatrix() * localHit.normal;
-    const float normalLenSq = glm::dot(transformedNormal, transformedNormal);
-    worldHit.normal = (normalLenSq > kZeroNormalSqEps)
-                          ? (transformedNormal / std::sqrt(normalLenSq))
-                          : glm::vec3{0.0f, 1.0f, 0.0f};
+    worldHit.normal = safeNormalizeNormal(transformedNormal);
     return worldHit;
 }
 

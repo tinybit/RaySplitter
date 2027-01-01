@@ -1,11 +1,42 @@
 #include "scene/scene.hpp"
 
 #include <algorithm>
+#include <limits>
+#include <unordered_set>
 #include <utility>
 
 namespace rs::scene {
 
 namespace {
+
+constexpr uint64_t kMaxEntityId = std::numeric_limits<uint64_t>::max();
+
+[[nodiscard]] uint64_t saturatingNextId(uint64_t id) noexcept {
+    return (id < kMaxEntityId) ? (id + 1u) : kMaxEntityId;
+}
+
+template <typename ExistsFn>
+[[nodiscard]] uint64_t allocateUniqueId(uint64_t& counter, ExistsFn&& existsFn) noexcept {
+    if (counter == 0u) {
+        counter = 1u;
+    }
+    if (!existsFn(counter)) {
+        const uint64_t chosen = counter;
+        if (counter < kMaxEntityId) {
+            ++counter;
+        }
+        return chosen;
+    }
+    // Fallback when counter saturated at UINT64_MAX or collided with an explicitly injected ID:
+    // scan monotonically from 1 for the lowest unused non-zero ID.
+    for (uint64_t candidate = 1u; candidate < kMaxEntityId; ++candidate) {
+        if (!existsFn(candidate)) {
+            counter = saturatingNextId(candidate);
+            return candidate;
+        }
+    }
+    return 0u;
+}
 
 [[nodiscard]] Material makeFallbackMaterial() {
     Material mat;
@@ -202,7 +233,9 @@ Scene Scene::createDefaultScene() {
 
 core::ObjectId Scene::addObject(PrimitiveType primitive, std::string name,
                                 core::Transform transform, core::MaterialId materialId) {
-    const core::ObjectId id{m_nextObjectId++};
+    const core::ObjectId id{allocateUniqueId(m_nextObjectId, [this](uint64_t v) noexcept {
+        return findObject(core::ObjectId{v}) != nullptr;
+    })};
     if (name.empty()) {
         name = std::string{primitiveTypeName(primitive)} + " " + std::to_string(id.value);
     }
@@ -223,7 +256,9 @@ core::ObjectId Scene::addObject(PrimitiveType primitive, std::string name,
 
 core::ObjectId Scene::addMeshObject(core::MeshId meshId, std::string name,
                                     core::Transform transform, core::MaterialId materialId) {
-    const core::ObjectId id{m_nextObjectId++};
+    const core::ObjectId id{allocateUniqueId(m_nextObjectId, [this](uint64_t v) noexcept {
+        return findObject(core::ObjectId{v}) != nullptr;
+    })};
     if (name.empty()) {
         if (const auto mesh = findMesh(meshId); mesh && !mesh->name.empty()) {
             name = mesh->name + " " + std::to_string(id.value);
@@ -250,9 +285,11 @@ core::ObjectId Scene::addMeshObject(core::MeshId meshId, std::string name,
 
 core::ObjectId Scene::addObjectWithId(SceneObject object) {
     if (!object.id.valid()) {
-        object.id = core::ObjectId{m_nextObjectId++};
+        object.id = core::ObjectId{allocateUniqueId(m_nextObjectId, [this](uint64_t v) noexcept {
+            return findObject(core::ObjectId{v}) != nullptr;
+        })};
     } else if (object.id.value >= m_nextObjectId) {
-        m_nextObjectId = object.id.value + 1;
+        m_nextObjectId = saturatingNextId(object.id.value);
     }
 
     if (SceneObject* existing = findObject(object.id)) {
@@ -279,7 +316,9 @@ core::ObjectId Scene::duplicateObject(core::ObjectId id) {
 
     // Preserves primitive & meshId cleanly for zero-copy mesh instancing.
     SceneObject copy = *src;
-    copy.id = core::ObjectId{m_nextObjectId++};
+    copy.id = core::ObjectId{allocateUniqueId(m_nextObjectId, [this](uint64_t v) noexcept {
+        return findObject(core::ObjectId{v}) != nullptr;
+    })};
     copy.name += " Copy";
     copy.transform.position.x += 0.5f;
     const core::ObjectId newId = copy.id;
@@ -309,7 +348,9 @@ core::MeshId Scene::addMesh(TriangleMesh mesh) {
     if ((mesh.blas.empty() || mesh.blas4.empty()) && !mesh.empty()) {
         mesh.finalize();
     }
-    mesh.id = core::MeshId{m_nextMeshId++};
+    mesh.id = core::MeshId{allocateUniqueId(m_nextMeshId, [this](uint64_t v) noexcept {
+        return findMesh(core::MeshId{v}) != nullptr;
+    })};
     if (mesh.name.empty()) {
         mesh.name = "Mesh " + std::to_string(mesh.id.value);
     }
@@ -328,12 +369,14 @@ core::MeshId Scene::addMeshWithId(std::shared_ptr<const TriangleMesh> mesh) {
             copy.finalize();
         }
         if (!copy.id.valid()) {
-            copy.id = core::MeshId{m_nextMeshId++};
+            copy.id = core::MeshId{allocateUniqueId(m_nextMeshId, [this](uint64_t v) noexcept {
+                return findMesh(core::MeshId{v}) != nullptr;
+            })};
         }
         mesh = std::make_shared<const TriangleMesh>(std::move(copy));
     }
     if (mesh->id.value >= m_nextMeshId) {
-        m_nextMeshId = mesh->id.value + 1;
+        m_nextMeshId = saturatingNextId(mesh->id.value);
     }
 
     const core::MeshId id = mesh->id;
@@ -352,6 +395,14 @@ bool Scene::removeMesh(core::MeshId id) {
         std::erase_if(m_meshes, [id](const std::shared_ptr<const TriangleMesh>& mesh) {
             return mesh && mesh->id == id;
         });
+    if (erased > 0) {
+        // Scrub dangling mesh references so a future mesh cannot hijack removed IDs.
+        for (SceneObject& obj : m_objects) {
+            if (obj.meshId == id) {
+                obj.meshId = core::MeshId{};
+            }
+        }
+    }
     return erased > 0;
 }
 
@@ -368,7 +419,9 @@ std::shared_ptr<const TriangleMesh> Scene::findMesh(core::MeshId id) const noexc
 }
 
 core::TextureId Scene::addTexture(Texture texture) {
-    texture.id = core::TextureId{m_nextTextureId++};
+    texture.id = core::TextureId{allocateUniqueId(m_nextTextureId, [this](uint64_t v) noexcept {
+        return findTexture(core::TextureId{v}) != nullptr;
+    })};
     if (texture.name.empty()) {
         texture.name = "Texture " + std::to_string(texture.id.value);
     }
@@ -383,11 +436,13 @@ core::TextureId Scene::addTextureWithId(std::shared_ptr<const Texture> texture) 
     }
     if (!texture->id.valid()) {
         Texture copy = *texture;
-        copy.id = core::TextureId{m_nextTextureId++};
+        copy.id = core::TextureId{allocateUniqueId(m_nextTextureId, [this](uint64_t v) noexcept {
+            return findTexture(core::TextureId{v}) != nullptr;
+        })};
         texture = std::make_shared<const Texture>(std::move(copy));
     }
     if (texture->id.value >= m_nextTextureId) {
-        m_nextTextureId = texture->id.value + 1;
+        m_nextTextureId = saturatingNextId(texture->id.value);
     }
 
     const core::TextureId id = texture->id;
@@ -405,6 +460,26 @@ bool Scene::removeTexture(core::TextureId id) {
     const auto erased = std::erase_if(m_textures, [id](const std::shared_ptr<const Texture>& tex) {
         return tex && tex->id == id;
     });
+    if (erased > 0) {
+        // Scrub dangling texture references on every material and environment slot.
+        for (Material& mat : m_materials) {
+            if (mat.albedoTextureId == id) {
+                mat.albedoTextureId = core::TextureId{};
+            }
+            if (mat.normalTextureId == id) {
+                mat.normalTextureId = core::TextureId{};
+            }
+            if (mat.metallicRoughnessTextureId == id) {
+                mat.metallicRoughnessTextureId = core::TextureId{};
+            }
+            if (mat.emissiveTextureId == id) {
+                mat.emissiveTextureId = core::TextureId{};
+            }
+        }
+        if (m_renderSettings.environmentTextureId == id) {
+            m_renderSettings.environmentTextureId = core::TextureId{};
+        }
+    }
     return erased > 0;
 }
 
@@ -421,7 +496,9 @@ std::shared_ptr<const Texture> Scene::findTexture(core::TextureId id) const noex
 }
 
 core::MaterialId Scene::addMaterial(Material material) {
-    material.id = core::MaterialId{m_nextMaterialId++};
+    material.id = core::MaterialId{allocateUniqueId(m_nextMaterialId, [this](uint64_t v) noexcept {
+        return findMaterial(core::MaterialId{v}) != nullptr;
+    })};
     if (material.name.empty()) {
         material.name = "Material " + std::to_string(material.id.value);
     }
@@ -432,9 +509,12 @@ core::MaterialId Scene::addMaterial(Material material) {
 
 core::MaterialId Scene::addMaterialWithId(Material material) {
     if (!material.id.valid()) {
-        material.id = core::MaterialId{m_nextMaterialId++};
+        material.id =
+            core::MaterialId{allocateUniqueId(m_nextMaterialId, [this](uint64_t v) noexcept {
+                return findMaterial(core::MaterialId{v}) != nullptr;
+            })};
     } else if (material.id.value >= m_nextMaterialId) {
-        m_nextMaterialId = material.id.value + 1;
+        m_nextMaterialId = saturatingNextId(material.id.value);
     }
 
     if (Material* existing = findMaterial(material.id)) {
@@ -450,6 +530,15 @@ core::MaterialId Scene::addMaterialWithId(Material material) {
 bool Scene::removeMaterial(core::MaterialId id) {
     const auto erased =
         std::erase_if(m_materials, [id](const Material& mat) { return mat.id == id; });
+    if (erased > 0) {
+        const core::MaterialId fallbackMatId =
+            !m_materials.empty() ? m_materials.front().id : core::MaterialId{};
+        for (SceneObject& obj : m_objects) {
+            if (obj.materialId == id) {
+                obj.materialId = fallbackMatId;
+            }
+        }
+    }
     return erased > 0;
 }
 
@@ -483,7 +572,9 @@ const Material& Scene::resolveMaterial(core::MaterialId id) const noexcept {
 }
 
 core::LightId Scene::addLight(LightType type, std::string name, core::Transform transform) {
-    const core::LightId id{m_nextLightId++};
+    const core::LightId id{allocateUniqueId(m_nextLightId, [this](uint64_t v) noexcept {
+        return findLight(core::LightId{v}) != nullptr;
+    })};
     if (name.empty()) {
         name = std::string{lightTypeName(type)} + " Light " + std::to_string(id.value);
     }
@@ -499,9 +590,11 @@ core::LightId Scene::addLight(LightType type, std::string name, core::Transform 
 
 core::LightId Scene::addLightWithId(Light light) {
     if (!light.id.valid()) {
-        light.id = core::LightId{m_nextLightId++};
+        light.id = core::LightId{allocateUniqueId(m_nextLightId, [this](uint64_t v) noexcept {
+            return findLight(core::LightId{v}) != nullptr;
+        })};
     } else if (light.id.value >= m_nextLightId) {
-        m_nextLightId = light.id.value + 1;
+        m_nextLightId = saturatingNextId(light.id.value);
     }
 
     if (Light* existing = findLight(light.id)) {
@@ -527,7 +620,9 @@ core::LightId Scene::duplicateLight(core::LightId id) {
     }
 
     Light copy = *src;
-    copy.id = core::LightId{m_nextLightId++};
+    copy.id = core::LightId{allocateUniqueId(m_nextLightId, [this](uint64_t v) noexcept {
+        return findLight(core::LightId{v}) != nullptr;
+    })};
     copy.name += " Copy";
     copy.transform.position.x += 0.5f;
     const core::LightId newId = copy.id;
@@ -558,19 +653,22 @@ void Scene::syncIdCounters() noexcept {
     for (const SceneObject& obj : m_objects) {
         maxObj = std::max(maxObj, obj.id.value);
     }
-    m_nextObjectId = maxObj + 1;
+    m_nextObjectId = std::max(m_nextObjectId, saturatingNextId(maxObj));
 
     uint64_t maxMat = 0;
     for (const Material& mat : m_materials) {
         maxMat = std::max(maxMat, mat.id.value);
     }
-    m_nextMaterialId = maxMat + 1;
+    for (const SceneObject& obj : m_objects) {
+        maxMat = std::max(maxMat, obj.materialId.value);
+    }
+    m_nextMaterialId = std::max(m_nextMaterialId, saturatingNextId(maxMat));
 
     uint64_t maxLight = 0;
     for (const Light& light : m_lights) {
         maxLight = std::max(maxLight, light.id.value);
     }
-    m_nextLightId = maxLight + 1;
+    m_nextLightId = std::max(m_nextLightId, saturatingNextId(maxLight));
 
     uint64_t maxMesh = 0;
     for (const auto& mesh : m_meshes) {
@@ -578,7 +676,10 @@ void Scene::syncIdCounters() noexcept {
             maxMesh = std::max(maxMesh, mesh->id.value);
         }
     }
-    m_nextMeshId = maxMesh + 1;
+    for (const SceneObject& obj : m_objects) {
+        maxMesh = std::max(maxMesh, obj.meshId.value);
+    }
+    m_nextMeshId = std::max(m_nextMeshId, saturatingNextId(maxMesh));
 
     uint64_t maxTexture = 0;
     for (const auto& tex : m_textures) {
@@ -586,7 +687,60 @@ void Scene::syncIdCounters() noexcept {
             maxTexture = std::max(maxTexture, tex->id.value);
         }
     }
-    m_nextTextureId = maxTexture + 1;
+    for (const Material& mat : m_materials) {
+        maxTexture = std::max({maxTexture, mat.albedoTextureId.value, mat.normalTextureId.value,
+                               mat.metallicRoughnessTextureId.value, mat.emissiveTextureId.value});
+    }
+    maxTexture = std::max(maxTexture, m_renderSettings.environmentTextureId.value);
+    m_nextTextureId = std::max(m_nextTextureId, saturatingNextId(maxTexture));
+}
+
+void Scene::raiseIdCountersFrom(const Scene& other) noexcept {
+    m_nextObjectId = std::max(m_nextObjectId, other.m_nextObjectId);
+    m_nextMaterialId = std::max(m_nextMaterialId, other.m_nextMaterialId);
+    m_nextLightId = std::max(m_nextLightId, other.m_nextLightId);
+    m_nextMeshId = std::max(m_nextMeshId, other.m_nextMeshId);
+    m_nextTextureId = std::max(m_nextTextureId, other.m_nextTextureId);
+}
+
+size_t Scene::pruneUnreferencedAssets() {
+    std::unordered_set<uint64_t> usedMeshes;
+    usedMeshes.reserve(m_objects.size());
+    for (const SceneObject& obj : m_objects) {
+        if (obj.primitive == PrimitiveType::Mesh && obj.meshId.valid()) {
+            usedMeshes.insert(obj.meshId.value);
+        }
+    }
+
+    std::unordered_set<uint64_t> usedTextures;
+    usedTextures.reserve(m_materials.size() * 4u + 1u);
+    for (const Material& mat : m_materials) {
+        if (mat.albedoTextureId.valid()) {
+            usedTextures.insert(mat.albedoTextureId.value);
+        }
+        if (mat.normalTextureId.valid()) {
+            usedTextures.insert(mat.normalTextureId.value);
+        }
+        if (mat.metallicRoughnessTextureId.valid()) {
+            usedTextures.insert(mat.metallicRoughnessTextureId.value);
+        }
+        if (mat.emissiveTextureId.valid()) {
+            usedTextures.insert(mat.emissiveTextureId.value);
+        }
+    }
+    if (m_renderSettings.environmentTextureId.valid()) {
+        usedTextures.insert(m_renderSettings.environmentTextureId.value);
+    }
+
+    const size_t removedMeshes =
+        std::erase_if(m_meshes, [&usedMeshes](const std::shared_ptr<const TriangleMesh>& mesh) {
+            return !mesh || !usedMeshes.contains(mesh->id.value);
+        });
+    const size_t removedTextures =
+        std::erase_if(m_textures, [&usedTextures](const std::shared_ptr<const Texture>& tex) {
+            return !tex || !usedTextures.contains(tex->id.value);
+        });
+    return removedMeshes + removedTextures;
 }
 
 bool Scene::operator==(const Scene& other) const noexcept {

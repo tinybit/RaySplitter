@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <limits>
@@ -29,7 +30,9 @@ struct Aabb {
     glm::vec3 max{std::numeric_limits<float>::lowest()};
 
     [[nodiscard]] bool valid() const noexcept {
-        return min.x <= max.x && min.y <= max.y && min.z <= max.z;
+        return std::isfinite(min.x) && std::isfinite(min.y) && std::isfinite(min.z) &&
+               std::isfinite(max.x) && std::isfinite(max.y) && std::isfinite(max.z) &&
+               min.x <= max.x && min.y <= max.y && min.z <= max.z;
     }
 
     void expand(const glm::vec3& point) noexcept;
