@@ -274,8 +274,9 @@ computeRenderCameraFrameRect(ImVec2 imageMin, float canvasW, float canvasH, floa
 
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
         ImGui::SetTooltip(
-            "%s", active ? "Live ray-traced preview active (click to return to OpenGL viewport)"
-                         : "Render live ray-traced preview directly over this viewport");
+            "%s", active
+                      ? "Live ray-traced preview active (click to return to interactive viewport)"
+                      : "Render live ray-traced preview directly over this viewport");
     }
     return clicked;
 }
@@ -328,19 +329,55 @@ computeRenderCameraFrameRect(ImVec2 imageMin, float canvasW, float canvasH, floa
     ImGui::PopStyleVar();
 
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-        ImGui::SetTooltip("Viewport Preview Quality (independent of Final Render Settings)");
+        ImGui::SetTooltip("Live Preview Settings");
     }
     return clicked;
 }
 
-void drawPreviewSettingsPopover(ViewportPreviewSettings& settings) {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 9.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 6.0f));
+void drawPreviewSettingsPopover(ViewportPreviewSettings& settings,
+                                const std::vector<render::RenderEngineInfo>& engines) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(11.0f, 10.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 7.0f));
     if (ImGui::BeginPopup("##PanePreviewSettingsPopup")) {
-        ImGui::TextUnformatted("Viewport Preview Quality");
-        ImGui::TextDisabled("Independent of Final Render Settings");
+        const float uiScale = std::max(ImGui::GetFontSize() / 15.0f, 1.0f);
+        const float kLabelW = std::round(88.0f * uiScale);
+        const float kControlW = std::round(206.0f * uiScale);
+        const float kTotalW = kLabelW + kControlW;
+
+        ImGui::TextUnformatted("Live Preview");
         ImGui::Separator();
 
+        // Engine selector
+        const float rowStartX = ImGui::GetCursorPosX();
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Engine");
+        ImGui::SameLine(rowStartX + kLabelW);
+        ImGui::SetNextItemWidth(kControlW);
+
+        const char* curEngineLabel = "Default";
+        for (const auto& info : engines) {
+            if (info.id == settings.engineId) {
+                curEngineLabel = info.displayName.c_str();
+                break;
+            }
+        }
+        if (ImGui::BeginCombo("##PreviewEngine", curEngineLabel)) {
+            for (const auto& info : engines) {
+                const bool selected = (info.id == settings.engineId);
+                if (ImGui::Selectable(info.displayName.c_str(), selected)) {
+                    settings.engineId = info.id;
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) && !info.details.empty()) {
+                    ImGui::SetTooltip("%s", info.details.c_str());
+                }
+                if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        // Quality presets (preserve selected Engine)
         const PreviewQualityPreset curPreset = settings.matchingPreset();
         auto drawPresetBtn = [&](const char* label, PreviewQualityPreset preset, float btnW) {
             const bool active = (curPreset == preset);
@@ -350,49 +387,58 @@ void drawPreviewSettingsPopover(ViewportPreviewSettings& settings) {
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.09f, 0.54f, 0.30f, 1.0f));
             }
             if (ImGui::Button(label, ImVec2(btnW, 0.0f))) {
-                settings = ViewportPreviewSettings::fromPreset(preset);
+                settings.applyPreset(preset);
             }
             if (active) {
                 ImGui::PopStyleColor(3);
             }
         };
 
-        constexpr float kPresetBtnW = 74.0f;
-        drawPresetBtn("Fast", PreviewQualityPreset::Fast, kPresetBtnW);
-        ImGui::SameLine(0.0f, 4.0f);
-        drawPresetBtn("Balanced", PreviewQualityPreset::Balanced, kPresetBtnW);
-        ImGui::SameLine(0.0f, 4.0f);
-        drawPresetBtn("High", PreviewQualityPreset::High, kPresetBtnW);
+        constexpr float kPresetGap = 4.0f;
+        const float presetBtnW = (kTotalW - 2.0f * kPresetGap) / 3.0f;
+        drawPresetBtn("Fast", PreviewQualityPreset::Fast, presetBtnW);
+        ImGui::SameLine(0.0f, kPresetGap);
+        drawPresetBtn("Balanced", PreviewQualityPreset::Balanced, presetBtnW);
+        ImGui::SameLine(0.0f, kPresetGap);
+        drawPresetBtn("High", PreviewQualityPreset::High, presetBtnW);
 
-        ImGui::Spacing();
-        ImGui::PushItemWidth(138.0f);
-
+        // Compute budget sliders
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Samples");
+        ImGui::SameLine(rowStartX + kLabelW);
+        ImGui::SetNextItemWidth(kControlW);
         int spp = static_cast<int>(settings.samplesPerPixel);
-        if (ImGui::SliderInt("Samples", &spp, 1, 128)) {
+        if (ImGui::SliderInt("##PreviewSamples", &spp, 1, 128)) {
             settings.samplesPerPixel = static_cast<uint32_t>(std::clamp(spp, 1, 256));
         }
 
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Max Bounces");
+        ImGui::SameLine(rowStartX + kLabelW);
+        ImGui::SetNextItemWidth(kControlW);
         int bounces = static_cast<int>(settings.maxBounces);
-        if (ImGui::SliderInt("Max Bounces", &bounces, 1, 12)) {
+        if (ImGui::SliderInt("##PreviewBounces", &bounces, 1, 12)) {
             settings.maxBounces = static_cast<uint32_t>(std::clamp(bounces, 1, 16));
         }
 
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted("Resolution");
+        ImGui::SameLine(rowStartX + kLabelW);
+        ImGui::SetNextItemWidth(kControlW);
         int resPct =
             std::clamp(static_cast<int>(std::lround(settings.resolutionScale * 100.0f)), 25, 100);
-        if (ImGui::SliderInt("Resolution", &resPct, 25, 100, "%d%%")) {
+        if (ImGui::SliderInt("##PreviewResolution", &resPct, 25, 100, "%d%%")) {
             resPct = std::clamp(((resPct + 2) / 5) * 5, 25, 100);
             settings.resolutionScale = static_cast<float>(resPct) * 0.01f;
         }
 
-        ImGui::PopItemWidth();
-
-        ImGui::Checkbox("Denoise Preview", &settings.enableDenoise);
-        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-            ImGui::SetTooltip("3x3 firefly despeckler + edge-preserving bilateral pass on preview");
+        if (settings.engineId.starts_with("pathtracer_")) {
+            ImGui::Checkbox("Denoise", &settings.enableDenoise);
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip("Smooth path-tracing noise in the live preview");
+            }
         }
 
-        ImGui::Separator();
-        ImGui::TextDisabled("Draft while dragging: 1 spp | 3 bounces");
         ImGui::EndPopup();
     }
     ImGui::PopStyleVar(2);
@@ -531,16 +577,7 @@ void drawRenderCameraFramingGuides(ImDrawList* drawList, ImVec2 imageMin, float 
                                 IM_COL32(46, 232, 134, 240));
     }
 
-    char resLabel[48]{};
-    std::snprintf(resLabel, sizeof(resLabel), "%ux%u", settings.width, settings.height);
     if (previewActive) {
-        const ImVec2 resSz = ImGui::CalcTextSize(resLabel);
-        const ImVec2 pMin(frame.min.x + 5.0f, frame.min.y + 4.0f);
-        const ImVec2 pMax(pMin.x + resSz.x + 10.0f, pMin.y + resSz.y + 4.0f);
-        drawList->AddRectFilled(pMin, pMax, IM_COL32(12, 16, 18, 175), 3.0f);
-        drawList->AddText(ImVec2(pMin.x + 5.0f, pMin.y + 2.0f), IM_COL32(250, 214, 102, 235),
-                          resLabel);
-
         // Top-right live ray-trace telemetry pill
         char liveBuf[96]{};
         if (previewStatus.isPaused) {
@@ -567,7 +604,7 @@ void drawRenderCameraFramingGuides(ImDrawList* drawList, ImVec2 imageMin, float 
         const float pillH = liveSz.y + 4.0f;
         const ImVec2 lpMax(frame.max.x - 5.0f, frame.min.y + 4.0f + pillH);
         const ImVec2 lpMin(lpMax.x - pillW, frame.min.y + 4.0f);
-        if (lpMin.x > pMax.x + 8.0f) {
+        if (lpMin.x > frame.min.x + 5.0f) {
             drawList->AddRectFilled(lpMin, lpMax, IM_COL32(10, 24, 17, 195), 3.0f);
             drawList->AddRect(lpMin, lpMax, IM_COL32(46, 224, 128, 165), 3.0f, 0, 1.0f);
             drawList->AddCircleFilled(ImVec2(lpMin.x + 8.0f + kDotR, (lpMin.y + lpMax.y) * 0.5f),
@@ -576,6 +613,8 @@ void drawRenderCameraFramingGuides(ImDrawList* drawList, ImVec2 imageMin, float 
                               IM_COL32(215, 252, 230, 245), liveBuf);
         }
     } else {
+        char resLabel[48]{};
+        std::snprintf(resLabel, sizeof(resLabel), "%ux%u", settings.width, settings.height);
         drawList->AddText(ImVec2(frame.min.x + 6.0f, frame.min.y + 4.0f),
                           IM_COL32(250, 214, 102, 220), resLabel);
     }
@@ -584,6 +623,20 @@ void drawRenderCameraFramingGuides(ImDrawList* drawList, ImVec2 imageMin, float 
 } // namespace
 
 QuadViewport::QuadViewport() {
+    m_previewEngines = render::availableRenderEngines();
+    // Prefer hardware-accelerated Path Tracer GPU on macOS for photorealistic live PBR preview,
+    // falling back to Whitted GPU or the first compiled CPU engine on other platforms.
+    auto hasEngine = [&](std::string_view id) {
+        return std::any_of(m_previewEngines.begin(), m_previewEngines.end(),
+                           [&](const auto& info) { return info.id == id; });
+    };
+    if (hasEngine("pathtracer_metal_gpu")) {
+        m_previewSettings.engineId = "pathtracer_metal_gpu";
+    } else if (hasEngine("whitted_metal_gpu")) {
+        m_previewSettings.engineId = "whitted_metal_gpu";
+    } else if (!m_previewEngines.empty()) {
+        m_previewSettings.engineId = m_previewEngines.front().id;
+    }
     resetCameras();
 }
 
@@ -1301,7 +1354,7 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
                 m_activeSlot = slot;
                 ImGui::OpenPopup("##PanePreviewSettingsPopup");
             }
-            drawPreviewSettingsPopover(m_previewSettings);
+            drawPreviewSettingsPopover(m_previewSettings, m_previewEngines);
         }
 
         const bool supportsFlyMode = !pane.isOrtho;
