@@ -52,11 +52,11 @@ RaySplitter separates **interactive viewport display** from **offline/progressiv
 Owns window-context creation flags, GPU device/context lifecycle, Dear ImGui backend integration, offscreen 3D rendering for the 4 editor viewports, and presenting CPU-rendered pixel buffers as GPU textures.
 
 - **Epic 1:** `gfx_opengl` — OpenGL 4.1 Core (macOS, Windows, and Linux). One GLSL 410 shader set, zero shader cross-compilation pipeline, fast iteration.
-- **Planned Multi-Backend Refinement (`ViewportDrawList` in `rs_gfx_api`):** Before implementing a second interactive GPU backend (`gfx_metal` or `gfx_vulkan`), extract CPU-side viewport scene preparation (adaptive grid lines, light gizmo lines, camera frustum lines, visible mesh draw items, and active preview lights) into a backend-agnostic `ViewportDrawList` builder inside `rs_gfx_api`. Each concrete GPU backend then duplicates zero editor logic and remains a thin, idiomatic native hardware executor.
-- **Future (Epic 4+):**
-  - `gfx_metal` — Native macOS Metal (`metal-cpp` + thin Objective-C++ glue for `CAMetalLayer` & `imgui_impl_metal.mm`) for direct Apple Silicon pipeline access.
-  - `gfx_vulkan` — Native Vulkan backend for Windows and Linux.
-- **Selection:** Pluggable factory selected via CLI/config (`--gfx=opengl|metal|vulkan`).
+- **Epic 5B (`ViewportDrawList` + Native `gfx_metal`):**
+  - Extracted backend-agnostic CPU viewport preparation (`ViewportDrawList`, canonical unit primitive geometry, area-weighted RGBA8 box downsampling) into headless `rs_gfx_common` and shared Dear ImGui studio setup into `rs_gfx_api` so concrete GPU backends duplicate zero editor logic.
+  - `gfx_metal` *(macOS, default)* — Native Apple Metal interactive viewport (`CAMetalLayer`, embedded MSL shaders with GPU vertex-pulled thick selection cages, `imgui_impl_metal.mm` multi-viewport support, triple-buffered frame arenas, `[0, 1]` Metal depth projection).
+- **Future:** `gfx_vulkan` — Native Vulkan backend for Windows and Linux.
+- **Selection:** Pluggable factory (`rs_gfx_factory`) selected via CLI (`--gfx=metal|opengl|vulkan`; defaults to `metal` on macOS and `opengl` on Linux/Windows).
 
 ### Seam B — Ray-Tracing Engine (`rs::render::IRenderEngine`)
 Consumes an immutable `SceneSnapshot` + `RenderConfig` and writes progressively into a `Framebuffer` (linear float RGB accumulation + tonemapped sRGB RGBA8 display buffer) with atomic progress reporting and cancellation.
@@ -103,7 +103,8 @@ Locking these conventions from Day 1 prevents mismatches between the 4 editor vi
 | **Epic 3** | External Scene & Asset Loading + Two-Level Mesh BLAS | **Completed** (PR #33) — Shared `TriangleMesh` (SAH BLAS + 4-wide SIMD BLAS4 + 4-wide SIMD Möller–Trumbore `Tri4Block`), `.obj`/`.mtl` (`tinyobjloader`) & `.gltf`/`.glb` (`cgltf`), 2D textures, normal maps & `.hdr` HDRI (`stb_image`), OpenGL GPU caches, full CPU + Metal GPU parity (`docs/EPIC-03-MESHES-AND-ASSETS.md`) |
 | **Epic 4** | Monte Carlo PBR Path Tracer (CPU + Apple Metal GPU) | **Completed** — `PathTracerCpuEngine` & `PathTracerMetalEngine` behind `IRenderEngine`: Heitz VNDF anisotropic GGX (`KHR_materials_anisotropy`), clearcoat (`KHR_materials_clearcoat`), dielectric glass/volume (`KHR_materials_transmission`/`ior`/`volume`), NEE + Power-Heuristic MIS, diffuse/glossy GI, Area Lights + soft Point/Sun emitters, 2D-CDF HDRI importance sampling, Russian Roulette, progressive accumulation, edge-preserving denoiser (`docs/EPIC-04-PATH-TRACER.md`) |
 | **Epic 5A** | Self-Contained `.raysplitter` Archive Format & `.glb` Export | **Completed** — Native `.raysplitter` ZIP container (`scene.glb` + `environment.hdr` + `studio.json` via vendored MIT `miniz`), standards-compliant glTF 2.0 `.glb` export (`KHR_materials_*` + `KHR_lights_punctual`), zero-reencode 4K texture caching, drag-and-drop (`SDL_EVENT_DROP_FILE`), macOS `Info.plist` document association (`docs/EPIC-05-RAYSPLITTER-ARCHIVE.md`) |
-| **Epic 5B** | Native GPU Viewport Backends & Path Tracer v2 | **Next** — `ViewportDrawList` extraction, native `gfx_metal` (macOS) & `gfx_vulkan` (Windows/Linux), G-Buffer albedo/normal denoiser, Apple Silicon Hardware RT (`MTLAccelerationStructure`) |
+| **Epic 5B** | `ViewportDrawList` & Native macOS Metal Viewport (`gfx_metal`) | **Completed** — Headless `rs_gfx_common` (`ViewportDrawList`, unit primitive geometry, RGBA8 downsampling), shared `imgui_setup`, refactored thin `rs_gfx_opengl`, native macOS `rs_gfx_metal` (`CAMetalLayer`, MSL shaders, instanced vertex-pulled thick cages, `imgui_impl_metal` multi-viewport, default on macOS via `--gfx=metal\|opengl`) (`docs/EPIC-05B-METAL-VIEWPORT.md`) |
+| **Epic 6** | Path Tracer v2, Look-Dev Studio & Native Vulkan Viewport | **Next** — G-Buffer albedo/normal denoiser, Apple Silicon Hardware RT (`MTLAccelerationStructure`), physical Nishita sun/sky, studio material presets, native `gfx_vulkan` (Windows/Linux) |
 
 ---
 
@@ -123,7 +124,8 @@ RaySplitter/
 │   ├── EPIC-02-RAYTRACER.md       # Epic 2 implementation blueprint
 │   ├── EPIC-03-MESHES-AND-ASSETS.md # Epic 3 triangle meshes, BLAS, OBJ/glTF, textures & HDRI
 │   ├── EPIC-04-PATH-TRACER.md     # Epic 4 Monte Carlo PBR Path Tracer (CPU + Metal GPU)
-│   └── EPIC-05-RAYSPLITTER-ARCHIVE.md # Epic 5A .raysplitter ZIP+GLB archive & .glb export
+│   ├── EPIC-05-RAYSPLITTER-ARCHIVE.md # Epic 5A .raysplitter ZIP+GLB archive & .glb export
+│   └── EPIC-05B-METAL-VIEWPORT.md # Epic 5B ViewportDrawList & native macOS Metal viewport
 ├── third_party/
 │   ├── glad/                      # Pre-generated OpenGL 4.1 Core C loader (no Python at build time)
 │   ├── stb/                       # Single-header stb_image.h & stb_image_write.h

@@ -3,19 +3,16 @@
 #include "gfx/backends/opengl/gl_resources.hpp"
 #include "gfx/backends/opengl/primitive_meshes.hpp"
 #include "gfx/viewport_backend.hpp"
+#include "gfx/viewport_draw_list.hpp"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
 #include <vector>
 
 namespace rs::gfx::opengl {
-
-struct LineVertex {
-    glm::vec3 position;
-    glm::vec3 color;
-};
 
 /// OpenGL 4.1 Core implementation of IViewportBackend (macOS, Windows, Linux).
 class OpenGLBackend final : public IViewportBackend {
@@ -80,15 +77,6 @@ private:
     void pruneMeshCache(const scene::Scene& scene);
     void pruneTextureCache(const scene::Scene& scene);
 
-    void appendGridLines(std::vector<LineVertex>& lines, GridPlane plane,
-                         const scene::Camera& camera) const;
-    void appendLightGizmoLines(std::vector<LineVertex>& lines, const scene::Light& light,
-                               bool selected) const;
-    void appendCameraFrustumLines(std::vector<LineVertex>& lines, const scene::Camera& renderCamera,
-                                  float aspect, bool selected) const;
-    void appendSelectedObjectCageLines(std::vector<LineVertex>& lines, const scene::Scene& scene,
-                                       const scene::SceneObject& obj, const scene::Material& mat,
-                                       const scene::Camera& camera) const;
     void drawLines(const glm::mat4& viewProj, const std::vector<LineVertex>& lines);
     void drawThickLines(const glm::mat4& viewProj, const std::vector<LineVertex>& lines,
                         uint32_t viewportWidth, uint32_t viewportHeight, float lineWidthPx);
@@ -112,8 +100,7 @@ private:
     std::unordered_map<uint32_t, CpuImageSlot> m_imageSlots;
     std::unordered_map<uint64_t, CachedGlMesh> m_meshCache;
     std::unordered_map<uint64_t, CachedGlTexture> m_textureCache;
-    std::vector<LineVertex> m_lineScratch;
-    std::vector<LineVertex> m_cageLineScratch;
+    ViewportDrawList m_drawList;
 };
 
 } // namespace rs::gfx::opengl
