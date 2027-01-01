@@ -198,6 +198,13 @@ vec3 srgbToLinear(vec3 c) {
     return mix(lo, hi, step(vec3(0.04045), clamped));
 }
 
+vec3 acesFilmic(vec3 x) {
+    vec3 safe = min(max(x, vec3(0.0)), vec3(1e6));
+    vec3 num = safe * (2.51 * safe + 0.03);
+    vec3 den = safe * (2.43 * safe + 0.59) + 0.14;
+    return clamp(num / den, vec3(0.0), vec3(1.0));
+}
+
 vec3 linearToSrgb(vec3 c) {
     vec3 clamped = clamp(c, 0.0, 1.0);
     vec3 lo = clamped * 12.92;
@@ -229,49 +236,70 @@ void main() {
         ? safeNormalize(-uCameraForward, vec3(0.0, 0.0, 1.0))
         : safeNormalize(uCameraPos - vWorldPos, vec3(0.0, 0.0, 1.0));
 
-    // Hemisphere ambient + subtle camera headlight keeps geometry legible even with zero lights.
+    // Hemisphere sky-tinted ambient + subtle camera headlight keeps geometry legible even with
+    // zero lights, while matching the physical photometric scale (1/d^2, 1/pi, ACES) of Whitted
+    // and Path Tracer renders.
+    const float kInvPi = 1.0 / 3.14159265358979323846;
     float hemi = 0.5 * N.y + 0.5;
-    vec3 ambient = baseAlbedo * mix(vec3(0.08, 0.09, 0.11), vec3(0.18, 0.20, 0.24), hemi);
-    float headlightStrength = uLightCount > 0 ? 0.22 : 0.58;
+    vec3 ambient = baseAlbedo * mix(vec3(0.08, 0.10, 0.13), vec3(0.16, 0.21, 0.30), hemi);
+    float headlightStrength = uLightCount > 0 ? 0.12 : 0.45;
     vec3 lit = ambient + baseAlbedo * (headlightStrength * max(dot(N, V), 0.0));
 
     int count = clamp(uLightCount, 0, 8);
     float specExp = clamp(uShininess, 2.0, 256.0);
+    float specNorm = (specExp + 8.0) * (kInvPi * 0.125);
     for (int i = 0; i < count; ++i) {
         vec3 L;
         float atten = 1.0;
         if (uLightType[i] == 0) {
             vec3 toLight = uLightPosDir[i] - vWorldPos;
-            float dist = length(toLight);
-            L = safeNormalize(toLight, vec3(0.0, 1.0, 0.0));
-            atten = 1.0 / (1.0 + 0.09 * dist + 0.032 * dist * dist);
+            float distSq = dot(toLight, toLight);
+            if (!(distSq > 1e-10)) {
+                continue;
+            }
+            float dist = sqrt(distSq);
+            L = toLight / dist;
+            // Physical inverse-square attenuation matching Whitted & Path Tracer.
+            atten = 1.0 / max(distSq, 1e-4);
         } else {
             L = safeNormalize(-uLightPosDir[i], vec3(0.0, 1.0, 0.0));
         }
 
         float ndotl = max(dot(N, L), 0.0);
         if (ndotl > 0.0) {
+            vec3 irradiance = uLightColorIntensity[i] * (atten * ndotl);
+            vec3 diffuse = baseAlbedo * kInvPi;
+            vec3 specular = vec3(0.0);
             vec3 hv = L + V;
             float hvMax = max(abs(hv.x), max(abs(hv.y), abs(hv.z)));
-            float spec = 0.0;
             if (hvMax > 1e-5) {
-                float ndoth = max(dot(N, safeNormalize(hv, N)), 0.0);
-                spec = (ndoth > 0.0) ? (pow(ndoth, specExp) * 0.25) : 0.0;
+                vec3 H = safeNormalize(hv, N);
+                float ndoth = max(dot(N, H), 0.0);
+                if (ndoth > 0.0) {
+                    float vDotH = clamp(dot(V, H), 0.0, 1.0);
+                    float omv = 1.0 - vDotH;
+                    float omv2 = omv * omv;
+                    float omv5 = omv2 * omv2 * omv;
+                    vec3 f0 = 0.04 * uSpecular;
+                    vec3 fresnel = f0 + (vec3(1.0) - f0) * omv5;
+                    specular = fresnel * (specNorm * pow(ndoth, specExp));
+                }
             }
-            lit += (baseAlbedo * ndotl + uSpecular * spec) * uLightColorIntensity[i] * atten;
+            lit += (diffuse + specular) * irradiance;
         }
     }
 
     lit += uEmission;
 
+    vec3 displayLinear = acesFilmic(lit);
     if (uSelected != 0) {
         float oneMinusNdotV = max(1.0 - clamp(dot(N, V), 0.0, 1.0), 0.0);
         float fresnel = (oneMinusNdotV > 1e-6) ? pow(oneMinusNdotV, 2.5) : 0.0;
         vec3 selTint = vec3(1.0, 0.56, 0.14);
-        lit = mix(lit, selTint, 0.16) + selTint * (0.55 * fresnel);
+        displayLinear = mix(displayLinear, selTint, 0.16) + selTint * (0.55 * fresnel);
     }
 
-    FragColor = vec4(linearToSrgb(lit), 1.0);
+    FragColor = vec4(linearToSrgb(displayLinear), 1.0);
 }
 )GLSL";
 

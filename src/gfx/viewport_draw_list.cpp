@@ -707,7 +707,15 @@ void buildViewportDrawList(const scene::Scene& scene, const ViewportRenderReques
         }
         const float safeIntensity =
             std::isfinite(light.intensity) ? std::max(light.intensity, 0.0f) : 0.0f;
-        dst.colorIntensity = light.color * safeIntensity;
+        if (light.type == scene::LightType::Area) {
+            // Match physical Area light power (`area * avgCos * L_e / d^2`) in the interactive
+            // viewport shader alongside Point lights (`I / d^2`) and Directional lights.
+            const float safeW = std::isfinite(light.width) ? std::max(light.width, 0.01f) : 1.0f;
+            const float safeH = std::isfinite(light.height) ? std::max(light.height, 0.01f) : 1.0f;
+            dst.colorIntensity = light.color * (safeIntensity * safeW * safeH * 0.5f);
+        } else {
+            dst.colorIntensity = light.color * safeIntensity;
+        }
         ++out.lightCount;
     }
 
