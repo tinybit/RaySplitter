@@ -6,9 +6,25 @@
 
 namespace rs::gfx {
 
+float computeStudioUiScale(SDL_Window* window) noexcept {
+    float uiScale = 1.0f;
+    if (window != nullptr) {
+        const float displayScale = SDL_GetWindowDisplayScale(window);
+        const float pixelDensity = SDL_GetWindowPixelDensity(window);
+        if (std::isfinite(displayScale) && std::isfinite(pixelDensity) && displayScale > 0.0f &&
+            pixelDensity > 0.0f) {
+            uiScale = std::clamp(displayScale / pixelDensity, 1.0f, 3.0f);
+        }
+    }
+    return uiScale;
+}
+
 void applyStudioTheme(float uiScale) {
-    ImGui::StyleColorsDark();
+    // Reset to default unscaled ImGuiStyle before scaling so repeated calls (e.g., on dynamic
+    // monitor DPI changes) never compound ScaleAllSizes() (C5-017).
     ImGuiStyle& style = ImGui::GetStyle();
+    style = ImGuiStyle{};
+    ImGui::StyleColorsDark(&style);
 
     style.WindowRounding = 4.0f;
     style.ChildRounding = 3.0f;
@@ -85,9 +101,26 @@ void applyStudioTheme(float uiScale) {
     colors[ImGuiCol_DockingEmptyBg] = ImVec4(0.08f, 0.09f, 0.11f, 1.00f);
     colors[ImGuiCol_TextSelectedBg] = ImVec4(0.28f, 0.48f, 0.76f, 0.45f);
 
-    if (uiScale > 1.01f) {
-        style.ScaleAllSizes(uiScale);
+    const float safeScale = std::isfinite(uiScale) ? std::clamp(uiScale, 1.0f, 3.0f) : 1.0f;
+    if (safeScale > 1.01f) {
+        style.ScaleAllSizes(safeScale);
     }
+
+    // Match official Dear ImGui multi-viewport style guidance for clean OS platform windows.
+    if (ImGui::GetCurrentContext() != nullptr &&
+        (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0) {
+        style.WindowRounding = 0.0f;
+        style.Colors[ImGuiCol_WindowBg].w = 1.0f;
+    }
+}
+
+void updateStudioImGuiScale(SDL_Window* window) {
+    if (ImGui::GetCurrentContext() == nullptr || window == nullptr) {
+        return;
+    }
+    const float uiScale = computeStudioUiScale(window);
+    applyStudioTheme(uiScale);
+    ImGui::GetStyle().FontScaleMain = uiScale;
 }
 
 void initStudioImGuiContext(SDL_Window* window) {
@@ -105,28 +138,15 @@ void initStudioImGuiContext(SDL_Window* window) {
     // On macOS Retina, DisplaySize is in logical points while DisplayFramebufferScale is 2.0,
     // so displayScale / pixelDensity stays 1.0 (avoiding 2x overscaling). On Windows HiDPI,
     // pixelDensity is 1.0 and displayScale is e.g. 1.5, scaling UI widgets cleanly.
-    float uiScale = 1.0f;
-    if (window != nullptr) {
-        const float displayScale = SDL_GetWindowDisplayScale(window);
-        const float pixelDensity = SDL_GetWindowPixelDensity(window);
-        if (displayScale > 0.0f && pixelDensity > 0.0f) {
-            uiScale = std::clamp(displayScale / pixelDensity, 1.0f, 3.0f);
-        }
-    }
+    const float uiScale = computeStudioUiScale(window);
 
     ImFontConfig fontConfig{};
-    fontConfig.SizePixels = std::round(15.0f * uiScale);
+    fontConfig.SizePixels = 15.0f;
     // Explicitly select the embedded vector font so ImGui v1.93+ never trips its bitmap-vs-vector
     // heuristic assert on Frame 2 under Windows/Linux when SizePixels >= 15.
     io.Fonts->AddFontDefaultVector(&fontConfig);
     applyStudioTheme(uiScale);
-
-    // Match official Dear ImGui multi-viewport style guidance for clean OS platform windows.
-    if ((io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0) {
-        ImGuiStyle& style = ImGui::GetStyle();
-        style.WindowRounding = 0.0f;
-        style.Colors[ImGuiCol_WindowBg].w = 1.0f;
-    }
+    ImGui::GetStyle().FontScaleMain = uiScale;
 }
 
 } // namespace rs::gfx

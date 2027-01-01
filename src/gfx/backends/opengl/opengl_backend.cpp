@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <glad/gl.h>
@@ -16,6 +17,7 @@
 #include <imgui_impl_opengl3.h>
 #include <imgui_impl_sdl3.h>
 #include <limits>
+#include <new>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -36,6 +38,49 @@ struct TexturedMeshVertex {
     glm::vec2 uv;
 };
 
+[[nodiscard]] bool computeRgba8ByteSize(uint32_t width, uint32_t height,
+                                        size_t& outBytes) noexcept {
+    if (width == 0u || height == 0u) {
+        return false;
+    }
+    const uint64_t pixels = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    if (pixels > std::numeric_limits<uint64_t>::max() / 4u) {
+        return false;
+    }
+    const uint64_t bytes = pixels * 4u;
+    if constexpr (sizeof(size_t) < sizeof(uint64_t)) {
+        if (bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            return false;
+        }
+    }
+    outBytes = static_cast<size_t>(bytes);
+    return true;
+}
+
+/// Instructs imgui_impl_opengl3 to unbind its internal GL_LINEAR sampler object on unit 0 so each
+/// texture uses its own glTexParameteri filter (preserving GL_LINEAR on font/FBO textures while
+/// letting mipmapped CPU image slots sample trilinearly with GL_LINEAR_MIPMAP_LINEAR).
+void enablePerTextureSampling(ImDrawData* drawData) {
+    if (drawData == nullptr || !drawData->Valid || drawData->CmdLists.empty()) {
+        return;
+    }
+    const ImGuiPlatformIO& platformIo = ImGui::GetPlatformIO();
+    if (platformIo.DrawCallback_SetSamplerFromTex == nullptr) {
+        return;
+    }
+    ImDrawList* firstList = drawData->CmdLists[0];
+    if (firstList == nullptr) {
+        return;
+    }
+    if (!firstList->CmdBuffer.empty() &&
+        firstList->CmdBuffer[0].UserCallback == platformIo.DrawCallback_SetSamplerFromTex) {
+        return;
+    }
+    ImDrawCmd samplerCmd{};
+    samplerCmd.UserCallback = platformIo.DrawCallback_SetSamplerFromTex;
+    firstList->CmdBuffer.push_front(samplerCmd);
+}
+
 using PlatformCreateWindowFn = void (*)(ImGuiViewport*);
 using PlatformRenderWindowFn = void (*)(ImGuiViewport*, void*);
 
@@ -43,7 +88,8 @@ PlatformCreateWindowFn sOrigPlatformCreateWindow = nullptr;
 PlatformRenderWindowFn sOrigPlatformRenderWindow = nullptr;
 
 void wrappedPlatformCreateWindow(ImGuiViewport* viewport) {
-    if (sOrigPlatformCreateWindow != nullptr) {
+    if (sOrigPlatformCreateWindow != nullptr &&
+        sOrigPlatformCreateWindow != wrappedPlatformCreateWindow) {
         sOrigPlatformCreateWindow(viewport);
     }
     if (viewport != nullptr && viewport->PlatformHandle != nullptr) {
@@ -56,7 +102,8 @@ void wrappedPlatformCreateWindow(ImGuiViewport* viewport) {
 }
 
 void wrappedPlatformRenderWindow(ImGuiViewport* viewport, void* renderArg) {
-    if (sOrigPlatformRenderWindow != nullptr) {
+    if (sOrigPlatformRenderWindow != nullptr &&
+        sOrigPlatformRenderWindow != wrappedPlatformRenderWindow) {
         sOrigPlatformRenderWindow(viewport, renderArg);
     }
     flushCurrentGlContextUpdate();
@@ -77,12 +124,25 @@ out vec3 vWorldPos;
 out vec3 vWorldNormal;
 out vec2 vTexCoord;
 
+vec3 safeNormalize(vec3 v, vec3 fallback) {
+    if (any(isnan(v)) || any(isinf(v))) {
+        return fallback;
+    }
+    vec3 av = abs(v);
+    float maxComp = max(av.x, max(av.y, av.z));
+    if (!(maxComp > 1e-30)) {
+        return fallback;
+    }
+    vec3 scaled = v / maxComp;
+    float len = length(scaled);
+    return (len > 0.0) ? (scaled / len) : fallback;
+}
+
 void main() {
     vec4 worldPos = uModel * vec4(aPos, 1.0);
     vWorldPos = worldPos.xyz;
     vec3 worldNormal = uNormalMatrix * aNormal;
-    float normalLen = length(worldNormal);
-    vWorldNormal = normalLen > 1e-5 ? worldNormal / normalLen : vec3(0.0, 1.0, 0.0);
+    vWorldNormal = safeNormalize(worldNormal, vec3(0.0, 1.0, 0.0));
     vTexCoord = aTexCoord;
     gl_Position = uViewProj * worldPos;
 }
@@ -117,6 +177,34 @@ uniform vec3 uLightColorIntensity[8];
 
 out vec4 FragColor;
 
+vec3 safeNormalize(vec3 v, vec3 fallback) {
+    if (any(isnan(v)) || any(isinf(v))) {
+        return fallback;
+    }
+    vec3 av = abs(v);
+    float maxComp = max(av.x, max(av.y, av.z));
+    if (!(maxComp > 1e-30)) {
+        return fallback;
+    }
+    vec3 scaled = v / maxComp;
+    float len = length(scaled);
+    return (len > 0.0) ? (scaled / len) : fallback;
+}
+
+vec3 srgbToLinear(vec3 c) {
+    vec3 clamped = max(c, vec3(0.0));
+    vec3 lo = clamped / 12.92;
+    vec3 hi = pow((clamped + 0.055) / 1.055, vec3(2.4));
+    return mix(lo, hi, step(vec3(0.04045), clamped));
+}
+
+vec3 linearToSrgb(vec3 c) {
+    vec3 clamped = clamp(c, 0.0, 1.0);
+    vec3 lo = clamped * 12.92;
+    vec3 hi = 1.055 * pow(max(clamped, vec3(0.0031308)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, step(vec3(0.0031308), clamped));
+}
+
 void main() {
     if (uWireframeOverlay != 0) {
         FragColor = vec4(uWireframeColor, 1.0);
@@ -126,23 +214,20 @@ void main() {
     vec3 baseAlbedo = uAlbedo;
     if (uHasAlbedoTex != 0) {
         vec4 texSample = texture(uAlbedoTex, vTexCoord);
-        vec3 texRgb = uAlbedoTexIsSrgb != 0
-            ? pow(max(texSample.rgb, vec3(0.0)), vec3(2.2))
-            : texSample.rgb;
+        // sRGB textures uploaded with GL_SRGB8_ALPHA8 are hardware-decoded to linear RGB
+        // before filtering/mipmapping; uAlbedoTexIsSrgb stays 0 unless a linear fallback is used.
+        vec3 texRgb = (uAlbedoTexIsSrgb != 0) ? srgbToLinear(texSample.rgb) : texSample.rgb;
         baseAlbedo *= texRgb;
     }
 
-    float nLen = length(vWorldNormal);
-    vec3 N = nLen > 1e-5 ? vWorldNormal / nLen : vec3(0.0, 1.0, 0.0);
+    vec3 N = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
     if (!gl_FrontFacing) {
         N = -N;
     }
 
-    vec3 toEye = uCameraPos - vWorldPos;
-    float eyeLen = length(toEye);
-    vec3 V = uIsOrtho != 0
-        ? normalize(-uCameraForward)
-        : (eyeLen > 1e-4 ? toEye / eyeLen : vec3(0.0, 0.0, 1.0));
+    vec3 V = (uIsOrtho != 0)
+        ? safeNormalize(-uCameraForward, vec3(0.0, 0.0, 1.0))
+        : safeNormalize(uCameraPos - vWorldPos, vec3(0.0, 0.0, 1.0));
 
     // Hemisphere ambient + subtle camera headlight keeps geometry legible even with zero lights.
     float hemi = 0.5 * N.y + 0.5;
@@ -150,7 +235,7 @@ void main() {
     float headlightStrength = uLightCount > 0 ? 0.22 : 0.58;
     vec3 lit = ambient + baseAlbedo * (headlightStrength * max(dot(N, V), 0.0));
 
-    int count = min(uLightCount, 8);
+    int count = clamp(uLightCount, 0, 8);
     float specExp = clamp(uShininess, 2.0, 256.0);
     for (int i = 0; i < count; ++i) {
         vec3 L;
@@ -158,17 +243,21 @@ void main() {
         if (uLightType[i] == 0) {
             vec3 toLight = uLightPosDir[i] - vWorldPos;
             float dist = length(toLight);
-            L = toLight / max(dist, 1e-4);
+            L = safeNormalize(toLight, vec3(0.0, 1.0, 0.0));
             atten = 1.0 / (1.0 + 0.09 * dist + 0.032 * dist * dist);
         } else {
-            L = normalize(-uLightPosDir[i]);
+            L = safeNormalize(-uLightPosDir[i], vec3(0.0, 1.0, 0.0));
         }
 
         float ndotl = max(dot(N, L), 0.0);
         if (ndotl > 0.0) {
             vec3 hv = L + V;
-            float hvLen = length(hv);
-            float spec = hvLen > 1e-5 ? pow(max(dot(N, hv / hvLen), 0.0), specExp) * 0.25 : 0.0;
+            float hvMax = max(abs(hv.x), max(abs(hv.y), abs(hv.z)));
+            float spec = 0.0;
+            if (hvMax > 1e-5) {
+                float ndoth = max(dot(N, safeNormalize(hv, N)), 0.0);
+                spec = (ndoth > 0.0) ? (pow(ndoth, specExp) * 0.25) : 0.0;
+            }
             lit += (baseAlbedo * ndotl + uSpecular * spec) * uLightColorIntensity[i] * atten;
         }
     }
@@ -176,13 +265,13 @@ void main() {
     lit += uEmission;
 
     if (uSelected != 0) {
-        float fresnel = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.5);
+        float oneMinusNdotV = max(1.0 - clamp(dot(N, V), 0.0, 1.0), 0.0);
+        float fresnel = (oneMinusNdotV > 1e-6) ? pow(oneMinusNdotV, 2.5) : 0.0;
         vec3 selTint = vec3(1.0, 0.56, 0.14);
         lit = mix(lit, selTint, 0.16) + selTint * (0.55 * fresnel);
     }
 
-    vec3 color = clamp(lit, 0.0, 1.0);
-    FragColor = vec4(pow(color, vec3(1.0 / 2.2)), 1.0);
+    FragColor = vec4(linearToSrgb(lit), 1.0);
 }
 )GLSL";
 
@@ -231,42 +320,83 @@ void main() {
     vec4 p0 = gl_in[0].gl_Position;
     vec4 p1 = gl_in[1].gl_Position;
 
+    if (any(isnan(p0)) || any(isnan(p1)) || any(isinf(p0)) || any(isinf(p1))) {
+        return;
+    }
+
     const float kEps = 1e-4;
     if (p0.w <= kEps && p1.w <= kEps) {
         return;
     }
+
     vec3 c0 = vColor[0];
     vec3 c1 = vColor[1];
     if (p0.w <= kEps) {
-        float t = (kEps - p0.w) / (p1.w - p0.w);
-        p0 = mix(p0, p1, t);
+        // Halve numerator/denominator so extreme +-w never overflows float32, and clamp clipped w
+        // to kEps to eliminate catastrophic cancellation / divide-by-zero.
+        float num = 0.5 * kEps - 0.5 * p0.w;
+        float den = 0.5 * p1.w - 0.5 * p0.w;
+        if (!(den > 0.0)) {
+            return;
+        }
+        float t = clamp(num / den, 0.0, 1.0);
+        p0 = (1.0 - t) * p0 + t * p1;
+        p0.w = max(p0.w, kEps);
         c0 = mix(c0, c1, t);
     } else if (p1.w <= kEps) {
-        float t = (kEps - p1.w) / (p0.w - p1.w);
-        p1 = mix(p1, p0, t);
+        float num = 0.5 * kEps - 0.5 * p1.w;
+        float den = 0.5 * p0.w - 0.5 * p1.w;
+        if (!(den > 0.0)) {
+            return;
+        }
+        float t = clamp(num / den, 0.0, 1.0);
+        p1 = (1.0 - t) * p1 + t * p0;
+        p1.w = max(p1.w, kEps);
         c1 = mix(c1, c0, t);
+    }
+
+    if (any(isnan(p0)) || any(isnan(p1)) || any(isinf(p0)) || any(isinf(p1))) {
+        return;
     }
 
     vec2 ndc0 = p0.xy / p0.w;
     vec2 ndc1 = p1.xy / p1.w;
-    vec2 screenDir = (ndc1 - ndc0) * uViewportSize;
-    float segLen = length(screenDir);
-    if (segLen < 1e-4) {
+    if (any(isnan(ndc0)) || any(isnan(ndc1)) || any(isinf(ndc0)) || any(isinf(ndc1))) {
         return;
     }
-    vec2 perpPx = vec2(-screenDir.y, screenDir.x) / segLen;
-    vec2 offsetNdc = (perpPx * uLineWidthPx) / uViewportSize;
 
+    vec2 safeViewport = max(uViewportSize, vec2(1.0));
+    vec2 screenDir = (ndc1 - ndc0) * safeViewport;
+    float maxComp = max(abs(screenDir.x), abs(screenDir.y));
+    if (!(maxComp > 1e-4) || isinf(maxComp)) {
+        return;
+    }
+    vec2 scaledDir = screenDir / maxComp;
+    float scaledLen = length(scaledDir);
+    if (!(scaledLen > 0.0)) {
+        return;
+    }
+    vec2 dirUnit = scaledDir / scaledLen;
+    vec2 perpPx = vec2(-dirUnit.y, dirUnit.x);
+    vec2 offsetNdc = (perpPx * uLineWidthPx) / safeViewport;
+
+    // Assign gColor before EVERY EmitVertex() (GLSL outputs are undefined after EmitVertex()).
     gColor = c0;
     gl_Position = vec4(p0.xy + offsetNdc * p0.w, p0.z, p0.w);
     EmitVertex();
+
+    gColor = c0;
     gl_Position = vec4(p0.xy - offsetNdc * p0.w, p0.z, p0.w);
     EmitVertex();
+
     gColor = c1;
     gl_Position = vec4(p1.xy + offsetNdc * p1.w, p1.z, p1.w);
     EmitVertex();
+
+    gColor = c1;
     gl_Position = vec4(p1.xy - offsetNdc * p1.w, p1.z, p1.w);
     EmitVertex();
+
     EndPrimitive();
 }
 )GLSL";
@@ -320,11 +450,14 @@ core::Result<void> OpenGLBackend::init(SDL_Window* window) {
 
     if (!SDL_GL_MakeCurrent(window, m_glContext)) {
         const std::string err = std::string("SDL_GL_MakeCurrent failed: ") + SDL_GetError();
-        shutdown();
+        SDL_GL_DestroyContext(m_glContext);
+        m_glContext = nullptr;
+        m_window = nullptr;
         return core::Result<void>::err(err);
     }
 
-    if (!SDL_GL_SetSwapInterval(1)) {
+    m_vsyncActive = SDL_GL_SetSwapInterval(1);
+    if (!m_vsyncActive) {
         core::logWarn("OpenGL", std::string("Could not enable VSync: ") + SDL_GetError());
     }
 
@@ -338,31 +471,47 @@ core::Result<void> OpenGLBackend::init(SDL_Window* window) {
     glGetIntegerv(GL_MAX_TEXTURE_SIZE, &m_maxTextureSize);
     m_maxTextureSize = std::max<GLint>(m_maxTextureSize, 1024);
 
+    m_maxRenderbufferSize = 0;
+    glGetIntegerv(GL_MAX_RENDERBUFFER_SIZE, &m_maxRenderbufferSize);
+    m_maxRenderbufferSize = std::max<GLint>(m_maxRenderbufferSize, 1024);
+
     const auto* rendererStr = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
     const auto* versionStr = reinterpret_cast<const char*>(glGetString(GL_VERSION));
-    core::logInfo("OpenGL", std::string("Initialized ") +
-                                (versionStr != nullptr ? versionStr : "OpenGL 4.1") + " on " +
-                                (rendererStr != nullptr ? rendererStr : "unknown GPU") +
-                                " (GL_MAX_TEXTURE_SIZE=" + std::to_string(m_maxTextureSize) + ")");
+    core::logInfo("OpenGL",
+                  std::string("Initialized ") +
+                      (versionStr != nullptr ? versionStr : "OpenGL 4.1") + " on " +
+                      (rendererStr != nullptr ? rendererStr : "unknown GPU") +
+                      " (GL_MAX_TEXTURE_SIZE=" + std::to_string(m_maxTextureSize) +
+                      ", GL_MAX_RENDERBUFFER_SIZE=" + std::to_string(m_maxRenderbufferSize) + ")");
 
     rs::gfx::initStudioImGuiContext(window);
+    m_imguiContext = ImGui::GetCurrentContext();
+    m_ownsImGuiContext = (m_imguiContext != nullptr);
 
     if (!ImGui_ImplSDL3_InitForOpenGL(window, m_glContext)) {
         shutdown();
         return core::Result<void>::err("ImGui_ImplSDL3_InitForOpenGL failed");
     }
+    m_imguiSdlInitialized = true;
+
     configureWindowForLiveResize(m_window);
     if ((ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0) {
         ImGuiPlatformIO& platformIo = ImGui::GetPlatformIO();
-        sOrigPlatformCreateWindow = platformIo.Platform_CreateWindow;
-        sOrigPlatformRenderWindow = platformIo.Platform_RenderWindow;
-        platformIo.Platform_CreateWindow = wrappedPlatformCreateWindow;
-        platformIo.Platform_RenderWindow = wrappedPlatformRenderWindow;
+        if (platformIo.Platform_CreateWindow != wrappedPlatformCreateWindow) {
+            sOrigPlatformCreateWindow = platformIo.Platform_CreateWindow;
+            platformIo.Platform_CreateWindow = wrappedPlatformCreateWindow;
+        }
+        if (platformIo.Platform_RenderWindow != wrappedPlatformRenderWindow) {
+            sOrigPlatformRenderWindow = platformIo.Platform_RenderWindow;
+            platformIo.Platform_RenderWindow = wrappedPlatformRenderWindow;
+        }
+        m_platformHooksInstalled = true;
     }
     if (!ImGui_ImplOpenGL3_Init("#version 410 core")) {
         shutdown();
         return core::Result<void>::err("ImGui_ImplOpenGL3_Init failed");
     }
+    m_imguiGl3Initialized = true;
 
     auto meshShader = GlShaderProgram::compile(kMeshVertexShader, kMeshFragmentShader);
     if (meshShader.isErr()) {
@@ -396,17 +545,27 @@ core::Result<void> OpenGLBackend::init(SDL_Window* window) {
     for (const scene::PrimitiveType primitive : kPrimitives) {
         const auto index = static_cast<size_t>(primitive);
         m_primitiveMeshes[index].upload(rs::gfx::generateUnitPrimitiveMesh(primitive));
+        if (!m_primitiveMeshes[index].valid()) {
+            shutdown();
+            return core::Result<void>::err(
+                "Failed to upload canonical unit primitive mesh to OpenGL");
+        }
     }
 
+    drainGlErrors();
     m_lineVao.create();
     m_lineVbo.create();
+    if (!m_lineVao.valid() || !m_lineVbo.valid()) {
+        shutdown();
+        return core::Result<void>::err("Failed to create OpenGL dynamic line VAO/VBO");
+    }
     m_lineBufferCapacity = kInitialLineBufferCapacity;
 
     glBindVertexArray(m_lineVao.id());
     glBindBuffer(GL_ARRAY_BUFFER, m_lineVbo.id());
     glBufferData(GL_ARRAY_BUFFER,
                  static_cast<GLsizeiptr>(m_lineBufferCapacity * sizeof(LineVertex)), nullptr,
-                 GL_DYNAMIC_DRAW);
+                 GL_STREAM_DRAW);
 
     const auto lineStride = static_cast<GLsizei>(sizeof(LineVertex));
     glEnableVertexAttribArray(0);
@@ -420,16 +579,32 @@ core::Result<void> OpenGLBackend::init(SDL_Window* window) {
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
 
+    if (const GLenum lineErr = consumeGlError(); lineErr != GL_NO_ERROR) {
+        shutdown();
+        return core::Result<void>::err(
+            std::string("Failed to initialize OpenGL dynamic line buffer: ") +
+            glErrorToString(lineErr));
+    }
+
     RS_GL_CHECK();
+    m_lastFrameTime = std::chrono::steady_clock::now();
     m_initialized = true;
     return core::Result<void>::ok();
 }
 
 void OpenGLBackend::shutdown() {
-    // Release all OpenGL objects while the context is still current and alive.
+    bool glContextCurrent = false;
     if (m_glContext != nullptr && m_window != nullptr) {
-        SDL_GL_MakeCurrent(m_window, m_glContext);
+        glContextCurrent = SDL_GL_MakeCurrent(m_window, m_glContext);
+        if (!glContextCurrent) {
+            core::logWarn("OpenGL",
+                          std::string("SDL_GL_MakeCurrent failed in shutdown: ") + SDL_GetError());
+        }
+    }
 
+    // Release all OpenGL objects while the context is still current and alive; if re-activation
+    // failed, abandon handles so destructors never invoke glDelete* without a valid context.
+    if (glContextCurrent) {
         m_meshShader.reset();
         m_lineShader.reset();
         m_thickLineShader.reset();
@@ -443,25 +618,87 @@ void OpenGLBackend::shutdown() {
         }
         m_lineVao.reset();
         m_lineVbo.reset();
-        m_lineBufferCapacity = 0;
+        m_imageSlots.clear();
+    } else {
+        m_meshShader.abandon();
+        m_lineShader.abandon();
+        m_thickLineShader.abandon();
+        for (auto& mesh : m_primitiveMeshes) {
+            mesh.abandon();
+        }
+        for (auto& [key, cached] : m_meshCache) {
+            (void)key;
+            cached.vao.abandon();
+            cached.vbo.abandon();
+            cached.ebo.abandon();
+            cached.indexCount = 0;
+        }
+        m_meshCache.clear();
+        for (auto& [key, cached] : m_textureCache) {
+            (void)key;
+            cached.texture.abandon();
+        }
+        m_textureCache.clear();
+        for (auto& target : m_viewportTargets) {
+            target.abandon();
+        }
+        m_lineVao.abandon();
+        m_lineVbo.abandon();
+        for (auto& [key, slot] : m_imageSlots) {
+            (void)key;
+            slot.texture.abandon();
+        }
         m_imageSlots.clear();
     }
+    m_lineBufferCapacity = 0;
     m_drawList.clear();
 
-    if (ImGui::GetCurrentContext() != nullptr) {
-        const ImGuiIO& io = ImGui::GetIO();
-        if ((io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0) {
-            ImGui::DestroyPlatformWindows();
+    // Only tear down Dear ImGui if this OpenGLBackend instance owns the context.
+    if (m_ownsImGuiContext) {
+        if (m_imguiContext != nullptr && ImGui::GetCurrentContext() == m_imguiContext) {
+            ImGuiIO& io = ImGui::GetIO();
+            if (m_platformHooksInstalled) {
+                ImGuiPlatformIO& platformIo = ImGui::GetPlatformIO();
+                if (platformIo.Platform_CreateWindow == wrappedPlatformCreateWindow) {
+                    platformIo.Platform_CreateWindow = sOrigPlatformCreateWindow;
+                }
+                if (platformIo.Platform_RenderWindow == wrappedPlatformRenderWindow) {
+                    platformIo.Platform_RenderWindow = sOrigPlatformRenderWindow;
+                }
+            }
+            if ((io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0) {
+                ImGui::DestroyPlatformWindows();
+                if (m_glContext != nullptr && m_window != nullptr) {
+                    glContextCurrent = SDL_GL_MakeCurrent(m_window, m_glContext);
+                    if (!glContextCurrent) {
+                        core::logWarn("OpenGL",
+                                      std::string("SDL_GL_MakeCurrent failed after destroying "
+                                                  "platform windows: ") +
+                                          SDL_GetError());
+                    }
+                }
+            }
+            if (m_imguiGl3Initialized && glContextCurrent &&
+                io.BackendRendererUserData != nullptr) {
+                ImGui_ImplOpenGL3_Shutdown();
+            }
+            if (m_imguiSdlInitialized && io.BackendPlatformUserData != nullptr) {
+                ImGui_ImplSDL3_Shutdown();
+            }
+            ImGui::DestroyContext(m_imguiContext);
         }
-        if (io.BackendRendererUserData != nullptr) {
-            ImGui_ImplOpenGL3_Shutdown();
-        }
-        if (io.BackendPlatformUserData != nullptr) {
-            ImGui_ImplSDL3_Shutdown();
-        }
+        m_imguiContext = nullptr;
+        m_ownsImGuiContext = false;
+        m_imguiGl3Initialized = false;
+        m_imguiSdlInitialized = false;
+    }
+
+    // Always clear static platform hook state installed by this backend even if the ImGui context
+    // is already null.
+    if (m_platformHooksInstalled) {
         sOrigPlatformCreateWindow = nullptr;
         sOrigPlatformRenderWindow = nullptr;
-        ImGui::DestroyContext();
+        m_platformHooksInstalled = false;
     }
 
     if (m_glContext != nullptr) {
@@ -470,6 +707,8 @@ void OpenGLBackend::shutdown() {
     }
 
     m_window = nullptr;
+    m_vsyncActive = false;
+    m_lastFrameTime = {};
     m_initialized = false;
 }
 
@@ -484,7 +723,10 @@ void OpenGLBackend::beginFrame() {
     if (!m_initialized) {
         return;
     }
-    SDL_GL_MakeCurrent(m_window, m_glContext);
+    if (!SDL_GL_MakeCurrent(m_window, m_glContext)) {
+        core::logWarn("OpenGL",
+                      std::string("SDL_GL_MakeCurrent failed in beginFrame: ") + SDL_GetError());
+    }
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
@@ -495,38 +737,99 @@ void OpenGLBackend::endFrame() {
         return;
     }
 
-    ImGui::Render();
+    try {
+        ImGui::Render();
 
-    int pixelWidth = 0;
-    int pixelHeight = 0;
-    SDL_GetWindowSizeInPixels(m_window, &pixelWidth, &pixelHeight);
-    const bool mainVisible = pixelWidth > 0 && pixelHeight > 0 &&
-                             (SDL_GetWindowFlags(m_window) & SDL_WINDOW_MINIMIZED) == 0;
+        int pixelWidth = 0;
+        int pixelHeight = 0;
+        SDL_GetWindowSizeInPixels(m_window, &pixelWidth, &pixelHeight);
+        const bool mainVisible = pixelWidth > 0 && pixelHeight > 0 &&
+                                 (SDL_GetWindowFlags(m_window) & SDL_WINDOW_MINIMIZED) == 0;
 
-    if (mainVisible) {
-        SDL_GL_MakeCurrent(m_window, m_glContext);
-        flushCurrentGlContextUpdate();
-        glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        glDisable(GL_SCISSOR_TEST);
-        glViewport(0, 0, pixelWidth, pixelHeight);
-        glClearColor(0.09f, 0.10f, 0.12f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
+        bool mainContextCurrent = false;
+        if (mainVisible) {
+            mainContextCurrent = SDL_GL_MakeCurrent(m_window, m_glContext);
+            if (!mainContextCurrent) {
+                core::logWarn("OpenGL", std::string("SDL_GL_MakeCurrent failed in endFrame: ") +
+                                            SDL_GetError());
+            } else {
+                flushCurrentGlContextUpdate();
+                glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                glDisable(GL_SCISSOR_TEST);
+                glViewport(0, 0, pixelWidth, pixelHeight);
+                glClearColor(0.09f, 0.10f, 0.12f, 1.0f);
+                glClear(GL_COLOR_BUFFER_BIT);
 
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-    }
+                ImDrawData* mainDrawData = ImGui::GetDrawData();
+                enablePerTextureSampling(mainDrawData);
+                ImGui_ImplOpenGL3_RenderDrawData(mainDrawData);
+            }
+        }
 
-    // Render independent native OS platform windows (e.g., separate Render Output window).
-    const ImGuiIO& io = ImGui::GetIO();
-    if ((io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0) {
-        SDL_Window* backupWindow = SDL_GL_GetCurrentWindow();
-        SDL_GLContext backupContext = SDL_GL_GetCurrentContext();
-        ImGui::UpdatePlatformWindows();
-        ImGui::RenderPlatformWindowsDefault();
-        SDL_GL_MakeCurrent(backupWindow, backupContext);
-    }
+        // Render independent native OS platform windows (e.g., separate Render Output window).
+        const ImGuiIO& io = ImGui::GetIO();
+        if ((io.ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0) {
+            ImGui::UpdatePlatformWindows();
 
-    if (mainVisible) {
-        SDL_GL_SwapWindow(m_window);
+            // Flush all offscreen FBO writes and uploaded textures on the main GL context before
+            // secondary shared contexts sample them (OpenGL 4.1 Core Appendix D.3.3).
+            if (SDL_GL_MakeCurrent(m_window, m_glContext)) {
+                glFlush();
+            } else {
+                core::logWarn(
+                    "OpenGL",
+                    std::string("SDL_GL_MakeCurrent failed before platform window render: ") +
+                        SDL_GetError());
+            }
+
+            ImGuiPlatformIO& platformIo = ImGui::GetPlatformIO();
+            for (int i = 1; i < platformIo.Viewports.Size; ++i) {
+                ImGuiViewport* vp = platformIo.Viewports[i];
+                if (vp != nullptr && (vp->Flags & ImGuiViewportFlags_IsMinimized) == 0) {
+                    enablePerTextureSampling(vp->DrawData);
+                }
+            }
+
+            ImGui::RenderPlatformWindowsDefault();
+
+            // Explicitly restore the main context rather than relying on fragile
+            // SDL_GL_GetCurrentWindow/Context backups.
+            mainContextCurrent = SDL_GL_MakeCurrent(m_window, m_glContext);
+            if (!mainContextCurrent) {
+                core::logWarn("OpenGL",
+                              std::string("SDL_GL_MakeCurrent failed restoring main context: ") +
+                                  SDL_GetError());
+            }
+        }
+
+        const bool swappedMain = mainVisible && mainContextCurrent;
+        if (swappedMain) {
+            SDL_GL_SwapWindow(m_window);
+        }
+
+        // Pace the loop when the main window is minimized/not visible (secondary platform windows
+        // use swap interval 0) or when VSync is unavailable so OpenGL never busy-spins.
+        if (!swappedMain) {
+            SDL_Delay(16);
+            m_lastFrameTime = std::chrono::steady_clock::now();
+        } else if (!m_vsyncActive) {
+            constexpr auto kFallbackFrameDuration = std::chrono::milliseconds(16);
+            const auto now = std::chrono::steady_clock::now();
+            if (m_lastFrameTime != std::chrono::steady_clock::time_point{}) {
+                const auto elapsed = now - m_lastFrameTime;
+                if (elapsed < kFallbackFrameDuration) {
+                    const auto remainingMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                 kFallbackFrameDuration - elapsed)
+                                                 .count();
+                    if (remainingMs > 0) {
+                        SDL_Delay(static_cast<Uint32>(remainingMs));
+                    }
+                }
+            }
+            m_lastFrameTime = std::chrono::steady_clock::now();
+        }
+    } catch (const std::bad_alloc&) {
+        core::logError("OpenGL", "Out of memory during OpenGLBackend::endFrame");
     }
 }
 
@@ -536,237 +839,266 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
         return {};
     }
 
-    buildViewportDrawList(scene, request, m_drawList);
+    try {
+        const size_t slot = std::min<size_t>(request.viewportSlot, m_viewportTargets.size() - 1);
+        const uint32_t maxOffscreenDim = static_cast<uint32_t>(
+            std::max<GLint>(std::min(m_maxTextureSize, m_maxRenderbufferSize), 1024));
+        const TextureDimensions clampedDims = rs::gfx::computeClampedTextureSize(
+            std::max<uint32_t>(request.pixelWidth, 1u), std::max<uint32_t>(request.pixelHeight, 1u),
+            maxOffscreenDim);
+        const uint32_t pixelWidth = std::max<uint32_t>(clampedDims.width, 1u);
+        const uint32_t pixelHeight = std::max<uint32_t>(clampedDims.height, 1u);
 
-    const size_t slot = std::min<size_t>(request.viewportSlot, m_viewportTargets.size() - 1);
-    const uint32_t pixelWidth = std::max<uint32_t>(m_drawList.pixelWidth, 1);
-    const uint32_t pixelHeight = std::max<uint32_t>(m_drawList.pixelHeight, 1);
-
-    GlOffscreenTarget& target = m_viewportTargets[slot];
-    if (const auto res = target.ensureSize(pixelWidth, pixelHeight); res.isErr()) {
-        core::logError("OpenGL", res.error());
-        m_drawList.clear();
-        return {};
-    }
-
-    pruneMeshCache(scene);
-    pruneTextureCache(scene);
-
-    // Explicitly reset all relevant GL pipeline state so ImGui or another viewport cannot leak in.
-    glBindFramebuffer(GL_FRAMEBUFFER, target.fboId());
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_BLEND);
-    glDisable(GL_CULL_FACE);
-    glEnable(GL_DEPTH_TEST);
-    glDepthFunc(GL_LESS);
-    glDepthMask(GL_TRUE);
-    glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-    glDisable(GL_POLYGON_OFFSET_FILL);
-    glViewport(0, 0, static_cast<GLsizei>(pixelWidth), static_cast<GLsizei>(pixelHeight));
-    glClearColor(m_drawList.clearColor.r, m_drawList.clearColor.g, m_drawList.clearColor.b, 1.0f);
-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-
-    const glm::mat4 viewProj =
-        request.camera.projectionMatrixGL(m_drawList.aspect) * request.camera.viewMatrix();
-
-    // Draw background lines (orthographic reference grid) behind all 3D geometry.
-    if (!m_drawList.backgroundLines.empty()) {
-        glDisable(GL_DEPTH_TEST);
-        glDepthMask(GL_FALSE);
-        drawLines(viewProj, m_drawList.backgroundLines);
-        glDepthMask(GL_TRUE);
-        glEnable(GL_DEPTH_TEST);
-    }
-
-    const size_t lightCount = std::min<size_t>(m_drawList.lightCount, kMaxPreviewLights);
-    std::array<GLint, kMaxPreviewLights> lightTypes{};
-    std::array<glm::vec3, kMaxPreviewLights> lightPosDirs{};
-    std::array<glm::vec3, kMaxPreviewLights> lightColors{};
-    for (size_t i = 0; i < lightCount; ++i) {
-        const PreviewLight& light = m_drawList.lights[i];
-        lightTypes[i] = light.isDirectional ? 1 : 0;
-        lightPosDirs[i] = light.positionOrDirection;
-        lightColors[i] = light.colorIntensity;
-    }
-
-    const GLuint prog = m_meshShader.id();
-    glUseProgram(prog);
-
-    const GLint locModel = glGetUniformLocation(prog, "uModel");
-    const GLint locViewProj = glGetUniformLocation(prog, "uViewProj");
-    const GLint locNormalMatrix = glGetUniformLocation(prog, "uNormalMatrix");
-    const GLint locCameraPos = glGetUniformLocation(prog, "uCameraPos");
-    const GLint locCameraForward = glGetUniformLocation(prog, "uCameraForward");
-    const GLint locIsOrtho = glGetUniformLocation(prog, "uIsOrtho");
-    const GLint locAlbedo = glGetUniformLocation(prog, "uAlbedo");
-    const GLint locAlbedoTex = glGetUniformLocation(prog, "uAlbedoTex");
-    const GLint locHasAlbedoTex = glGetUniformLocation(prog, "uHasAlbedoTex");
-    const GLint locAlbedoTexIsSrgb = glGetUniformLocation(prog, "uAlbedoTexIsSrgb");
-    const GLint locSpecular = glGetUniformLocation(prog, "uSpecular");
-    const GLint locShininess = glGetUniformLocation(prog, "uShininess");
-    const GLint locEmission = glGetUniformLocation(prog, "uEmission");
-    const GLint locSelected = glGetUniformLocation(prog, "uSelected");
-    const GLint locWireOverlay = glGetUniformLocation(prog, "uWireframeOverlay");
-    const GLint locWireColor = glGetUniformLocation(prog, "uWireframeColor");
-
-    glUniformMatrix4fv(locViewProj, 1, GL_FALSE, glm::value_ptr(viewProj));
-    glUniform3fv(locCameraPos, 1, glm::value_ptr(m_drawList.cameraPos));
-    glUniform3fv(locCameraForward, 1, glm::value_ptr(m_drawList.cameraForward));
-    glUniform1i(locIsOrtho, m_drawList.isOrtho ? 1 : 0);
-    glUniform1i(locAlbedoTex, 0);
-    glUniform1i(locHasAlbedoTex, 0);
-    glUniform1i(locAlbedoTexIsSrgb, 0);
-
-    const auto lightCountGl = static_cast<GLsizei>(lightCount);
-    glUniform1i(glGetUniformLocation(prog, "uLightCount"), lightCountGl);
-    if (lightCount > 0) {
-        glUniform1iv(glGetUniformLocation(prog, "uLightType[0]"), lightCountGl, lightTypes.data());
-        glUniform3fv(glGetUniformLocation(prog, "uLightPosDir[0]"), lightCountGl,
-                     glm::value_ptr(lightPosDirs[0]));
-        glUniform3fv(glGetUniformLocation(prog, "uLightColorIntensity[0]"), lightCountGl,
-                     glm::value_ptr(lightColors[0]));
-    }
-
-    const auto drawMeshItems = [&](bool wireframePass, bool overlayOnShaded) {
-        glUniform1i(locWireOverlay, wireframePass ? 1 : 0);
-        glActiveTexture(GL_TEXTURE0);
-        if (wireframePass) {
-            glBindTexture(GL_TEXTURE_2D, 0);
-            glUniform1i(locHasAlbedoTex, 0);
-            glUniform1i(locAlbedoTexIsSrgb, 0);
+        GlOffscreenTarget& target = m_viewportTargets[slot];
+        if (const auto res = target.ensureSize(pixelWidth, pixelHeight); res.isErr()) {
+            core::logError("OpenGL", res.error());
+            m_drawList.clear();
+            return {};
         }
 
-        for (const MeshDrawItem& item : m_drawList.meshItems) {
-            const CachedGlMesh* cachedMesh = nullptr;
-            size_t primIdx = 0;
+        ViewportRenderRequest clampedRequest = request;
+        clampedRequest.pixelWidth = target.width();
+        clampedRequest.pixelHeight = target.height();
+        buildViewportDrawList(scene, clampedRequest, m_drawList);
 
-            if (item.primitive == scene::PrimitiveType::Mesh) {
-                if (!item.mesh || item.mesh->empty()) {
-                    continue;
-                }
-                cachedMesh = getOrUploadMesh(item.mesh);
-                if (cachedMesh == nullptr || !cachedMesh->vao.valid() ||
-                    cachedMesh->indexCount <= 0) {
-                    continue;
-                }
-            } else {
-                primIdx = static_cast<size_t>(item.primitive);
-                if (primIdx >= m_primitiveMeshes.size()) {
-                    continue;
-                }
+        pruneMeshCache(scene);
+        pruneTextureCache(scene);
+
+        // Explicitly reset all relevant GL pipeline state so ImGui or another viewport cannot leak
+        // in.
+        glBindFramebuffer(GL_FRAMEBUFFER, target.fboId());
+        glDisable(GL_SCISSOR_TEST);
+        glDisable(GL_BLEND);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_FRAMEBUFFER_SRGB);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LESS);
+        glDepthMask(GL_TRUE);
+        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+        glDisable(GL_POLYGON_OFFSET_FILL);
+        glBindSampler(0, 0);
+        glViewport(0, 0, static_cast<GLsizei>(target.width()),
+                   static_cast<GLsizei>(target.height()));
+        glClearColor(m_drawList.clearColor.r, m_drawList.clearColor.g, m_drawList.clearColor.b,
+                     1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        const glm::mat4 viewProj = clampedRequest.camera.projectionMatrixGL(m_drawList.aspect) *
+                                   clampedRequest.camera.viewMatrix();
+
+        // Draw background lines (orthographic reference grid) behind all 3D geometry.
+        if (!m_drawList.backgroundLines.empty()) {
+            glDisable(GL_DEPTH_TEST);
+            glDepthMask(GL_FALSE);
+            drawLines(viewProj, m_drawList.backgroundLines);
+            glDepthMask(GL_TRUE);
+            glEnable(GL_DEPTH_TEST);
+        }
+
+        const size_t lightCount = std::min<size_t>(m_drawList.lightCount, kMaxPreviewLights);
+        std::array<GLint, kMaxPreviewLights> lightTypes{};
+        std::array<glm::vec3, kMaxPreviewLights> lightPosDirs{};
+        std::array<glm::vec3, kMaxPreviewLights> lightColors{};
+        for (size_t i = 0; i < lightCount; ++i) {
+            const PreviewLight& light = m_drawList.lights[i];
+            lightTypes[i] = light.isDirectional ? 1 : 0;
+            lightPosDirs[i] = light.positionOrDirection;
+            lightColors[i] = light.colorIntensity;
+        }
+
+        const GLuint prog = m_meshShader.id();
+        glUseProgram(prog);
+
+        const GLint locModel = glGetUniformLocation(prog, "uModel");
+        const GLint locViewProj = glGetUniformLocation(prog, "uViewProj");
+        const GLint locNormalMatrix = glGetUniformLocation(prog, "uNormalMatrix");
+        const GLint locCameraPos = glGetUniformLocation(prog, "uCameraPos");
+        const GLint locCameraForward = glGetUniformLocation(prog, "uCameraForward");
+        const GLint locIsOrtho = glGetUniformLocation(prog, "uIsOrtho");
+        const GLint locAlbedo = glGetUniformLocation(prog, "uAlbedo");
+        const GLint locAlbedoTex = glGetUniformLocation(prog, "uAlbedoTex");
+        const GLint locHasAlbedoTex = glGetUniformLocation(prog, "uHasAlbedoTex");
+        const GLint locAlbedoTexIsSrgb = glGetUniformLocation(prog, "uAlbedoTexIsSrgb");
+        const GLint locSpecular = glGetUniformLocation(prog, "uSpecular");
+        const GLint locShininess = glGetUniformLocation(prog, "uShininess");
+        const GLint locEmission = glGetUniformLocation(prog, "uEmission");
+        const GLint locSelected = glGetUniformLocation(prog, "uSelected");
+        const GLint locWireOverlay = glGetUniformLocation(prog, "uWireframeOverlay");
+        const GLint locWireColor = glGetUniformLocation(prog, "uWireframeColor");
+
+        glUniformMatrix4fv(locViewProj, 1, GL_FALSE, glm::value_ptr(viewProj));
+        glUniform3fv(locCameraPos, 1, glm::value_ptr(m_drawList.cameraPos));
+        glUniform3fv(locCameraForward, 1, glm::value_ptr(m_drawList.cameraForward));
+        glUniform1i(locIsOrtho, m_drawList.isOrtho ? 1 : 0);
+        glUniform1i(locAlbedoTex, 0);
+        glUniform1i(locHasAlbedoTex, 0);
+        glUniform1i(locAlbedoTexIsSrgb, 0);
+
+        const auto lightCountGl = static_cast<GLsizei>(lightCount);
+        glUniform1i(glGetUniformLocation(prog, "uLightCount"), lightCountGl);
+        if (lightCount > 0) {
+            glUniform1iv(glGetUniformLocation(prog, "uLightType[0]"), lightCountGl,
+                         lightTypes.data());
+            glUniform3fv(glGetUniformLocation(prog, "uLightPosDir[0]"), lightCountGl,
+                         glm::value_ptr(lightPosDirs[0]));
+            glUniform3fv(glGetUniformLocation(prog, "uLightColorIntensity[0]"), lightCountGl,
+                         glm::value_ptr(lightColors[0]));
+        }
+
+        const auto drawMeshItems = [&](bool wireframePass, bool overlayOnShaded) {
+            glUniform1i(locWireOverlay, wireframePass ? 1 : 0);
+            glActiveTexture(GL_TEXTURE0);
+            if (wireframePass) {
+                glBindTexture(GL_TEXTURE_2D, 0);
+                glUniform1i(locHasAlbedoTex, 0);
+                glUniform1i(locAlbedoTexIsSrgb, 0);
             }
 
-            // Odd negative scale flips triangle winding in screen space; match glFrontFace so
-            // gl_FrontFacing agrees with outward normalMatrix directions.
-            glFrontFace(item.negativeDeterminant ? GL_CW : GL_CCW);
+            for (const MeshDrawItem& item : m_drawList.meshItems) {
+                const CachedGlMesh* cachedMesh = nullptr;
+                size_t primIdx = 0;
 
-            glUniformMatrix4fv(locModel, 1, GL_FALSE, glm::value_ptr(item.modelMatrix));
-            glUniformMatrix3fv(locNormalMatrix, 1, GL_FALSE, glm::value_ptr(item.normalMatrix));
-            glUniform3fv(locAlbedo, 1, glm::value_ptr(item.albedo));
-            glUniform3fv(locSpecular, 1, glm::value_ptr(item.specular));
-            glUniform1f(locShininess, item.shininess);
-            glUniform3fv(locEmission, 1, glm::value_ptr(item.emission));
-            glUniform1i(locSelected, item.selected ? 1 : 0);
-
-            if (wireframePass) {
-                const glm::vec3& wireColor =
-                    overlayOnShaded ? item.wireframeOverlayColor : item.wireframeColor;
-                glUniform3fv(locWireColor, 1, glm::value_ptr(wireColor));
-            } else {
-                GLuint boundTexId = 0;
-                int hasAlbedoTex = 0;
-                int albedoTexIsSrgb = 0;
-                if (cachedMesh != nullptr && item.mesh->hasTexCoords && item.albedoTexture) {
-                    if (const CachedGlTexture* cachedTex = getOrUploadTexture(item.albedoTexture);
-                        cachedTex != nullptr && cachedTex->texture.valid()) {
-                        boundTexId = cachedTex->texture.id();
-                        hasAlbedoTex = 1;
-                        albedoTexIsSrgb = item.albedoTextureIsSrgb ? 1 : 0;
+                if (item.primitive == scene::PrimitiveType::Mesh) {
+                    if (!item.mesh || item.mesh->empty()) {
+                        continue;
+                    }
+                    cachedMesh = getOrUploadMesh(item.mesh);
+                    if (cachedMesh == nullptr || !cachedMesh->vao.valid() ||
+                        cachedMesh->indexCount <= 0) {
+                        continue;
+                    }
+                } else {
+                    primIdx = static_cast<size_t>(item.primitive);
+                    if (primIdx >= m_primitiveMeshes.size()) {
+                        continue;
                     }
                 }
-                glActiveTexture(GL_TEXTURE0);
-                glBindTexture(GL_TEXTURE_2D, boundTexId);
-                glUniform1i(locHasAlbedoTex, hasAlbedoTex);
-                glUniform1i(locAlbedoTexIsSrgb, albedoTexIsSrgb);
+
+                // Odd negative scale flips triangle winding in screen space; match glFrontFace so
+                // gl_FrontFacing agrees with outward normalMatrix directions.
+                glFrontFace(item.negativeDeterminant ? GL_CW : GL_CCW);
+
+                glUniformMatrix4fv(locModel, 1, GL_FALSE, glm::value_ptr(item.modelMatrix));
+                glUniformMatrix3fv(locNormalMatrix, 1, GL_FALSE, glm::value_ptr(item.normalMatrix));
+                glUniform3fv(locAlbedo, 1, glm::value_ptr(item.albedo));
+                glUniform3fv(locSpecular, 1, glm::value_ptr(item.specular));
+                glUniform1f(locShininess, item.shininess);
+                glUniform3fv(locEmission, 1, glm::value_ptr(item.emission));
+                glUniform1i(locSelected, item.selected ? 1 : 0);
+
+                if (wireframePass) {
+                    const glm::vec3& wireColor =
+                        overlayOnShaded ? item.wireframeOverlayColor : item.wireframeColor;
+                    glUniform3fv(locWireColor, 1, glm::value_ptr(wireColor));
+                } else {
+                    GLuint boundTexId = 0;
+                    int hasAlbedoTex = 0;
+                    int albedoTexIsSrgb = 0;
+                    if (cachedMesh != nullptr && item.mesh->hasTexCoords && item.albedoTexture) {
+                        if (const CachedGlTexture* cachedTex =
+                                getOrUploadTexture(item.albedoTexture);
+                            cachedTex != nullptr && cachedTex->texture.valid()) {
+                            boundTexId = cachedTex->texture.id();
+                            hasAlbedoTex = 1;
+                            // sRGB textures use GL_SRGB8_ALPHA8 (hardware sRGB decode); only ask
+                            // the fragment shader to decode if the texture was stored linearly.
+                            albedoTexIsSrgb =
+                                (item.albedoTextureIsSrgb && !cachedTex->isSrgb) ? 1 : 0;
+                        }
+                    }
+                    glActiveTexture(GL_TEXTURE0);
+                    glBindTexture(GL_TEXTURE_2D, boundTexId);
+                    glUniform1i(locHasAlbedoTex, hasAlbedoTex);
+                    glUniform1i(locAlbedoTexIsSrgb, albedoTexIsSrgb);
+                }
+
+                if (cachedMesh != nullptr) {
+                    glBindVertexArray(cachedMesh->vao.id());
+                    glDrawElements(GL_TRIANGLES, cachedMesh->indexCount, GL_UNSIGNED_INT, nullptr);
+                    glBindVertexArray(0);
+                } else {
+                    m_primitiveMeshes[primIdx].draw();
+                }
             }
 
-            if (cachedMesh != nullptr) {
-                glBindVertexArray(cachedMesh->vao.id());
-                glDrawElements(GL_TRIANGLES, cachedMesh->indexCount, GL_UNSIGNED_INT, nullptr);
-                glBindVertexArray(0);
-            } else {
-                m_primitiveMeshes[primIdx].draw();
-            }
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        };
+
+        switch (m_drawList.shadingMode) {
+        case ShadingMode::Shaded:
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            glEnable(GL_POLYGON_OFFSET_FILL);
+            glPolygonOffset(1.0f, 1.0f);
+            drawMeshItems(false, false);
+            glDisable(GL_POLYGON_OFFSET_FILL);
+            break;
+
+        case ShadingMode::Wireframe:
+            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+            drawMeshItems(true, false);
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            break;
+
+        case ShadingMode::ShadedWireframe:
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            glEnable(GL_POLYGON_OFFSET_FILL);
+            glPolygonOffset(1.0f, 1.0f);
+            drawMeshItems(false, false);
+            glDisable(GL_POLYGON_OFFSET_FILL);
+
+            glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
+            drawMeshItems(true, true);
+            glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
+            break;
         }
 
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, 0);
-    };
+        glFrontFace(GL_CCW);
+        glUseProgram(0);
 
-    switch (m_drawList.shadingMode) {
-    case ShadingMode::Shaded:
+        // Render editor overlay lines (Perspective 3D grid, light gizmos, camera frustum).
+        drawLines(viewProj, m_drawList.overlayLines);
+
+        // Draw crisp Maya-style accent parametric selection cages on selected objects.
+        if (!m_drawList.selectionCageLines.empty()) {
+            const ImGuiIO& io = ImGui::GetIO();
+            const float fbScale =
+                (io.DisplayFramebufferScale.x > 0.0f) ? io.DisplayFramebufferScale.x : 1.0f;
+            drawThickLines(viewProj, m_drawList.selectionCageLines, target.width(), target.height(),
+                           1.45f * fbScale);
+        }
+
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        m_drawList.clear();
+        RS_GL_CHECK();
+
+        // OpenGL FBO textures have bottom-left origin; flip V to match ImGui's top-left UVs.
+        return ViewportTexture{
+            static_cast<ImTextureID>(static_cast<uintptr_t>(target.colorTextureId())),
+            glm::vec2{0.0f, 1.0f},
+            glm::vec2{1.0f, 0.0f},
+        };
+    } catch (const std::bad_alloc&) {
         glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-        glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(1.0f, 1.0f);
-        drawMeshItems(false, false);
         glDisable(GL_POLYGON_OFFSET_FILL);
-        break;
-
-    case ShadingMode::Wireframe:
-        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
-        drawMeshItems(true, false);
-        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-        break;
-
-    case ShadingMode::ShadedWireframe:
-        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-        glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(1.0f, 1.0f);
-        drawMeshItems(false, false);
-        glDisable(GL_POLYGON_OFFSET_FILL);
-
-        glPolygonMode(GL_FRONT_AND_BACK, GL_LINE);
-        drawMeshItems(true, true);
-        glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
-        break;
+        glFrontFace(GL_CCW);
+        glUseProgram(0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        m_drawList.clear();
+        core::logError("OpenGL", "Out of memory during OpenGLBackend::renderViewport");
+        return {};
     }
-
-    glFrontFace(GL_CCW);
-    glUseProgram(0);
-
-    // Render editor overlay lines (Perspective 3D grid, light gizmos, camera frustum).
-    drawLines(viewProj, m_drawList.overlayLines);
-
-    // Draw crisp Maya-style accent parametric selection cages on selected objects.
-    if (!m_drawList.selectionCageLines.empty()) {
-        const ImGuiIO& io = ImGui::GetIO();
-        const float fbScale =
-            (io.DisplayFramebufferScale.x > 0.0f) ? io.DisplayFramebufferScale.x : 1.0f;
-        drawThickLines(viewProj, m_drawList.selectionCageLines, target.width(), target.height(),
-                       1.45f * fbScale);
-    }
-
-    glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    m_drawList.clear();
-    RS_GL_CHECK();
-
-    // OpenGL FBO textures have bottom-left origin; flip V to match ImGui's top-left UVs.
-    return ViewportTexture{
-        static_cast<ImTextureID>(static_cast<uintptr_t>(target.colorTextureId())),
-        glm::vec2{0.0f, 1.0f},
-        glm::vec2{1.0f, 0.0f},
-    };
 }
 
 ViewportTexture OpenGLBackend::updateImageTexture(uint32_t imageSlot, uint32_t width,
                                                   uint32_t height, std::span<const uint8_t> rgba8) {
-    if (!m_initialized || width == 0 || height == 0) {
+    if (!m_initialized || width == 0u || height == 0u) {
         return {};
     }
 
-    const size_t expectedBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
-    if (rgba8.size() < expectedBytes) {
-        core::logWarn("OpenGL", "updateImageTexture received undersized RGBA8 buffer");
+    size_t expectedBytes = 0;
+    if (!computeRgba8ByteSize(width, height, expectedBytes) || rgba8.size() < expectedBytes) {
+        core::logWarn("OpenGL", "updateImageTexture received invalid or undersized RGBA8 buffer");
         return {};
     }
 
@@ -774,40 +1106,87 @@ ViewportTexture OpenGLBackend::updateImageTexture(uint32_t imageSlot, uint32_t w
     const TextureDimensions targetDims = rs::gfx::computeClampedTextureSize(width, height, maxTex);
     const uint32_t uploadWidth = targetDims.width;
     const uint32_t uploadHeight = targetDims.height;
+    if (uploadWidth == 0u || uploadHeight == 0u) {
+        return {};
+    }
 
     std::vector<uint8_t> previewBuf;
     const uint8_t* uploadData = rgba8.data();
-    if (uploadWidth != width || uploadHeight != height) {
-        previewBuf = rs::gfx::downsampleRgba8Area(rgba8, width, height, uploadWidth, uploadHeight);
-        uploadData = previewBuf.data();
+    CpuImageSlot* slotPtr = nullptr;
+    try {
+        if (uploadWidth != width || uploadHeight != height) {
+            previewBuf =
+                rs::gfx::downsampleRgba8Area(rgba8, width, height, uploadWidth, uploadHeight);
+            size_t previewBytes = 0;
+            if (previewBuf.empty() ||
+                !computeRgba8ByteSize(uploadWidth, uploadHeight, previewBytes) ||
+                previewBuf.size() < previewBytes) {
+                core::logWarn("OpenGL",
+                              "updateImageTexture failed to downsample oversized RGBA8 buffer");
+                return {};
+            }
+            uploadData = previewBuf.data();
+        }
+        slotPtr = &m_imageSlots[imageSlot];
+    } catch (const std::bad_alloc&) {
+        core::logError("OpenGL", "Out of memory preparing image texture for OpenGL upload");
+        return {};
     }
 
-    CpuImageSlot& slot = m_imageSlots[imageSlot];
+    CpuImageSlot& slot = *slotPtr;
+    drainGlErrors();
+
+    const bool needsRealloc =
+        !slot.texture.valid() || slot.width != uploadWidth || slot.height != uploadHeight;
     if (!slot.texture.valid()) {
         slot.texture.create();
+        if (!slot.texture.valid()) {
+            core::logError("OpenGL", "Failed to create OpenGL image display texture handle");
+            slot.width = 0;
+            slot.height = 0;
+            return {};
+        }
     }
 
-    GLint prevAlignment = 4;
-    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevAlignment);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    GLenum uploadErr = GL_NO_ERROR;
+    {
+        ScopedTextureUploadState uploadState(0);
+        glBindTexture(GL_TEXTURE_2D, slot.texture.id());
+        if (needsRealloc) {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(uploadWidth),
+                         static_cast<GLsizei>(uploadHeight), 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                         uploadData);
+            uploadErr = consumeGlError();
+            if (uploadErr == GL_NO_ERROR) {
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            }
+        } else {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(uploadWidth),
+                            static_cast<GLsizei>(uploadHeight), GL_RGBA, GL_UNSIGNED_BYTE,
+                            uploadData);
+            uploadErr = consumeGlError();
+        }
 
-    glBindTexture(GL_TEXTURE_2D, slot.texture.id());
-    if (slot.width != uploadWidth || slot.height != uploadHeight) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(uploadWidth),
-                     static_cast<GLsizei>(uploadHeight), 0, GL_RGBA, GL_UNSIGNED_BYTE, uploadData);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        slot.width = uploadWidth;
-        slot.height = uploadHeight;
-    } else {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, static_cast<GLsizei>(uploadWidth),
-                        static_cast<GLsizei>(uploadHeight), GL_RGBA, GL_UNSIGNED_BYTE, uploadData);
+        if (uploadErr == GL_NO_ERROR) {
+            glGenerateMipmap(GL_TEXTURE_2D);
+            uploadErr = consumeGlError();
+        }
     }
-    glGenerateMipmap(GL_TEXTURE_2D);
-    glBindTexture(GL_TEXTURE_2D, 0);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, prevAlignment);
+
+    if (uploadErr != GL_NO_ERROR) {
+        core::logError("OpenGL", std::string("updateImageTexture GPU upload failed: ") +
+                                     glErrorToString(uploadErr));
+        slot.texture.reset();
+        slot.width = 0;
+        slot.height = 0;
+        return {};
+    }
+
+    slot.width = uploadWidth;
+    slot.height = uploadHeight;
     RS_GL_CHECK();
 
     // CPU RGBA8 framebuffers are already top-down, so no vertical UV flip is needed.
@@ -823,7 +1202,15 @@ ViewportTexture OpenGLBackend::updateImageTextureRegion(uint32_t imageSlot, uint
                                                         uint32_t dirtyY, uint32_t dirtyW,
                                                         uint32_t dirtyH,
                                                         std::span<const uint8_t> fullRgba8) {
-    if (!m_initialized || fullWidth == 0 || fullHeight == 0) {
+    if (!m_initialized || fullWidth == 0u || fullHeight == 0u) {
+        return {};
+    }
+
+    size_t expectedBytes = 0;
+    if (!computeRgba8ByteSize(fullWidth, fullHeight, expectedBytes) ||
+        fullRgba8.size() < expectedBytes) {
+        core::logWarn("OpenGL",
+                      "updateImageTextureRegion received invalid or undersized RGBA8 buffer");
         return {};
     }
 
@@ -831,26 +1218,13 @@ ViewportTexture OpenGLBackend::updateImageTextureRegion(uint32_t imageSlot, uint
     auto it = m_imageSlots.find(imageSlot);
     if (it == m_imageSlots.end() || !it->second.texture.valid() || it->second.width != fullWidth ||
         it->second.height != fullHeight || fullWidth > maxTex || fullHeight > maxTex ||
-        dirtyW == 0 || dirtyH == 0 ||
-        (dirtyX == 0 && dirtyY == 0 && dirtyW >= fullWidth && dirtyH >= fullHeight)) {
-        return updateImageTexture(imageSlot, fullWidth, fullHeight, fullRgba8);
-    }
-
-    const size_t expectedBytes =
-        static_cast<size_t>(fullWidth) * static_cast<size_t>(fullHeight) * 4u;
-    if (fullRgba8.size() < expectedBytes || dirtyX >= fullWidth || dirtyY >= fullHeight) {
+        dirtyW == 0u || dirtyH == 0u || dirtyX >= fullWidth || dirtyY >= fullHeight ||
+        (dirtyX == 0u && dirtyY == 0u && dirtyW >= fullWidth && dirtyH >= fullHeight)) {
         return updateImageTexture(imageSlot, fullWidth, fullHeight, fullRgba8);
     }
 
     const uint32_t clampedW = std::min(dirtyW, fullWidth - dirtyX);
     const uint32_t clampedH = std::min(dirtyH, fullHeight - dirtyY);
-
-    GLint prevAlignment = 4;
-    GLint prevRowLength = 0;
-    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevAlignment);
-    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prevRowLength);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(fullWidth));
 
     const uint8_t* subPtr =
         fullRgba8.data() + (static_cast<size_t>(dirtyY) * static_cast<size_t>(fullWidth) +
@@ -858,15 +1232,33 @@ ViewportTexture OpenGLBackend::updateImageTextureRegion(uint32_t imageSlot, uint
                                4u;
 
     CpuImageSlot& slot = it->second;
-    glBindTexture(GL_TEXTURE_2D, slot.texture.id());
-    glTexSubImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(dirtyX), static_cast<GLint>(dirtyY),
-                    static_cast<GLsizei>(clampedW), static_cast<GLsizei>(clampedH), GL_RGBA,
-                    GL_UNSIGNED_BYTE, subPtr);
-    glGenerateMipmap(GL_TEXTURE_2D);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    drainGlErrors();
 
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, prevRowLength);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, prevAlignment);
+    GLenum uploadErr = GL_NO_ERROR;
+    {
+        ScopedTextureUploadState uploadState(static_cast<GLint>(fullWidth));
+        glBindTexture(GL_TEXTURE_2D, slot.texture.id());
+        glTexSubImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(dirtyX), static_cast<GLint>(dirtyY),
+                        static_cast<GLsizei>(clampedW), static_cast<GLsizei>(clampedH), GL_RGBA,
+                        GL_UNSIGNED_BYTE, subPtr);
+        uploadErr = consumeGlError();
+        if (uploadErr == GL_NO_ERROR) {
+            glGenerateMipmap(GL_TEXTURE_2D);
+            uploadErr = consumeGlError();
+        }
+    }
+
+    if (uploadErr != GL_NO_ERROR) {
+        core::logError("OpenGL", std::string("updateImageTextureRegion GPU upload failed: ") +
+                                     glErrorToString(uploadErr));
+        if (uploadErr == GL_OUT_OF_MEMORY) {
+            slot.texture.reset();
+            slot.width = 0;
+            slot.height = 0;
+        }
+        return {};
+    }
+
     RS_GL_CHECK();
 
     return ViewportTexture{
@@ -886,8 +1278,23 @@ OpenGLBackend::getOrUploadMesh(const std::shared_ptr<const scene::TriangleMesh>&
     if (const auto it = m_meshCache.find(key); it != m_meshCache.end() &&
                                                it->second.sourcePtr == mesh.get() &&
                                                !it->second.sourceWeak.expired()) {
-        return &it->second;
+        return it->second.uploadFailed ? nullptr : &it->second;
     }
+
+    const auto recordFailedUpload = [&]() noexcept {
+        try {
+            CachedGlMesh& entry = m_meshCache[key];
+            entry.vao.reset();
+            entry.vbo.reset();
+            entry.ebo.reset();
+            entry.indexCount = 0;
+            entry.sourcePtr = mesh.get();
+            entry.sourceWeak = mesh;
+            entry.uploadFailed = true;
+        } catch (const std::bad_alloc&) {
+            // Avoid escaping exceptions even if recording the failure sentinel runs out of RAM.
+        }
+    };
 
     const size_t vertexCount = mesh->positions.size();
     const size_t rawIndexCount = (mesh->indices.size() / 3u) * 3u;
@@ -895,74 +1302,86 @@ OpenGLBackend::getOrUploadMesh(const std::shared_ptr<const scene::TriangleMesh>&
         return nullptr;
     }
 
-    bool indicesInRange = true;
-    for (size_t i = 0; i < rawIndexCount; ++i) {
-        if (mesh->indices[i] >= vertexCount) {
-            indicesInRange = false;
-            break;
-        }
-    }
-
     std::vector<uint32_t> sanitizedIndices;
+    std::vector<TexturedMeshVertex> vertices;
     const uint32_t* indexData = mesh->indices.data();
     size_t indexCount = rawIndexCount;
-    if (!indicesInRange) {
-        sanitizedIndices.reserve(rawIndexCount);
-        for (size_t i = 0; i < rawIndexCount; i += 3u) {
-            const uint32_t i0 = mesh->indices[i];
-            const uint32_t i1 = mesh->indices[i + 1u];
-            const uint32_t i2 = mesh->indices[i + 2u];
-            if (i0 < vertexCount && i1 < vertexCount && i2 < vertexCount) {
-                sanitizedIndices.push_back(i0);
-                sanitizedIndices.push_back(i1);
-                sanitizedIndices.push_back(i2);
+
+    try {
+        bool indicesInRange = true;
+        for (size_t i = 0; i < rawIndexCount; ++i) {
+            if (mesh->indices[i] >= vertexCount) {
+                indicesInRange = false;
+                break;
             }
         }
-        if (sanitizedIndices.empty()) {
+
+        if (!indicesInRange) {
+            sanitizedIndices.reserve(rawIndexCount);
+            for (size_t i = 0; i < rawIndexCount; i += 3u) {
+                const uint32_t i0 = mesh->indices[i];
+                const uint32_t i1 = mesh->indices[i + 1u];
+                const uint32_t i2 = mesh->indices[i + 2u];
+                if (i0 < vertexCount && i1 < vertexCount && i2 < vertexCount) {
+                    sanitizedIndices.push_back(i0);
+                    sanitizedIndices.push_back(i1);
+                    sanitizedIndices.push_back(i2);
+                }
+            }
+            if (sanitizedIndices.empty()) {
+                return nullptr;
+            }
+            indexData = sanitizedIndices.data();
+            indexCount = sanitizedIndices.size();
+        }
+
+        const size_t maxBufBytes = static_cast<size_t>(std::numeric_limits<GLsizeiptr>::max());
+        if (indexCount > static_cast<size_t>(std::numeric_limits<GLsizei>::max()) ||
+            vertexCount > maxBufBytes / sizeof(TexturedMeshVertex) ||
+            indexCount > maxBufBytes / sizeof(uint32_t)) {
+            core::logWarn("OpenGL", "Skipping TriangleMesh exceeding GL buffer/index limits");
+            recordFailedUpload();
             return nullptr;
         }
-        indexData = sanitizedIndices.data();
-        indexCount = sanitizedIndices.size();
-    }
 
-    if (indexCount > static_cast<size_t>(std::numeric_limits<GLsizei>::max())) {
-        core::logWarn("OpenGL", "Skipping TriangleMesh exceeding GLsizei index limit");
+        const bool hasNormals = (mesh->normals.size() == vertexCount);
+        const bool hasUvs = (mesh->texCoords.size() == vertexCount);
+        vertices.resize(vertexCount);
+        for (size_t i = 0; i < vertexCount; ++i) {
+            vertices[i] = TexturedMeshVertex{
+                mesh->positions[i],
+                hasNormals ? mesh->normals[i] : glm::vec3{0.0f, 1.0f, 0.0f},
+                hasUvs ? mesh->texCoords[i] : glm::vec2{0.0f, 0.0f},
+            };
+        }
+    } catch (const std::bad_alloc&) {
+        core::logError("OpenGL", "Out of host memory preparing TriangleMesh for OpenGL upload");
+        recordFailedUpload();
         return nullptr;
     }
 
-    const bool hasNormals = (mesh->normals.size() == vertexCount);
-    const bool hasUvs = (mesh->texCoords.size() == vertexCount);
-    std::vector<TexturedMeshVertex> vertices(vertexCount);
-    for (size_t i = 0; i < vertexCount; ++i) {
-        vertices[i] = TexturedMeshVertex{
-            mesh->positions[i],
-            hasNormals ? mesh->normals[i] : glm::vec3{0.0f, 1.0f, 0.0f},
-            hasUvs ? mesh->texCoords[i] : glm::vec2{0.0f, 0.0f},
-        };
-    }
+    drainGlErrors();
 
-    CachedGlMesh& cached = m_meshCache[key];
-    cached.vao.create();
-    cached.vbo.create();
-    cached.ebo.create();
-    if (!cached.vao.valid() || !cached.vbo.valid() || !cached.ebo.valid()) {
-        cached.vao.reset();
-        cached.vbo.reset();
-        cached.ebo.reset();
-        cached.indexCount = 0;
-        cached.sourcePtr = nullptr;
-        cached.sourceWeak.reset();
+    GlVertexArray vao;
+    GlBuffer vbo;
+    GlBuffer ebo;
+    vao.create();
+    vbo.create();
+    ebo.create();
+    if (!vao.valid() || !vbo.valid() || !ebo.valid()) {
+        core::logError("OpenGL", "Failed to create OpenGL mesh handles");
+        recordFailedUpload();
         return nullptr;
     }
 
-    glBindVertexArray(cached.vao.id());
+    glBindVertexArray(vao.id());
 
-    glBindBuffer(GL_ARRAY_BUFFER, cached.vbo.id());
+    glBindBuffer(GL_ARRAY_BUFFER, vbo.id());
     glBufferData(GL_ARRAY_BUFFER,
                  static_cast<GLsizeiptr>(vertices.size() * sizeof(TexturedMeshVertex)),
                  vertices.data(), GL_STATIC_DRAW);
 
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, cached.ebo.id());
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ebo.id());
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr>(indexCount * sizeof(uint32_t)),
                  indexData, GL_STATIC_DRAW);
 
@@ -981,14 +1400,29 @@ OpenGLBackend::getOrUploadMesh(const std::shared_ptr<const scene::TriangleMesh>&
 
     glBindVertexArray(0);
     glBindBuffer(GL_ARRAY_BUFFER, 0);
-    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
 
-    cached.indexCount = static_cast<GLsizei>(indexCount);
-    cached.sourcePtr = mesh.get();
-    cached.sourceWeak = mesh;
+    if (const GLenum uploadErr = consumeGlError(); uploadErr != GL_NO_ERROR) {
+        core::logError("OpenGL", std::string("TriangleMesh GPU upload failed: ") +
+                                     glErrorToString(uploadErr));
+        recordFailedUpload();
+        return nullptr;
+    }
 
-    RS_GL_CHECK();
-    return &cached;
+    try {
+        CachedGlMesh& cached = m_meshCache[key];
+        cached.vao = std::move(vao);
+        cached.vbo = std::move(vbo);
+        cached.ebo = std::move(ebo);
+        cached.indexCount = static_cast<GLsizei>(indexCount);
+        cached.sourcePtr = mesh.get();
+        cached.sourceWeak = mesh;
+        cached.uploadFailed = false;
+        RS_GL_CHECK();
+        return &cached;
+    } catch (const std::bad_alloc&) {
+        core::logError("OpenGL", "Out of host memory caching uploaded TriangleMesh");
+        return nullptr;
+    }
 }
 
 const OpenGLBackend::CachedGlTexture*
@@ -1001,13 +1435,28 @@ OpenGLBackend::getOrUploadTexture(const std::shared_ptr<const scene::Texture>& t
     if (const auto it = m_textureCache.find(key); it != m_textureCache.end() &&
                                                   it->second.sourcePtr == texture.get() &&
                                                   !it->second.sourceWeak.expired()) {
-        return &it->second;
+        return it->second.uploadFailed ? nullptr : &it->second;
     }
+
+    const auto recordFailedUpload = [&]() noexcept {
+        try {
+            CachedGlTexture& entry = m_textureCache[key];
+            entry.texture.reset();
+            entry.sourcePtr = texture.get();
+            entry.sourceWeak = texture;
+            entry.isSrgb = false;
+            entry.uploadFailed = true;
+        } catch (const std::bad_alloc&) {
+            // Avoid escaping exceptions even if recording the failure sentinel runs out of RAM.
+        }
+    };
 
     const uint32_t width = texture->width;
     const uint32_t height = texture->height;
-    const size_t expectedBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
-    if (width == 0 || height == 0 || texture->rgba8.size() < expectedBytes) {
+    size_t expectedBytes = 0;
+    if (!computeRgba8ByteSize(width, height, expectedBytes) ||
+        texture->rgba8.size() < expectedBytes) {
+        recordFailedUpload();
         return nullptr;
     }
 
@@ -1015,52 +1464,94 @@ OpenGLBackend::getOrUploadTexture(const std::shared_ptr<const scene::Texture>& t
     const TextureDimensions targetDims = rs::gfx::computeClampedTextureSize(width, height, maxTex);
     const uint32_t uploadWidth = targetDims.width;
     const uint32_t uploadHeight = targetDims.height;
+    if (uploadWidth == 0u || uploadHeight == 0u) {
+        recordFailedUpload();
+        return nullptr;
+    }
 
     std::vector<uint8_t> previewBuf;
     const uint8_t* uploadData = texture->rgba8.data();
     if (uploadWidth != width || uploadHeight != height) {
-        previewBuf =
-            rs::gfx::downsampleRgba8Area(texture->rgba8, width, height, uploadWidth, uploadHeight);
+        try {
+            previewBuf = rs::gfx::downsampleRgba8Area(texture->rgba8, width, height, uploadWidth,
+                                                      uploadHeight);
+        } catch (const std::bad_alloc&) {
+            core::logError("OpenGL", "Out of host memory downsampling albedo texture");
+            recordFailedUpload();
+            return nullptr;
+        }
+        size_t previewBytes = 0;
+        if (previewBuf.empty() || !computeRgba8ByteSize(uploadWidth, uploadHeight, previewBytes) ||
+            previewBuf.size() < previewBytes) {
+            core::logWarn("OpenGL", "Failed to downsample oversized albedo texture");
+            recordFailedUpload();
+            return nullptr;
+        }
         uploadData = previewBuf.data();
     }
 
-    CachedGlTexture& cached = m_textureCache[key];
-    cached.texture.create();
-    if (!cached.texture.valid()) {
-        cached.sourcePtr = nullptr;
-        cached.sourceWeak.reset();
+    drainGlErrors();
+
+    GlTexture2D glTex;
+    glTex.create();
+    if (!glTex.valid()) {
+        core::logError("OpenGL", "Failed to create OpenGL albedo texture handle");
+        recordFailedUpload();
         return nullptr;
     }
 
-    GLint prevAlignment = 4;
-    GLint prevRowLength = 0;
-    glGetIntegerv(GL_UNPACK_ALIGNMENT, &prevAlignment);
-    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prevRowLength);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    const bool isSrgb = (texture->colorSpace == scene::TextureColorSpace::Srgb);
+    const GLint internalFormat = isSrgb ? GL_SRGB8_ALPHA8 : GL_RGBA8;
 
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_2D, cached.texture.id());
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(uploadWidth),
-                 static_cast<GLsizei>(uploadHeight), 0, GL_RGBA, GL_UNSIGNED_BYTE, uploadData);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
-    glGenerateMipmap(GL_TEXTURE_2D);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    GLenum uploadErr = GL_NO_ERROR;
+    {
+        ScopedTextureUploadState uploadState(0);
+        glBindTexture(GL_TEXTURE_2D, glTex.id());
+        glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, static_cast<GLsizei>(uploadWidth),
+                     static_cast<GLsizei>(uploadHeight), 0, GL_RGBA, GL_UNSIGNED_BYTE, uploadData);
+        uploadErr = consumeGlError();
+        if (uploadErr == GL_NO_ERROR) {
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+            glGenerateMipmap(GL_TEXTURE_2D);
+            uploadErr = consumeGlError();
+        }
+    }
 
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, prevRowLength);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, prevAlignment);
+    if (uploadErr != GL_NO_ERROR) {
+        core::logError("OpenGL", std::string("Albedo texture GPU upload failed: ") +
+                                     glErrorToString(uploadErr));
+        recordFailedUpload();
+        return nullptr;
+    }
 
-    cached.sourcePtr = texture.get();
-    cached.sourceWeak = texture;
-
-    RS_GL_CHECK();
-    return &cached;
+    try {
+        CachedGlTexture& cached = m_textureCache[key];
+        cached.texture = std::move(glTex);
+        cached.sourcePtr = texture.get();
+        cached.sourceWeak = texture;
+        cached.isSrgb = isSrgb;
+        cached.uploadFailed = false;
+        RS_GL_CHECK();
+        return &cached;
+    } catch (const std::bad_alloc&) {
+        core::logError("OpenGL", "Out of host memory caching uploaded albedo texture");
+        return nullptr;
+    }
 }
 
 void OpenGLBackend::pruneMeshCache(const scene::Scene& scene) {
+    // Always reclaim expired VRAM entries immediately before checking the soft cap.
+    for (auto it = m_meshCache.begin(); it != m_meshCache.end();) {
+        if (it->second.sourceWeak.expired()) {
+            it = m_meshCache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
     const auto& meshes = scene.meshes();
     if (m_meshCache.size() <= meshes.size() + kCachePruneSlack) {
         return;
@@ -1076,8 +1567,7 @@ void OpenGLBackend::pruneMeshCache(const scene::Scene& scene) {
 
     for (auto it = m_meshCache.begin(); it != m_meshCache.end();) {
         const auto liveIt = liveMeshes.find(it->first);
-        if (liveIt == liveMeshes.end() || liveIt->second != it->second.sourcePtr ||
-            it->second.sourceWeak.expired()) {
+        if (liveIt == liveMeshes.end() || liveIt->second != it->second.sourcePtr) {
             it = m_meshCache.erase(it);
         } else {
             ++it;
@@ -1086,6 +1576,15 @@ void OpenGLBackend::pruneMeshCache(const scene::Scene& scene) {
 }
 
 void OpenGLBackend::pruneTextureCache(const scene::Scene& scene) {
+    // Always reclaim expired VRAM textures immediately before checking the soft cap.
+    for (auto it = m_textureCache.begin(); it != m_textureCache.end();) {
+        if (it->second.sourceWeak.expired()) {
+            it = m_textureCache.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
     const auto& textures = scene.textures();
     if (m_textureCache.size() <= textures.size() + kCachePruneSlack) {
         return;
@@ -1101,8 +1600,7 @@ void OpenGLBackend::pruneTextureCache(const scene::Scene& scene) {
 
     for (auto it = m_textureCache.begin(); it != m_textureCache.end();) {
         const auto liveIt = liveTextures.find(it->first);
-        if (liveIt == liveTextures.end() || liveIt->second != it->second.sourcePtr ||
-            it->second.sourceWeak.expired()) {
+        if (liveIt == liveTextures.end() || liveIt->second != it->second.sourcePtr) {
             it = m_textureCache.erase(it);
         } else {
             ++it;
@@ -1110,28 +1608,68 @@ void OpenGLBackend::pruneTextureCache(const scene::Scene& scene) {
     }
 }
 
+bool OpenGLBackend::uploadLineVertices(const std::vector<LineVertex>& lines,
+                                       GLsizei& outVertexCount) {
+    outVertexCount = 0;
+    size_t vertexCount = lines.size() & ~size_t{1};
+    if (vertexCount == 0u || !m_lineVao.valid() || !m_lineVbo.valid()) {
+        return false;
+    }
+
+    const size_t maxByCount = static_cast<size_t>(std::numeric_limits<GLsizei>::max()) & ~size_t{1};
+    const size_t maxByBytes =
+        (static_cast<size_t>(std::numeric_limits<GLsizeiptr>::max()) / sizeof(LineVertex)) &
+        ~size_t{1};
+    const size_t maxVertices = std::min(maxByCount, maxByBytes);
+    if (vertexCount > maxVertices) {
+        core::logWarn("OpenGL", "Clamping line vertex count to GLsizei / buffer size limit");
+        vertexCount = maxVertices;
+    }
+    if (vertexCount == 0u) {
+        return false;
+    }
+
+    drainGlErrors();
+    glBindBuffer(GL_ARRAY_BUFFER, m_lineVbo.id());
+    // Orphan the dynamic VBO before uploading to avoid implicit GPU pipeline stalls across
+    // sequential line passes and quad-view viewports.
+    const auto uploadBytes = static_cast<GLsizeiptr>(vertexCount * sizeof(LineVertex));
+    glBufferData(GL_ARRAY_BUFFER, uploadBytes, nullptr, GL_STREAM_DRAW);
+    GLenum err = consumeGlError();
+    if (err == GL_NO_ERROR) {
+        glBufferSubData(GL_ARRAY_BUFFER, 0, uploadBytes, lines.data());
+        err = consumeGlError();
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
+
+    if (err != GL_NO_ERROR) {
+        core::logWarn("OpenGL",
+                      std::string("Line vertex buffer upload failed: ") + glErrorToString(err));
+        m_lineBufferCapacity = 0;
+        return false;
+    }
+
+    m_lineBufferCapacity = vertexCount;
+    outVertexCount = static_cast<GLsizei>(vertexCount);
+    return true;
+}
+
 void OpenGLBackend::drawLines(const glm::mat4& viewProj, const std::vector<LineVertex>& lines) {
-    if (lines.empty() || !m_lineShader.valid() || !m_lineVao.valid() || !m_lineVbo.valid()) {
+    if (!m_lineShader.valid()) {
         return;
     }
 
-    glBindBuffer(GL_ARRAY_BUFFER, m_lineVbo.id());
-    if (lines.size() > m_lineBufferCapacity) {
-        m_lineBufferCapacity = std::max(lines.size(), m_lineBufferCapacity * 2);
-        glBufferData(GL_ARRAY_BUFFER,
-                     static_cast<GLsizeiptr>(m_lineBufferCapacity * sizeof(LineVertex)), nullptr,
-                     GL_DYNAMIC_DRAW);
+    GLsizei vertexCount = 0;
+    if (!uploadLineVertices(lines, vertexCount)) {
+        return;
     }
-    glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(lines.size() * sizeof(LineVertex)),
-                    lines.data());
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
 
     glUseProgram(m_lineShader.id());
     const GLint locViewProj = glGetUniformLocation(m_lineShader.id(), "uViewProj");
     glUniformMatrix4fv(locViewProj, 1, GL_FALSE, glm::value_ptr(viewProj));
 
     glBindVertexArray(m_lineVao.id());
-    glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(lines.size()));
+    glDrawArrays(GL_LINES, 0, vertexCount);
     glBindVertexArray(0);
     glUseProgram(0);
 }
@@ -1139,21 +1677,14 @@ void OpenGLBackend::drawLines(const glm::mat4& viewProj, const std::vector<LineV
 void OpenGLBackend::drawThickLines(const glm::mat4& viewProj, const std::vector<LineVertex>& lines,
                                    uint32_t viewportWidth, uint32_t viewportHeight,
                                    float lineWidthPx) {
-    if (lines.empty() || !m_thickLineShader.valid() || !m_lineVao.valid() || !m_lineVbo.valid() ||
-        viewportWidth == 0u || viewportHeight == 0u) {
+    if (!m_thickLineShader.valid() || viewportWidth == 0u || viewportHeight == 0u) {
         return;
     }
 
-    glBindBuffer(GL_ARRAY_BUFFER, m_lineVbo.id());
-    if (lines.size() > m_lineBufferCapacity) {
-        m_lineBufferCapacity = std::max(lines.size(), m_lineBufferCapacity * 2);
-        glBufferData(GL_ARRAY_BUFFER,
-                     static_cast<GLsizeiptr>(m_lineBufferCapacity * sizeof(LineVertex)), nullptr,
-                     GL_DYNAMIC_DRAW);
+    GLsizei vertexCount = 0;
+    if (!uploadLineVertices(lines, vertexCount)) {
+        return;
     }
-    glBufferSubData(GL_ARRAY_BUFFER, 0, static_cast<GLsizeiptr>(lines.size() * sizeof(LineVertex)),
-                    lines.data());
-    glBindBuffer(GL_ARRAY_BUFFER, 0);
 
     glDisable(GL_CULL_FACE);
     glDepthFunc(GL_LEQUAL);
@@ -1165,7 +1696,7 @@ void OpenGLBackend::drawThickLines(const glm::mat4& viewProj, const std::vector<
     glUniform1f(glGetUniformLocation(m_thickLineShader.id(), "uLineWidthPx"), lineWidthPx);
 
     glBindVertexArray(m_lineVao.id());
-    glDrawArrays(GL_LINES, 0, static_cast<GLsizei>(lines.size()));
+    glDrawArrays(GL_LINES, 0, vertexCount);
     glBindVertexArray(0);
     glUseProgram(0);
     glDepthFunc(GL_LESS);

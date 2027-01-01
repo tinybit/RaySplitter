@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -58,62 +60,127 @@ void pushOctahedron(std::vector<LineVertex>& lines, const glm::vec3& center, flo
     return glm::vec3{u, 0.0f, v};
 }
 
-void appendGridLines(std::vector<LineVertex>& lines, GridPlane plane, const scene::Camera& camera) {
-    const float viewScale =
-        camera.projection == scene::ProjectionType::Orthographic
-            ? std::max(camera.orthoHalfHeight, 0.25f)
-            : std::clamp(glm::length(camera.position - camera.target), 1.0f, 500.0f);
+[[nodiscard]] double finiteOrZero(float value) noexcept {
+    return std::isfinite(value) ? static_cast<double>(value) : 0.0;
+}
 
-    float minorStep = 1.0f;
-    int halfCells = 40;
-    if (viewScale > 160.0f) {
-        minorStep = 10.0f;
-        halfCells = 50;
-    } else if (viewScale > 55.0f) {
-        minorStep = 5.0f;
-        halfCells = 45;
-    } else if (viewScale > 18.0f) {
-        minorStep = 2.0f;
-        halfCells = 45;
+void appendGridLines(std::vector<LineVertex>& lines, GridPlane plane, const scene::Camera& camera,
+                     float aspect) {
+    const bool isOrtho = (camera.projection == scene::ProjectionType::Orthographic);
+    const double safeAspect =
+        (std::isfinite(aspect) && aspect > 1e-4f) ? static_cast<double>(aspect) : 1.0;
+
+    const double camPosX = finiteOrZero(camera.position.x);
+    const double camPosY = finiteOrZero(camera.position.y);
+    const double camPosZ = finiteOrZero(camera.position.z);
+    const double camTargetX = finiteOrZero(camera.target.x);
+    const double camTargetY = finiteOrZero(camera.target.y);
+    const double camTargetZ = finiteOrZero(camera.target.z);
+
+    double orthoHalfH = 5.0;
+    double viewScale = 10.0;
+    if (isOrtho) {
+        const double rawHalfH = std::isfinite(camera.orthoHalfHeight)
+                                    ? static_cast<double>(camera.orthoHalfHeight)
+                                    : 5.0;
+        orthoHalfH = std::max(rawHalfH, 0.25);
+        viewScale = orthoHalfH;
+    } else {
+        const double dist =
+            std::hypot(camPosX - camTargetX, camPosY - camTargetY, camPosZ - camTargetZ);
+        viewScale = std::isfinite(dist) ? std::clamp(dist, 1.0, 500.0) : 10.0;
     }
-    constexpr int kMajorEvery = 5;
 
-    // Anchor orthographic grids around the panned target (snapped to major lines) so panning
-    // never leaves the grid behind; keep perspective grounded near the target too.
-    float targetU = 0.0f;
-    float targetV = 0.0f;
+    double minorStep = 1.0;
+    int64_t baseHalfCells = 40;
+    if (viewScale > 160.0) {
+        minorStep = 10.0;
+        baseHalfCells = 50;
+    } else if (viewScale > 55.0) {
+        minorStep = 5.0;
+        baseHalfCells = 45;
+    } else if (viewScale > 18.0) {
+        minorStep = 2.0;
+        baseHalfCells = 45;
+    }
+    if (isOrtho) {
+        while (minorStep * 50.0 < viewScale && minorStep < 1.0e12) {
+            minorStep *= 10.0;
+        }
+    }
+
+    constexpr int64_t kMajorEvery = 5;
+    const double majorStep = minorStep * static_cast<double>(kMajorEvery);
+
+    constexpr int64_t kMaxHalfCells = 512;
+    int64_t halfCellsU = baseHalfCells;
+    int64_t halfCellsV = baseHalfCells;
+    if (isOrtho) {
+        const double orthoHalfW = orthoHalfH * safeAspect;
+        const auto computeOrthoHalfCells = [&](double halfSpanMeters) noexcept -> int64_t {
+            const double neededD = std::ceil((halfSpanMeters + 0.5 * majorStep) / minorStep) + 1.0;
+            if (!std::isfinite(neededD)) {
+                return baseHalfCells;
+            }
+            const double clampedD = std::clamp(neededD, static_cast<double>(baseHalfCells),
+                                               static_cast<double>(kMaxHalfCells));
+            return static_cast<int64_t>(clampedD);
+        };
+        // In all canonical orthographic views (XZ=Top/Bottom, XY=Front/Back, YZ=Right/Left),
+        // grid U maps to the horizontal axis (orthoHalfH * aspect) and V maps to vertical.
+        halfCellsU = computeOrthoHalfCells(orthoHalfW);
+        halfCellsV = computeOrthoHalfCells(orthoHalfH);
+    }
+
+    // Anchor grids around the panned target (snapped to major lines) using int64_t cell offsets so
+    // cameras at large world coordinates (|coord| > 500,000) still see a continuous grid under
+    // the target without signed int overflow or float-to-int NaN UB.
+    double targetU = 0.0;
+    double targetV = 0.0;
     switch (plane) {
     case GridPlane::XZ:
-        targetU = camera.target.x;
-        targetV = camera.target.z;
+        targetU = camTargetX;
+        targetV = camTargetZ;
         break;
     case GridPlane::XY:
-        targetU = camera.target.x;
-        targetV = camera.target.y;
+        targetU = camTargetX;
+        targetV = camTargetY;
         break;
     case GridPlane::YZ:
-        targetU = camera.target.z;
-        targetV = camera.target.y;
+        targetU = camTargetZ;
+        targetV = camTargetY;
         break;
     }
 
-    const float majorStep = minorStep * static_cast<float>(kMajorEvery);
-    const int centerUCell =
-        static_cast<int>(std::clamp(std::round(targetU / majorStep), -100000.0f, 100000.0f)) *
-        kMajorEvery;
-    const int centerVCell =
-        static_cast<int>(std::clamp(std::round(targetV / majorStep), -100000.0f, 100000.0f)) *
-        kMajorEvery;
+    const auto computeSnappedCenterCell = [&](double targetCoord) noexcept -> int64_t {
+        if (!std::isfinite(targetCoord) || !std::isfinite(majorStep) || majorStep <= 0.0) {
+            return 0;
+        }
+        const double majorIndexD = std::round(targetCoord / majorStep);
+        if (!std::isfinite(majorIndexD)) {
+            return 0;
+        }
+        constexpr double kMaxMajorIndex = 1.0e12;
+        const double clampedMajor = std::clamp(majorIndexD, -kMaxMajorIndex, kMaxMajorIndex);
+        return static_cast<int64_t>(clampedMajor) * kMajorEvery;
+    };
 
-    const int minU = centerUCell - halfCells;
-    const int maxU = centerUCell + halfCells;
-    const int minV = centerVCell - halfCells;
-    const int maxV = centerVCell + halfCells;
+    const int64_t centerUCell = computeSnappedCenterCell(targetU);
+    const int64_t centerVCell = computeSnappedCenterCell(targetV);
 
-    const float uMinWorld = static_cast<float>(minU) * minorStep;
-    const float uMaxWorld = static_cast<float>(maxU) * minorStep;
-    const float vMinWorld = static_cast<float>(minV) * minorStep;
-    const float vMaxWorld = static_cast<float>(maxV) * minorStep;
+    const int64_t minU = centerUCell - halfCellsU;
+    const int64_t maxU = centerUCell + halfCellsU;
+    const int64_t minV = centerVCell - halfCellsV;
+    const int64_t maxV = centerVCell + halfCellsV;
+
+    const float uMinWorld = static_cast<float>(static_cast<double>(minU) * minorStep);
+    const float uMaxWorld = static_cast<float>(static_cast<double>(maxU) * minorStep);
+    const float vMinWorld = static_cast<float>(static_cast<double>(minV) * minorStep);
+    const float vMaxWorld = static_cast<float>(static_cast<double>(maxV) * minorStep);
+    if (!std::isfinite(uMinWorld) || !std::isfinite(uMaxWorld) || !std::isfinite(vMinWorld) ||
+        !std::isfinite(vMaxWorld)) {
+        return;
+    }
 
     constexpr glm::vec3 kMinorColor{0.20f, 0.22f, 0.26f};
     constexpr glm::vec3 kMajorColor{0.30f, 0.33f, 0.40f};
@@ -139,22 +206,22 @@ void appendGridLines(std::vector<LineVertex>& lines, GridPlane plane, const scen
     }
 
     // Lines parallel to V axis (constant U)
-    for (int iu = minU; iu <= maxU; ++iu) {
+    for (int64_t iu = minU; iu <= maxU; ++iu) {
         if (iu == 0) {
             continue;
         }
-        const float u = static_cast<float>(iu) * minorStep;
+        const float u = static_cast<float>(static_cast<double>(iu) * minorStep);
         const glm::vec3 color = (iu % kMajorEvery == 0) ? kMajorColor : kMinorColor;
         pushLine(lines, mapGridPoint(plane, u, vMinWorld), mapGridPoint(plane, u, vMaxWorld),
                  color);
     }
 
     // Lines parallel to U axis (constant V)
-    for (int iv = minV; iv <= maxV; ++iv) {
+    for (int64_t iv = minV; iv <= maxV; ++iv) {
         if (iv == 0) {
             continue;
         }
-        const float v = static_cast<float>(iv) * minorStep;
+        const float v = static_cast<float>(static_cast<double>(iv) * minorStep);
         const glm::vec3 color = (iv % kMajorEvery == 0) ? kMajorColor : kMinorColor;
         pushLine(lines, mapGridPoint(plane, uMinWorld, v), mapGridPoint(plane, uMaxWorld, v),
                  color);
@@ -344,8 +411,8 @@ void appendCameraFrustumLines(std::vector<LineVertex>& lines, const scene::Camer
     }
 }
 
-void appendSelectedObjectCageLines(std::vector<LineVertex>& lines, const scene::Scene& scene,
-                                   const scene::SceneObject& obj, const scene::Material& mat,
+void appendSelectedObjectCageLines(std::vector<LineVertex>& lines, const scene::SceneObject& obj,
+                                   const scene::Material& mat, const scene::TriangleMesh* meshAsset,
                                    const scene::Camera& camera) {
     const glm::mat4 model = obj.transform.modelMatrix();
     const auto toWorld = [&](float x, float y, float z) noexcept -> glm::vec3 {
@@ -426,16 +493,27 @@ void appendSelectedObjectCageLines(std::vector<LineVertex>& lines, const scene::
 
     case scene::PrimitiveType::Plane: {
         constexpr float kH = 0.5f;
-        // Offset a hair toward the camera along the plane's local Y normal so lines stay 100%
-        // unbroken across large maximized ortho planes without z-fighting.
-        const glm::vec3 axisY{model[1]};
-        const float axisYLen = glm::length(axisY);
+        // Offset 1 mm in world space toward the camera along the plane's unit world normal AFTER
+        // transforming by `modelMatrix` so `Plane` `scale.y` (unused by the flat XZ surface) never
+        // scales the bias and floats the selection cage off the plane.
         const glm::vec3 planeNormalWorld =
-            axisYLen > 1e-6f ? (axisY / axisYLen) : glm::vec3{0.0f, 1.0f, 0.0f};
+            glm::normalize(obj.transform.rotationQuat() * glm::vec3{0.0f, 1.0f, 0.0f});
+        const glm::vec3 camPos{
+            std::isfinite(camera.position.x) ? camera.position.x : 0.0f,
+            std::isfinite(camera.position.y) ? camera.position.y : 0.0f,
+            std::isfinite(camera.position.z) ? camera.position.z : 0.0f,
+        };
         const glm::vec3 toCam = (camera.projection == scene::ProjectionType::Orthographic)
                                     ? (-camera.forward())
-                                    : (camera.position - glm::vec3{model[3]});
-        const float yBias = (glm::dot(planeNormalWorld, toCam) >= 0.0f) ? 0.001f : -0.001f;
+                                    : (camPos - glm::vec3{model[3]});
+        const float biasSign = (glm::dot(planeNormalWorld, toCam) >= 0.0f) ? 1.0f : -1.0f;
+        const glm::vec3 worldBias = planeNormalWorld * (0.001f * biasSign);
+
+        const auto pushPlaneLine = [&](float ax, float az, float bx, float bz,
+                                       const glm::vec3& color) {
+            pushLine(lines, toWorld(ax, 0.0f, az) + worldBias, toWorld(bx, 0.0f, bz) + worldBias,
+                     color);
+        };
 
         // Dynamic subdivision density scaled independently to X and Z world dimensions (~1 cell per
         // 1.75 m, clamped to 2..16 divisions per axis) so small quads stay minimal, a 14m floor
@@ -454,21 +532,21 @@ void appendSelectedObjectCageLines(std::vector<LineVertex>& lines, const scene::
         const int divsZ = computeDivs(worldSpanZ);
 
         // Crisp outer border
-        pushLocalLine({-kH, yBias, -kH}, {kH, yBias, -kH}, primaryColor);
-        pushLocalLine({kH, yBias, -kH}, {kH, yBias, kH}, primaryColor);
-        pushLocalLine({kH, yBias, kH}, {-kH, yBias, kH}, primaryColor);
-        pushLocalLine({-kH, yBias, kH}, {-kH, yBias, -kH}, primaryColor);
+        pushPlaneLine(-kH, -kH, kH, -kH, primaryColor);
+        pushPlaneLine(kH, -kH, kH, kH, primaryColor);
+        pushPlaneLine(kH, kH, -kH, kH, primaryColor);
+        pushPlaneLine(-kH, kH, -kH, -kH, primaryColor);
 
         // Dynamic interior quad lines
         for (int ix = 1; ix < divsX; ++ix) {
             const float x =
                 -kH + (static_cast<float>(ix) / static_cast<float>(divsX)) * (2.0f * kH);
-            pushLocalLine({x, yBias, -kH}, {x, yBias, kH}, secondaryColor);
+            pushPlaneLine(x, -kH, x, kH, secondaryColor);
         }
         for (int iz = 1; iz < divsZ; ++iz) {
             const float z =
                 -kH + (static_cast<float>(iz) / static_cast<float>(divsZ)) * (2.0f * kH);
-            pushLocalLine({-kH, yBias, z}, {kH, yBias, z}, secondaryColor);
+            pushPlaneLine(-kH, z, kH, z, secondaryColor);
         }
         break;
     }
@@ -554,23 +632,22 @@ void appendSelectedObjectCageLines(std::vector<LineVertex>& lines, const scene::
     }
 
     case scene::PrimitiveType::Mesh: {
-        const auto mesh = scene.findMesh(obj.meshId);
-        if (!mesh || mesh->empty() || !mesh->localBounds.valid()) {
+        if (meshAsset == nullptr || meshAsset->empty() || !meshAsset->localBounds.valid()) {
             break;
         }
-        const glm::vec3 extents = mesh->localBounds.extents();
+        const glm::vec3 extents = meshAsset->localBounds.extents();
         const float maxExtent = std::max({extents.x, extents.y, extents.z});
         // Subtle outward extent padding keeps the 12-edge local AABB cage cleanly visible over
         // coplanar outer faces without z-fighting, while keeping bottom edges flush on non-flat
         // meshes so models resting on y=0 never clip beneath the Ground Plane.
         const float pad = std::max(maxExtent * 0.002f, 1e-4f);
-        const float xMin = mesh->localBounds.min.x - pad;
-        const float xMax = mesh->localBounds.max.x + pad;
-        const float zMin = mesh->localBounds.min.z - pad;
-        const float zMax = mesh->localBounds.max.z + pad;
-        const float yBot = (extents.y > pad * 2.0f) ? (mesh->localBounds.min.y + pad * 0.25f)
-                                                    : (mesh->localBounds.min.y - pad);
-        const float yTop = mesh->localBounds.max.y + pad;
+        const float xMin = meshAsset->localBounds.min.x - pad;
+        const float xMax = meshAsset->localBounds.max.x + pad;
+        const float zMin = meshAsset->localBounds.min.z - pad;
+        const float zMax = meshAsset->localBounds.max.z + pad;
+        const float yBot = (extents.y > pad * 2.0f) ? (meshAsset->localBounds.min.y + pad * 0.25f)
+                                                    : (meshAsset->localBounds.min.y - pad);
+        const float yTop = meshAsset->localBounds.max.y + pad;
 
         const std::array<glm::vec3, 8> corners = {{
             {xMin, yBot, zMin},
@@ -634,71 +711,128 @@ void buildViewportDrawList(const scene::Scene& scene, const ViewportRenderReques
         ++out.lightCount;
     }
 
-    // Populate visible mesh draw items.
-    out.meshItems.reserve(scene.objects().size());
-    for (const scene::SceneObject& obj : scene.objects()) {
-        if (!obj.visible) {
-            continue;
+    // Build O(1) lookup tables once per frame so draw-list generation stays O(N) on large scenes.
+    if (!scene.objects().empty()) {
+        std::unordered_set<uint64_t> selectedObjectIds;
+        if (request.selection.kind == scene::SelectionKind::Object) {
+            selectedObjectIds.reserve(1u + request.selection.extraObjectIds.size());
+            if (request.selection.id != 0u) {
+                selectedObjectIds.insert(request.selection.id);
+            }
+            for (const uint64_t extraId : request.selection.extraObjectIds) {
+                if (extraId != 0u) {
+                    selectedObjectIds.insert(extraId);
+                }
+            }
         }
 
-        std::shared_ptr<const scene::TriangleMesh> meshAsset;
-        if (obj.primitive == scene::PrimitiveType::Mesh) {
-            meshAsset = scene.findMesh(obj.meshId);
-            if (!meshAsset || meshAsset->empty()) {
+        std::unordered_map<uint64_t, const scene::Material*> materialById;
+        materialById.reserve(scene.materials().size());
+        for (const scene::Material& mat : scene.materials()) {
+            materialById.emplace(mat.id.value, &mat);
+        }
+        const scene::Material& defaultMaterial = !scene.materials().empty()
+                                                     ? scene.materials().front()
+                                                     : scene.resolveMaterial(core::MaterialId{});
+
+        std::unordered_map<uint64_t, std::shared_ptr<const scene::TriangleMesh>> meshById;
+        meshById.reserve(scene.meshes().size());
+        for (const auto& mesh : scene.meshes()) {
+            if (mesh && mesh->id.valid()) {
+                meshById.emplace(mesh->id.value, mesh);
+            }
+        }
+
+        std::unordered_map<uint64_t, std::shared_ptr<const scene::Texture>> textureById;
+        textureById.reserve(scene.textures().size());
+        for (const auto& tex : scene.textures()) {
+            if (tex && tex->id.valid()) {
+                textureById.emplace(tex->id.value, tex);
+            }
+        }
+
+        const bool emitSelectionCages =
+            (request.shadingMode == ShadingMode::Shaded &&
+             request.selection.kind == scene::SelectionKind::Object && request.selection.id != 0u);
+
+        // Populate visible mesh draw items (and Shaded-mode selection cages in the same O(N) pass).
+        out.meshItems.reserve(scene.objects().size());
+        for (const scene::SceneObject& obj : scene.objects()) {
+            if (!obj.visible) {
                 continue;
             }
-        }
 
-        const glm::mat4 model = obj.transform.modelMatrix();
-        const glm::mat3 normalMat = obj.transform.normalMatrix();
-        const scene::Material& mat = scene.resolveMaterial(obj.materialId);
-        const bool selected = request.selection.isObjectSelected(obj.id);
-        const float emissiveStrength =
-            std::isfinite(mat.emissiveStrength) ? std::max(mat.emissiveStrength, 0.0f) : 1.0f;
-
-        MeshDrawItem item{};
-        item.primitive = obj.primitive;
-        item.mesh = std::move(meshAsset);
-        item.modelMatrix = model;
-        item.normalMatrix = normalMat;
-        item.negativeDeterminant = (glm::determinant(glm::mat3{model}) < 0.0f);
-        item.albedo = mat.albedo;
-        item.specular = mat.specular;
-        item.emission = mat.emission * emissiveStrength;
-        item.shininess = mat.shininess;
-        item.selected = selected;
-
-        if (item.mesh && item.mesh->hasTexCoords && mat.albedoTextureId.valid()) {
-            if (auto texAsset = scene.findTexture(mat.albedoTextureId);
-                texAsset && texAsset->valid() && !texAsset->isHdr()) {
-                item.albedoTextureIsSrgb = (texAsset->colorSpace == scene::TextureColorSpace::Srgb);
-                item.albedoTexture = std::move(texAsset);
+            std::shared_ptr<const scene::TriangleMesh> meshAsset;
+            if (obj.primitive == scene::PrimitiveType::Mesh) {
+                if (obj.meshId.valid()) {
+                    if (const auto it = meshById.find(obj.meshId.value); it != meshById.end()) {
+                        meshAsset = it->second;
+                    }
+                }
+                if (!meshAsset || meshAsset->empty()) {
+                    continue;
+                }
             }
-        }
 
-        if (selected) {
-            constexpr glm::vec3 kSelectedWireColor{1.0f, 0.64f, 0.18f};
-            item.wireframeOverlayColor = kSelectedWireColor;
-            item.wireframeColor = kSelectedWireColor;
-        } else {
-            item.wireframeOverlayColor = glm::vec3{0.10f, 0.12f, 0.15f};
-            const glm::vec3 srgbAlbedo =
-                glm::pow(glm::clamp(mat.albedo, 0.0f, 1.0f), glm::vec3{1.0f / 2.2f});
-            item.wireframeColor = glm::mix(glm::vec3{0.58f, 0.63f, 0.72f}, srgbAlbedo, 0.45f);
-        }
+            const glm::mat4 model = obj.transform.modelMatrix();
+            const glm::mat3 normalMat = obj.transform.normalMatrix();
+            const auto matIt = materialById.find(obj.materialId.value);
+            const scene::Material& mat =
+                (matIt != materialById.end()) ? *matIt->second : defaultMaterial;
+            const bool selected = obj.id.valid() && selectedObjectIds.contains(obj.id.value);
+            const float emissiveStrength =
+                std::isfinite(mat.emissiveStrength) ? std::max(mat.emissiveStrength, 0.0f) : 1.0f;
 
-        out.meshItems.push_back(std::move(item));
+            MeshDrawItem item{};
+            item.primitive = obj.primitive;
+            item.mesh = std::move(meshAsset);
+            item.modelMatrix = model;
+            item.normalMatrix = normalMat;
+            item.negativeDeterminant = (glm::determinant(glm::mat3{model}) < 0.0f);
+            item.albedo = mat.albedo;
+            item.specular = mat.specular;
+            item.emission = mat.emission * emissiveStrength;
+            item.shininess = mat.shininess;
+            item.selected = selected;
+
+            if (item.mesh && item.mesh->hasTexCoords && mat.albedoTextureId.valid()) {
+                if (const auto texIt = textureById.find(mat.albedoTextureId.value);
+                    texIt != textureById.end() && texIt->second && texIt->second->valid() &&
+                    !texIt->second->isHdr()) {
+                    item.albedoTextureIsSrgb =
+                        (texIt->second->colorSpace == scene::TextureColorSpace::Srgb);
+                    item.albedoTexture = texIt->second;
+                }
+            }
+
+            if (selected) {
+                constexpr glm::vec3 kSelectedWireColor{1.0f, 0.64f, 0.18f};
+                item.wireframeOverlayColor = kSelectedWireColor;
+                item.wireframeColor = kSelectedWireColor;
+                if (emitSelectionCages) {
+                    appendSelectedObjectCageLines(out.selectionCageLines, obj, mat, item.mesh.get(),
+                                                  request.camera);
+                }
+            } else {
+                item.wireframeOverlayColor = glm::vec3{0.10f, 0.12f, 0.15f};
+                const glm::vec3 srgbAlbedo =
+                    glm::pow(glm::clamp(mat.albedo, 0.0f, 1.0f), glm::vec3{1.0f / 2.2f});
+                item.wireframeColor = glm::mix(glm::vec3{0.58f, 0.63f, 0.72f}, srgbAlbedo, 0.45f);
+            }
+
+            out.meshItems.push_back(std::move(item));
+        }
     }
 
     // In Orthographic views, draw the reference grid behind all 3D geometry so grid lines never
     // slice through shaded objects.
     if (request.showGrid && out.isOrtho) {
-        appendGridLines(out.backgroundLines, request.gridPlane, request.camera);
+        appendGridLines(out.backgroundLines, request.gridPlane, request.camera, out.aspect);
     }
 
     // Editor overlay lines (Perspective 3D grid, light gizmos, render camera frustum).
     if (request.showGrid && !out.isOrtho) {
-        appendGridLines(out.overlayLines, request.gridPlane, request.camera);
+        appendGridLines(out.overlayLines, request.gridPlane, request.camera, out.aspect);
     }
     if (request.showLightGizmos) {
         for (const scene::Light& light : scene.lights()) {
@@ -711,19 +845,6 @@ void buildViewportDrawList(const scene::Scene& scene, const ViewportRenderReques
         const bool selected = (request.selection.kind == scene::SelectionKind::RenderCamera);
         appendCameraFrustumLines(out.overlayLines, scene.renderCamera(), request.renderCameraAspect,
                                  selected);
-    }
-
-    // Maya-style parametric selection cages on all selected visible objects in Shaded mode.
-    if (request.shadingMode == ShadingMode::Shaded &&
-        request.selection.kind == scene::SelectionKind::Object) {
-        for (const core::ObjectId oid : request.selection.selectedObjectIds()) {
-            if (const auto* selectedObj = scene.findObject(oid);
-                selectedObj != nullptr && selectedObj->visible) {
-                const scene::Material& mat = scene.resolveMaterial(selectedObj->materialId);
-                appendSelectedObjectCageLines(out.selectionCageLines, scene, *selectedObj, mat,
-                                              request.camera);
-            }
-        }
     }
 }
 

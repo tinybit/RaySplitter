@@ -21,6 +21,7 @@ public:
 
     void create();
     void reset() noexcept;
+    void abandon() noexcept { m_id = 0; }
 
     [[nodiscard]] GLuint id() const noexcept { return m_id; }
     [[nodiscard]] bool valid() const noexcept { return m_id != 0; }
@@ -42,6 +43,7 @@ public:
 
     void create();
     void reset() noexcept;
+    void abandon() noexcept { m_id = 0; }
 
     [[nodiscard]] GLuint id() const noexcept { return m_id; }
     [[nodiscard]] bool valid() const noexcept { return m_id != 0; }
@@ -63,6 +65,7 @@ public:
 
     void create();
     void reset() noexcept;
+    void abandon() noexcept { m_id = 0; }
 
     [[nodiscard]] GLuint id() const noexcept { return m_id; }
     [[nodiscard]] bool valid() const noexcept { return m_id != 0; }
@@ -87,6 +90,7 @@ public:
             std::string_view geometrySource = {});
 
     void reset() noexcept;
+    void abandon() noexcept { m_id = 0; }
 
     [[nodiscard]] GLuint id() const noexcept { return m_id; }
     [[nodiscard]] bool valid() const noexcept { return m_id != 0; }
@@ -94,6 +98,26 @@ public:
 private:
     explicit GlShaderProgram(GLuint id) noexcept : m_id(id) {}
     GLuint m_id = 0;
+};
+
+/// RAII scope guard that isolates GL_TEXTURE0 binding and pixel unpack state
+/// (GL_UNPACK_ALIGNMENT = 1, GL_UNPACK_ROW_LENGTH = `rowLength`) and restores all prior state on
+/// exit.
+class ScopedTextureUploadState {
+public:
+    explicit ScopedTextureUploadState(GLint rowLength = 0) noexcept;
+    ~ScopedTextureUploadState();
+
+    ScopedTextureUploadState(const ScopedTextureUploadState&) = delete;
+    ScopedTextureUploadState& operator=(const ScopedTextureUploadState&) = delete;
+    ScopedTextureUploadState(ScopedTextureUploadState&&) = delete;
+    ScopedTextureUploadState& operator=(ScopedTextureUploadState&&) = delete;
+
+private:
+    GLint m_prevActiveTexture = GL_TEXTURE0;
+    GLint m_prevTexture2D = 0;
+    GLint m_prevUnpackAlignment = 4;
+    GLint m_prevUnpackRowLength = 0;
 };
 
 /// Move-only RAII offscreen framebuffer (RGBA8 color texture + DEPTH24_STENCIL8 renderbuffer).
@@ -109,6 +133,7 @@ public:
 
     [[nodiscard]] core::Result<void> ensureSize(uint32_t pixelWidth, uint32_t pixelHeight);
     void reset() noexcept;
+    void abandon() noexcept;
 
     [[nodiscard]] GLuint fboId() const noexcept { return m_fbo; }
     [[nodiscard]] GLuint colorTextureId() const noexcept { return m_colorTexture.id(); }
@@ -122,6 +147,16 @@ private:
     uint32_t m_width = 0;
     uint32_t m_height = 0;
 };
+
+/// Returns a human-readable string name for an OpenGL error enum.
+[[nodiscard]] const char* glErrorToString(GLenum error) noexcept;
+
+/// Drains pending OpenGL error flags prior to a guarded GPU allocation/upload.
+void drainGlErrors() noexcept;
+
+/// Consumes pending OpenGL errors and returns GL_NO_ERROR if none occurred, prioritizing
+/// GL_OUT_OF_MEMORY when present.
+[[nodiscard]] GLenum consumeGlError() noexcept;
 
 /// Debug-only GL error check helper (no-op in Release builds).
 void checkGlErrors(const char* file, int line) noexcept;

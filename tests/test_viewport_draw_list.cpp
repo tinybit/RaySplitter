@@ -694,3 +694,394 @@ TEST_CASE("buildViewportDrawList albedo texture resolution and draw list reuse",
     CHECK(list.overlayLines.capacity() >= overlayCap);
     CHECK(list.selectionCageLines.capacity() >= cageCap);
 }
+
+TEST_CASE("Audit Wave 5: image_utils overflow/precision and viewport_draw_list "
+          "NaN/aspect/large-coord/Plane-cage/O(N) fixes",
+          "[gfx][audit]") {
+    using rs::core::MaterialId;
+    using rs::core::MeshId;
+    using rs::core::ObjectId;
+    using rs::core::TextureId;
+    using rs::core::Transform;
+    using rs::gfx::buildViewportDrawList;
+    using rs::gfx::downsampleRgba8Area;
+    using rs::gfx::GridPlane;
+    using rs::gfx::ShadingMode;
+    using rs::gfx::ViewportDrawList;
+    using rs::gfx::ViewportRenderRequest;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::ProjectionType;
+    using rs::scene::Scene;
+    using rs::scene::Texture;
+    using rs::scene::TextureColorSpace;
+    using rs::scene::TriangleMesh;
+
+    SECTION("C5-005: downsampleRgba8Area guards size_t and ptrdiff_t byte-count overflows") {
+        const std::array<uint8_t, 4u> singlePx = {10u, 20u, 30u, 255u};
+
+        // Overflow in srcW * srcH * 4 (both wraparound and > PTRDIFF_MAX).
+        CHECK(downsampleRgba8Area(singlePx, 0xFFFFFFFFu, 0xFFFFFFFFu, 1u, 1u).empty());
+        CHECK(downsampleRgba8Area(singlePx, 0x80000000u, 0x80000000u, 1u, 1u).empty());
+        CHECK(downsampleRgba8Area(singlePx, 0x40000001u, 4u, 1u, 1u).empty());
+
+        // Overflow in dstW * dstH * 4 (wraps 64-bit size_t to 0 or exceeds PTRDIFF_MAX).
+        CHECK(downsampleRgba8Area(singlePx, 1u, 1u, 0x80000000u, 0x80000000u).empty());
+        CHECK(downsampleRgba8Area(singlePx, 1u, 1u, 0x80000000u, 0x40000000u).empty());
+        CHECK(downsampleRgba8Area(singlePx, 1u, 1u, 0xFFFFFFFFu, 0xFFFFFFFFu).empty());
+    }
+
+    SECTION("C5-029(a): downsampleRgba8Area uses double precision without float32 drift") {
+        // 1,000,000 pixels of (129, 131, 65, 255): float32 row/column accumulation loses precision
+        // once the running sum crosses 2^25 (129 -> 128, 131 -> 129), whereas double stays exact.
+        constexpr uint32_t kStripLen = 1'000'000u;
+        std::vector<uint8_t> strip(static_cast<size_t>(kStripLen) * 4u);
+        for (size_t i = 0; i < strip.size(); i += 4u) {
+            strip[i + 0u] = 129u;
+            strip[i + 1u] = 131u;
+            strip[i + 2u] = 65u;
+            strip[i + 3u] = 255u;
+        }
+
+        const std::vector<uint8_t> horiz1 = downsampleRgba8Area(strip, kStripLen, 1u, 1u, 1u);
+        REQUIRE(horiz1.size() == 4u);
+        CHECK(horiz1[0] == 129u);
+        CHECK(horiz1[1] == 131u);
+        CHECK(horiz1[2] == 65u);
+        CHECK(horiz1[3] == 255u);
+
+        const std::vector<uint8_t> vert1 = downsampleRgba8Area(strip, 1u, kStripLen, 1u, 1u);
+        REQUIRE(vert1.size() == 4u);
+        CHECK(vert1[0] == 129u);
+        CHECK(vert1[1] == 131u);
+        CHECK(vert1[2] == 65u);
+        CHECK(vert1[3] == 255u);
+
+        // Non-integer box ratio also preserves exact double-precision edge weights.
+        const std::vector<uint8_t> horiz3 = downsampleRgba8Area(strip, kStripLen, 1u, 3u, 1u);
+        REQUIRE(horiz3.size() == 12u);
+        for (size_t i = 0; i < horiz3.size(); i += 4u) {
+            CHECK(horiz3[i + 0u] == 129u);
+            CHECK(horiz3[i + 1u] == 131u);
+            CHECK(horiz3[i + 2u] == 65u);
+            CHECK(horiz3[i + 3u] == 255u);
+        }
+    }
+
+    SECTION("C5-014: appendGridLines sanitizes NaN/Inf/extreme camera values safely") {
+        Scene emptyScene;
+        const float kNan = std::numeric_limits<float>::quiet_NaN();
+        const float kInf = std::numeric_limits<float>::infinity();
+        const float kHuge = std::numeric_limits<float>::max() * 0.5f;
+
+        struct BadCase {
+            glm::vec3 pos;
+            glm::vec3 target;
+            float orthoHalfH;
+        };
+        const std::array<BadCase, 4> cases = {{
+            {glm::vec3{kNan, 5.0f, kNan}, glm::vec3{kNan, kNan, kNan}, kNan},
+            {glm::vec3{kInf, -kInf, 0.0f}, glm::vec3{-kInf, kInf, kInf}, kInf},
+            {glm::vec3{kHuge, kHuge, -kHuge}, glm::vec3{-kHuge, kHuge, kHuge}, kHuge},
+            {glm::vec3{0.0f, 10.0f, 0.0f}, glm::vec3{0.0f}, -100.0f},
+        }};
+
+        for (const ProjectionType proj :
+             {ProjectionType::Perspective, ProjectionType::Orthographic}) {
+            for (const GridPlane plane : {GridPlane::XZ, GridPlane::XY, GridPlane::YZ}) {
+                for (const BadCase& c : cases) {
+                    ViewportRenderRequest req{};
+                    req.pixelWidth = 1280u;
+                    req.pixelHeight = 720u;
+                    req.camera.projection = proj;
+                    req.camera.position = c.pos;
+                    req.camera.target = c.target;
+                    req.camera.orthoHalfHeight = c.orthoHalfH;
+                    req.gridPlane = plane;
+                    req.showGrid = true;
+                    req.showLightGizmos = false;
+                    req.showRenderCameraFrustum = false;
+
+                    ViewportDrawList list{};
+                    buildViewportDrawList(emptyScene, req, list);
+
+                    const auto& gridLines = (proj == ProjectionType::Orthographic)
+                                                ? list.backgroundLines
+                                                : list.overlayLines;
+                    REQUIRE_FALSE(gridLines.empty());
+                    CHECK(gridLines.size() % 2u == 0u);
+                    for (const auto& v : gridLines) {
+                        CHECK(std::isfinite(v.position.x));
+                        CHECK(std::isfinite(v.position.y));
+                        CHECK(std::isfinite(v.position.z));
+                        CHECK(std::isfinite(v.color.r));
+                        CHECK(std::isfinite(v.color.g));
+                        CHECK(std::isfinite(v.color.b));
+                    }
+                }
+            }
+        }
+    }
+
+    SECTION("C5-021: orthographic grid scales with aspect and centers at |coord| > 500,000") {
+        Scene emptyScene;
+
+        auto extractUvBounds = [](const std::vector<rs::gfx::LineVertex>& verts, GridPlane plane) {
+            float minU = std::numeric_limits<float>::max();
+            float maxU = std::numeric_limits<float>::lowest();
+            float minV = std::numeric_limits<float>::max();
+            float maxV = std::numeric_limits<float>::lowest();
+            for (const auto& v : verts) {
+                float u = 0.0f;
+                float w = 0.0f;
+                switch (plane) {
+                case GridPlane::XZ:
+                    u = v.position.x;
+                    w = v.position.z;
+                    break;
+                case GridPlane::XY:
+                    u = v.position.x;
+                    w = v.position.y;
+                    break;
+                case GridPlane::YZ:
+                    u = v.position.z;
+                    w = v.position.y;
+                    break;
+                }
+                minU = std::min(minU, u);
+                maxU = std::max(maxU, u);
+                minV = std::min(minV, w);
+                maxV = std::max(maxV, w);
+            }
+            return std::array<float, 4>{minU, maxU, minV, maxV};
+        };
+
+        // 16:9 wide orthographic viewports at orthoHalfHeight = 55 and 160 must cover the full
+        // horizontal span [targetU - halfW, targetU + halfW] even at worst-case major-line offset.
+        const std::array<std::pair<float, float>, 2> wideCases = {{{55.0f, 4.9f}, {160.0f, 12.4f}}};
+        for (const auto& [halfH, offset] : wideCases) {
+            for (const GridPlane plane : {GridPlane::XZ, GridPlane::XY, GridPlane::YZ}) {
+                ViewportRenderRequest req{};
+                req.pixelWidth = 1920u;
+                req.pixelHeight = 1080u;
+                req.camera.projection = ProjectionType::Orthographic;
+                req.camera.orthoHalfHeight = halfH;
+                req.camera.target = glm::vec3{offset, offset, offset};
+                req.camera.position = req.camera.target + glm::vec3{0.0f, 50.0f, 0.0f};
+                req.gridPlane = plane;
+                req.showGrid = true;
+                req.showLightGizmos = false;
+                req.showRenderCameraFrustum = false;
+
+                ViewportDrawList list{};
+                buildViewportDrawList(emptyScene, req, list);
+                REQUIRE_FALSE(list.backgroundLines.empty());
+
+                const float halfW = halfH * (1920.0f / 1080.0f);
+                const auto [minU, maxU, minV, maxV] = extractUvBounds(list.backgroundLines, plane);
+                CHECK(minU <= offset - halfW);
+                CHECK(maxU >= offset + halfW);
+                CHECK(minV <= offset - halfH);
+                CHECK(maxV >= offset + halfH);
+            }
+        }
+
+        // Large world coordinates (|coord| > 500,000) must keep the grid centered under target.
+        const glm::vec3 farTarget{650'002.25f, -750'001.75f, 825'003.75f};
+        for (const GridPlane plane : {GridPlane::XZ, GridPlane::XY, GridPlane::YZ}) {
+            ViewportRenderRequest req{};
+            req.pixelWidth = 1920u;
+            req.pixelHeight = 1080u;
+            req.camera.projection = ProjectionType::Orthographic;
+            req.camera.orthoHalfHeight = 10.0f;
+            req.camera.target = farTarget;
+            req.camera.position = farTarget + glm::vec3{0.0f, 50.0f, 0.0f};
+            req.gridPlane = plane;
+            req.showGrid = true;
+            req.showLightGizmos = false;
+            req.showRenderCameraFrustum = false;
+
+            ViewportDrawList list{};
+            buildViewportDrawList(emptyScene, req, list);
+            REQUIRE_FALSE(list.backgroundLines.empty());
+
+            const auto [minU, maxU, minV, maxV] = extractUvBounds(list.backgroundLines, plane);
+            const float targetU = (plane == GridPlane::YZ) ? farTarget.z : farTarget.x;
+            const float targetV = (plane == GridPlane::XZ) ? farTarget.z : farTarget.y;
+            CHECK(minU < targetU);
+            CHECK(maxU > targetU);
+            CHECK(minV < targetV);
+            CHECK(maxV > targetV);
+            CHECK(0.5f * (minU + maxU) == Catch::Approx(targetU).margin(5.0f));
+            CHECK(0.5f * (minV + maxV) == Catch::Approx(targetV).margin(5.0f));
+        }
+
+        // Perspective grid also follows large coordinates smoothly without clamping at +/-500,000.
+        ViewportRenderRequest perspReq{};
+        perspReq.pixelWidth = 1920u;
+        perspReq.pixelHeight = 1080u;
+        perspReq.camera.projection = ProjectionType::Perspective;
+        perspReq.camera.target = farTarget;
+        perspReq.camera.position = farTarget + glm::vec3{6.0f, 5.0f, 6.0f};
+        perspReq.gridPlane = GridPlane::XZ;
+        perspReq.showGrid = true;
+        perspReq.showLightGizmos = false;
+        perspReq.showRenderCameraFrustum = false;
+
+        ViewportDrawList perspList{};
+        buildViewportDrawList(emptyScene, perspReq, perspList);
+        REQUIRE_FALSE(perspList.overlayLines.empty());
+        const auto [pMinU, pMaxU, pMinV, pMaxV] =
+            extractUvBounds(perspList.overlayLines, GridPlane::XZ);
+        CHECK(pMinU < farTarget.x);
+        CHECK(pMaxU > farTarget.x);
+        CHECK(pMinV < farTarget.z);
+        CHECK(pMaxV > farTarget.z);
+    }
+
+    SECTION("C5-026: Plane selection cage stays 1 mm from surface regardless of scale.y") {
+        Scene scene;
+        const ObjectId posScalePlane =
+            scene.addObject(PrimitiveType::Plane, "HugeScaleY",
+                            Transform{glm::vec3{0.0f, 2.5f, 0.0f}, glm::vec3{0.0f},
+                                      glm::vec3{14.0f, 1000.0f, 14.0f}});
+        const ObjectId negScalePlane =
+            scene.addObject(PrimitiveType::Plane, "NegScaleY",
+                            Transform{glm::vec3{0.0f, -1.0f, 0.0f}, glm::vec3{0.0f},
+                                      glm::vec3{14.0f, -1000.0f, 14.0f}});
+        const ObjectId wallPlane =
+            scene.addObject(PrimitiveType::Plane, "RotatedWall",
+                            Transform{glm::vec3{0.0f, 0.0f, 3.0f}, glm::vec3{90.0f, 0.0f, 0.0f},
+                                      glm::vec3{10.0f, 500.0f, 10.0f}});
+
+        // Camera above +Y facing horizontal planes -> cage must sit at planeY + 0.001f.
+        ViewportRenderRequest req{};
+        req.shadingMode = ShadingMode::Shaded;
+        req.showGrid = false;
+        req.showLightGizmos = false;
+        req.showRenderCameraFrustum = false;
+        req.camera.projection = ProjectionType::Perspective;
+        req.camera.position = glm::vec3{0.0f, 8.0f, 8.0f};
+        req.camera.target = glm::vec3{0.0f, 0.0f, 0.0f};
+
+        ViewportDrawList list{};
+
+        req.selection.setSingleObject(posScalePlane);
+        buildViewportDrawList(scene, req, list);
+        REQUIRE_FALSE(list.selectionCageLines.empty());
+        for (const auto& v : list.selectionCageLines) {
+            CHECK(v.position.y == Catch::Approx(2.5f + 0.001f).margin(1e-4f));
+        }
+
+        // Camera below the plane -> cage shifts to planeY - 0.001f (still 1 mm, never 1 m).
+        req.camera.position = glm::vec3{0.0f, -5.0f, 8.0f};
+        buildViewportDrawList(scene, req, list);
+        REQUIRE_FALSE(list.selectionCageLines.empty());
+        for (const auto& v : list.selectionCageLines) {
+            CHECK(v.position.y == Catch::Approx(2.5f - 0.001f).margin(1e-4f));
+        }
+
+        // Negative scale.y = -1000 with camera above -> still sits at planeY + 0.001f.
+        req.camera.position = glm::vec3{0.0f, 5.0f, 8.0f};
+        req.selection.setSingleObject(negScalePlane);
+        buildViewportDrawList(scene, req, list);
+        REQUIRE_FALSE(list.selectionCageLines.empty());
+        for (const auto& v : list.selectionCageLines) {
+            CHECK(v.position.y == Catch::Approx(-1.0f + 0.001f).margin(1e-4f));
+        }
+
+        // Rotated vertical wall (local +Y rotated to world +Z) with scale.y = 500 -> z = 3.001f.
+        req.camera.position = glm::vec3{0.0f, 0.0f, 10.0f};
+        req.selection.setSingleObject(wallPlane);
+        buildViewportDrawList(scene, req, list);
+        REQUIRE_FALSE(list.selectionCageLines.empty());
+        for (const auto& v : list.selectionCageLines) {
+            CHECK(v.position.z == Catch::Approx(3.0f + 0.001f).margin(1e-4f));
+        }
+    }
+
+    SECTION("C5-022: O(1) lookup tables resolve large multi-asset scenes and selections") {
+        Scene scene;
+        constexpr size_t kNumAssets = 64u;
+        constexpr size_t kNumMaterials = 256u;
+        constexpr size_t kNumObjects = 1000u;
+
+        std::vector<TextureId> texIds;
+        texIds.reserve(kNumAssets);
+        std::vector<MeshId> meshIds;
+        meshIds.reserve(kNumAssets);
+        for (size_t i = 0; i < kNumAssets; ++i) {
+            Texture tex = Texture::makeCheckerboard(4u, 4u, 2u);
+            tex.colorSpace = (i % 2u == 0u) ? TextureColorSpace::Srgb : TextureColorSpace::Linear;
+            texIds.push_back(scene.addTexture(std::move(tex)));
+            meshIds.push_back(scene.addMesh(TriangleMesh::makeUnitCube()));
+        }
+
+        std::vector<MaterialId> matIds;
+        matIds.reserve(kNumMaterials);
+        for (size_t i = 0; i < kNumMaterials; ++i) {
+            Material mat;
+            mat.albedo = glm::vec3{static_cast<float>(i % 16u) / 15.0f,
+                                   static_cast<float>((i / 16u) % 16u) / 15.0f, 0.5f};
+            mat.albedoTextureId = texIds[i % kNumAssets];
+            matIds.push_back(scene.addMaterial(std::move(mat)));
+        }
+
+        std::vector<ObjectId> selectedIds;
+        selectedIds.reserve(kNumObjects / 2u);
+        for (size_t i = 0; i < kNumObjects; ++i) {
+            const MaterialId matId = matIds[i % kNumMaterials];
+            const Transform xform{glm::vec3{static_cast<float>(i), 0.0f, 0.0f}};
+            ObjectId oid{};
+            if (i % 2u == 0u) {
+                oid = scene.addMeshObject(meshIds[i % kNumAssets], "MeshObj", xform, matId);
+            } else {
+                oid = scene.addObject(PrimitiveType::Box, "BoxObj", xform, matId);
+            }
+            if (i % 2u == 0u) {
+                selectedIds.push_back(oid);
+            }
+        }
+
+        ViewportRenderRequest req{};
+        req.shadingMode = ShadingMode::Shaded;
+        req.showGrid = false;
+        req.showLightGizmos = false;
+        req.showRenderCameraFrustum = false;
+        req.selection.setObjects(selectedIds);
+
+        ViewportDrawList list{};
+        buildViewportDrawList(scene, req, list);
+
+        REQUIRE(list.meshItems.size() == kNumObjects);
+        size_t selectedCount = 0u;
+        for (size_t i = 0; i < kNumObjects; ++i) {
+            const auto& item = list.meshItems[i];
+            const size_t matIdx = i % kNumMaterials;
+            const float expectedR = static_cast<float>(matIdx % 16u) / 15.0f;
+            const float expectedG = static_cast<float>((matIdx / 16u) % 16u) / 15.0f;
+            CHECK(item.albedo.r == Catch::Approx(expectedR));
+            CHECK(item.albedo.g == Catch::Approx(expectedG));
+
+            const bool expectSelected = (i % 2u == 0u);
+            CHECK(item.selected == expectSelected);
+            if (item.selected) {
+                ++selectedCount;
+            }
+
+            if (i % 2u == 0u) {
+                REQUIRE(item.mesh != nullptr);
+                CHECK(item.mesh->id == meshIds[i % kNumAssets]);
+                REQUIRE(item.albedoTexture != nullptr);
+                CHECK(item.albedoTexture->id == texIds[matIdx % kNumAssets]);
+                CHECK(item.albedoTextureIsSrgb == ((matIdx % kNumAssets) % 2u == 0u));
+            } else {
+                CHECK(item.mesh == nullptr);
+                CHECK(item.albedoTexture == nullptr);
+            }
+        }
+        CHECK(selectedCount == selectedIds.size());
+        CHECK_FALSE(list.selectionCageLines.empty());
+        CHECK(list.selectionCageLines.size() % 2u == 0u);
+    }
+}
