@@ -68,6 +68,20 @@ void requireSceneEquivalent(const rs::scene::Scene& actual, const rs::scene::Sce
     REQUIRE(actualSettings.fogDensity ==
             Catch::Approx(expectedSettings.fogDensity).margin(kFloatMargin));
     requireVec3Near(actualSettings.fogColor, expectedSettings.fogColor);
+    REQUIRE(actualSettings.enableSoftShadows == expectedSettings.enableSoftShadows);
+    REQUIRE(actualSettings.enableGlossyReflRefr == expectedSettings.enableGlossyReflRefr);
+    REQUIRE(actualSettings.enableAmbientOcclusion == expectedSettings.enableAmbientOcclusion);
+    REQUIRE(actualSettings.aoRadius ==
+            Catch::Approx(expectedSettings.aoRadius).margin(kFloatMargin));
+    REQUIRE(actualSettings.aoStrength ==
+            Catch::Approx(expectedSettings.aoStrength).margin(kFloatMargin));
+    REQUIRE(actualSettings.aoSamples == expectedSettings.aoSamples);
+    REQUIRE(actualSettings.enableVolumetricFog == expectedSettings.enableVolumetricFog);
+    REQUIRE(actualSettings.fogAnisotropy ==
+            Catch::Approx(expectedSettings.fogAnisotropy).margin(kFloatMargin));
+    REQUIRE(actualSettings.fogScatterStrength ==
+            Catch::Approx(expectedSettings.fogScatterStrength).margin(kFloatMargin));
+    REQUIRE(actualSettings.fogSteps == expectedSettings.fogSteps);
     REQUIRE(actualSettings.exposure ==
             Catch::Approx(expectedSettings.exposure).margin(kFloatMargin));
     REQUIRE(actualSettings.acesToneMap == expectedSettings.acesToneMap);
@@ -1231,5 +1245,138 @@ f 7 8 9
             ++entryCount;
         }
         REQUIRE(entryCount == 1u);
+    }
+}
+
+TEST_CASE("Distributed Whitted (1984) renderSettings round-trip, legacy defaults, clamping, and "
+          "type validation",
+          "[io][scene_json][whitted]") {
+    SECTION("All 10 Distributed Whitted fields round-trip accurately with non-default values") {
+        rs::scene::Scene scene;
+        auto& rs = scene.renderSettings();
+        rs.enableSoftShadows = false;
+        rs.enableGlossyReflRefr = true;
+        rs.enableAmbientOcclusion = true;
+        rs.aoRadius = 4.25f;
+        rs.aoStrength = 0.85f;
+        rs.aoSamples = 8u;
+        rs.enableVolumetricFog = true;
+        rs.fogAnisotropy = -0.35f;
+        rs.fogScatterStrength = 2.75f;
+        rs.fogSteps = 64u;
+
+        const auto serialized = rs::io::serializeSceneToJson(scene);
+        REQUIRE(serialized.isOk());
+        REQUIRE(serialized.value().find("\"enableSoftShadows\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"enableGlossyReflRefr\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"enableAmbientOcclusion\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"aoRadius\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"aoStrength\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"aoSamples\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"enableVolumetricFog\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"fogAnisotropy\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"fogScatterStrength\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"fogSteps\"") != std::string::npos);
+
+        const auto loadedRes = rs::io::deserializeSceneFromJson(serialized.value());
+        REQUIRE(loadedRes.isOk());
+        const auto& loaded = loadedRes.value().renderSettings();
+        REQUIRE(loaded.enableSoftShadows == false);
+        REQUIRE(loaded.enableGlossyReflRefr == true);
+        REQUIRE(loaded.enableAmbientOcclusion == true);
+        REQUIRE(loaded.aoRadius == Catch::Approx(4.25f).margin(kFloatMargin));
+        REQUIRE(loaded.aoStrength == Catch::Approx(0.85f).margin(kFloatMargin));
+        REQUIRE(loaded.aoSamples == 8u);
+        REQUIRE(loaded.enableVolumetricFog == true);
+        REQUIRE(loaded.fogAnisotropy == Catch::Approx(-0.35f).margin(kFloatMargin));
+        REQUIRE(loaded.fogScatterStrength == Catch::Approx(2.75f).margin(kFloatMargin));
+        REQUIRE(loaded.fogSteps == 64u);
+    }
+
+    SECTION("Legacy JSON omitting Distributed Whitted fields loads with exact safe defaults") {
+        constexpr std::string_view kLegacyJson = R"({
+            "schemaVersion": 1,
+            "app": "RaySplitter",
+            "renderSettings": {
+                "width": 1280,
+                "height": 720,
+                "samplesPerPixel": 8,
+                "enableFog": true
+            }
+        })";
+
+        const auto loadedRes = rs::io::deserializeSceneFromJson(kLegacyJson);
+        REQUIRE(loadedRes.isOk());
+
+        const rs::scene::RenderSettings defaults{};
+        const auto& loaded = loadedRes.value().renderSettings();
+        REQUIRE(loaded.enableSoftShadows == true);
+        REQUIRE(loaded.enableGlossyReflRefr == false);
+        REQUIRE(loaded.enableAmbientOcclusion == false);
+        REQUIRE(loaded.aoRadius == Catch::Approx(defaults.aoRadius).margin(kFloatMargin));
+        REQUIRE(loaded.aoStrength == Catch::Approx(defaults.aoStrength).margin(kFloatMargin));
+        REQUIRE(loaded.aoSamples == defaults.aoSamples);
+        REQUIRE(loaded.enableVolumetricFog == false);
+        REQUIRE(loaded.fogAnisotropy == Catch::Approx(defaults.fogAnisotropy).margin(kFloatMargin));
+        REQUIRE(loaded.fogScatterStrength ==
+                Catch::Approx(defaults.fogScatterStrength).margin(kFloatMargin));
+        REQUIRE(loaded.fogSteps == defaults.fogSteps);
+    }
+
+    SECTION("Out-of-range numeric Distributed Whitted fields clamp safely and bad types fail") {
+        constexpr std::string_view kOutOfRangeLow = R"({
+            "schemaVersion": 1,
+            "renderSettings": {
+                "aoRadius": 0.001,
+                "aoStrength": -2.0,
+                "aoSamples": 0,
+                "fogAnisotropy": -1.5,
+                "fogScatterStrength": -3.0,
+                "fogSteps": 1
+            }
+        })";
+        const auto lowRes = rs::io::deserializeSceneFromJson(kOutOfRangeLow);
+        REQUIRE(lowRes.isOk());
+        const auto& low = lowRes.value().renderSettings();
+        REQUIRE(low.aoRadius == Catch::Approx(0.05f).margin(kFloatMargin));
+        REQUIRE(low.aoStrength == Catch::Approx(0.0f).margin(kFloatMargin));
+        REQUIRE(low.aoSamples == 1u);
+        REQUIRE(low.fogAnisotropy == Catch::Approx(-0.9f).margin(kFloatMargin));
+        REQUIRE(low.fogScatterStrength == Catch::Approx(0.0f).margin(kFloatMargin));
+        REQUIRE(low.fogSteps == 4u);
+
+        constexpr std::string_view kOutOfRangeHigh = R"({
+            "schemaVersion": 1,
+            "renderSettings": {
+                "aoRadius": 500.0,
+                "aoStrength": 5.0,
+                "aoSamples": 64,
+                "fogAnisotropy": 2.5,
+                "fogScatterStrength": 50.0,
+                "fogSteps": 1024
+            }
+        })";
+        const auto highRes = rs::io::deserializeSceneFromJson(kOutOfRangeHigh);
+        REQUIRE(highRes.isOk());
+        const auto& high = highRes.value().renderSettings();
+        REQUIRE(high.aoRadius == Catch::Approx(50.0f).margin(kFloatMargin));
+        REQUIRE(high.aoStrength == Catch::Approx(1.0f).margin(kFloatMargin));
+        REQUIRE(high.aoSamples == 16u);
+        REQUIRE(high.fogAnisotropy == Catch::Approx(0.9f).margin(kFloatMargin));
+        REQUIRE(high.fogScatterStrength == Catch::Approx(10.0f).margin(kFloatMargin));
+        REQUIRE(high.fogSteps == 128u);
+
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "renderSettings": {"enableSoftShadows": "true"}})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "renderSettings": {"enableGlossyReflRefr": 1}})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "renderSettings": {"aoSamples": -4}})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "renderSettings": {"fogSteps": "24"}})")
+                    .isErr());
     }
 }

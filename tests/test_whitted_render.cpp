@@ -2771,3 +2771,644 @@ TEST_CASE(
         CHECK(std::abs(whittedMean - ptMean) < std::max(whittedMean, ptMean) * 0.25f);
     }
 }
+
+TEST_CASE("Distributed Whitted (1984): Soft shadows, glossy reflections, RTAO, volumetric "
+          "god-rays & Metal HW RT parity",
+          "[render][whitted][distributed]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::ReconstructionFilter;
+    using rs::scene::Scene;
+    using rs::scene::TriangleMesh;
+
+    std::vector<std::string> engines = {"whitted_cpu"};
+    for (const auto& info : rs::render::availableRenderEngines()) {
+        if (info.id == "whitted_metal_gpu") {
+            engines.emplace_back("whitted_metal_gpu");
+            break;
+        }
+    }
+
+    auto renderWith = [](const std::string& engineId,
+                         const std::shared_ptr<const SceneSnapshot>& snap, const RenderConfig& cfg,
+                         Framebuffer& fb) {
+        auto res = rs::render::createRenderEngine(engineId);
+        REQUIRE(res.isOk());
+        auto eng = std::move(res).value();
+        REQUIRE(eng->startRender(snap, cfg, fb).isOk());
+        eng->wait();
+        REQUIRE(eng->progress().state == RenderState::Completed);
+    };
+
+    auto computeNormalizedSrgbMaeVec = [](const std::vector<uint8_t>& rgbaA,
+                                          const std::vector<uint8_t>& rgbaB) -> double {
+        REQUIRE(rgbaA.size() == rgbaB.size());
+        REQUIRE(rgbaA.size() >= 4u);
+        REQUIRE((rgbaA.size() % 4u) == 0u);
+        const size_t pixelCount = rgbaA.size() / 4u;
+        double totalAbsDiff = 0.0;
+        for (size_t i = 0; i < pixelCount; ++i) {
+            for (size_t c = 0; c < 3u; ++c) {
+                totalAbsDiff += std::abs(static_cast<double>(rgbaA[i * 4u + c]) -
+                                         static_cast<double>(rgbaB[i * 4u + c])) /
+                                255.0;
+            }
+        }
+        return totalAbsDiff / static_cast<double>(pixelCount * 3u);
+    };
+
+    auto computeNormalizedSrgbMae = [&](const Framebuffer& a, const Framebuffer& b) -> double {
+        std::vector<uint8_t> rgbaA;
+        std::vector<uint8_t> rgbaB;
+        uint32_t wA = 0, hA = 0, wB = 0, hB = 0;
+        REQUIRE(a.copyRgba8(rgbaA, wA, hA));
+        REQUIRE(b.copyRgba8(rgbaB, wB, hB));
+        REQUIRE(wA == wB);
+        REQUIRE(hA == hB);
+        return computeNormalizedSrgbMaeVec(rgbaA, rgbaB);
+    };
+
+    auto meanPatchLum = [](const Framebuffer& fb, uint32_t x0, uint32_t x1, uint32_t y0,
+                           uint32_t y1) -> float {
+        double sum = 0.0;
+        uint32_t count = 0u;
+        for (uint32_t y = y0; y <= y1; ++y) {
+            for (uint32_t x = x0; x <= x1; ++x) {
+                const auto px = fb.sampleLinearPixel(x, y);
+                REQUIRE(px.has_value());
+                sum += static_cast<double>(luminance(*px));
+                ++count;
+            }
+        }
+        return (count > 0u) ? static_cast<float>(sum / static_cast<double>(count)) : 0.0f;
+    };
+
+    SECTION("SECTION 1 — Distributed Soft Shadows (Umbra + Penumbra)") {
+        Scene scene;
+
+        Material matteWhite;
+        matteWhite.name = "Matte Ground";
+        matteWhite.albedo = glm::vec3{0.85f, 0.85f, 0.85f};
+        matteWhite.specular = glm::vec3{0.0f};
+        matteWhite.roughness = 1.0f;
+        const auto whiteId = scene.addMaterial(matteWhite);
+
+        // Ground plane at y = 0.
+        scene.addObject(
+            PrimitiveType::Plane, "Ground",
+            Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{20.0f, 1.0f, 20.0f}},
+            whiteId);
+
+        // Opaque sphere blocker at (0, 1.5, 0) with radius 0.6 (unit sphere radius = 0.5 ->
+        // scale = 1.2).
+        scene.addObject(
+            PrimitiveType::Sphere, "Blocker",
+            Transform{glm::vec3{0.0f, 1.5f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.2f, 1.2f, 1.2f}},
+            whiteId);
+
+        // Overhead spherical Point light at (0, 5.0, 0) with radius = 1.2, intensity = 60.0.
+        const auto lightId = scene.addLight(
+            LightType::Point, "Overhead Soft Light",
+            Transform{glm::vec3{0.0f, 5.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+        scene.findLight(lightId)->color = glm::vec3{1.0f};
+        scene.findLight(lightId)->intensity = 60.0f;
+        scene.findLight(lightId)->radius = 1.2f;
+
+        // Camera views the ground plane underneath the blocker: center row y = 32 sweeps from
+        // umbra at x_px = 48 (x = 0.0 m) across the penumbra [0.34..1.37 m] to lit ground at
+        // x_px = 76 (x ~= 1.64 m).
+        scene.renderCamera().position = glm::vec3{0.0f, 1.2f, 5.0f};
+        scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+        scene.renderCamera().fovYDeg = 40.0f;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+
+        RenderConfig cfg{};
+        cfg.width = 96;
+        cfg.height = 64;
+        cfg.samplesPerPixel = 16;
+        cfg.adaptiveSampling = false;
+        cfg.reconstructionFilter = ReconstructionFilter::Box;
+        cfg.maxDepth = 2;
+        cfg.ambientStrength = 0.0f;
+        cfg.useSkyGradient = false;
+        cfg.backgroundColor = glm::vec3{0.0f};
+        cfg.enableShadows = true;
+        cfg.acesToneMap = false;
+        cfg.threadCount = 4;
+
+        std::vector<std::vector<uint8_t>> hardRgbas(engines.size());
+        std::vector<float> softScanlineMeans(engines.size(), 0.0f);
+
+        for (size_t idx = 0; idx < engines.size(); ++idx) {
+            const std::string& engId = engines[idx];
+            INFO("Engine: " << engId);
+
+            // Soft shadows enabled -> wide intermediate penumbra gradient.
+            cfg.enableSoftShadows = true;
+            Framebuffer fbSoft;
+            renderWith(engId, snap, cfg, fbSoft);
+
+            const auto umbraSoftPx = fbSoft.sampleLinearPixel(48, 32);
+            const auto litSoftPx = fbSoft.sampleLinearPixel(76, 32);
+            REQUIRE(umbraSoftPx.has_value());
+            REQUIRE(litSoftPx.has_value());
+            const float umbraSoftLum = luminance(*umbraSoftPx);
+            const float litSoftLum = luminance(*litSoftPx);
+            CHECK(litSoftLum > 0.30f);
+            CHECK(umbraSoftLum < litSoftLum * 0.05f);
+
+            uint32_t softPenumbraCount = 0u;
+            double scanSum = 0.0;
+            for (uint32_t x = 48u; x <= 76u; ++x) {
+                const auto px = fbSoft.sampleLinearPixel(x, 32);
+                REQUIRE(px.has_value());
+                const float lum = luminance(*px);
+                scanSum += static_cast<double>(lum);
+                if (lum > 0.05f * litSoftLum && lum < 0.95f * litSoftLum) {
+                    ++softPenumbraCount;
+                }
+            }
+            softScanlineMeans[idx] = static_cast<float>(scanSum / 29.0);
+            CHECK(softPenumbraCount >= 6u);
+
+            // Soft shadows disabled -> crisp binary hard shadow edge (no penumbra gradient).
+            cfg.enableSoftShadows = false;
+            Framebuffer fbHard;
+            renderWith(engId, snap, cfg, fbHard);
+
+            uint32_t wHard = 0u, hHard = 0u;
+            REQUIRE(fbHard.copyRgba8(hardRgbas[idx], wHard, hHard));
+            REQUIRE(wHard == cfg.width);
+            REQUIRE(hHard == cfg.height);
+
+            const auto umbraHardPx = fbHard.sampleLinearPixel(48, 32);
+            const auto litHardPx = fbHard.sampleLinearPixel(76, 32);
+            REQUIRE(umbraHardPx.has_value());
+            REQUIRE(litHardPx.has_value());
+            const float umbraHardLum = luminance(*umbraHardPx);
+            const float litHardLum = luminance(*litHardPx);
+            CHECK(litHardLum > 0.30f);
+            CHECK(umbraHardLum < litHardLum * 0.05f);
+
+            uint32_t hardPenumbraCount = 0u;
+            for (uint32_t x = 48u; x <= 76u; ++x) {
+                const auto px = fbHard.sampleLinearPixel(x, 32);
+                REQUIRE(px.has_value());
+                const float lum = luminance(*px);
+                if (lum > 0.05f * litHardLum && lum < 0.95f * litHardLum) {
+                    ++hardPenumbraCount;
+                }
+            }
+            CHECK(hardPenumbraCount <= 1u);
+            CHECK(softPenumbraCount > hardPenumbraCount * 4u);
+        }
+
+        if (engines.size() > 1u) {
+            CHECK(computeNormalizedSrgbMaeVec(hardRgbas[0], hardRgbas[1]) < 0.01);
+            CHECK(std::abs(softScanlineMeans[0] - softScanlineMeans[1]) <
+                  std::max(softScanlineMeans[0], softScanlineMeans[1]) * 0.15f);
+        }
+    }
+
+    SECTION("SECTION 2 — Glossy Reflections & Frosted Glass") {
+        Scene scene;
+
+        Material glossyGround;
+        glossyGround.name = "Glossy Ground";
+        glossyGround.albedo = glm::vec3{0.0f};
+        glossyGround.specular = glm::vec3{0.0f};
+        glossyGround.reflectivity = 1.0f;
+        glossyGround.roughness = 0.35f;
+        glossyGround.metallic = 0.0f;
+        const auto groundId = scene.addMaterial(glossyGround);
+
+        Material brightSphereMat;
+        brightSphereMat.name = "Bright Emissive Sphere";
+        brightSphereMat.albedo = glm::vec3{1.0f};
+        brightSphereMat.emission = glm::vec3{2.0f, 2.0f, 2.0f};
+        const auto sphereMatId = scene.addMaterial(brightSphereMat);
+
+        scene.addObject(
+            PrimitiveType::Plane, "Glossy Floor",
+            Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{20.0f, 1.0f, 20.0f}},
+            groundId);
+        scene.addObject(
+            PrimitiveType::Sphere, "Reflected Sphere",
+            Transform{glm::vec3{0.0f, 2.0f, -4.0f}, glm::vec3{0.0f}, glm::vec3{2.0f, 2.0f, 2.0f}},
+            sphereMatId);
+
+        scene.renderCamera().position = glm::vec3{0.0f, 2.0f, 4.0f};
+        scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+        scene.renderCamera().fovYDeg = 40.0f;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+
+        RenderConfig cfg{};
+        cfg.width = 80;
+        cfg.height = 60;
+        cfg.samplesPerPixel = 16;
+        cfg.adaptiveSampling = false;
+        cfg.reconstructionFilter = ReconstructionFilter::Box;
+        cfg.maxDepth = 3;
+        cfg.ambientStrength = 0.0f;
+        cfg.useSkyGradient = false;
+        cfg.backgroundColor = glm::vec3{0.0f};
+        cfg.enableReflections = true;
+        cfg.acesToneMap = false;
+        cfg.threadCount = 4;
+
+        std::vector<std::vector<uint8_t>> crispRgbas(engines.size());
+        std::vector<float> glossyScanMeans(engines.size(), 0.0f);
+
+        for (size_t idx = 0; idx < engines.size(); ++idx) {
+            const std::string& engId = engines[idx];
+            INFO("Engine: " << engId);
+
+            // Crisp mirror mode: sharp step boundary at reflected sphere silhouette.
+            cfg.enableGlossyReflRefr = false;
+            Framebuffer fbCrisp;
+            renderWith(engId, snap, cfg, fbCrisp);
+
+            uint32_t wCrisp = 0u, hCrisp = 0u;
+            REQUIRE(fbCrisp.copyRgba8(crispRgbas[idx], wCrisp, hCrisp));
+            REQUIRE(wCrisp == cfg.width);
+            REQUIRE(hCrisp == cfg.height);
+
+            const auto crispCenter = fbCrisp.sampleLinearPixel(40, 30);
+            const auto crispOutside = fbCrisp.sampleLinearPixel(56, 30);
+            REQUIRE(crispCenter.has_value());
+            REQUIRE(crispOutside.has_value());
+            const float crispPeak = luminance(*crispCenter);
+            CHECK(crispPeak > 1.5f);
+            CHECK(luminance(*crispOutside) < 0.02f);
+
+            uint32_t crispTransition = 0u;
+            for (uint32_t x = 40u; x <= 75u; ++x) {
+                const auto px = fbCrisp.sampleLinearPixel(x, 30);
+                REQUIRE(px.has_value());
+                const float lum = luminance(*px);
+                if (lum > 0.05f * crispPeak && lum < 0.95f * crispPeak) {
+                    ++crispTransition;
+                }
+            }
+            CHECK(crispTransition <= 2u);
+
+            // Glossy reflection mode: blurred transition across boundary + luminance spread.
+            cfg.enableGlossyReflRefr = true;
+            Framebuffer fbGlossy;
+            renderWith(engId, snap, cfg, fbGlossy);
+
+            float glossyPeak = 0.0f;
+            double glossySum = 0.0;
+            double l1Diff = 0.0;
+            std::vector<float> glossyLums;
+            glossyLums.reserve(36u);
+            for (uint32_t x = 40u; x <= 75u; ++x) {
+                const auto pxG = fbGlossy.sampleLinearPixel(x, 30);
+                const auto pxC = fbCrisp.sampleLinearPixel(x, 30);
+                REQUIRE(pxG.has_value());
+                REQUIRE(pxC.has_value());
+                const float lumG = luminance(*pxG);
+                const float lumC = luminance(*pxC);
+                glossyLums.push_back(lumG);
+                glossyPeak = std::max(glossyPeak, lumG);
+                glossySum += static_cast<double>(lumG);
+                l1Diff += static_cast<double>(std::abs(lumG - lumC));
+            }
+            glossyScanMeans[idx] = static_cast<float>(glossySum / 36.0);
+            CHECK(glossyPeak > 0.05f);
+            CHECK(l1Diff > 0.5);
+
+            uint32_t glossyTransition = 0u;
+            double varianceSum = 0.0;
+            for (const float lumG : glossyLums) {
+                const double d =
+                    static_cast<double>(lumG) - static_cast<double>(glossyScanMeans[idx]);
+                varianceSum += d * d;
+                if (lumG > 0.05f * glossyPeak && lumG < 0.95f * glossyPeak) {
+                    ++glossyTransition;
+                }
+            }
+            CHECK(varianceSum / 36.0 > 1e-4);
+            CHECK(glossyTransition >= 4u);
+            CHECK(glossyTransition > crispTransition);
+        }
+
+        if (engines.size() > 1u) {
+            CHECK(computeNormalizedSrgbMaeVec(crispRgbas[0], crispRgbas[1]) < 0.01);
+            CHECK(std::abs(glossyScanMeans[0] - glossyScanMeans[1]) <
+                  std::max(glossyScanMeans[0], glossyScanMeans[1]) * 0.25f + 0.02f);
+        }
+    }
+
+    SECTION("SECTION 3 — Ray-Traced Ambient Occlusion (RTAO)") {
+        Scene scene;
+
+        Material matte;
+        matte.name = "Matte Plaster";
+        matte.albedo = glm::vec3{0.8f, 0.8f, 0.8f};
+        matte.specular = glm::vec3{0.0f};
+        matte.reflectivity = 0.0f;
+        const auto matteId = scene.addMaterial(matte);
+
+        // Ground plane at y = 0 and a unit cube resting directly on the floor at (0, 0.5, 0).
+        scene.addObject(
+            PrimitiveType::Plane, "Floor",
+            Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{20.0f, 1.0f, 20.0f}},
+            matteId);
+        scene.addObject(
+            PrimitiveType::Box, "Resting Cube",
+            Transform{glm::vec3{0.0f, 0.5f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.0f, 1.0f, 1.0f}},
+            matteId);
+
+        // Zero direct lights — illumination comes purely from ambient * RTAO.
+        scene.lights().clear();
+
+        // Camera at (0, 3.5, 5.0) looking at origin:
+        // - Strip x in [30..34], y = 36 hits floor at z ~= +0.64 m (14 cm in front of cube crease).
+        // - Patch x in [58..61], y in [31..33] hits open floor at x ~= +2.5 m (> 2.0 m from cube,
+        //   strictly beyond aoRadius = 1.5 m).
+        scene.renderCamera().position = glm::vec3{0.0f, 3.5f, 5.0f};
+        scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+        scene.renderCamera().fovYDeg = 50.0f;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+
+        RenderConfig cfg{};
+        cfg.width = 64;
+        cfg.height = 64;
+        cfg.samplesPerPixel = 8;
+        cfg.adaptiveSampling = false;
+        cfg.reconstructionFilter = ReconstructionFilter::Box;
+        cfg.maxDepth = 2;
+        cfg.ambientStrength = 0.25f;
+        cfg.useSkyGradient = false;
+        cfg.backgroundColor = glm::vec3{0.0f};
+        cfg.aoRadius = 1.5f;
+        cfg.aoStrength = 0.85f;
+        cfg.aoSamples = 4u;
+        cfg.acesToneMap = false;
+        cfg.threadCount = 4;
+
+        std::vector<float> creaseAoLums(engines.size(), 0.0f);
+        std::vector<float> openAoLums(engines.size(), 0.0f);
+
+        for (size_t idx = 0; idx < engines.size(); ++idx) {
+            const std::string& engId = engines[idx];
+            INFO("Engine: " << engId);
+
+            // RTAO disabled -> identical flat ambient on crease and open floor.
+            cfg.enableAmbientOcclusion = false;
+            Framebuffer fbAoOff;
+            renderWith(engId, snap, cfg, fbAoOff);
+            const float creaseOff = meanPatchLum(fbAoOff, 30u, 34u, 36u, 36u);
+            const float openOff = meanPatchLum(fbAoOff, 58u, 61u, 31u, 33u);
+            CHECK(openOff > 0.15f);
+            CHECK(creaseOff == Catch::Approx(openOff).margin(1e-3f));
+
+            // RTAO enabled -> crease next to cube is significantly darker than open floor.
+            cfg.enableAmbientOcclusion = true;
+            Framebuffer fbAoOn;
+            renderWith(engId, snap, cfg, fbAoOn);
+            const float creaseOn = meanPatchLum(fbAoOn, 30u, 34u, 36u, 36u);
+            const float openOn = meanPatchLum(fbAoOn, 58u, 61u, 31u, 33u);
+            creaseAoLums[idx] = creaseOn;
+            openAoLums[idx] = openOn;
+
+            CHECK(openOn == Catch::Approx(openOff).margin(0.02f));
+            CHECK(creaseOn < openOn * 0.85f);
+            CHECK(creaseOn < creaseOff * 0.85f);
+        }
+
+        if (engines.size() > 1u) {
+            CHECK(openAoLums[0] == Catch::Approx(openAoLums[1]).margin(0.02f));
+            CHECK(std::abs(creaseAoLums[0] - creaseAoLums[1]) <
+                  std::max(openAoLums[0], openAoLums[1]) * 0.12f);
+        }
+    }
+
+    SECTION("SECTION 4 — Single-Scattering Volumetric God-Rays") {
+        Scene scene;
+
+        Material pureBlack;
+        pureBlack.name = "Pure Black Wall";
+        pureBlack.albedo = glm::vec3{0.0f};
+        pureBlack.specular = glm::vec3{0.0f};
+        pureBlack.reflectivity = 0.0f;
+        pureBlack.roughness = 1.0f;
+        const auto blackId = scene.addMaterial(pureBlack);
+
+        // Pure black matte back wall at z = -4.0 gives every primary ray a finite, identical
+        // march interval with zero surface radiance contribution.
+        scene.addObject(
+            PrimitiveType::Box, "Dark Back Wall",
+            Transform{glm::vec3{0.0f, 0.0f, -4.5f}, glm::vec3{0.0f}, glm::vec3{30.0f, 20.0f, 1.0f}},
+            blackId);
+
+        // Opaque horizontal roof slab covering x in [-12.0, +1.8] at y = +2.0, casting a deep
+        // shadow volume across the entire left half of the room while leaving the right half open.
+        scene.addObject(
+            PrimitiveType::Box, "Roof Slab Blocker",
+            Transform{glm::vec3{-5.1f, 2.0f, 1.0f}, glm::vec3{0.0f}, glm::vec3{13.8f, 0.2f, 20.0f}},
+            blackId);
+
+        // Bright overhead Point light shining down past the roof opening into the right-side fog.
+        const auto lightId = scene.addLight(
+            LightType::Point, "Shaft Light",
+            Transform{glm::vec3{2.5f, 4.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+        scene.findLight(lightId)->color = glm::vec3{1.0f};
+        scene.findLight(lightId)->intensity = 80.0f;
+        scene.findLight(lightId)->radius = 0.0f;
+
+        // Camera looking sideways across the dark room below the roof slab.
+        scene.renderCamera().position = glm::vec3{0.0f, 0.0f, 6.0f};
+        scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+        scene.renderCamera().fovYDeg = 45.0f;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+
+        RenderConfig cfg{};
+        cfg.width = 64;
+        cfg.height = 48;
+        cfg.samplesPerPixel = 4;
+        cfg.adaptiveSampling = false;
+        cfg.reconstructionFilter = ReconstructionFilter::Box;
+        cfg.maxDepth = 2;
+        cfg.backgroundColor = glm::vec3{0.0f};
+        cfg.useSkyGradient = false;
+        cfg.ambientStrength = 0.0f;
+        cfg.enableShadows = true;
+        cfg.enableSoftShadows = false;
+        cfg.enableFog = true;
+        cfg.fogDensity = 0.08f;
+        cfg.fogColor = glm::vec3{0.0f};
+        cfg.fogAnisotropy = 0.55f;
+        cfg.fogScatterStrength = 2.0f;
+        cfg.fogSteps = 24u;
+        cfg.acesToneMap = false;
+        cfg.threadCount = 4;
+
+        std::vector<float> litVolLums(engines.size(), 0.0f);
+        std::vector<float> shadowedVolLums(engines.size(), 0.0f);
+
+        for (size_t idx = 0; idx < engines.size(); ++idx) {
+            const std::string& engId = engines[idx];
+            INFO("Engine: " << engId);
+
+            // Distance fog only (black fogColor, volumetric off) -> both sides remain black.
+            cfg.enableVolumetricFog = false;
+            Framebuffer fbVolOff;
+            renderWith(engId, snap, cfg, fbVolOff);
+            CHECK(meanPatchLum(fbVolOff, 10u, 14u, 22u, 26u) < 1e-3f);
+            CHECK(meanPatchLum(fbVolOff, 54u, 58u, 22u, 26u) < 1e-3f);
+
+            // Volumetric single-scattering enabled -> lit right shaft glows, shadowed left stays
+            // dark.
+            cfg.enableVolumetricFog = true;
+            Framebuffer fbVolOn;
+            renderWith(engId, snap, cfg, fbVolOn);
+
+            const float shadowedLum = meanPatchLum(fbVolOn, 10u, 14u, 22u, 26u);
+            const float litLum = meanPatchLum(fbVolOn, 54u, 58u, 22u, 26u);
+            shadowedVolLums[idx] = shadowedLum;
+            litVolLums[idx] = litLum;
+
+            CHECK(litLum > 0.02f);
+            CHECK(shadowedLum < litLum * 0.15f);
+        }
+
+        if (engines.size() > 1u) {
+            CHECK(std::abs(litVolLums[0] - litVolLums[1]) <
+                  std::max(litVolLums[0], litVolLums[1]) * 0.25f + 0.01f);
+            CHECK(std::abs(shadowedVolLums[0] - shadowedVolLums[1]) < 0.01f);
+        }
+    }
+
+    SECTION("SECTION 5 — Whitted Metal HW RT Multi-Mesh Parity") {
+        Scene scene;
+
+        Material groundMat;
+        groundMat.name = "Reflective Ground";
+        groundMat.albedo = glm::vec3{0.40f, 0.42f, 0.46f};
+        groundMat.specular = glm::vec3{0.3f};
+        groundMat.shininess = 64.0f;
+        groundMat.reflectivity = 0.35f;
+        const auto groundMatId = scene.addMaterial(groundMat);
+
+        Material redIcoMat;
+        redIcoMat.name = "Glossy Red Icosphere";
+        redIcoMat.albedo = glm::vec3{0.85f, 0.18f, 0.16f};
+        redIcoMat.specular = glm::vec3{0.6f};
+        redIcoMat.shininess = 64.0f;
+        redIcoMat.reflectivity = 0.25f;
+        const auto redIcoMatId = scene.addMaterial(redIcoMat);
+
+        Material goldIcoMat;
+        goldIcoMat.name = "Reflective Gold Icosphere";
+        goldIcoMat.albedo = glm::vec3{0.90f, 0.72f, 0.30f};
+        goldIcoMat.specular = glm::vec3{0.9f, 0.85f, 0.65f};
+        goldIcoMat.shininess = 128.0f;
+        goldIcoMat.reflectivity = 0.55f;
+        goldIcoMat.metallic = 0.7f;
+        const auto goldIcoMatId = scene.addMaterial(goldIcoMat);
+
+        Material blueCubeMat;
+        blueCubeMat.name = "Instanced Blue Cube";
+        blueCubeMat.albedo = glm::vec3{0.18f, 0.45f, 0.90f};
+        blueCubeMat.specular = glm::vec3{0.5f};
+        blueCubeMat.shininess = 48.0f;
+        blueCubeMat.reflectivity = 0.15f;
+        const auto blueCubeMatId = scene.addMaterial(blueCubeMat);
+
+        scene.addObject(
+            PrimitiveType::Plane, "Ground",
+            Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{20.0f, 1.0f, 20.0f}},
+            groundMatId);
+
+        // High-subdivision icosphere (1280 tris) and unit cube instanced across 9 mesh objects
+        // (10 total objects >= 8, exercising CPU TLAS BVH4 + BLAS4 and Metal HW RT TLAS/BLAS).
+        const auto icoMeshId = scene.addMesh(TriangleMesh::makeIcosphere(3));
+        const auto cubeMeshId = scene.addMesh(TriangleMesh::makeUnitCube());
+
+        scene.addMeshObject(
+            icoMeshId, "Red Icosphere",
+            Transform{glm::vec3{-1.6f, 0.9f, 0.0f}, glm::vec3{0.0f, 15.0f, 0.0f}, glm::vec3{1.6f}},
+            redIcoMatId);
+        scene.addMeshObject(icoMeshId, "Gold Icosphere",
+                            Transform{glm::vec3{1.5f, 0.85f, -0.4f}, glm::vec3{0.0f, -20.0f, 0.0f},
+                                      glm::vec3{1.5f}},
+                            goldIcoMatId);
+        scene.addMeshObject(
+            icoMeshId, "Hovering Shadow Icosphere",
+            Transform{glm::vec3{0.0f, 2.2f, -0.8f}, glm::vec3{0.0f}, glm::vec3{0.9f}},
+            blueCubeMatId);
+
+        const std::array<Transform, 6> cubeInstances = {{
+            {glm::vec3{-2.8f, 0.55f, -1.8f}, glm::vec3{0.0f, 30.0f, 0.0f},
+             glm::vec3{1.0f, 1.1f, 1.0f}},
+            {glm::vec3{2.8f, 0.60f, -1.8f}, glm::vec3{8.0f, -35.0f, 0.0f},
+             glm::vec3{0.9f, 1.2f, 0.9f}},
+            {glm::vec3{0.0f, 0.50f, 0.6f}, glm::vec3{0.0f, 45.0f, 0.0f},
+             glm::vec3{1.0f, 1.0f, 1.0f}},
+            {glm::vec3{-1.1f, 0.40f, 1.8f}, glm::vec3{0.0f, 18.0f, 0.0f},
+             glm::vec3{0.8f, 0.8f, 0.8f}},
+            {glm::vec3{1.2f, 0.45f, 1.6f}, glm::vec3{0.0f, -25.0f, 0.0f},
+             glm::vec3{0.9f, 0.9f, 0.9f}},
+            {glm::vec3{0.0f, 0.65f, -2.6f}, glm::vec3{-6.0f, 20.0f, 0.0f},
+             glm::vec3{1.2f, 1.3f, 1.0f}},
+        }};
+        for (size_t i = 0; i < cubeInstances.size(); ++i) {
+            scene.addMeshObject(cubeMeshId, "Cube Instance " + std::to_string(i), cubeInstances[i],
+                                blueCubeMatId);
+        }
+
+        const auto keyId = scene.addLight(
+            LightType::Point, "Key Point",
+            Transform{glm::vec3{3.0f, 6.0f, 4.5f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+        scene.findLight(keyId)->color = glm::vec3{1.0f, 0.97f, 0.92f};
+        scene.findLight(keyId)->intensity = 75.0f;
+        scene.findLight(keyId)->radius = 0.0f;
+
+        scene.renderCamera().position = glm::vec3{0.0f, 2.8f, 6.5f};
+        scene.renderCamera().target = glm::vec3{0.0f, 0.8f, -0.2f};
+        scene.renderCamera().fovYDeg = 42.0f;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+        REQUIRE(snap->meshes.size() == 2u);
+        REQUIRE(snap->objects.size() == 10u);
+
+        RenderConfig cfg{};
+        cfg.width = 160;
+        cfg.height = 100;
+        cfg.samplesPerPixel = 4;
+        cfg.adaptiveSampling = false;
+        cfg.reconstructionFilter = ReconstructionFilter::Box;
+        cfg.maxDepth = 4;
+        cfg.enableShadows = true;
+        cfg.enableReflections = true;
+        cfg.enableSoftShadows = false;
+        cfg.enableGlossyReflRefr = false;
+        cfg.enableAmbientOcclusion = false;
+        cfg.enableVolumetricFog = false;
+        cfg.useBvh = true;
+        cfg.threadCount = 4;
+
+        Framebuffer fbCpu;
+        renderWith("whitted_cpu", snap, cfg, fbCpu);
+        CHECK(meanPatchLum(fbCpu, 0u, cfg.width - 1u, 0u, cfg.height - 1u) > 0.05f);
+
+        if (engines.size() > 1u) {
+            Framebuffer fbGpu;
+            renderWith("whitted_metal_gpu", snap, cfg, fbGpu);
+            const double mae = computeNormalizedSrgbMae(fbCpu, fbGpu);
+            CHECK(mae < 0.015);
+        }
+    }
+}

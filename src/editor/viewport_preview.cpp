@@ -411,6 +411,11 @@ void ViewportPreview::launchRender(const scene::Scene& scene, uint64_t sceneVers
         } else {
             cfg.samplesPerPixel = gpu ? 2u : 1u;
             cfg.maxDepth = gpu ? 4u : 3u;
+            // Keep interactive 1-2 spp Whitted draft passes noise-free & instant while dragging.
+            cfg.enableSoftShadows = false;
+            cfg.enableGlossyReflRefr = false;
+            cfg.enableAmbientOcclusion = false;
+            cfg.enableVolumetricFog = false;
         }
     } else {
         const float resScale = std::clamp(previewSettings.resolutionScale, 0.25f, 1.0f);

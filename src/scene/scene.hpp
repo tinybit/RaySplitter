@@ -82,6 +82,19 @@ struct RenderSettings {
     bool acesToneMap = true;
     uint32_t threadCount = 0; // 0 = auto (hardware_concurrency)
 
+    // Distributed Ray Tracing (Cook-Porter-Carpenter 1984) — Whitted-only controls keeping
+    // Whitted cleanly distinct from multi-bounce Path Tracing (zero diffuse GI recursion).
+    bool enableSoftShadows = true;       // Jitter shadow rays over light radius / area / sun disk
+    bool enableGlossyReflRefr = false;   // Roughness-distributed reflection & frosted glass cones
+    bool enableAmbientOcclusion = false; // Short-range ray-traced contact AO (no diffuse bounces)
+    float aoRadius = 1.5f;               // [0.05, 50] meters
+    float aoStrength = 0.65f;            // [0, 1] ambient occlusion darkening weight
+    uint32_t aoSamples = 2u;             // [1, 16] hemisphere occlusion rays per primary hit
+    bool enableVolumetricFog = false;    // Single-scattering god-rays along primary fog rays
+    float fogAnisotropy = 0.55f;         // [-0.9, 0.9] Henyey-Greenstein phase asymmetry g
+    float fogScatterStrength = 1.0f;     // [0, 10] volumetric in-scattering radiance multiplier
+    uint32_t fogSteps = 24u;             // [4, 128] stratified ray-march steps per primary ray
+
     // Epic 4 Monte Carlo PBR Path Tracer controls (optional with safe defaults for v1-v3 JSON)
     uint32_t pathTracerBounces = 8;
     uint32_t russianRouletteDepth = 3;

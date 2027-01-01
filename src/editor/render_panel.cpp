@@ -643,6 +643,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
     const std::string_view activeEngineId = selectedEngineId();
     const bool isPathTracer = activeEngineId.starts_with("pathtracer_");
     const bool isWhittedMetal = (activeEngineId == "whitted_metal_gpu");
+    const bool rendering = isRendering();
 
     // Maintain minAdaptiveSamples invariant cleanly whenever adaptive sampling is active
     // (including when switching from Path Tracer back to Whitted with spp == 1).
@@ -1659,6 +1660,203 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
 
             ImGui::EndTable();
         }
+
+        if (!isPathTracer) {
+            ImGui::Spacing();
+            ImGui::SeparatorText("Distributed Ray Tracing (1984)");
+            ImGui::BeginDisabled(rendering);
+
+            const bool isClassicPreset = !rs.enableSoftShadows && !rs.enableGlossyReflRefr &&
+                                         !rs.enableAmbientOcclusion && !rs.enableVolumetricFog;
+            const bool isDistributedPreset =
+                rs.enableSoftShadows && rs.enableGlossyReflRefr && rs.enableAmbientOcclusion;
+            const float btnSpacing = ImGui::GetStyle().ItemSpacing.x;
+            const float halfWidth =
+                std::max(1.0f, (ImGui::GetContentRegionAvail().x - btnSpacing) * 0.5f);
+
+            auto drawPresetButton = [](const char* label, bool active, float width) -> bool {
+                if (active) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.82f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
+                                          ImVec4(0.28f, 0.54f, 0.90f, 1.0f));
+                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.40f, 0.74f, 1.0f));
+                }
+                const bool clicked = ImGui::Button(label, ImVec2(width, 0.0f));
+                if (active) {
+                    ImGui::PopStyleColor(3);
+                }
+                return clicked;
+            };
+
+            if (drawPresetButton("Classic (1979)", isClassicPreset, halfWidth)) {
+                flushPendingUndo(scene, undoStack);
+                if (rs.enableSoftShadows || rs.enableGlossyReflRefr || rs.enableAmbientOcclusion ||
+                    rs.enableVolumetricFog) {
+                    undoStack.pushUndoState(scene, "Apply Classic (1979) Whitted Preset");
+                    rs.enableSoftShadows = false;
+                    rs.enableGlossyReflRefr = false;
+                    rs.enableAmbientOcclusion = false;
+                    rs.enableVolumetricFog = false;
+                    mutated = true;
+                }
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled |
+                                     ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip("Pure deterministic Turner Whitted (1979) mode: crisp hard "
+                                  "shadows, mirror reflections, and clear glass.");
+            }
+
+            ImGui::SameLine();
+            if (drawPresetButton("Distributed (1984)", isDistributedPreset, halfWidth)) {
+                flushPendingUndo(scene, undoStack);
+                if (!rs.enableSoftShadows || !rs.enableGlossyReflRefr ||
+                    !rs.enableAmbientOcclusion) {
+                    undoStack.pushUndoState(scene, "Apply Distributed (1984) Whitted Preset");
+                    rs.enableSoftShadows = true;
+                    rs.enableGlossyReflRefr = true;
+                    rs.enableAmbientOcclusion = true;
+                    mutated = true;
+                }
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled |
+                                     ImGuiHoveredFlags_DelayShort)) {
+                ImGui::SetTooltip("Cook-Porter-Carpenter (1984) distributed ray tracing: soft "
+                                  "shadows, glossy reflections/frosted glass, and RTAO.");
+            }
+
+            ImGui::Spacing();
+
+            {
+                bool softShadows = rs.enableSoftShadows;
+                if (ImGui::Checkbox("Soft Shadows (Umbra / Penumbra)", &softShadows)) {
+                    flushPendingUndo(scene, undoStack);
+                    undoStack.pushUndoState(scene, softShadows ? "Enable Soft Shadows"
+                                                               : "Disable Soft Shadows");
+                    rs.enableSoftShadows = softShadows;
+                    mutated = true;
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled |
+                                         ImGuiHoveredFlags_DelayShort)) {
+                    ImGui::SetTooltip(
+                        "Jitter shadow rays over light radius, area softbox, or sun disk (Cook "
+                        "1984). Uses crisp hard shadows when off or spp = 1.");
+                }
+            }
+
+            {
+                bool glossy = rs.enableGlossyReflRefr;
+                if (ImGui::Checkbox("Glossy Reflections & Frosted Glass", &glossy)) {
+                    flushPendingUndo(scene, undoStack);
+                    undoStack.pushUndoState(scene, glossy ? "Enable Glossy Reflections & Glass"
+                                                          : "Disable Glossy Reflections & Glass");
+                    rs.enableGlossyReflRefr = glossy;
+                    mutated = true;
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled |
+                                         ImGuiHoveredFlags_DelayShort)) {
+                    ImGui::SetTooltip(
+                        "Perturb reflection and refraction rays by material roughness without "
+                        "diffuse GI bounces.");
+                }
+            }
+
+            {
+                bool ao = rs.enableAmbientOcclusion;
+                if (ImGui::Checkbox("Ambient Occlusion (RTAO)", &ao)) {
+                    flushPendingUndo(scene, undoStack);
+                    undoStack.pushUndoState(scene, ao ? "Enable Ambient Occlusion"
+                                                      : "Disable Ambient Occlusion");
+                    rs.enableAmbientOcclusion = ao;
+                    mutated = true;
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled |
+                                         ImGuiHoveredFlags_DelayShort)) {
+                    ImGui::SetTooltip(
+                        "Local short-range hemisphere contact shadows (no multi-bounce GI).");
+                }
+            }
+
+            if (rs.enableAmbientOcclusion) {
+                const float indentPx = std::round(14.0f * uiScale);
+                ImGui::Indent(indentPx);
+                if (beginPropertyTable("##WhittedAoProps")) {
+                    propertyRow("AO Radius", "Hemisphere occlusion search distance in meters");
+                    {
+                        const float prevRadius = rs.aoRadius;
+                        float radius = sanitizeClampedFloat(rs.aoRadius, 0.05f, 50.0f, 1.5f);
+                        const bool edited =
+                            ImGui::DragFloat("##AoRadius", &radius, 0.05f, 0.05f, 50.0f, "%.2f m",
+                                             ImGuiSliderFlags_AlwaysClamp);
+                        bool changed = false;
+                        if (edited) {
+                            const float sanitized =
+                                sanitizeClampedFloat(radius, 0.05f, 50.0f, prevRadius);
+                            if (sanitized != rs.aoRadius) {
+                                rs.aoRadius = sanitized;
+                                changed = true;
+                                mutated = true;
+                            }
+                        }
+                        trackLazyOptionUndo(scene, changed, undoStack, "Edit AO Radius",
+                                            [prevRadius](scene::Scene& snap) {
+                                                snap.renderSettings().aoRadius = prevRadius;
+                                            });
+                    }
+
+                    propertyRow("AO Strength",
+                                "Ambient occlusion darkening weight (0 = none, 1 = full)");
+                    {
+                        const float prevStrength = rs.aoStrength;
+                        float strength = sanitizeClampedFloat(rs.aoStrength, 0.0f, 1.0f, 0.65f);
+                        const bool edited =
+                            ImGui::SliderFloat("##AoStrength", &strength, 0.0f, 1.0f, "%.2f",
+                                               ImGuiSliderFlags_AlwaysClamp);
+                        bool changed = false;
+                        if (edited) {
+                            const float sanitized =
+                                sanitizeClampedFloat(strength, 0.0f, 1.0f, prevStrength);
+                            if (sanitized != rs.aoStrength) {
+                                rs.aoStrength = sanitized;
+                                changed = true;
+                                mutated = true;
+                            }
+                        }
+                        trackLazyOptionUndo(scene, changed, undoStack, "Edit AO Strength",
+                                            [prevStrength](scene::Scene& snap) {
+                                                snap.renderSettings().aoStrength = prevStrength;
+                                            });
+                    }
+
+                    propertyRow("AO Samples",
+                                "Number of cosine-weighted hemisphere AO rays per primary hit");
+                    {
+                        const uint32_t prevSamples = rs.aoSamples;
+                        int samples = std::clamp(static_cast<int>(rs.aoSamples), 1, 16);
+                        const bool edited = ImGui::SliderInt("##AoSamples", &samples, 1, 16, "%d",
+                                                             ImGuiSliderFlags_AlwaysClamp);
+                        bool changed = false;
+                        if (edited) {
+                            const uint32_t clamped =
+                                static_cast<uint32_t>(std::clamp(samples, 1, 16));
+                            if (clamped != rs.aoSamples) {
+                                rs.aoSamples = clamped;
+                                changed = true;
+                                mutated = true;
+                            }
+                        }
+                        trackLazyOptionUndo(scene, changed, undoStack, "Edit AO Samples",
+                                            [prevSamples](scene::Scene& snap) {
+                                                snap.renderSettings().aoSamples = prevSamples;
+                                            });
+                    }
+
+                    ImGui::EndTable();
+                }
+                ImGui::Unindent(indentPx);
+            }
+
+            ImGui::EndDisabled();
+        }
         ImGui::Spacing();
     }
 
@@ -1721,6 +1919,112 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             ImGui::EndDisabled();
 
             ImGui::EndTable();
+        }
+
+        if (!isPathTracer && rs.enableFog) {
+            ImGui::BeginDisabled(rendering);
+            ImGui::Spacing();
+            {
+                bool volFog = rs.enableVolumetricFog;
+                if (ImGui::Checkbox("Volumetric God-Rays", &volFog)) {
+                    flushPendingUndo(scene, undoStack);
+                    undoStack.pushUndoState(scene, volFog ? "Enable Volumetric God-Rays"
+                                                          : "Disable Volumetric God-Rays");
+                    rs.enableVolumetricFog = volFog;
+                    mutated = true;
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled |
+                                         ImGuiHoveredFlags_DelayShort)) {
+                    ImGui::SetTooltip(
+                        "Single-scattering primary-ray march through fog for dramatic light "
+                        "shafts.");
+                }
+            }
+
+            if (rs.enableVolumetricFog) {
+                const float indentPx = std::round(14.0f * uiScale);
+                const float volLabelW = std::round(118.0f * uiScale);
+                ImGui::Indent(indentPx);
+                if (beginPropertyTable("##VolumetricFogProps", volLabelW)) {
+                    propertyRow("Anisotropy (g)",
+                                "Henyey-Greenstein phase asymmetry (-0.9 back-scatter, 0 "
+                                "isotropic, +0.9 forward-scatter)");
+                    {
+                        const float prevAniso = rs.fogAnisotropy;
+                        float aniso = sanitizeClampedFloat(rs.fogAnisotropy, -0.90f, 0.90f, 0.55f);
+                        const bool edited =
+                            ImGui::SliderFloat("##FogAnisotropy", &aniso, -0.90f, 0.90f, "%.2f",
+                                               ImGuiSliderFlags_AlwaysClamp);
+                        bool changed = false;
+                        if (edited) {
+                            const float sanitized =
+                                sanitizeClampedFloat(aniso, -0.90f, 0.90f, prevAniso);
+                            if (sanitized != rs.fogAnisotropy) {
+                                rs.fogAnisotropy = sanitized;
+                                changed = true;
+                                mutated = true;
+                            }
+                        }
+                        trackLazyOptionUndo(scene, changed, undoStack, "Edit Fog Anisotropy",
+                                            [prevAniso](scene::Scene& snap) {
+                                                snap.renderSettings().fogAnisotropy = prevAniso;
+                                            });
+                    }
+
+                    propertyRow("Scatter Strength",
+                                "Volumetric single-scattering light shaft intensity multiplier");
+                    {
+                        const float prevScatter = rs.fogScatterStrength;
+                        float scatter =
+                            sanitizeClampedFloat(rs.fogScatterStrength, 0.0f, 5.0f, 1.0f);
+                        const bool edited =
+                            ImGui::SliderFloat("##FogScatterStrength", &scatter, 0.0f, 5.0f, "%.2f",
+                                               ImGuiSliderFlags_AlwaysClamp);
+                        bool changed = false;
+                        if (edited) {
+                            const float sanitized =
+                                sanitizeClampedFloat(scatter, 0.0f, 5.0f, prevScatter);
+                            if (sanitized != rs.fogScatterStrength) {
+                                rs.fogScatterStrength = sanitized;
+                                changed = true;
+                                mutated = true;
+                            }
+                        }
+                        trackLazyOptionUndo(scene, changed, undoStack, "Edit Fog Scatter Strength",
+                                            [prevScatter](scene::Scene& snap) {
+                                                snap.renderSettings().fogScatterStrength =
+                                                    prevScatter;
+                                            });
+                    }
+
+                    propertyRow("March Steps",
+                                "Number of stratified ray-march steps per primary ray (4-128)");
+                    {
+                        const uint32_t prevSteps = rs.fogSteps;
+                        int steps = std::clamp(static_cast<int>(rs.fogSteps), 4, 128);
+                        const bool edited = ImGui::SliderInt("##FogSteps", &steps, 4, 128, "%d",
+                                                             ImGuiSliderFlags_AlwaysClamp);
+                        bool changed = false;
+                        if (edited) {
+                            const uint32_t clamped =
+                                static_cast<uint32_t>(std::clamp(steps, 4, 128));
+                            if (clamped != rs.fogSteps) {
+                                rs.fogSteps = clamped;
+                                changed = true;
+                                mutated = true;
+                            }
+                        }
+                        trackLazyOptionUndo(scene, changed, undoStack, "Edit Fog March Steps",
+                                            [prevSteps](scene::Scene& snap) {
+                                                snap.renderSettings().fogSteps = prevSteps;
+                                            });
+                    }
+
+                    ImGui::EndTable();
+                }
+                ImGui::Unindent(indentPx);
+            }
+            ImGui::EndDisabled();
         }
         ImGui::Spacing();
     }
