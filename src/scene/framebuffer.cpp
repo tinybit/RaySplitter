@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <utility>
 
 namespace rs::scene {
 
@@ -170,6 +171,11 @@ void Framebuffer::clear(const glm::vec3& linearColor, float exposure, bool acesT
     for (size_t i = 0; i < pixelCount; ++i) {
         std::memcpy(dst + i * 4u, &packed, sizeof(packed));
     }
+    m_auxAlbedo.clear();
+    m_auxNormal.clear();
+    m_auxVariance.clear();
+    m_hasAuxBuffers.store(false, std::memory_order_release);
+    m_hasAuxVariance.store(false, std::memory_order_release);
     markAllDirtyLocked();
     bumpRevision();
 }
@@ -190,6 +196,11 @@ void Framebuffer::resizeAndClear(uint32_t width, uint32_t height, const glm::vec
             for (size_t i = 0; i < pixelCount; ++i) {
                 std::memcpy(dst + i * 4u, &packed, sizeof(packed));
             }
+            m_auxAlbedo.clear();
+            m_auxNormal.clear();
+            m_auxVariance.clear();
+            m_hasAuxBuffers.store(false, std::memory_order_release);
+            m_hasAuxVariance.store(false, std::memory_order_release);
             markAllDirtyLocked();
             bumpRevision();
             return;
@@ -215,6 +226,14 @@ void Framebuffer::resizeAndClear(uint32_t width, uint32_t height, const glm::vec
     m_height = height;
     m_linearRgb = std::move(newLinear);
     m_rgba8 = std::move(newRgba8);
+    m_auxAlbedo.clear();
+    m_auxAlbedo.shrink_to_fit();
+    m_auxNormal.clear();
+    m_auxNormal.shrink_to_fit();
+    m_auxVariance.clear();
+    m_auxVariance.shrink_to_fit();
+    m_hasAuxBuffers.store(false, std::memory_order_release);
+    m_hasAuxVariance.store(false, std::memory_order_release);
     markAllDirtyLocked();
     bumpRevision();
 }
@@ -369,6 +388,151 @@ void Framebuffer::writePreResolvedStrip(uint32_t y0, uint32_t stripHeight,
     bumpRevision();
 }
 
+void Framebuffer::clearAuxBuffers() {
+    auto guard = m_gate.lockExclusive();
+    m_auxAlbedo.clear();
+    m_auxNormal.clear();
+    m_auxVariance.clear();
+    m_hasAuxBuffers.store(false, std::memory_order_release);
+    m_hasAuxVariance.store(false, std::memory_order_release);
+}
+
+void Framebuffer::ensureAuxAllocated(bool needVariance) {
+    auto guard = m_gate.lockExclusive();
+    if (m_width == 0u || m_height == 0u) {
+        return;
+    }
+    const size_t pixelCount = static_cast<size_t>(m_width) * static_cast<size_t>(m_height);
+    if (!m_hasAuxBuffers.load(std::memory_order_relaxed) || m_auxAlbedo.size() != pixelCount ||
+        m_auxNormal.size() != pixelCount) {
+        m_auxAlbedo.assign(pixelCount, glm::vec3{0.0f});
+        m_auxNormal.assign(pixelCount, glm::vec3{0.0f});
+        m_hasAuxBuffers.store(true, std::memory_order_release);
+    }
+    if (needVariance &&
+        (!m_hasAuxVariance.load(std::memory_order_relaxed) || m_auxVariance.size() != pixelCount)) {
+        m_auxVariance.assign(pixelCount, -1.0f);
+        m_hasAuxVariance.store(true, std::memory_order_release);
+    }
+}
+
+void Framebuffer::writeAuxTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uint32_t tileHeight,
+                               std::span<const glm::vec3> albedoTile,
+                               std::span<const glm::vec3> normalTile,
+                               std::span<const float> varianceTile) {
+    if (tileWidth == 0u || tileHeight == 0u || albedoTile.empty() || normalTile.empty()) {
+        return;
+    }
+
+    const bool hasVar = !varianceTile.empty();
+    const size_t tileCount =
+        std::min({albedoTile.size(), normalTile.size(),
+                  static_cast<size_t>(tileWidth) * static_cast<size_t>(tileHeight)});
+
+    if (!m_hasAuxBuffers.load(std::memory_order_acquire) ||
+        (hasVar && !m_hasAuxVariance.load(std::memory_order_acquire))) {
+        ensureAuxAllocated(hasVar);
+    }
+
+    for (;;) {
+        {
+            auto guard = m_gate.lockShared();
+            if (m_width == 0u || m_height == 0u || x0 >= m_width || y0 >= m_height) {
+                return;
+            }
+            const size_t fbPixelCount =
+                static_cast<size_t>(m_width) * static_cast<size_t>(m_height);
+            const bool auxReady = m_hasAuxBuffers.load(std::memory_order_acquire) &&
+                                  m_auxAlbedo.size() >= fbPixelCount &&
+                                  m_auxNormal.size() >= fbPixelCount;
+            const bool varReady = !hasVar || (m_hasAuxVariance.load(std::memory_order_acquire) &&
+                                              m_auxVariance.size() >= fbPixelCount);
+            if (auxReady && varReady) {
+                const uint32_t copyWidth = std::min(tileWidth, m_width - x0);
+                const uint32_t copyHeight = std::min(tileHeight, m_height - y0);
+
+                for (uint32_t ty = 0u; ty < copyHeight; ++ty) {
+                    const size_t tileRowOffset =
+                        static_cast<size_t>(ty) * static_cast<size_t>(tileWidth);
+                    if (tileRowOffset >= tileCount) {
+                        break;
+                    }
+                    const size_t maxCols =
+                        std::min(static_cast<size_t>(copyWidth), tileCount - tileRowOffset);
+                    const size_t fbRowOffset =
+                        static_cast<size_t>(y0 + ty) * static_cast<size_t>(m_width) +
+                        static_cast<size_t>(x0);
+                    std::memcpy(&m_auxAlbedo[fbRowOffset], &albedoTile[tileRowOffset],
+                                maxCols * sizeof(glm::vec3));
+                    std::memcpy(&m_auxNormal[fbRowOffset], &normalTile[tileRowOffset],
+                                maxCols * sizeof(glm::vec3));
+                    if (hasVar && tileRowOffset < varianceTile.size()) {
+                        const size_t varCols =
+                            std::min(maxCols, varianceTile.size() - tileRowOffset);
+                        std::memcpy(&m_auxVariance[fbRowOffset], &varianceTile[tileRowOffset],
+                                    varCols * sizeof(float));
+                    }
+                }
+                return;
+            }
+        }
+        ensureAuxAllocated(hasVar);
+    }
+}
+
+void Framebuffer::writeAuxStrip(uint32_t y0, uint32_t stripHeight,
+                                std::span<const glm::vec3> albedoStrip,
+                                std::span<const glm::vec3> normalStrip,
+                                std::span<const float> varianceStrip) {
+    if (stripHeight == 0u || albedoStrip.empty() || normalStrip.empty()) {
+        return;
+    }
+
+    const bool hasVar = !varianceStrip.empty();
+    if (!m_hasAuxBuffers.load(std::memory_order_acquire) ||
+        (hasVar && !m_hasAuxVariance.load(std::memory_order_acquire))) {
+        ensureAuxAllocated(hasVar);
+    }
+
+    for (;;) {
+        {
+            auto guard = m_gate.lockShared();
+            if (m_width == 0u || m_height == 0u || y0 >= m_height) {
+                return;
+            }
+            const size_t fbPixelCount =
+                static_cast<size_t>(m_width) * static_cast<size_t>(m_height);
+            const bool auxReady = m_hasAuxBuffers.load(std::memory_order_acquire) &&
+                                  m_auxAlbedo.size() >= fbPixelCount &&
+                                  m_auxNormal.size() >= fbPixelCount;
+            const bool varReady = !hasVar || (m_hasAuxVariance.load(std::memory_order_acquire) &&
+                                              m_auxVariance.size() >= fbPixelCount);
+            if (auxReady && varReady) {
+                const uint32_t copyRows = std::min(stripHeight, m_height - y0);
+                const size_t stripPixels =
+                    static_cast<size_t>(copyRows) * static_cast<size_t>(m_width);
+                if (albedoStrip.size() < stripPixels || normalStrip.size() < stripPixels) {
+                    return;
+                }
+
+                const size_t dstPixelOffset =
+                    static_cast<size_t>(y0) * static_cast<size_t>(m_width);
+                std::memcpy(m_auxAlbedo.data() + dstPixelOffset, albedoStrip.data(),
+                            stripPixels * sizeof(glm::vec3));
+                std::memcpy(m_auxNormal.data() + dstPixelOffset, normalStrip.data(),
+                            stripPixels * sizeof(glm::vec3));
+                if (hasVar) {
+                    const size_t varPixels = std::min(stripPixels, varianceStrip.size());
+                    std::memcpy(m_auxVariance.data() + dstPixelOffset, varianceStrip.data(),
+                                varPixels * sizeof(float));
+                }
+                return;
+            }
+        }
+        ensureAuxAllocated(hasVar);
+    }
+}
+
 void Framebuffer::resolveToRgba8(float exposure, bool acesToneMap) {
     auto guard = m_gate.lockExclusive();
     const float safeExposure = sanitizeExposure(exposure);
@@ -432,126 +596,514 @@ void Framebuffer::applyEdgePreservingDenoise(float exposure, bool acesToneMap, u
         return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
     };
 
+    auto mapPerceptualLum = [](float lum) noexcept -> float {
+        const float safeL = sanitizeNonNegative(lum);
+        return std::sqrt(safeL / (1.0f + safeL));
+    };
+
+    auto mapPerceptualRgb = [](const glm::vec3& c) noexcept -> glm::vec3 {
+        const glm::vec3 r = c / (glm::vec3{1.0f} + c);
+        return glm::vec3{std::sqrt(r.r), std::sqrt(r.g), std::sqrt(r.b)};
+    };
+
+    auto normalWeight32 = [](const glm::vec3& nC, const glm::vec3& nN) noexcept -> float {
+        const float d = std::max(0.0f, glm::dot(nC, nN));
+        const float d2 = d * d;
+        const float d4 = d2 * d2;
+        const float d8 = d4 * d4;
+        const float d16 = d8 * d8;
+        return d16 * d16;
+    };
+
     std::vector<glm::vec3> raw(pixelCount);
     for (size_t i = 0; i < pixelCount; ++i) {
         raw[i] = sanitizeLinearRgb(m_linearRgb[i]);
     }
 
-    // Step 1: 3x3 isolated firefly outlier despeckler.
-    // A pure bilateral filter leaves isolated single-pixel Monte Carlo spikes untouched because
-    // all 8 neighbors have huge color distance (weight ~ 0). Clamping pixels whose luminance
-    // exceeds both the 2nd-brightest and median 8-neighbor luminance suppresses 1-pixel fireflies
-    // completely without touching real multi-pixel edges or specular highlights.
-    std::vector<glm::vec3> src(pixelCount);
-    const int64_t maxX = static_cast<int64_t>(width) - 1;
-    const int64_t maxY = static_cast<int64_t>(height) - 1;
+    const bool useGuides = m_hasAuxBuffers.load(std::memory_order_acquire) &&
+                           m_auxAlbedo.size() >= pixelCount && m_auxNormal.size() >= pixelCount;
+    const bool useVariance = useGuides && m_hasAuxVariance.load(std::memory_order_acquire) &&
+                             m_auxVariance.size() >= pixelCount;
 
-    runRowRange([&](size_t yBegin, size_t yEnd) {
-        std::array<float, 8> neighLums{};
-        for (size_t y = yBegin; y < yEnd; ++y) {
-            const int64_t iy = static_cast<int64_t>(y);
-            const size_t rowBase = y * width;
-            for (size_t x = 0; x < width; ++x) {
-                const int64_t ix = static_cast<int64_t>(x);
-                const size_t centerIdx = rowBase + x;
-                const glm::vec3 center = raw[centerIdx];
-                const float centerLum = luminanceOf(center);
-
-                size_t k = 0;
-                for (int dy = -1; dy <= 1; ++dy) {
-                    const size_t ny =
-                        static_cast<size_t>(std::clamp<int64_t>(iy + dy, 0, maxY)) * width;
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        if (dx == 0 && dy == 0) {
-                            continue;
-                        }
-                        const size_t nx =
-                            static_cast<size_t>(std::clamp<int64_t>(ix + dx, 0, maxX));
-                        neighLums[k++] = luminanceOf(raw[ny + nx]);
-                    }
-                }
-                std::sort(neighLums.begin(), neighLums.end());
-                const float medianLum = 0.5f * (neighLums[3] + neighLums[4]);
-                const float secondMaxLum = neighLums[6];
-                const float spikeThreshold =
-                    std::max(1.65f * secondMaxLum, 2.5f * medianLum) + 0.04f;
-                if (centerLum > spikeThreshold && centerLum > 1e-6f) {
-                    const float targetLum = std::max(1.25f * secondMaxLum, 1.4f * medianLum);
-                    src[centerIdx] = center * (targetLum / centerLum);
-                } else {
-                    src[centerIdx] = center;
-                }
-            }
-        }
-    });
-
-    // Step 2: Multithreaded 5x5 B3-spline A-Trous edge-preserving bilateral filter using
-    // perceptual sqrt-Reinhard edge-stopping (preserves midtone/dark silhouette edges sharply
-    // while smoothing Monte Carlo variance on flat/gradient surfaces).
-    std::vector<glm::vec3> dst(pixelCount);
-    std::vector<glm::vec3> mapped(pixelCount);
-
-    const float safeStrength = std::isfinite(strength) ? std::clamp(strength, 0.25f, 3.0f) : 1.0f;
-    float sigmaC = 0.065f * safeStrength;
-    for (uint32_t pass = 0u; pass < passCount; ++pass) {
+    std::vector<glm::vec3> guideAlbedo;
+    std::vector<glm::vec3> guideNormal;
+    std::vector<uint8_t> hasNormal;
+    if (useGuides) {
+        guideAlbedo.resize(pixelCount);
+        guideNormal.resize(pixelCount);
+        hasNormal.resize(pixelCount, 0u);
         runRowRange([&](size_t yBegin, size_t yEnd) {
             for (size_t y = yBegin; y < yEnd; ++y) {
                 const size_t rowBase = y * width;
                 for (size_t x = 0; x < width; ++x) {
-                    const glm::vec3& c = src[rowBase + x];
-                    const glm::vec3 r = c / (glm::vec3{1.0f} + c);
-                    mapped[rowBase + x] = glm::vec3{std::sqrt(r.r), std::sqrt(r.g), std::sqrt(r.b)};
+                    const size_t idx = rowBase + x;
+                    const glm::vec3 safeA = glm::clamp(sanitizeLinearRgb(m_auxAlbedo[idx]),
+                                                       glm::vec3{0.0f}, glm::vec3{1.0f});
+                    guideAlbedo[idx] =
+                        glm::vec3{std::sqrt(safeA.r), std::sqrt(safeA.g), std::sqrt(safeA.b)};
+
+                    const glm::vec3 n = m_auxNormal[idx];
+                    const bool finiteN =
+                        std::isfinite(n.x) && std::isfinite(n.y) && std::isfinite(n.z);
+                    const float lenSq = finiteN ? glm::dot(n, n) : 0.0f;
+                    if (finiteN && std::isfinite(lenSq) && lenSq > 1e-6f) {
+                        guideNormal[idx] = n * (1.0f / std::sqrt(lenSq));
+                        hasNormal[idx] = 1u;
+                    } else {
+                        guideNormal[idx] = glm::vec3{0.0f};
+                        hasNormal[idx] = 0u;
+                    }
                 }
             }
         });
+    }
 
-        const int64_t step = int64_t{1} << static_cast<int>(pass);
-        const float invTwoSigmaSq = 1.0f / (2.0f * sigmaC * sigmaC);
+    // Step 1: Variance-aware 3x3 isolated firefly outlier despeckler.
+    // A pure bilateral filter leaves isolated single-pixel Monte Carlo spikes untouched because
+    // all 8 neighbors have huge color distance (weight ~ 0). When G-Buffer guides are available,
+    // restrict comparisons to same-surface compatible neighbors and raise the threshold on
+    // deeply converged low-variance pixels so crisp 1-pixel specular glints are preserved.
+    std::vector<glm::vec3> src(pixelCount);
+    const int64_t maxX = static_cast<int64_t>(width) - 1;
+    const int64_t maxY = static_cast<int64_t>(height) - 1;
 
+    if (useGuides) {
         runRowRange([&](size_t yBegin, size_t yEnd) {
+            std::array<float, 8> neighLums{};
             for (size_t y = yBegin; y < yEnd; ++y) {
                 const int64_t iy = static_cast<int64_t>(y);
-                std::array<size_t, 5> rowBases{};
-                for (int ky = -2; ky <= 2; ++ky) {
-                    const int64_t ny =
-                        std::clamp<int64_t>(iy + static_cast<int64_t>(ky) * step, 0, maxY);
-                    rowBases[static_cast<size_t>(ky + 2)] = static_cast<size_t>(ny) * width;
-                }
-
-                const size_t centerRowBase = y * width;
+                const size_t rowBase = y * width;
                 for (size_t x = 0; x < width; ++x) {
                     const int64_t ix = static_cast<int64_t>(x);
-                    const size_t centerIdx = centerRowBase + x;
-                    const glm::vec3 centerMapped = mapped[centerIdx];
+                    const size_t centerIdx = rowBase + x;
+                    const glm::vec3 center = raw[centerIdx];
+                    const float centerLum = luminanceOf(center);
+                    const uint8_t centerHasN = hasNormal[centerIdx];
+                    const glm::vec3 centerN = guideNormal[centerIdx];
+                    const glm::vec3 centerA = guideAlbedo[centerIdx];
 
-                    glm::vec3 accum{0.0f};
-                    float weightSum = 0.0f;
-
-                    for (int ky = -2; ky <= 2; ++ky) {
-                        const float wy = kB3Spline1D[static_cast<size_t>(ky + 2)];
-                        const size_t rowBase = rowBases[static_cast<size_t>(ky + 2)];
-                        for (int kx = -2; kx <= 2; ++kx) {
-                            const int64_t nx =
-                                std::clamp<int64_t>(ix + static_cast<int64_t>(kx) * step, 0, maxX);
-                            const size_t nIdx = rowBase + static_cast<size_t>(nx);
-                            const glm::vec3 diff = mapped[nIdx] - centerMapped;
-                            const float colorDistSq = glm::dot(diff, diff);
-                            const float wSpatial = wy * kB3Spline1D[static_cast<size_t>(kx + 2)];
-                            const float w = wSpatial * std::exp(-colorDistSq * invTwoSigmaSq);
-                            accum += src[nIdx] * w;
-                            weightSum += w;
+                    size_t k = 0;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        const int64_t ny = iy + dy;
+                        if (ny < 0 || ny > maxY) {
+                            continue;
+                        }
+                        const size_t nRowBase = static_cast<size_t>(ny) * width;
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            if (dx == 0 && dy == 0) {
+                                continue;
+                            }
+                            const int64_t nx = ix + dx;
+                            if (nx < 0 || nx > maxX) {
+                                continue;
+                            }
+                            const size_t nIdx = nRowBase + static_cast<size_t>(nx);
+                            if (hasNormal[nIdx] != centerHasN) {
+                                continue;
+                            }
+                            if (centerHasN != 0u) {
+                                if (glm::dot(guideNormal[nIdx], centerN) <= 0.85f) {
+                                    continue;
+                                }
+                                const glm::vec3 da = guideAlbedo[nIdx] - centerA;
+                                if (glm::dot(da, da) >= 0.04f) {
+                                    continue;
+                                }
+                            }
+                            neighLums[k++] = luminanceOf(raw[nIdx]);
                         }
                     }
 
-                    dst[centerIdx] = (weightSum > 0.0f && std::isfinite(weightSum))
-                                         ? sanitizeLinearRgb(accum / weightSum)
-                                         : src[centerIdx];
+                    if (k < 4u) {
+                        src[centerIdx] = center;
+                        continue;
+                    }
+                    std::sort(neighLums.begin(),
+                              neighLums.begin() + static_cast<std::ptrdiff_t>(k));
+                    const float medianLum =
+                        ((k & 1u) != 0u) ? neighLums[k / 2u]
+                                         : 0.5f * (neighLums[k / 2u - 1u] + neighLums[k / 2u]);
+                    const float secondMaxLum = neighLums[k - 2u];
+                    const bool deeplyConverged =
+                        useVariance && std::isfinite(m_auxVariance[centerIdx]) &&
+                        m_auxVariance[centerIdx] >= 0.0f && m_auxVariance[centerIdx] < 1e-4f;
+                    const float spikeThreshold =
+                        deeplyConverged
+                            ? (std::max(3.5f * secondMaxLum, 6.0f * medianLum) + 0.25f)
+                            : (std::max(1.85f * secondMaxLum, 2.8f * medianLum) + 0.05f);
+                    if (centerLum > spikeThreshold && centerLum > 1e-6f) {
+                        const float targetLum = std::max(1.25f * secondMaxLum, 1.4f * medianLum);
+                        src[centerIdx] = center * (targetLum / centerLum);
+                    } else {
+                        src[centerIdx] = center;
+                    }
+                }
+            }
+        });
+    } else {
+        runRowRange([&](size_t yBegin, size_t yEnd) {
+            std::array<float, 8> neighLums{};
+            for (size_t y = yBegin; y < yEnd; ++y) {
+                const int64_t iy = static_cast<int64_t>(y);
+                const size_t rowBase = y * width;
+                for (size_t x = 0; x < width; ++x) {
+                    const int64_t ix = static_cast<int64_t>(x);
+                    const size_t centerIdx = rowBase + x;
+                    const glm::vec3 center = raw[centerIdx];
+                    const float centerLum = luminanceOf(center);
+
+                    size_t k = 0;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        const size_t ny =
+                            static_cast<size_t>(std::clamp<int64_t>(iy + dy, 0, maxY)) * width;
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            if (dx == 0 && dy == 0) {
+                                continue;
+                            }
+                            const size_t nx =
+                                static_cast<size_t>(std::clamp<int64_t>(ix + dx, 0, maxX));
+                            neighLums[k++] = luminanceOf(raw[ny + nx]);
+                        }
+                    }
+                    std::sort(neighLums.begin(), neighLums.end());
+                    const float medianLum = 0.5f * (neighLums[3] + neighLums[4]);
+                    const float secondMaxLum = neighLums[6];
+                    const float spikeThreshold =
+                        std::max(1.65f * secondMaxLum, 2.5f * medianLum) + 0.04f;
+                    if (centerLum > spikeThreshold && centerLum > 1e-6f) {
+                        const float targetLum = std::max(1.25f * secondMaxLum, 1.4f * medianLum);
+                        src[centerIdx] = center * (targetLum / centerLum);
+                    } else {
+                        src[centerIdx] = center;
+                    }
+                }
+            }
+        });
+    }
+
+    // Step 2: Multithreaded 5x5 B3-spline A-Trous edge-preserving filter.
+    // With G-Buffer guides, runs SVGF variance-guided joint-bilateral filtering (Schied et al.
+    // HPG 2017) with perceptual sqrt-Reinhard color edge-stopping, nDot^128 normal weights,
+    // tight perceptual-albedo stopping, and exact per-pass variance propagation.
+    std::vector<glm::vec3> dst(pixelCount);
+    std::vector<glm::vec3> mapped(pixelCount);
+
+    const float safeStrength = std::isfinite(strength) ? std::clamp(strength, 0.25f, 3.0f) : 1.0f;
+
+    if (useGuides) {
+        auto estimateSpatialVariance = [&](size_t x, size_t y, size_t centerIdx,
+                                           uint32_t minSamples, float minVar,
+                                           float fallbackVar) noexcept -> float {
+            const int64_t ix = static_cast<int64_t>(x);
+            const int64_t iy = static_cast<int64_t>(y);
+            const uint8_t centerHasN = hasNormal[centerIdx];
+            const glm::vec3 centerN = guideNormal[centerIdx];
+            const glm::vec3 centerA = guideAlbedo[centerIdx];
+            const float centerY = mapPerceptualLum(luminanceOf(src[centerIdx]));
+
+            float sumD = 0.0f;
+            float sumD2 = 0.0f;
+            uint32_t count = 0u;
+
+            for (int dy = -1; dy <= 1; ++dy) {
+                const int64_t ny = iy + dy;
+                if (ny < 0 || ny > maxY) {
+                    continue;
+                }
+                const size_t nRowBase = static_cast<size_t>(ny) * width;
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const int64_t nx = ix + dx;
+                    if (nx < 0 || nx > maxX) {
+                        continue;
+                    }
+                    const size_t nIdx = nRowBase + static_cast<size_t>(nx);
+                    if (nIdx != centerIdx) {
+                        if (hasNormal[nIdx] != centerHasN) {
+                            continue;
+                        }
+                        if (centerHasN != 0u) {
+                            if (glm::dot(guideNormal[nIdx], centerN) <= 0.85f) {
+                                continue;
+                            }
+                            const glm::vec3 da = guideAlbedo[nIdx] - centerA;
+                            if (glm::dot(da, da) >= 0.04f) {
+                                continue;
+                            }
+                        }
+                    }
+                    const float d = mapPerceptualLum(luminanceOf(src[nIdx])) - centerY;
+                    sumD += d;
+                    sumD2 += d * d;
+                    ++count;
+                }
+            }
+
+            if (count < minSamples) {
+                return fallbackVar;
+            }
+            const float invN = 1.0f / static_cast<float>(count);
+            const float ss = std::max(0.0f, sumD2 - sumD * sumD * invN);
+            const float sampleVar = ss / static_cast<float>(count - 1u);
+            return std::clamp(sampleVar, minVar, 0.25f);
+        };
+
+        std::vector<float> varSrc(pixelCount, 0.0f);
+        runRowRange([&](size_t yBegin, size_t yEnd) {
+            for (size_t y = yBegin; y < yEnd; ++y) {
+                const size_t rowBase = y * width;
+                for (size_t x = 0; x < width; ++x) {
+                    const size_t idx = rowBase + x;
+                    if (useVariance) {
+                        const float v = m_auxVariance[idx];
+                        if (std::isfinite(v) && v >= 0.0f) {
+                            varSrc[idx] = std::min(v, 0.25f);
+                        } else {
+                            // 1-SPP sentinel (or non-finite): spatial 3x3 luminance variance.
+                            varSrc[idx] = estimateSpatialVariance(x, y, idx, 3u, 1e-4f, 0.006f);
+                        }
+                    } else {
+                        // Variance-free caller: exact SVGF spatial 3x3 luminance variance fallback.
+                        varSrc[idx] = estimateSpatialVariance(x, y, idx, 2u, 0.0f, 0.0f);
+                    }
                 }
             }
         });
 
-        std::swap(src, dst);
-        sigmaC *= 0.85f;
+        std::vector<float> varDst(pixelCount, 0.0f);
+        std::vector<float> gVar(pixelCount, 0.0f);
+        const float phiColor = 2.6f * safeStrength;
+        constexpr float kSigmaA = 0.065f;
+        constexpr float kInvTwoSigmaASq = 1.0f / (2.0f * kSigmaA * kSigmaA);
+        constexpr float kMinAlbedoExp = -11.512925465f; // ln(1e-5f)
+        constexpr std::array<float, 3> kGauss1D = {0.25f, 0.5f, 0.25f};
+        constexpr float kCenterSpatialWeight = kB3Spline1D[2] * kB3Spline1D[2];
+
+        for (uint32_t pass = 0u; pass < passCount; ++pass) {
+            // Precompute perceptual RGB mapping and 3x3 Gaussian-filtered variance gated by
+            // sky/geometry membership so sky variance never bleeds onto geometry.
+            runRowRange([&](size_t yBegin, size_t yEnd) {
+                for (size_t y = yBegin; y < yEnd; ++y) {
+                    const int64_t iy = static_cast<int64_t>(y);
+                    const size_t rowBase = y * width;
+                    for (size_t x = 0; x < width; ++x) {
+                        const int64_t ix = static_cast<int64_t>(x);
+                        const size_t idx = rowBase + x;
+                        mapped[idx] = mapPerceptualRgb(src[idx]);
+
+                        const uint8_t centerHasN = hasNormal[idx];
+                        float vSum = 0.0f;
+                        float wSum = 0.0f;
+                        for (int dy = -1; dy <= 1; ++dy) {
+                            const int64_t ny = iy + dy;
+                            if (ny < 0 || ny > maxY) {
+                                continue;
+                            }
+                            const float gWy = kGauss1D[static_cast<size_t>(dy + 1)];
+                            const size_t nRowBase = static_cast<size_t>(ny) * width;
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                const int64_t nx = ix + dx;
+                                if (nx < 0 || nx > maxX) {
+                                    continue;
+                                }
+                                const size_t nIdx = nRowBase + static_cast<size_t>(nx);
+                                if (hasNormal[nIdx] != centerHasN) {
+                                    continue;
+                                }
+                                const float gW = gWy * kGauss1D[static_cast<size_t>(dx + 1)];
+                                vSum += varSrc[nIdx] * gW;
+                                wSum += gW;
+                            }
+                        }
+                        gVar[idx] = (wSum > 0.0f) ? (vSum / wSum) : varSrc[idx];
+                    }
+                }
+            });
+
+            const int64_t step = int64_t{1} << static_cast<int>(pass);
+
+            runRowRange([&](size_t yBegin, size_t yEnd) {
+                for (size_t y = yBegin; y < yEnd; ++y) {
+                    const int64_t iy = static_cast<int64_t>(y);
+                    const size_t centerRowBase = y * width;
+                    for (size_t x = 0; x < width; ++x) {
+                        const int64_t ix = static_cast<int64_t>(x);
+                        const size_t centerIdx = centerRowBase + x;
+                        const float stdErr = std::sqrt(std::max(gVar[centerIdx], 0.0f));
+
+                        // Fast zero-blur identity exit for deeply converged noise-free pixels.
+                        if (stdErr < 1e-4f) {
+                            dst[centerIdx] = src[centerIdx];
+                            varDst[centerIdx] = 0.0f;
+                            continue;
+                        }
+
+                        const float invColorScale = 1.0f / (phiColor * stdErr + 1e-4f);
+                        const glm::vec3 centerMapped = mapped[centerIdx];
+                        const uint8_t centerHasN = hasNormal[centerIdx];
+
+                        glm::vec3 accum = src[centerIdx] * kCenterSpatialWeight;
+                        float weightSum = kCenterSpatialWeight;
+                        float varAccum =
+                            varSrc[centerIdx] * (kCenterSpatialWeight * kCenterSpatialWeight);
+
+                        if (centerHasN != 0u) {
+                            const glm::vec3 centerN = guideNormal[centerIdx];
+                            const glm::vec3 centerA = guideAlbedo[centerIdx];
+                            for (int ky = -2; ky <= 2; ++ky) {
+                                const int64_t ny = iy + static_cast<int64_t>(ky) * step;
+                                if (ny < 0 || ny > maxY) {
+                                    continue;
+                                }
+                                const float wy = kB3Spline1D[static_cast<size_t>(ky + 2)];
+                                const size_t nRowBase = static_cast<size_t>(ny) * width;
+                                for (int kx = -2; kx <= 2; ++kx) {
+                                    if (kx == 0 && ky == 0) {
+                                        continue;
+                                    }
+                                    const int64_t nx = ix + static_cast<int64_t>(kx) * step;
+                                    if (nx < 0 || nx > maxX) {
+                                        continue;
+                                    }
+                                    const size_t nIdx = nRowBase + static_cast<size_t>(nx);
+                                    if (hasNormal[nIdx] == 0u) {
+                                        continue;
+                                    }
+                                    const float wNormal =
+                                        normalWeight32(centerN, guideNormal[nIdx]);
+                                    if (wNormal < 1e-5f) {
+                                        continue;
+                                    }
+                                    const glm::vec3 aDiff = guideAlbedo[nIdx] - centerA;
+                                    const float albedoExp =
+                                        -glm::dot(aDiff, aDiff) * kInvTwoSigmaASq;
+                                    if (albedoExp < kMinAlbedoExp) {
+                                        continue;
+                                    }
+                                    const glm::vec3 cDiff = mapped[nIdx] - centerMapped;
+                                    const float colorDist =
+                                        std::sqrt(glm::dot(cDiff, cDiff) * (1.0f / 3.0f));
+                                    const float wSpatial =
+                                        wy * kB3Spline1D[static_cast<size_t>(kx + 2)];
+                                    const float w = wSpatial * wNormal *
+                                                    std::exp(albedoExp - colorDist * invColorScale);
+                                    accum += src[nIdx] * w;
+                                    weightSum += w;
+                                    varAccum += varSrc[nIdx] * (w * w);
+                                }
+                            }
+                        } else {
+                            for (int ky = -2; ky <= 2; ++ky) {
+                                const int64_t ny = iy + static_cast<int64_t>(ky) * step;
+                                if (ny < 0 || ny > maxY) {
+                                    continue;
+                                }
+                                const float wy = kB3Spline1D[static_cast<size_t>(ky + 2)];
+                                const size_t nRowBase = static_cast<size_t>(ny) * width;
+                                for (int kx = -2; kx <= 2; ++kx) {
+                                    if (kx == 0 && ky == 0) {
+                                        continue;
+                                    }
+                                    const int64_t nx = ix + static_cast<int64_t>(kx) * step;
+                                    if (nx < 0 || nx > maxX) {
+                                        continue;
+                                    }
+                                    const size_t nIdx = nRowBase + static_cast<size_t>(nx);
+                                    if (hasNormal[nIdx] != 0u) {
+                                        continue;
+                                    }
+                                    const glm::vec3 cDiff = mapped[nIdx] - centerMapped;
+                                    const float colorDist =
+                                        std::sqrt(glm::dot(cDiff, cDiff) * (1.0f / 3.0f));
+                                    const float wSpatial =
+                                        wy * kB3Spline1D[static_cast<size_t>(kx + 2)];
+                                    const float w = wSpatial * std::exp(-colorDist * invColorScale);
+                                    accum += src[nIdx] * w;
+                                    weightSum += w;
+                                    varAccum += varSrc[nIdx] * (w * w);
+                                }
+                            }
+                        }
+
+                        if (weightSum > 0.0f && std::isfinite(weightSum)) {
+                            const float invWeight = 1.0f / weightSum;
+                            dst[centerIdx] = sanitizeLinearRgb(accum * invWeight);
+                            const float nextVar = varAccum * (invWeight * invWeight);
+                            varDst[centerIdx] =
+                                (std::isfinite(nextVar) && nextVar > 0.0f) ? nextVar : 0.0f;
+                        } else {
+                            dst[centerIdx] = src[centerIdx];
+                            varDst[centerIdx] = varSrc[centerIdx];
+                        }
+                    }
+                }
+            });
+
+            std::swap(src, dst);
+            std::swap(varSrc, varDst);
+        }
+    } else {
+        float sigmaC = 0.065f * safeStrength;
+        constexpr float kSigmaDecay = 0.85f;
+
+        for (uint32_t pass = 0u; pass < passCount; ++pass) {
+            runRowRange([&](size_t yBegin, size_t yEnd) {
+                for (size_t y = yBegin; y < yEnd; ++y) {
+                    const size_t rowBase = y * width;
+                    for (size_t x = 0; x < width; ++x) {
+                        mapped[rowBase + x] = mapPerceptualRgb(src[rowBase + x]);
+                    }
+                }
+            });
+
+            const int64_t step = int64_t{1} << static_cast<int>(pass);
+            const float invTwoSigmaCSq = 1.0f / (2.0f * sigmaC * sigmaC);
+
+            runRowRange([&](size_t yBegin, size_t yEnd) {
+                for (size_t y = yBegin; y < yEnd; ++y) {
+                    const int64_t iy = static_cast<int64_t>(y);
+                    std::array<size_t, 5> rowBases{};
+                    for (int ky = -2; ky <= 2; ++ky) {
+                        const int64_t ny =
+                            std::clamp<int64_t>(iy + static_cast<int64_t>(ky) * step, 0, maxY);
+                        rowBases[static_cast<size_t>(ky + 2)] = static_cast<size_t>(ny) * width;
+                    }
+
+                    const size_t centerRowBase = y * width;
+                    for (size_t x = 0; x < width; ++x) {
+                        const int64_t ix = static_cast<int64_t>(x);
+                        const size_t centerIdx = centerRowBase + x;
+                        const glm::vec3 centerMapped = mapped[centerIdx];
+
+                        glm::vec3 accum{0.0f};
+                        float weightSum = 0.0f;
+
+                        for (int ky = -2; ky <= 2; ++ky) {
+                            const float wy = kB3Spline1D[static_cast<size_t>(ky + 2)];
+                            const size_t rowBase = rowBases[static_cast<size_t>(ky + 2)];
+                            for (int kx = -2; kx <= 2; ++kx) {
+                                const int64_t nx = std::clamp<int64_t>(
+                                    ix + static_cast<int64_t>(kx) * step, 0, maxX);
+                                const size_t nIdx = rowBase + static_cast<size_t>(nx);
+                                const glm::vec3 diff = mapped[nIdx] - centerMapped;
+                                const float colorDistSq = glm::dot(diff, diff);
+                                const float wSpatial =
+                                    wy * kB3Spline1D[static_cast<size_t>(kx + 2)];
+                                const float w = wSpatial * std::exp(-colorDistSq * invTwoSigmaCSq);
+                                accum += src[nIdx] * w;
+                                weightSum += w;
+                            }
+                        }
+
+                        dst[centerIdx] = (weightSum > 0.0f && std::isfinite(weightSum))
+                                             ? sanitizeLinearRgb(accum / weightSum)
+                                             : src[centerIdx];
+                    }
+                }
+            });
+
+            std::swap(src, dst);
+            sigmaC *= kSigmaDecay;
+        }
     }
 
     m_linearRgb = std::move(src);

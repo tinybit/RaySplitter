@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "core/log.hpp"
 #include "pathtracer_metal_shader_src.hpp"
 #include "render/engines/pathtracer_metal/pathtracer_metal_engine.hpp"
 
@@ -13,8 +14,10 @@
 #include <cstring>
 #include <exception>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace rs::render::pathtracer_metal {
@@ -154,7 +157,12 @@ struct alignas(16) GpuPtRenderParams {
     uint32_t hdriCdfHeight;
     uint32_t hdriCdfValid;
     uint32_t hasTransmissiveObjects;
-    uint32_t pad0;
+    uint32_t bvhNodeCount;
+
+    uint32_t enableAuxAov;
+    uint32_t useHwRt;
+    uint32_t hwInstanceCount;
+    uint32_t padHw;
 
     float backgroundColor[4];
     float fogColor[4];
@@ -166,10 +174,10 @@ struct alignas(16) GpuPtRenderParams {
     float camStepU[4];
     float camStepV[4];
 };
-static_assert(offsetof(GpuPtRenderParams, backgroundColor) == 160,
+static_assert(offsetof(GpuPtRenderParams, backgroundColor) == 176,
               "GpuPtRenderParams float4 block must start on a 16-byte boundary matching MSL");
-static_assert(sizeof(GpuPtRenderParams) == 304,
-              "GpuPtRenderParams must match Metal layout (304 bytes)");
+static_assert(sizeof(GpuPtRenderParams) == 320,
+              "GpuPtRenderParams must match Metal layout (320 bytes)");
 static_assert(sizeof(GpuPtRenderParams) % 16 == 0, "GpuPtRenderParams must be 16-byte aligned");
 
 struct GpuPtCounters {
@@ -253,19 +261,357 @@ struct GpuPtCounters {
     return schedule;
 }
 
-/// Process-wide cached Metal device, command queue, and compiled path-tracing compute pipeline
-/// so subsequent renders and live IPR frames incur zero shader-compilation overhead.
+[[nodiscard]] MTLAccelerationStructureUsage preferredAccelUsage() noexcept
+    API_AVAILABLE(macos(12.0)) {
+#if defined(__MAC_26_0)
+    if (@available(macOS 26.0, *)) {
+        return MTLAccelerationStructureUsagePreferFastIntersection;
+    }
+#endif
+    return MTLAccelerationStructureUsageNone;
+}
+
+[[nodiscard]] uint64_t meshCacheKey(const scene::TriangleMesh& mesh) noexcept {
+    if (mesh.id.valid()) {
+        return mesh.id.value;
+    }
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&mesh)) ^ 0x9E3779B97F4A7C15ull;
+}
+
+struct CachedHwBlas {
+    id<MTLAccelerationStructure> blas = nil;
+    const scene::TriangleMesh* sourcePtr = nullptr;
+    std::weak_ptr<const scene::TriangleMesh> sourceWeak;
+};
+
+/// Process-wide cached Metal device, command queue, compiled path-tracing compute pipeline,
+/// and cached per-mesh hardware ray-tracing BLASes so subsequent renders and live IPR frames
+/// incur zero shader-compilation or BLAS-rebuild overhead.
 struct SharedPathTracerMetalRuntime {
     std::mutex mutex;
     bool initialized = false;
+    bool hwRtSupported = false;
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLComputePipelineState> passPipeline = nil;
+    id<MTLAccelerationStructure> dummyBlas = nil;
+    id<MTLAccelerationStructure> dummyTlas = nil;
     std::string initError;
+
+    std::mutex blasCacheMutex;
+    std::unordered_map<uint64_t, CachedHwBlas> hwBlasCache;
 
     static SharedPathTracerMetalRuntime& instance() {
         static SharedPathTracerMetalRuntime runtime;
         return runtime;
+    }
+
+    bool buildDummyAccelerationStructuresLocked() {
+        if (@available(macOS 12.0, *)) {
+            const std::array<glm::vec3, 3> dummyVerts = {
+                glm::vec3{0.0f, 0.0f, 0.0f},
+                glm::vec3{0.0f, 0.0f, 0.0f},
+                glm::vec3{0.0f, 0.0f, 0.0f},
+            };
+            id<MTLBuffer> dummyVertBuf =
+                [device newBufferWithBytes:dummyVerts.data()
+                                    length:sizeof(dummyVerts)
+                                   options:MTLResourceStorageModeShared];
+            if (dummyVertBuf == nil) {
+                return false;
+            }
+
+            MTLAccelerationStructureTriangleGeometryDescriptor* geoDesc =
+                [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+            geoDesc.vertexBuffer = dummyVertBuf;
+            geoDesc.vertexBufferOffset = 0u;
+            geoDesc.vertexStride = sizeof(glm::vec3);
+            if (@available(macOS 13.0, *)) {
+                geoDesc.vertexFormat = MTLAttributeFormatFloat3;
+            }
+            geoDesc.triangleCount = 1u;
+            geoDesc.opaque = YES;
+
+            MTLPrimitiveAccelerationStructureDescriptor* primDesc =
+                [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+            primDesc.geometryDescriptors = @[ geoDesc ];
+            primDesc.usage = preferredAccelUsage();
+
+            const MTLAccelerationStructureSizes blasSizes =
+                [device accelerationStructureSizesWithDescriptor:primDesc];
+            if (blasSizes.accelerationStructureSize == 0u) {
+                return false;
+            }
+
+            id<MTLAccelerationStructure> builtBlas =
+                [device newAccelerationStructureWithSize:blasSizes.accelerationStructureSize];
+            id<MTLBuffer> blasScratch =
+                [device newBufferWithLength:std::max<NSUInteger>(256u,
+                                                                 blasSizes.buildScratchBufferSize)
+                                    options:MTLResourceStorageModePrivate];
+            if (builtBlas == nil || blasScratch == nil) {
+                return false;
+            }
+
+            id<MTLCommandBuffer> blasCmd = [queue commandBuffer];
+            id<MTLAccelerationStructureCommandEncoder> blasEnc =
+                (blasCmd != nil) ? [blasCmd accelerationStructureCommandEncoder] : nil;
+            if (blasEnc == nil) {
+                return false;
+            }
+            [blasEnc buildAccelerationStructure:builtBlas
+                                     descriptor:primDesc
+                                  scratchBuffer:blasScratch
+                            scratchBufferOffset:0u];
+            [blasEnc endEncoding];
+            [blasCmd commit];
+            [blasCmd waitUntilCompleted];
+            if (blasCmd.status == MTLCommandBufferStatusError) {
+                return false;
+            }
+
+            MTLAccelerationStructureInstanceDescriptor instDesc{};
+            instDesc.transformationMatrix.columns[0] = MTLPackedFloat3Make(1.0f, 0.0f, 0.0f);
+            instDesc.transformationMatrix.columns[1] = MTLPackedFloat3Make(0.0f, 1.0f, 0.0f);
+            instDesc.transformationMatrix.columns[2] = MTLPackedFloat3Make(0.0f, 0.0f, 1.0f);
+            instDesc.transformationMatrix.columns[3] = MTLPackedFloat3Make(0.0f, 0.0f, 0.0f);
+            instDesc.options = MTLAccelerationStructureInstanceOptionOpaque |
+                               MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
+            instDesc.mask = 0u;
+            instDesc.intersectionFunctionTableOffset = 0u;
+            instDesc.accelerationStructureIndex = 0u;
+
+            id<MTLBuffer> instBuf =
+                [device newBufferWithBytes:&instDesc
+                                    length:sizeof(instDesc)
+                                   options:MTLResourceStorageModeShared];
+            if (instBuf == nil) {
+                return false;
+            }
+
+            MTLInstanceAccelerationStructureDescriptor* tlasDesc =
+                [MTLInstanceAccelerationStructureDescriptor descriptor];
+            tlasDesc.instancedAccelerationStructures = @[ builtBlas ];
+            tlasDesc.instanceCount = 1u;
+            tlasDesc.instanceDescriptorBuffer = instBuf;
+            tlasDesc.instanceDescriptorBufferOffset = 0u;
+            tlasDesc.usage = preferredAccelUsage();
+
+            const MTLAccelerationStructureSizes tlasSizes =
+                [device accelerationStructureSizesWithDescriptor:tlasDesc];
+            if (tlasSizes.accelerationStructureSize == 0u) {
+                return false;
+            }
+
+            id<MTLAccelerationStructure> builtTlas =
+                [device newAccelerationStructureWithSize:tlasSizes.accelerationStructureSize];
+            id<MTLBuffer> tlasScratch =
+                [device newBufferWithLength:std::max<NSUInteger>(256u,
+                                                                 tlasSizes.buildScratchBufferSize)
+                                    options:MTLResourceStorageModePrivate];
+            if (builtTlas == nil || tlasScratch == nil) {
+                return false;
+            }
+
+            id<MTLCommandBuffer> tlasCmd = [queue commandBuffer];
+            id<MTLAccelerationStructureCommandEncoder> tlasEnc =
+                (tlasCmd != nil) ? [tlasCmd accelerationStructureCommandEncoder] : nil;
+            if (tlasEnc == nil) {
+                return false;
+            }
+            [tlasEnc buildAccelerationStructure:builtTlas
+                                     descriptor:tlasDesc
+                                  scratchBuffer:tlasScratch
+                            scratchBufferOffset:0u];
+            [tlasEnc endEncoding];
+            [tlasCmd commit];
+            [tlasCmd waitUntilCompleted];
+            if (tlasCmd.status == MTLCommandBufferStatusError) {
+                return false;
+            }
+
+            dummyBlas = builtBlas;
+            dummyTlas = builtTlas;
+            return true;
+        }
+        return false;
+    }
+
+    void pruneExpiredBlasCacheLocked() {
+        for (auto it = hwBlasCache.begin(); it != hwBlasCache.end();) {
+            if (it->second.sourceWeak.expired()) {
+                it = hwBlasCache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void pruneExpiredBlasCache() {
+        std::scoped_lock lock(blasCacheMutex);
+        pruneExpiredBlasCacheLocked();
+    }
+
+    bool acquireMeshBlases(const std::vector<std::shared_ptr<const scene::TriangleMesh>>& meshes,
+                           const std::vector<bool>& referenced,
+                           std::vector<id<MTLAccelerationStructure>>& outMeshBlases) {
+        outMeshBlases.assign(meshes.size(), nil);
+        if (!hwRtSupported) {
+            return false;
+        }
+
+        if (@available(macOS 12.0, *)) {
+            std::vector<size_t> missingIndices;
+            {
+                std::scoped_lock lock(blasCacheMutex);
+                pruneExpiredBlasCacheLocked();
+
+                for (size_t i = 0; i < meshes.size(); ++i) {
+                    if (i >= referenced.size() || !referenced[i]) {
+                        continue;
+                    }
+                    const auto& meshPtr = meshes[i];
+                    if (!meshPtr || meshPtr->empty()) {
+                        return false;
+                    }
+                    const uint64_t key = meshCacheKey(*meshPtr);
+                    const auto it = hwBlasCache.find(key);
+                    if (it != hwBlasCache.end() && it->second.blas != nil &&
+                        it->second.sourcePtr == meshPtr.get()) {
+                        const auto alive = it->second.sourceWeak.lock();
+                        if (alive && alive.get() == meshPtr.get()) {
+                            outMeshBlases[i] = it->second.blas;
+                            continue;
+                        }
+                    }
+                    missingIndices.push_back(i);
+                }
+            }
+
+            if (missingIndices.empty()) {
+                return true;
+            }
+
+            struct PendingBlasBuild {
+                size_t meshIdx = 0;
+                id<MTLBuffer> posBuf = nil;
+                id<MTLBuffer> idxBuf = nil;
+                MTLPrimitiveAccelerationStructureDescriptor* primDesc = nil;
+                id<MTLAccelerationStructure> blas = nil;
+            };
+
+            std::vector<PendingBlasBuild> pending;
+            pending.reserve(missingIndices.size());
+            NSUInteger maxScratchSize = 0u;
+
+            for (const size_t meshIdx : missingIndices) {
+                const auto& meshPtr = meshes[meshIdx];
+                if (!meshPtr || meshPtr->empty()) {
+                    return false;
+                }
+                const scene::TriangleMesh& mesh = *meshPtr;
+                const uint32_t triCount = mesh.triangleCount();
+                const size_t indexCount = static_cast<size_t>(triCount) * 3u;
+                if (triCount == 0u || mesh.positions.empty() || mesh.indices.size() < indexCount) {
+                    return false;
+                }
+
+                id<MTLBuffer> posBuf =
+                    [device newBufferWithBytes:mesh.positions.data()
+                                        length:mesh.positions.size() * sizeof(glm::vec3)
+                                       options:MTLResourceStorageModeShared];
+                id<MTLBuffer> idxBuf =
+                    [device newBufferWithBytes:mesh.indices.data()
+                                        length:indexCount * sizeof(uint32_t)
+                                       options:MTLResourceStorageModeShared];
+                if (posBuf == nil || idxBuf == nil) {
+                    return false;
+                }
+
+                MTLAccelerationStructureTriangleGeometryDescriptor* geoDesc =
+                    [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+                geoDesc.vertexBuffer = posBuf;
+                geoDesc.vertexBufferOffset = 0u;
+                geoDesc.vertexStride = sizeof(glm::vec3);
+                if (@available(macOS 13.0, *)) {
+                    geoDesc.vertexFormat = MTLAttributeFormatFloat3;
+                }
+                geoDesc.indexBuffer = idxBuf;
+                geoDesc.indexBufferOffset = 0u;
+                geoDesc.indexType = MTLIndexTypeUInt32;
+                geoDesc.triangleCount = static_cast<NSUInteger>(triCount);
+                geoDesc.opaque = YES;
+
+                MTLPrimitiveAccelerationStructureDescriptor* primDesc =
+                    [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+                primDesc.geometryDescriptors = @[ geoDesc ];
+                primDesc.usage = preferredAccelUsage();
+
+                const MTLAccelerationStructureSizes sizes =
+                    [device accelerationStructureSizesWithDescriptor:primDesc];
+                if (sizes.accelerationStructureSize == 0u) {
+                    return false;
+                }
+                id<MTLAccelerationStructure> blas =
+                    [device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+                if (blas == nil) {
+                    return false;
+                }
+
+                maxScratchSize = std::max<NSUInteger>(maxScratchSize, sizes.buildScratchBufferSize);
+                PendingBlasBuild item{};
+                item.meshIdx = meshIdx;
+                item.posBuf = posBuf;
+                item.idxBuf = idxBuf;
+                item.primDesc = primDesc;
+                item.blas = blas;
+                pending.push_back(std::move(item));
+            }
+
+            id<MTLBuffer> scratchBuf =
+                [device newBufferWithLength:std::max<NSUInteger>(256u, maxScratchSize)
+                                    options:MTLResourceStorageModePrivate];
+            if (scratchBuf == nil) {
+                return false;
+            }
+
+            id<MTLCommandBuffer> cmd = [queue commandBuffer];
+            id<MTLAccelerationStructureCommandEncoder> accelEnc =
+                (cmd != nil) ? [cmd accelerationStructureCommandEncoder] : nil;
+            if (accelEnc == nil) {
+                return false;
+            }
+
+            for (const PendingBlasBuild& item : pending) {
+                [accelEnc buildAccelerationStructure:item.blas
+                                          descriptor:item.primDesc
+                                       scratchBuffer:scratchBuf
+                                 scratchBufferOffset:0u];
+            }
+            [accelEnc endEncoding];
+            [cmd commit];
+            [cmd waitUntilCompleted];
+            if (cmd.status == MTLCommandBufferStatusError) {
+                return false;
+            }
+
+            {
+                std::scoped_lock lock(blasCacheMutex);
+                pruneExpiredBlasCacheLocked();
+                for (const PendingBlasBuild& item : pending) {
+                    const auto& meshPtr = meshes[item.meshIdx];
+                    const uint64_t key = meshCacheKey(*meshPtr);
+                    CachedHwBlas entry{};
+                    entry.blas = item.blas;
+                    entry.sourcePtr = meshPtr.get();
+                    entry.sourceWeak = meshPtr;
+                    hwBlasCache[key] = std::move(entry);
+                    outMeshBlases[item.meshIdx] = item.blas;
+                }
+            }
+            return true;
+        }
+        return false;
     }
 
     bool ensureInitialized(std::string& outError) {
@@ -294,10 +640,32 @@ struct SharedPathTracerMetalRuntime {
                 return false;
             }
 
+            bool detectedHwRt = false;
+            if (@available(macOS 12.0, *)) {
+                detectedHwRt = ([device supportsRaytracing] == YES);
+            }
+            if (detectedHwRt && !buildDummyAccelerationStructuresLocked()) {
+                core::logWarn(
+                    "PathTracerMetal",
+                    "Failed to build dummy Metal acceleration structures; falling back to software BVH");
+                detectedHwRt = false;
+                dummyBlas = nil;
+                dummyTlas = nil;
+            }
+            hwRtSupported = detectedHwRt;
+
             NSError* error = nil;
             const std::string shaderSrc = pathtracerMetalShaderSource();
             NSString* source = [NSString stringWithUTF8String:shaderSrc.c_str()];
             MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+            opts.preprocessorMacros = @{@"RS_METAL_HAS_HW_RT" : hwRtSupported ? @1 : @0};
+            if (hwRtSupported) {
+                if (@available(macOS 13.0, *)) {
+                    opts.languageVersion = MTLLanguageVersion3_0;
+                } else if (@available(macOS 12.0, *)) {
+                    opts.languageVersion = MTLLanguageVersion2_4;
+                }
+            }
             if (@available(macOS 15.0, *)) {
                 opts.mathMode = MTLMathModeFast;
             }
@@ -326,6 +694,19 @@ struct SharedPathTracerMetalRuntime {
                 outError = initError;
                 return false;
             }
+
+            const std::string devName =
+                (device.name != nil) ? std::string{[device.name UTF8String]}
+                                     : std::string{"Unknown Metal GPU"};
+            if (hwRtSupported) {
+                core::logInfo("PathTracerMetal",
+                              "Hardware Ray Tracing active on " + devName +
+                                  " (MTLAccelerationStructure + cached mesh BLASes)");
+            } else {
+                core::logInfo("PathTracerMetal",
+                              "Software BVH traversal active on " + devName +
+                                  " (hardware ray tracing unavailable)");
+            }
         }
         return true;
     }
@@ -352,6 +733,9 @@ using MtlCommandQueue = id<MTLCommandQueue>;
 using MtlBuffer = id<MTLBuffer>;
 using MtlCommandBuffer = id<MTLCommandBuffer>;
 using MtlComputeCommandEncoder = id<MTLComputeCommandEncoder>;
+using MtlAccelStruct = id<MTLAccelerationStructure>;
+using MtlAccelCommandEncoder = id<MTLAccelerationStructureCommandEncoder>;
+using MtlUnretainedResource = __unsafe_unretained id<MTLResource>;
 
 } // namespace
 
@@ -394,8 +778,12 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
     const uint64_t pixelCount64 =
         static_cast<uint64_t>(config.width) * static_cast<uint64_t>(config.height);
     // Account for Framebuffer (16 B/px) + GPU accumBuf (16 B/px) + staging output (up to 16 B/px)
+    // + optional aux AOV & variance moment GPU buffers (40 B/px), Framebuffer AOVs/variance
+    // (28 B/px), and strip staging (28 B/px) when denoise is enabled.
     const uint64_t stripPixelCap = std::min(pixelCount64, kMaxPixelsPerSingleStrip);
-    const uint64_t estimatedBytes = pixelCount64 * 32ull + stripPixelCap * 16ull;
+    const uint64_t auxBytes =
+        config.enableDenoise ? (pixelCount64 * 68ull + stripPixelCap * 28ull) : 0ull;
+    const uint64_t estimatedBytes = pixelCount64 * 32ull + stripPixelCap * 16ull + auxBytes;
     if (estimatedBytes > kMaxFramebufferBytes) {
         return core::Result<void>::err(
             "Requested resolution exceeds safe 8 GiB unified GPU/CPU memory budget");
@@ -454,6 +842,7 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                 // 1. Resize & clear destination framebuffer cleanly.
                 framebuffer->resizeAndClear(config.width, config.height, config.backgroundColor,
                                             safeExposure, config.acesToneMap);
+                framebuffer->clearAuxBuffers();
 
                 // 2a. Pack SceneSnapshot objects into Metal shared unified memory.
                 const size_t objCount = snapshot->objects.size();
@@ -653,11 +1042,221 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     dst.radianceAndFlags[3] = src.doubleSided ? 1.0f : 0.0f;
                 }
 
-                // 2c. Pack TLAS BVH buffers.
-                const bool effectiveUseBvh =
-                    config.useBvh && !snapshot->bvh.empty() && objCount >= kMinObjectsForBvh;
-                const auto bvhNodesSpan = snapshot->bvh.nodes();
-                const auto bvhPrimsSpan = snapshot->bvh.primitiveIndices();
+                // 2c. Hardware Ray Tracing BLAS Cache + Per-Render TLAS (macOS 12+ Apple Silicon).
+                const size_t meshCount = snapshot->meshes.size();
+                bool useHwRt = false;
+                uint32_t hwInstanceCount = 0u;
+                MtlAccelStruct activeTlas = nil;
+                std::vector<MtlAccelStruct> activeBlasHolders;
+                std::vector<MtlUnretainedResource> activeBlasResources;
+                MtlBuffer hwInstanceObjBuf = nil;
+
+                if (rt.hwRtSupported) {
+                    activeTlas = rt.dummyTlas;
+                    if (rt.dummyBlas != nil) {
+                        activeBlasHolders.push_back(rt.dummyBlas);
+                    }
+
+                    std::vector<uint32_t> meshObjectIndices;
+                    std::vector<bool> meshReferenced(meshCount, false);
+                    bool allMeshRefsValid = true;
+                    meshObjectIndices.reserve(objCount);
+                    for (size_t i = 0; i < objCount; ++i) {
+                        const CompiledObject& src = snapshot->objects[i];
+                        if (src.primitive != scene::PrimitiveType::Mesh) {
+                            continue;
+                        }
+                        if (src.meshIndex < 0 || static_cast<size_t>(src.meshIndex) >= meshCount) {
+                            allMeshRefsValid = false;
+                            break;
+                        }
+                        const auto& meshPtr = snapshot->meshes[static_cast<size_t>(src.meshIndex)];
+                        if (!meshPtr || meshPtr->empty()) {
+                            allMeshRefsValid = false;
+                            break;
+                        }
+                        meshReferenced[static_cast<size_t>(src.meshIndex)] = true;
+                        meshObjectIndices.push_back(static_cast<uint32_t>(i));
+                    }
+
+                    if (!config.useBvh || meshObjectIndices.empty() || !allMeshRefsValid) {
+                        // Prune expired BLAS entries even on pure-analytic scenes so deleted models
+                        // free GPU memory immediately.
+                        rt.pruneExpiredBlasCache();
+                    } else {
+                        if (@available(macOS 12.0, *)) {
+                            std::vector<MtlAccelStruct> meshBlases;
+                            if (rt.acquireMeshBlases(snapshot->meshes, meshReferenced,
+                                                     meshBlases)) {
+                                NSMutableArray<MtlAccelStruct>* uniqueBlases =
+                                    [NSMutableArray arrayWithCapacity:meshCount];
+                                std::vector<MtlAccelStruct> sceneBlasHolders;
+                                std::vector<int32_t> meshToBlasIdx(meshCount, -1);
+                                sceneBlasHolders.reserve(meshCount);
+                                for (size_t m = 0; m < meshCount; ++m) {
+                                    if (meshReferenced[m] && meshBlases[m] != nil) {
+                                        meshToBlasIdx[m] =
+                                            static_cast<int32_t>(sceneBlasHolders.size());
+                                        sceneBlasHolders.push_back(meshBlases[m]);
+                                        [uniqueBlases addObject:meshBlases[m]];
+                                    }
+                                }
+
+                                const size_t instCount = meshObjectIndices.size();
+                                MtlBuffer instDescBuf = [device
+                                    newBufferWithLength:
+                                        instCount *
+                                        sizeof(MTLAccelerationStructureInstanceDescriptor)
+                                                options:MTLResourceStorageModeShared];
+                                MtlBuffer instObjBuf =
+                                    [device newBufferWithLength:instCount * sizeof(uint32_t)
+                                                        options:MTLResourceStorageModeShared];
+
+                                if (instDescBuf != nil && instObjBuf != nil &&
+                                    !sceneBlasHolders.empty()) {
+                                    auto* instDescs =
+                                        static_cast<MTLAccelerationStructureInstanceDescriptor*>(
+                                            instDescBuf.contents);
+                                    auto* instToObj = static_cast<uint32_t*>(instObjBuf.contents);
+                                    for (size_t instIdx = 0; instIdx < instCount; ++instIdx) {
+                                        const uint32_t objIdx = meshObjectIndices[instIdx];
+                                        const CompiledObject& src = snapshot->objects[objIdx];
+                                        MTLAccelerationStructureInstanceDescriptor& d =
+                                            instDescs[instIdx];
+                                        d = MTLAccelerationStructureInstanceDescriptor{};
+                                        for (int col = 0; col < 4; ++col) {
+                                            d.transformationMatrix.columns[col] =
+                                                MTLPackedFloat3Make(src.modelMatrix[col][0],
+                                                                    src.modelMatrix[col][1],
+                                                                    src.modelMatrix[col][2]);
+                                        }
+                                        d.options =
+                                            MTLAccelerationStructureInstanceOptionOpaque |
+                                            MTLAccelerationStructureInstanceOptionDisableTriangleCulling;
+                                        d.mask = 0xFFu;
+                                        d.intersectionFunctionTableOffset = 0u;
+                                        d.accelerationStructureIndex = static_cast<uint32_t>(
+                                            meshToBlasIdx[static_cast<size_t>(src.meshIndex)]);
+                                        instToObj[instIdx] = objIdx;
+                                    }
+
+                                    MTLInstanceAccelerationStructureDescriptor* tlasDesc =
+                                        [MTLInstanceAccelerationStructureDescriptor descriptor];
+                                    tlasDesc.instancedAccelerationStructures = uniqueBlases;
+                                    tlasDesc.instanceCount = static_cast<NSUInteger>(instCount);
+                                    tlasDesc.instanceDescriptorBuffer = instDescBuf;
+                                    tlasDesc.instanceDescriptorBufferOffset = 0u;
+                                    tlasDesc.usage = preferredAccelUsage();
+
+                                    const MTLAccelerationStructureSizes tlasSizes =
+                                        [device accelerationStructureSizesWithDescriptor:tlasDesc];
+                                    MtlAccelStruct builtTlas =
+                                        (tlasSizes.accelerationStructureSize > 0u)
+                                            ? [device
+                                                  newAccelerationStructureWithSize:
+                                                      tlasSizes.accelerationStructureSize]
+                                            : nil;
+                                    MtlBuffer tlasScratch =
+                                        [device newBufferWithLength:
+                                                    std::max<NSUInteger>(
+                                                        256u, tlasSizes.buildScratchBufferSize)
+                                                            options:MTLResourceStorageModePrivate];
+
+                                    if (builtTlas != nil && tlasScratch != nil) {
+                                        MtlCommandBuffer tlasCmd = [queue commandBuffer];
+                                        MtlAccelCommandEncoder tlasEnc =
+                                            (tlasCmd != nil)
+                                                ? [tlasCmd accelerationStructureCommandEncoder]
+                                                : nil;
+                                        if (tlasEnc != nil) {
+                                            [tlasEnc buildAccelerationStructure:builtTlas
+                                                                     descriptor:tlasDesc
+                                                                  scratchBuffer:tlasScratch
+                                                            scratchBufferOffset:0u];
+                                            [tlasEnc endEncoding];
+                                            [tlasCmd commit];
+                                            [tlasCmd waitUntilCompleted];
+                                            if (tlasCmd.status != MTLCommandBufferStatusError) {
+                                                useHwRt = true;
+                                                hwInstanceCount =
+                                                    static_cast<uint32_t>(instCount);
+                                                activeTlas = builtTlas;
+                                                activeBlasHolders = std::move(sceneBlasHolders);
+                                                hwInstanceObjBuf = instObjBuf;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (!useHwRt) {
+                                core::logWarn("PathTracerMetal",
+                                              "Hardware TLAS/BLAS build failed for scene; falling "
+                                              "back to software Metal BVH");
+                            }
+                        }
+                    }
+
+                    if (hwInstanceObjBuf == nil) {
+                        hwInstanceObjBuf =
+                            [device newBufferWithLength:sizeof(uint32_t)
+                                                options:MTLResourceStorageModeShared];
+                        if (hwInstanceObjBuf == nil) {
+                            markFailed("Metal failed to allocate HW RT instance mapping buffer");
+                            m_running.store(false, std::memory_order_release);
+                            return;
+                        }
+                        std::memset(hwInstanceObjBuf.contents, 0, sizeof(uint32_t));
+                    }
+
+                    activeBlasResources.reserve(activeBlasHolders.size());
+                    for (MtlAccelStruct blas : activeBlasHolders) {
+                        if (blas != nil) {
+                            activeBlasResources.push_back(blas);
+                        }
+                    }
+                }
+
+                // 2d. Pack TLAS BVH buffers (Hybrid Analytic-only BVH when HW RT is active;
+                // full scene BVH otherwise).
+                scene::Bvh analyticBvh;
+                std::vector<uint32_t> analyticObjIndices;
+                bool effectiveUseBvh = false;
+                uint32_t bvhNodeCount = 0u;
+                std::span<const scene::BvhNode> bvhNodesSpan;
+                std::span<const uint32_t> bvhPrimsSpan;
+
+                if (useHwRt) {
+                    std::vector<core::Aabb> analyticBounds;
+                    analyticObjIndices.reserve(objCount);
+                    analyticBounds.reserve(objCount);
+                    for (size_t i = 0; i < objCount; ++i) {
+                        if (snapshot->objects[i].primitive != scene::PrimitiveType::Mesh) {
+                            analyticObjIndices.push_back(static_cast<uint32_t>(i));
+                            analyticBounds.push_back(snapshot->objects[i].worldAabb);
+                        }
+                    }
+                    if (!analyticBounds.empty()) {
+                        scene::BvhBuildOptions bvhOpts{};
+                        bvhOpts.maxLeafPrimitives = 1u;
+                        bvhOpts.intersectionCost = 6.0f;
+                        analyticBvh.build(analyticBounds, bvhOpts);
+                        if (!analyticBvh.empty()) {
+                            effectiveUseBvh = true;
+                            bvhNodesSpan = analyticBvh.nodes();
+                            bvhPrimsSpan = analyticBvh.primitiveIndices();
+                            bvhNodeCount = static_cast<uint32_t>(bvhNodesSpan.size());
+                        }
+                    }
+                } else {
+                    effectiveUseBvh =
+                        config.useBvh && !snapshot->bvh.empty() && objCount >= kMinObjectsForBvh;
+                    if (effectiveUseBvh) {
+                        bvhNodesSpan = snapshot->bvh.nodes();
+                        bvhPrimsSpan = snapshot->bvh.primitiveIndices();
+                        bvhNodeCount = static_cast<uint32_t>(bvhNodesSpan.size());
+                    }
+                }
+
                 const size_t allocBvhNodes =
                     effectiveUseBvh ? std::max<size_t>(1u, bvhNodesSpan.size()) : 1u;
                 const size_t allocBvhPrims =
@@ -676,6 +1275,7 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                 }
 
                 auto* gpuNodes = static_cast<GpuBvhNode*>(bvhNodeBuf.contents);
+                auto* gpuBvhPrims = static_cast<uint32_t*>(bvhPrimBuf.contents);
                 if (effectiveUseBvh) {
                     for (size_t i = 0; i < bvhNodesSpan.size(); ++i) {
                         const scene::BvhNode& n = bvhNodesSpan[i];
@@ -688,15 +1288,20 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         gpuNodes[i].boundsMaxAndCount[2] = n.boundsMax.z;
                         gpuNodes[i].boundsMaxAndCount[3] = uintBitsToFloat(n.primitiveCount);
                     }
-                    std::memcpy(bvhPrimBuf.contents, bvhPrimsSpan.data(),
-                                bvhPrimsSpan.size() * sizeof(uint32_t));
+                    if (useHwRt) {
+                        for (size_t i = 0; i < bvhPrimsSpan.size(); ++i) {
+                            gpuBvhPrims[i] = analyticObjIndices[bvhPrimsSpan[i]];
+                        }
+                    } else {
+                        std::memcpy(gpuBvhPrims, bvhPrimsSpan.data(),
+                                    bvhPrimsSpan.size() * sizeof(uint32_t));
+                    }
                 } else {
                     std::memset(gpuNodes, 0, sizeof(GpuBvhNode));
-                    std::memset(bvhPrimBuf.contents, 0, sizeof(uint32_t));
+                    std::memset(gpuBvhPrims, 0, sizeof(uint32_t));
                 }
 
-                // 2d. Pack flat Mesh & per-mesh BLAS buffers (>= 1 dummy element each).
-                const size_t meshCount = snapshot->meshes.size();
+                // 2e. Pack flat Mesh & optional software per-mesh BLAS buffers (>= 1 dummy element).
                 size_t totalMeshVerts = 0;
                 size_t totalMeshIndices = 0;
                 size_t totalBlasNodes = 0;
@@ -707,8 +1312,10 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     }
                     totalMeshVerts += meshPtr->positions.size();
                     totalMeshIndices += static_cast<size_t>(meshPtr->triangleCount()) * 3u;
-                    totalBlasNodes += meshPtr->blas.nodes().size();
-                    totalBlasPrims += meshPtr->blas.primitiveIndices().size();
+                    if (!useHwRt) {
+                        totalBlasNodes += meshPtr->blas.nodes().size();
+                        totalBlasPrims += meshPtr->blas.primitiveIndices().size();
+                    }
                 }
 
                 const size_t kMaxU32 = static_cast<size_t>(std::numeric_limits<uint32_t>::max());
@@ -791,9 +1398,10 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     desc.vertexOffset = static_cast<uint32_t>(vertCursor);
                     desc.indexOffset = static_cast<uint32_t>(idxCursor);
                     desc.triangleCount = triCount;
-                    desc.blasNodeOffset = static_cast<uint32_t>(blasNodeCursor);
-                    desc.blasNodeCount = static_cast<uint32_t>(blasNodesSpan.size());
-                    desc.blasPrimOffset = static_cast<uint32_t>(blasPrimCursor);
+                    desc.blasNodeOffset = useHwRt ? 0u : static_cast<uint32_t>(blasNodeCursor);
+                    desc.blasNodeCount =
+                        useHwRt ? 0u : static_cast<uint32_t>(blasNodesSpan.size());
+                    desc.blasPrimOffset = useHwRt ? 0u : static_cast<uint32_t>(blasPrimCursor);
                     desc.flags = (mesh.hasTexCoords ? 1u : 0u) | (mesh.hasTangents ? 2u : 0u);
                     desc.pad = 0u;
 
@@ -827,28 +1435,31 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                                     iCount * sizeof(uint32_t));
                     }
 
-                    for (size_t n = 0; n < blasNodesSpan.size(); ++n) {
-                        const scene::BvhNode& srcN = blasNodesSpan[n];
-                        GpuBvhNode& dstN = gpuBlasNodes[blasNodeCursor + n];
-                        dstN.boundsMinAndChild[0] = srcN.boundsMin.x;
-                        dstN.boundsMinAndChild[1] = srcN.boundsMin.y;
-                        dstN.boundsMinAndChild[2] = srcN.boundsMin.z;
-                        dstN.boundsMinAndChild[3] = uintBitsToFloat(srcN.firstOrRightChild);
-                        dstN.boundsMaxAndCount[0] = srcN.boundsMax.x;
-                        dstN.boundsMaxAndCount[1] = srcN.boundsMax.y;
-                        dstN.boundsMaxAndCount[2] = srcN.boundsMax.z;
-                        dstN.boundsMaxAndCount[3] = uintBitsToFloat(srcN.primitiveCount);
-                    }
+                    if (!useHwRt) {
+                        for (size_t n = 0; n < blasNodesSpan.size(); ++n) {
+                            const scene::BvhNode& srcN = blasNodesSpan[n];
+                            GpuBvhNode& dstN = gpuBlasNodes[blasNodeCursor + n];
+                            dstN.boundsMinAndChild[0] = srcN.boundsMin.x;
+                            dstN.boundsMinAndChild[1] = srcN.boundsMin.y;
+                            dstN.boundsMinAndChild[2] = srcN.boundsMin.z;
+                            dstN.boundsMinAndChild[3] = uintBitsToFloat(srcN.firstOrRightChild);
+                            dstN.boundsMaxAndCount[0] = srcN.boundsMax.x;
+                            dstN.boundsMaxAndCount[1] = srcN.boundsMax.y;
+                            dstN.boundsMaxAndCount[2] = srcN.boundsMax.z;
+                            dstN.boundsMaxAndCount[3] = uintBitsToFloat(srcN.primitiveCount);
+                        }
 
-                    if (!blasPrimsSpan.empty()) {
-                        std::memcpy(gpuBlasPrims + blasPrimCursor, blasPrimsSpan.data(),
-                                    blasPrimsSpan.size() * sizeof(uint32_t));
+                        if (!blasPrimsSpan.empty()) {
+                            std::memcpy(gpuBlasPrims + blasPrimCursor, blasPrimsSpan.data(),
+                                        blasPrimsSpan.size() * sizeof(uint32_t));
+                        }
+
+                        blasNodeCursor += blasNodesSpan.size();
+                        blasPrimCursor += blasPrimsSpan.size();
                     }
 
                     vertCursor += vCount;
                     idxCursor += iCount;
-                    blasNodeCursor += blasNodesSpan.size();
-                    blasPrimCursor += blasPrimsSpan.size();
                 }
 
                 // 2e. Pack flat Texture buffers (LDR RGBA8 + HDR float4, >= 1 dummy element).
@@ -1017,6 +1628,11 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                 const size_t maxStripPixels =
                     static_cast<size_t>(config.width) * static_cast<size_t>(stripRows);
 
+                const bool enableAuxAov = config.enableDenoise;
+                const size_t allocAuxPixels = enableAuxAov ? fullPixels : 1u;
+                const size_t allocMomentBytes =
+                    enableAuxAov ? std::max<size_t>(16u, fullPixels * 2u * sizeof(float)) : 16u;
+
                 MtlBuffer accumBuf =
                     [device newBufferWithLength:fullPixels * 4u * sizeof(float)
                                         options:MTLResourceStorageModePrivate];
@@ -1029,11 +1645,26 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                 MtlBuffer counterBuf =
                     [device newBufferWithLength:sizeof(GpuPtCounters)
                                         options:MTLResourceStorageModeShared];
+                MtlBuffer auxAlbedoAccumBuf =
+                    [device newBufferWithLength:allocAuxPixels * 4u * sizeof(float)
+                                        options:MTLResourceStorageModeShared];
+                MtlBuffer auxNormalAccumBuf =
+                    [device newBufferWithLength:allocAuxPixels * 4u * sizeof(float)
+                                        options:MTLResourceStorageModeShared];
+                MtlBuffer auxMomentBuf =
+                    [device newBufferWithLength:allocMomentBytes
+                                        options:MTLResourceStorageModeShared];
                 if (accumBuf == nil || linearOutBuf == nil || rgba8OutBuf == nil ||
-                    counterBuf == nil) {
+                    counterBuf == nil || auxAlbedoAccumBuf == nil || auxNormalAccumBuf == nil ||
+                    auxMomentBuf == nil) {
                     markFailed("Metal failed to allocate path-tracer framebuffer/output buffers");
                     m_running.store(false, std::memory_order_release);
                     return;
+                }
+                if (!enableAuxAov) {
+                    std::memset(auxAlbedoAccumBuf.contents, 0, 4u * sizeof(float));
+                    std::memset(auxNormalAccumBuf.contents, 0, 4u * sizeof(float));
+                    std::memset(auxMomentBuf.contents, 0, 16u);
                 }
 
                 // 4. Populate immutable camera & path-tracing render parameters.
@@ -1105,7 +1736,11 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                 params.hdriCdfHeight = hdriCdfValid ? snapshot->hdriImportance.height : 0u;
                 params.hdriCdfValid = hdriCdfValid ? 1u : 0u;
                 params.hasTransmissiveObjects = snapshot->hasTransmissiveObjects ? 1u : 0u;
-                params.pad0 = 0u;
+                params.bvhNodeCount = bvhNodeCount;
+                params.enableAuxAov = enableAuxAov ? 1u : 0u;
+                params.useHwRt = useHwRt ? 1u : 0u;
+                params.hwInstanceCount = hwInstanceCount;
+                params.padHw = 0u;
 
                 params.backgroundColor[0] = config.backgroundColor.r;
                 params.backgroundColor[1] = config.backgroundColor.g;
@@ -1227,6 +1862,21 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         [enc setBuffer:hdriMarginalBuf offset:0 atIndex:17];
                         [enc setBuffer:hdriCondBuf offset:0 atIndex:18];
                         [enc setBuffer:hdriPdfBuf offset:0 atIndex:19];
+                        [enc setBuffer:auxAlbedoAccumBuf offset:0 atIndex:20];
+                        [enc setBuffer:auxNormalAccumBuf offset:0 atIndex:21];
+                        if (rt.hwRtSupported) {
+                            if (@available(macOS 12.0, *)) {
+                                [enc setAccelerationStructure:activeTlas atBufferIndex:22];
+                                [enc setBuffer:hwInstanceObjBuf offset:0 atIndex:23];
+                                if (!activeBlasResources.empty()) {
+                                    [enc useResources:activeBlasResources.data()
+                                                count:static_cast<NSUInteger>(
+                                                          activeBlasResources.size())
+                                                usage:MTLResourceUsageRead];
+                                }
+                            }
+                        }
+                        [enc setBuffer:auxMomentBuf offset:0 atIndex:24];
 
                         const MTLSize gridSize = MTLSizeMake(config.width, h, 1);
                         [enc dispatchThreads:gridSize threadsPerThreadgroup:tgSize];
@@ -1282,13 +1932,101 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         std::chrono::duration<double, std::milli>(now - startClock).count();
                 }
 
-                // 6. Optional edge-preserving linear HDR denoise after all passes complete cleanly.
+                // 6. Optional aux AOV + perceptual luminance variance resolve + joint-bilateral HDR
+                // denoise after all passes complete cleanly.
                 const bool wasCancelled = m_cancelRequested.load(std::memory_order_acquire);
                 if (!wasCancelled && config.enableDenoise) {
                     {
                         std::scoped_lock lock(m_stateMutex);
                         m_progress.finalizing = true;
                     }
+                    if (enableAuxAov) {
+                        const auto* albSrc = static_cast<const float*>(auxAlbedoAccumBuf.contents);
+                        const auto* nrmSrc = static_cast<const float*>(auxNormalAccumBuf.contents);
+                        const auto* momSrc = static_cast<const float*>(auxMomentBuf.contents);
+                        std::vector<glm::vec3> albedoStrip;
+                        std::vector<glm::vec3> normalStrip;
+                        std::vector<float> varianceStrip;
+                        albedoStrip.reserve(maxStripPixels);
+                        normalStrip.reserve(maxStripPixels);
+                        varianceStrip.reserve(maxStripPixels);
+
+                        for (uint32_t stripIdx = 0u; stripIdx < stripsPerPass; ++stripIdx) {
+                            const uint32_t y0 = stripIdx * stripRows;
+                            const uint32_t h = std::min(stripRows, config.height - y0);
+                            const size_t stripPixelCount =
+                                static_cast<size_t>(config.width) * static_cast<size_t>(h);
+                            const size_t basePixel =
+                                static_cast<size_t>(y0) * static_cast<size_t>(config.width);
+
+                            albedoStrip.resize(stripPixelCount);
+                            normalStrip.resize(stripPixelCount);
+                            varianceStrip.resize(stripPixelCount);
+
+                            for (size_t i = 0; i < stripPixelCount; ++i) {
+                                const size_t pixelIdx = basePixel + i;
+                                const size_t srcOff = pixelIdx * 4u;
+                                const size_t momOff = pixelIdx * 2u;
+
+                                // `auxAlbedoAccumBuf.w` holds the shared valid AOV sample count for
+                                // both albedo and normal; `auxNormalAccumBuf.w` carries the exact
+                                // finite-radiance sample count matching `auxMomentBuf`.
+                                const float aovCnt = albSrc[srcOff + 3u];
+                                glm::vec3 alb{0.0f};
+                                glm::vec3 nrm{0.0f};
+                                if (aovCnt > 0.0f && std::isfinite(aovCnt)) {
+                                    const float invCnt = 1.0f / aovCnt;
+                                    const float ar = albSrc[srcOff + 0u] * invCnt;
+                                    const float ag = albSrc[srcOff + 1u] * invCnt;
+                                    const float ab = albSrc[srcOff + 2u] * invCnt;
+                                    alb = glm::vec3{
+                                        std::isfinite(ar) ? std::clamp(ar, 0.0f, 1.0f) : 0.0f,
+                                        std::isfinite(ag) ? std::clamp(ag, 0.0f, 1.0f) : 0.0f,
+                                        std::isfinite(ab) ? std::clamp(ab, 0.0f, 1.0f) : 0.0f,
+                                    };
+
+                                    const glm::vec3 avgN{
+                                        nrmSrc[srcOff + 0u] * invCnt,
+                                        nrmSrc[srcOff + 1u] * invCnt,
+                                        nrmSrc[srcOff + 2u] * invCnt,
+                                    };
+                                    const float lenSq = glm::dot(avgN, avgN);
+                                    if (lenSq > 1e-6f && std::isfinite(lenSq)) {
+                                        nrm = avgN / std::sqrt(lenSq);
+                                    }
+                                }
+                                albedoStrip[i] = alb;
+                                normalStrip[i] = nrm;
+
+                                const float sampleCnt = nrmSrc[srcOff + 3u];
+                                float vMean = -1.0f;
+                                if (sampleCnt >= 1.5f && std::isfinite(sampleCnt)) {
+                                    const float sumY = momSrc[momOff + 0u];
+                                    const float sumY2 = momSrc[momOff + 1u];
+                                    if (std::isfinite(sumY) && std::isfinite(sumY2)) {
+                                        const double invCnt = 1.0 / static_cast<double>(sampleCnt);
+                                        const double meanY = static_cast<double>(sumY) * invCnt;
+                                        const double meanY2 = static_cast<double>(sumY2) * invCnt;
+                                        const double varMean =
+                                            std::max(0.0, meanY2 - meanY * meanY) * invCnt;
+                                        if (std::isfinite(varMean)) {
+                                            vMean = static_cast<float>(varMean);
+                                        }
+                                    }
+                                }
+                                varianceStrip[i] = vMean;
+                            }
+
+                            framebuffer->writeAuxStrip(y0, h, albedoStrip, normalStrip,
+                                                       varianceStrip);
+                        }
+                    }
+                    // Release GPU accumulation buffers before denoising so peak unified RAM stays
+                    // minimal on high-resolution renders.
+                    accumBuf = nil;
+                    auxAlbedoAccumBuf = nil;
+                    auxNormalAccumBuf = nil;
+                    auxMomentBuf = nil;
                     framebuffer->applyEdgePreservingDenoise(safeExposure, config.acesToneMap,
                                                             config.denoisePasses,
                                                             config.denoiseStrength);
