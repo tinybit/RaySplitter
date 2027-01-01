@@ -74,17 +74,20 @@ public:
     /// denoise calls only use fresh AOVs when explicitly written by a render engine.
     void clearAuxBuffers();
 
-    /// Lock-freely commits a tile of first-hit G-Buffer auxiliary channels (linear albedo RGB and
-    /// unit world-space shading normal, or `{0,0,0}` for background/sky) for joint-bilateral
-    /// denoising. Lazily allocates backing storage only when called.
+    /// Lock-freely commits a tile of first-hit G-Buffer auxiliary channels (linear albedo RGB,
+    /// unit world-space shading normal or `{0,0,0}` for sky, and optional per-pixel perceptual
+    /// mean-luminance variance `Var(Y)/N` or `-1` for 1-SPP fallback) for SVGF variance-guided
+    /// joint-bilateral denoising. Lazily allocates backing storage only when called.
     void writeAuxTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uint32_t tileHeight,
-                      std::span<const glm::vec3> albedoTile, std::span<const glm::vec3> normalTile);
+                      std::span<const glm::vec3> albedoTile, std::span<const glm::vec3> normalTile,
+                      std::span<const float> varianceTile = {});
 
     /// Lock-freely commits a contiguous full-width horizontal strip of first-hit G-Buffer
     /// auxiliary channels (used by GPU compute engines). Lazily allocates backing storage only
     /// when called.
     void writeAuxStrip(uint32_t y0, uint32_t stripHeight, std::span<const glm::vec3> albedoStrip,
-                       std::span<const glm::vec3> normalStrip);
+                       std::span<const glm::vec3> normalStrip,
+                       std::span<const float> varianceStrip = {});
 
     /// Converts all linear RGB pixels into sRGB RGBA8 (with optional exposure & ACES tone mapping)
     /// and bumps the revision counter.
@@ -129,6 +132,12 @@ public:
     }
     [[nodiscard]] std::span<const glm::vec3> auxNormalPixels() const noexcept {
         return m_auxNormal;
+    }
+    [[nodiscard]] bool hasAuxVariance() const noexcept {
+        return m_hasAuxVariance.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::span<const float> auxVariancePixels() const noexcept {
+        return m_auxVariance;
     }
 
 private:
@@ -225,7 +234,7 @@ private:
 
     static constexpr uint64_t kEmptyDirtyBox = (uint64_t{0xFFFFu}) | (uint64_t{0xFFFFu} << 16u);
 
-    void ensureAuxAllocated();
+    void ensureAuxAllocated(bool needVariance);
     void markDirtyRegion(uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) noexcept;
     void markAllDirtyLocked() noexcept;
     void resetDirtyAtomic() noexcept;
@@ -237,7 +246,9 @@ private:
     std::vector<uint8_t> m_rgba8;
     std::vector<glm::vec3> m_auxAlbedo;
     std::vector<glm::vec3> m_auxNormal;
+    std::vector<float> m_auxVariance;
     std::atomic<bool> m_hasAuxBuffers{false};
+    std::atomic<bool> m_hasAuxVariance{false};
     std::atomic<uint64_t> m_revision{0};
     alignas(128) std::atomic<uint64_t> m_dirtyBox{kEmptyDirtyBox};
 };

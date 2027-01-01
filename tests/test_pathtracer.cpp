@@ -1159,8 +1159,198 @@ TEST_CASE("Framebuffer G-Buffer joint-bilateral denoiser preserves sharp albedo 
         REQUIRE(fb.hasAuxBuffers());
         fb.resizeAndClear(32u, 32u);
         CHECK_FALSE(fb.hasAuxBuffers());
+        CHECK_FALSE(fb.hasAuxVariance());
         CHECK(fb.auxAlbedoPixels().empty());
         CHECK(fb.auxNormalPixels().empty());
+        CHECK(fb.auxVariancePixels().empty());
+    }
+}
+
+TEST_CASE("Framebuffer SVGF variance-guided denoiser preserves zero-variance lens detail while "
+          "smoothing high-variance noise",
+          "[render][pathtracer][denoise][gbuffer][svgf]") {
+    using rs::scene::Framebuffer;
+
+    constexpr uint32_t kWidth = 64u;
+    constexpr uint32_t kHeight = 64u;
+
+    auto signedHashNoise = [](uint32_t x, uint32_t y, float amplitude) noexcept -> float {
+        const uint32_t h = (x * 73856093u) ^ (y * 19349663u) ^ 0x9e3779b9u;
+        const uint32_t m = ((h ^ (h >> 16u)) * 0x45d9f3bu);
+        const float u = static_cast<float>((m ^ (m >> 16u)) & 0xFFFFu) / 65535.0f;
+        return (u * 2.0f - 1.0f) * amplitude;
+    };
+
+    SECTION(
+        "Converged low-variance bands retain >90% contrast while high-variance noise drops >4x") {
+        Framebuffer fb(kWidth, kHeight);
+        CHECK_FALSE(fb.hasAuxBuffers());
+        CHECK_FALSE(fb.hasAuxVariance());
+
+        // Uniform albedo & uniform normal across the entire image (e.g., smooth front glass lens).
+        std::vector<glm::vec3> albedo(kWidth * kHeight, glm::vec3{0.9f, 0.9f, 0.9f});
+        std::vector<glm::vec3> normal(kWidth * kHeight, glm::vec3{0.0f, 0.0f, 1.0f});
+        std::vector<float> variance(kWidth * kHeight, 0.0f);
+
+        for (uint32_t y = 0u; y < kHeight; ++y) {
+            for (uint32_t x = 0u; x < kWidth; ++x) {
+                const size_t idx = static_cast<size_t>(y) * kWidth + x;
+                if (x < kWidth / 2u) {
+                    // Left half: crisp 2-pixel-wide vertical bright/dark bands with low converged
+                    // variance (v_mean = 1e-6, simulating ~2048 SPP).
+                    const float c = (((x / 2u) & 1u) == 0u) ? 0.70f : 0.25f;
+                    fb.setPixelLinear(x, y, glm::vec3{c, c, c});
+                    variance[idx] = 1e-6f;
+                } else {
+                    // Right half: uniform 0.45 +/- 0.15 noise with high variance (v_mean = 0.02,
+                    // simulating ~16 SPP).
+                    const float c = std::max(0.0f, 0.45f + signedHashNoise(x, y, 0.15f));
+                    fb.setPixelLinear(x, y, glm::vec3{c, c, c});
+                    variance[idx] = 0.02f;
+                }
+            }
+        }
+
+        // Commit top half via writeAuxTile (two 32x32 tiles) and bottom half via writeAuxStrip,
+        // exercising both variance-aware auxiliary commit paths.
+        constexpr uint32_t kHalf = kHeight / 2u;
+        for (uint32_t tx = 0u; tx < kWidth; tx += kHalf) {
+            std::vector<glm::vec3> albedoTile(kHalf * kHalf);
+            std::vector<glm::vec3> normalTile(kHalf * kHalf);
+            std::vector<float> varTile(kHalf * kHalf);
+            for (uint32_t ly = 0u; ly < kHalf; ++ly) {
+                for (uint32_t lx = 0u; lx < kHalf; ++lx) {
+                    const size_t srcIdx = static_cast<size_t>(ly) * kWidth + (tx + lx);
+                    const size_t dstIdx = static_cast<size_t>(ly) * kHalf + lx;
+                    albedoTile[dstIdx] = albedo[srcIdx];
+                    normalTile[dstIdx] = normal[srcIdx];
+                    varTile[dstIdx] = variance[srcIdx];
+                }
+            }
+            fb.writeAuxTile(tx, 0u, kHalf, kHalf, albedoTile, normalTile, varTile);
+        }
+        const size_t stripOffset = static_cast<size_t>(kHalf) * kWidth;
+        const size_t stripPixels = static_cast<size_t>(kHalf) * kWidth;
+        fb.writeAuxStrip(kHalf, kHalf,
+                         std::span<const glm::vec3>{albedo.data() + stripOffset, stripPixels},
+                         std::span<const glm::vec3>{normal.data() + stripOffset, stripPixels},
+                         std::span<const float>{variance.data() + stripOffset, stripPixels});
+
+        REQUIRE(fb.hasAuxBuffers());
+        REQUIRE(fb.hasAuxVariance());
+        REQUIRE(fb.auxVariancePixels().size() == kWidth * kHeight);
+
+        auto measureLeftBandContrast = [&fb]() -> float {
+            double brightSum = 0.0;
+            double darkSum = 0.0;
+            uint32_t brightCount = 0u;
+            uint32_t darkCount = 0u;
+            for (uint32_t y = 4u; y <= 59u; ++y) {
+                for (uint32_t x = 4u; x <= 27u; ++x) {
+                    const auto px = fb.sampleLinearPixel(x, y);
+                    REQUIRE(px.has_value());
+                    const float l = luminance(*px);
+                    if (((x / 2u) & 1u) == 0u) {
+                        brightSum += static_cast<double>(l);
+                        ++brightCount;
+                    } else {
+                        darkSum += static_cast<double>(l);
+                        ++darkCount;
+                    }
+                }
+            }
+            REQUIRE(brightCount > 0u);
+            REQUIRE(darkCount > 0u);
+            return static_cast<float>(brightSum / static_cast<double>(brightCount) -
+                                      darkSum / static_cast<double>(darkCount));
+        };
+
+        const float contrastBefore = measureLeftBandContrast();
+        const float rightVarBefore = regionLuminanceVariance(fb, 36u, 4u, 59u, 59u);
+        REQUIRE(contrastBefore == Catch::Approx(0.45f).margin(1e-4f));
+        REQUIRE(rightVarBefore > 4e-3f);
+
+        fb.applyEdgePreservingDenoise(1.0f, true, 3u, 1.0f);
+
+        const float contrastAfter = measureLeftBandContrast();
+        const float rightVarAfter = regionLuminanceVariance(fb, 36u, 4u, 59u, 59u);
+        CHECK(contrastAfter > contrastBefore * 0.90f);
+        CHECK(rightVarAfter < rightVarBefore * 0.25f);
+
+        for (const glm::vec3& px : fb.linearPixels()) {
+            REQUIRE(std::isfinite(px.r));
+            REQUIRE(std::isfinite(px.g));
+            REQUIRE(std::isfinite(px.b));
+            CHECK(px.r >= 0.0f);
+            CHECK(px.g >= 0.0f);
+            CHECK(px.b >= 0.0f);
+        }
+
+        // clearAuxBuffers(), clear(), and resizeAndClear() must all reset aux variance cleanly.
+        fb.clearAuxBuffers();
+        CHECK_FALSE(fb.hasAuxBuffers());
+        CHECK_FALSE(fb.hasAuxVariance());
+        CHECK(fb.auxVariancePixels().empty());
+
+        fb.writeAuxStrip(0u, kHeight, albedo, normal, variance);
+        REQUIRE(fb.hasAuxVariance());
+        fb.clear();
+        CHECK_FALSE(fb.hasAuxBuffers());
+        CHECK_FALSE(fb.hasAuxVariance());
+        CHECK(fb.auxVariancePixels().empty());
+
+        fb.writeAuxStrip(0u, kHeight, albedo, normal, variance);
+        REQUIRE(fb.hasAuxVariance());
+        fb.resizeAndClear(32u, 32u);
+        CHECK_FALSE(fb.hasAuxBuffers());
+        CHECK_FALSE(fb.hasAuxVariance());
+        CHECK(fb.auxVariancePixels().empty());
+    }
+
+    SECTION(
+        "Zero-variance pixels preserve exact identity and 1-SPP sentinel uses spatial fallback") {
+        Framebuffer fb(kWidth, kHeight);
+        std::vector<glm::vec3> albedo(kWidth * kHeight, glm::vec3{0.85f, 0.85f, 0.85f});
+        std::vector<glm::vec3> normal(kWidth * kHeight, glm::vec3{0.0f, 0.0f, 1.0f});
+        std::vector<float> variance(kWidth * kHeight, 0.0f);
+
+        for (uint32_t y = 0u; y < kHeight; ++y) {
+            for (uint32_t x = 0u; x < kWidth; ++x) {
+                const size_t idx = static_cast<size_t>(y) * kWidth + x;
+                if (x < kWidth / 2u) {
+                    const float c = (((x / 2u) & 1u) == 0u) ? 0.72f : 0.22f;
+                    fb.setPixelLinear(x, y, glm::vec3{c, c, c});
+                    variance[idx] = 0.0f;
+                } else {
+                    const float c = std::max(0.0f, 0.50f + signedHashNoise(x, y, 0.14f));
+                    fb.setPixelLinear(x, y, glm::vec3{c, c, c});
+                    variance[idx] = -1.0f; // 1-SPP sentinel -> spatial 3x3 luminance variance
+                }
+            }
+        }
+
+        fb.writeAuxStrip(0u, kHeight, albedo, normal, variance);
+        REQUIRE(fb.hasAuxVariance());
+
+        const float rightVarBefore = regionLuminanceVariance(fb, 36u, 4u, 59u, 59u);
+        REQUIRE(rightVarBefore > 3e-3f);
+
+        fb.applyEdgePreservingDenoise(1.0f, true, 3u, 1.0f);
+
+        // Zero-variance interior pixels take the fast identity exit with zero blur.
+        for (uint32_t y = 4u; y <= 59u; ++y) {
+            for (uint32_t x = 4u; x <= 26u; ++x) {
+                const float expected = (((x / 2u) & 1u) == 0u) ? 0.72f : 0.22f;
+                const auto px = fb.sampleLinearPixel(x, y);
+                REQUIRE(px.has_value());
+                CHECK(px->r == Catch::Approx(expected).margin(1e-5f));
+                CHECK(px->g == Catch::Approx(expected).margin(1e-5f));
+                CHECK(px->b == Catch::Approx(expected).margin(1e-5f));
+            }
+        }
+
+        const float rightVarAfter = regionLuminanceVariance(fb, 36u, 4u, 59u, 59u);
+        CHECK(rightVarAfter < rightVarBefore * 0.25f);
     }
 }
 
@@ -1212,20 +1402,25 @@ TEST_CASE("PathTracerCpuEngine populates G-Buffer AOVs when denoise is enabled a
     Framebuffer fbNoDenoise;
     REQUIRE(renderPathTraced(scene, cfg, fbNoDenoise).state == RenderState::Completed);
     CHECK_FALSE(fbNoDenoise.hasAuxBuffers());
+    CHECK_FALSE(fbNoDenoise.hasAuxVariance());
     CHECK(fbNoDenoise.auxAlbedoPixels().empty());
     CHECK(fbNoDenoise.auxNormalPixels().empty());
+    CHECK(fbNoDenoise.auxVariancePixels().empty());
 
-    // Denoise enabled -> aux G-Buffer AOVs populated with unit geometry normals and zero sky
-    // normals.
+    // Denoise enabled -> aux G-Buffer AOVs + variance populated with unit geometry normals and zero
+    // sky normals.
     cfg.enableDenoise = true;
     Framebuffer fbDenoise;
     REQUIRE(renderPathTraced(scene, cfg, fbDenoise).state == RenderState::Completed);
     REQUIRE(fbDenoise.hasAuxBuffers());
+    REQUIRE(fbDenoise.hasAuxVariance());
 
     const auto auxAlbedo = fbDenoise.auxAlbedoPixels();
     const auto auxNormal = fbDenoise.auxNormalPixels();
+    const auto auxVariance = fbDenoise.auxVariancePixels();
     REQUIRE(auxAlbedo.size() == static_cast<size_t>(cfg.width) * cfg.height);
     REQUIRE(auxNormal.size() == static_cast<size_t>(cfg.width) * cfg.height);
+    REQUIRE(auxVariance.size() == static_cast<size_t>(cfg.width) * cfg.height);
 
     for (size_t i = 0; i < auxAlbedo.size(); ++i) {
         REQUIRE(std::isfinite(auxAlbedo[i].r));
@@ -1234,6 +1429,8 @@ TEST_CASE("PathTracerCpuEngine populates G-Buffer AOVs when denoise is enabled a
         REQUIRE(std::isfinite(auxNormal[i].x));
         REQUIRE(std::isfinite(auxNormal[i].y));
         REQUIRE(std::isfinite(auxNormal[i].z));
+        REQUIRE(std::isfinite(auxVariance[i]));
+        CHECK(auxVariance[i] >= 0.0f);
     }
 
     // Center pixels hit the sphere front face: unit-length +Z world normal and positive albedo.
@@ -1423,19 +1620,33 @@ TEST_CASE("PathTracerMetalEngine Hardware RT instanced meshes (positive & negati
         CHECK(prog.raysCast > 0u);
     }
 
-    // Verify G-Buffer AOVs are populated on both engines and agree closely on center, cubes & sky.
+    // Verify G-Buffer AOVs & variance are populated on both engines and agree closely on center,
+    // cubes & sky.
     const size_t pixelCount = static_cast<size_t>(cfg.width) * cfg.height;
     REQUIRE(cpuFb.hasAuxBuffers());
     REQUIRE(metalFb.hasAuxBuffers());
+    REQUIRE(cpuFb.hasAuxVariance());
+    REQUIRE(metalFb.hasAuxVariance());
 
     const auto cpuAlbedo = cpuFb.auxAlbedoPixels();
     const auto cpuNormal = cpuFb.auxNormalPixels();
+    const auto cpuVariance = cpuFb.auxVariancePixels();
     const auto metalAlbedo = metalFb.auxAlbedoPixels();
     const auto metalNormal = metalFb.auxNormalPixels();
+    const auto metalVariance = metalFb.auxVariancePixels();
     REQUIRE(cpuAlbedo.size() == pixelCount);
     REQUIRE(cpuNormal.size() == pixelCount);
+    REQUIRE(cpuVariance.size() == pixelCount);
     REQUIRE(metalAlbedo.size() == pixelCount);
     REQUIRE(metalNormal.size() == pixelCount);
+    REQUIRE(metalVariance.size() == pixelCount);
+
+    for (size_t i = 0; i < pixelCount; ++i) {
+        REQUIRE(std::isfinite(cpuVariance[i]));
+        REQUIRE(std::isfinite(metalVariance[i]));
+        CHECK(cpuVariance[i] >= 0.0f);
+        CHECK(metalVariance[i] >= 0.0f);
+    }
 
     // Center pixel (analytic sphere): normal and albedo match CPU oracle closely.
     const size_t centerIdx = static_cast<size_t>(32u) * cfg.width + 48u;

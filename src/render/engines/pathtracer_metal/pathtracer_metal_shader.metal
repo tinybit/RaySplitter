@@ -2428,6 +2428,7 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
     float3 throughput = float3(1.0f);
     outAov.albedo = float3(0.0f);
     outAov.normal = float3(0.0f);
+    bool aovCaptured = (params.enableAuxAov == 0u);
 
     bool prevWasDelta = true;
     float prevBsdfPdf = 0.0f;
@@ -2454,10 +2455,14 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
                 intersectAreaLights(lights, params.lightCount, ray, kBaseRayBias, areaMaxT);
             if (areaHit.hit) {
                 const device GpuPtLight& light = lights[areaHit.lightIndex];
-                if (bounce == 0u && params.enableAuxAov != 0u) {
-                    outAov.albedo = clamp(light.radianceAndFlags.rgb, float3(0.0f), float3(1.0f));
+                if (!aovCaptured) {
+                    float3 safeRad = isFiniteVec3(light.radianceAndFlags.rgb)
+                                         ? light.radianceAndFlags.rgb
+                                         : float3(0.0f);
+                    outAov.albedo = clamp(safeRad, float3(0.0f), float3(1.0f));
                     float3 emitN = safeNormalize(light.dirAndRadius.xyz, -ray.dir);
                     outAov.normal = (dot(emitN, ray.dir) < 0.0f) ? emitN : -emitN;
+                    aovCaptured = true;
                 }
                 float3 emitRad = light.radianceAndFlags.rgb;
                 if (fogActive) {
@@ -2487,11 +2492,18 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
 
         // Missed all geometry & area lights -> evaluate sky / HDRI environment with MIS
         if (!hit.hit) {
-            if (bounce == 0u && params.enableAuxAov != 0u) {
-                outAov.albedo = float3(0.0f);
-                outAov.normal = float3(0.0f);
-            }
             float3 envRad = evaluateSky(ray.dir, params, textures);
+            if (!aovCaptured) {
+                if (bounce == 0u) {
+                    outAov.albedo = float3(0.0f);
+                    outAov.normal = float3(0.0f);
+                } else {
+                    float3 safeEnv = isFiniteVec3(envRad) ? envRad : float3(0.0f);
+                    outAov.albedo = clamp(safeEnv, float3(0.0f), float3(1.0f));
+                    outAov.normal = -ray.dir;
+                }
+                aovCaptured = true;
+            }
             float misW = 1.0f;
             if (bounce > 0u && !prevWasDelta && hdriNeeActive) {
                 float pdfEnv = evalHdriPdf(ray.dir, params, hdri);
@@ -2612,15 +2624,23 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
             }
         }
 
-        // Capture first-hit G-Buffer Albedo & World-Normal AOVs right after texture & normal maps
-        if (bounce == 0u && params.enableAuxAov != 0u) {
-            float3 aovAlb = clamp(albedo, float3(0.0f), float3(1.0f));
+        // Specular-chain AOV follow-through: capture the first rough/diffuse surface right after
+        // texture & tangent-space normal maps (or let smooth glass/mirrors continue to the surface
+        // visible through/reflected in them).
+        float3 aovAlb = float3(0.0f);
+        if (!aovCaptured) {
+            // Capture noise-free deterministic first-hit AOVs (avoiding stochastic Fresnel
+            // reflection/refraction guide noise on glass/mirrors at low SPP; SVGF per-pixel
+            // variance guidance protects converged internal lens details at high SPP).
+            aovAlb = isFiniteVec3(albedo) ? clamp(albedo, float3(0.0f), float3(1.0f))
+                                          : float3(0.0f);
             float3 surfEm = emission * emissiveStrength;
-            if (max(surfEm.r, max(surfEm.g, surfEm.b)) > 0.0f) {
+            if (isFiniteVec3(surfEm) && max(surfEm.r, max(surfEm.g, surfEm.b)) > 0.0f) {
                 aovAlb = max(aovAlb, clamp(surfEm, float3(0.0f), float3(1.0f)));
             }
             outAov.albedo = aovAlb;
             outAov.normal = N;
+            aovCaptured = true;
         }
 
         // Emissive surface contribution
@@ -2660,6 +2680,11 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
 
         float3 woLocal = float3(dot(V, T), dot(V, B), dot(V, N));
         if (woLocal.z <= 1e-6f) {
+            if (!aovCaptured) {
+                outAov.albedo = aovAlb;
+                outAov.normal = N;
+                aovCaptured = true;
+            }
             break;
         }
 
@@ -2701,24 +2726,34 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
         BsdfSample bsdf = isInternalExit ? sampleInternalDielectric(mat, woLocal, rng)
                                          : sampleFrontBsdf(mat, woLocal, rng);
         if (!bsdf.valid || !isFiniteVec3(bsdf.weight)) {
+            if (!aovCaptured) {
+                outAov.albedo = aovAlb;
+                outAov.normal = N;
+                aovCaptured = true;
+            }
             break;
         }
 
         float3 nextDir = safeNormalize(bsdf.wi.x * T + bsdf.wi.y * B + bsdf.wi.z * N, N);
         float geomDot = dot(nextDir, geomN);
-        if (bsdf.isTransmission) {
-            if (geomDot >= -1e-6f) {
-                break;
+        bool validGeomHemisphere = bsdf.isTransmission ? (geomDot < -1e-6f) : (geomDot > 1e-6f);
+        if (!validGeomHemisphere) {
+            if (!aovCaptured) {
+                outAov.albedo = aovAlb;
+                outAov.normal = N;
+                aovCaptured = true;
             }
-        } else {
-            if (geomDot <= 1e-6f) {
-                break;
-            }
+            break;
         }
 
         throughput *= max(bsdf.weight, float3(0.0f));
         float maxTp = max(throughput.r, max(throughput.g, throughput.b));
         if (maxTp < 1e-5f || !isFiniteFloat(maxTp)) {
+            if (!aovCaptured) {
+                outAov.albedo = aovAlb;
+                outAov.normal = N;
+                aovCaptured = true;
+            }
             break;
         }
 
@@ -2726,6 +2761,11 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
         if (bounce >= params.russianRouletteDepth) {
             float pSurvive = clamp(maxTp, 0.05f, 0.95f);
             if (rngNextFloat(rng) >= pSurvive) {
+                if (!aovCaptured) {
+                    outAov.albedo = aovAlb;
+                    outAov.normal = N;
+                    aovCaptured = true;
+                }
                 break;
             }
             throughput /= pSurvive;
@@ -2779,7 +2819,7 @@ static inline uchar4 encodeRgba8(float3 linearRgb, float exposure, uint aces) {
 }
 
 // -----------------------------------------------------------------------------
-// Main Progressive Path-Tracing + Inline Resolve Kernel (22..24 Buffer Bindings)
+// Main Progressive Path-Tracing + Inline Resolve Kernel (23..25 Buffer Bindings)
 // -----------------------------------------------------------------------------
 
 kernel void pathtracePassKernel(
@@ -2809,6 +2849,7 @@ kernel void pathtracePassKernel(
     instance_acceleration_structure hwTlas [[buffer(22)]],
     const device uint* hwInstanceToObj [[buffer(23)]],
 #endif
+    device float2* auxMomentBuf [[buffer(24)]],
     uint2 gid [[thread_position_in_grid]],
     uint simdLane [[thread_index_in_simdgroup]]) {
 
@@ -2837,6 +2878,8 @@ kernel void pathtracePassKernel(
         float3 passAlbedoSum = float3(0.0f);
         float3 passNormalSum = float3(0.0f);
         float passAovValid = 0.0f;
+        float passSumY = 0.0f;
+        float passSumY2 = 0.0f;
 
         uint batchCount = params.samplesPerPass;
         for (uint s = 0u; s < batchCount; ++s) {
@@ -2881,8 +2924,16 @@ kernel void pathtracePassKernel(
             ++localSamples;
 
             if (isFiniteVec3(sampleColor)) {
-                passSum += clamp(sampleColor, float3(0.0f), float3(kMaxSampleRadiance));
+                float3 clampedColor = clamp(sampleColor, float3(0.0f), float3(kMaxSampleRadiance));
+                passSum += clampedColor;
                 passValid += 1.0f;
+                if (params.enableAuxAov != 0u) {
+                    float lum = 0.2126f * clampedColor.r + 0.7152f * clampedColor.g +
+                                0.0722f * clampedColor.b;
+                    float y = sqrt(lum / (1.0f + lum));
+                    passSumY += y;
+                    passSumY2 += y * y;
+                }
             }
             if (params.enableAuxAov != 0u && isFiniteVec3(sampleAov.albedo) &&
                 isFiniteVec3(sampleAov.normal)) {
@@ -2903,10 +2954,14 @@ kernel void pathtracePassKernel(
                 (params.sampleOffset == 0u) ? float4(0.0f) : auxAlbedoAccumBuf[fullIdx];
             float4 prevNrm =
                 (params.sampleOffset == 0u) ? float4(0.0f) : auxNormalAccumBuf[fullIdx];
+            float2 prevM = (params.sampleOffset == 0u) ? float2(0.0f) : auxMomentBuf[fullIdx];
             auxAlbedoAccumBuf[fullIdx] = float4(prevAlb.rgb + passAlbedoSum,
                                                 prevAlb.w + passAovValid);
-            auxNormalAccumBuf[fullIdx] = float4(prevNrm.rgb + passNormalSum,
-                                                prevNrm.w + passAovValid);
+            // Store exact valid-radiance sample count (`newCount`) in `auxNormalAccumBuf.w` so
+            // the host can resolve exact `auxMomentBuf` variance without reading private `accumBuf`
+            // (`auxAlbedoAccumBuf.w` holds the shared valid AOV count for both albedo and normal).
+            auxNormalAccumBuf[fullIdx] = float4(prevNrm.rgb + passNormalSum, newCount);
+            auxMomentBuf[fullIdx] = prevM + float2(passSumY, passSumY2);
         }
 
         float3 avgLinear = (newCount > 0.0f) ? (newSum / newCount) : float3(0.0f);

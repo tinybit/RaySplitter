@@ -376,6 +376,13 @@ inline void buildPixarOnb(const glm::vec3& n, glm::vec3& outT, glm::vec3& outB) 
     return glm::clamp(rgb, glm::vec3{0.0f}, glm::vec3{kMaxSampleRadiance});
 }
 
+[[nodiscard]] inline glm::vec3 sanitizeClamp01(const glm::vec3& rgb) noexcept {
+    if (!isFiniteRgb(rgb)) {
+        return glm::vec3{0.0f};
+    }
+    return glm::clamp(rgb, glm::vec3{0.0f}, glm::vec3{1.0f});
+}
+
 /// Power heuristic (beta = 2) for Veach Multiple Importance Sampling.
 [[nodiscard]] inline float misPowerHeuristic(float pdfA, float pdfB) noexcept {
     if (pdfA <= 0.0f || !std::isfinite(pdfA)) {
@@ -1510,6 +1517,7 @@ struct PathRenderContext {
     if (outPrimaryAov != nullptr) {
         *outPrimaryAov = PrimaryAov{};
     }
+    bool aovCaptured = (outPrimaryAov == nullptr);
 
     const SceneSnapshot& snapshot = *ctx.snapshot;
     const RenderConfig& config = *ctx.config;
@@ -1551,14 +1559,14 @@ struct PathRenderContext {
             const AreaLightHit lightHit =
                 intersectAreaLights(snapshot, areaLights, ray, kBaseRayBias, maxLightT);
             if (lightHit.hit && lightHit.light != nullptr) {
-                if (bounce == 0u && outPrimaryAov != nullptr) {
-                    const glm::vec3 safeRad = isFiniteRgb(lightHit.light->radiance)
-                                                  ? lightHit.light->radiance
-                                                  : glm::vec3{0.0f};
-                    outPrimaryAov->albedo = glm::clamp(safeRad, glm::vec3{0.0f}, glm::vec3{1.0f});
-                    outPrimaryAov->normal = (glm::dot(lightHit.light->emitNormal, ray.dir) < 0.0f)
-                                                ? lightHit.light->emitNormal
-                                                : -lightHit.light->emitNormal;
+                if (!aovCaptured) {
+                    const glm::vec3 facingEmitNormal =
+                        (glm::dot(lightHit.light->emitNormal, ray.dir) < 0.0f)
+                            ? lightHit.light->emitNormal
+                            : -lightHit.light->emitNormal;
+                    outPrimaryAov->albedo = sanitizeClamp01(lightHit.light->radiance);
+                    outPrimaryAov->normal = facingEmitNormal;
+                    aovCaptured = true;
                 }
                 float misW = 1.0f;
                 if (bounce > 0u && !prevWasDelta && ctx.neeLightsActive) {
@@ -1575,11 +1583,17 @@ struct PathRenderContext {
         }
 
         if (!hit.hit) {
-            if (bounce == 0u && outPrimaryAov != nullptr) {
-                outPrimaryAov->albedo = glm::vec3{0.0f};
-                outPrimaryAov->normal = glm::vec3{0.0f};
-            }
             const glm::vec3 envRad = sampleBackground(snapshot, config, skyLut, ray.dir);
+            if (!aovCaptured) {
+                if (bounce == 0u) {
+                    outPrimaryAov->albedo = glm::vec3{0.0f};
+                    outPrimaryAov->normal = glm::vec3{0.0f};
+                } else {
+                    outPrimaryAov->albedo = sanitizeClamp01(envRad);
+                    outPrimaryAov->normal = -ray.dir;
+                }
+                aovCaptured = true;
+            }
             float misW = 1.0f;
             if (bounce > 0u && !prevWasDelta && ctx.neeHdriActive) {
                 const float pEnv = evalHdriImportancePdf(snapshot, config, ray.dir);
@@ -1688,17 +1702,26 @@ struct PathRenderContext {
             }
         }
 
-        if (bounce == 0u && outPrimaryAov != nullptr) {
-            glm::vec3 aovAlbedo = isFiniteRgb(baseColor)
-                                      ? glm::clamp(baseColor, glm::vec3{0.0f}, glm::vec3{1.0f})
-                                      : glm::vec3{0.0f};
-            const glm::vec3 safeEmission = isFiniteRgb(emission) ? emission : glm::vec3{0.0f};
-            if (std::max({safeEmission.r, safeEmission.g, safeEmission.b}) > 0.0f) {
-                aovAlbedo =
-                    glm::max(aovAlbedo, glm::clamp(safeEmission, glm::vec3{0.0f}, glm::vec3{1.0f}));
+        const float effTransmission = config.enableRefractions ? mat.transmission : 0.0f;
+
+        auto captureHitAov = [&]() noexcept {
+            if (!aovCaptured) {
+                glm::vec3 aovAlbedo = sanitizeClamp01(baseColor);
+                const glm::vec3 safeEmission = sanitizeClamp01(emission);
+                if (std::max({safeEmission.r, safeEmission.g, safeEmission.b}) > 0.0f) {
+                    aovAlbedo = glm::max(aovAlbedo, safeEmission);
+                }
+                outPrimaryAov->albedo = aovAlbedo;
+                outPrimaryAov->normal = N;
+                aovCaptured = true;
             }
-            outPrimaryAov->albedo = aovAlbedo;
-            outPrimaryAov->normal = N;
+        };
+
+        if (!aovCaptured) {
+            // Capture noise-free deterministic first-hit AOVs (avoiding stochastic Fresnel
+            // reflection/refraction guide noise on glass/mirrors at low SPP; SVGF per-pixel
+            // variance guidance protects converged internal lens details at high SPP).
+            captureHitAov();
         }
 
         // Build orthonormal shading tangent frame (T, B, N) and rotate by anisotropyRotationDeg.
@@ -1735,7 +1758,6 @@ struct PathRenderContext {
             woLocal = core::simd::fastNormalize(woLocal);
         }
 
-        const float effTransmission = config.enableRefractions ? mat.transmission : 0.0f;
         const float regRoughness =
             (bounce > 0u) ? std::max(rawRoughness, pathMinRoughness) : rawRoughness;
         const float regCoatRoughness = (bounce > 0u)
@@ -1751,6 +1773,7 @@ struct PathRenderContext {
         }
 
         if (!bsdf.valid) {
+            captureHitAov();
             break;
         }
 
@@ -1813,12 +1836,14 @@ struct PathRenderContext {
         }
 
         if (bounce >= ctx.maxBounces) {
+            captureHitAov();
             break;
         }
 
         // Sample BSDF for next path segment.
         const BsdfSample sample = sampleBsdf(bsdf, woLocal, rng);
         if (!sample.valid) {
+            captureHitAov();
             break;
         }
 
@@ -1827,16 +1852,19 @@ struct PathRenderContext {
         const float dotGeom = glm::dot(wiWorld, hit.geometricNormal);
         if (sample.isTransmission) {
             if (dotGeom >= 0.0f) {
+                captureHitAov();
                 break;
             }
         } else {
             if (dotGeom <= 0.0f) {
+                captureHitAov();
                 break;
             }
         }
 
         throughput *= sample.weight;
         if (!isFiniteRgb(throughput)) {
+            captureHitAov();
             break;
         }
 
@@ -1844,10 +1872,12 @@ struct PathRenderContext {
         if (bounce >= ctx.rrDepth) {
             const float maxComp = std::max({throughput.r, throughput.g, throughput.b});
             if (maxComp <= 1e-6f) {
+                captureHitAov();
                 break;
             }
             const float pSurvive = std::clamp(maxComp, 0.05f, 0.95f);
             if (rng.nextFloat() >= pSurvive) {
+                captureHitAov();
                 break;
             }
             throughput /= pSurvive;
@@ -1933,9 +1963,9 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
     const uint64_t pixelCount64 =
         static_cast<uint64_t>(config.width) * static_cast<uint64_t>(config.height);
     // Estimate Framebuffer (16 B/px) + float3 accumulation buffer (12 B/px) = 28 B/px.
-    // When denoising is enabled, add engine AOV accumulators (24 B/px) + Framebuffer AOV storage
-    // (24 B/px) = +48 B/px (76 B/px total).
-    const uint64_t estimatedBytesPerPixel = config.enableDenoise ? 76ULL : 28ULL;
+    // When denoising is enabled, add engine AOV + variance moment accumulators (32 B/px) +
+    // Framebuffer AOV + variance storage (28 B/px) = +60 B/px (88 B/px total).
+    const uint64_t estimatedBytesPerPixel = config.enableDenoise ? 88ULL : 28ULL;
     if (pixelCount64 * estimatedBytesPerPixel > kMaxRenderMemoryBytes) {
         return core::Result<void>::err(
             "Cannot start render: resolution exceeds 8 GiB memory budget.");
@@ -2158,9 +2188,11 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                 std::vector<glm::vec3> accum(totalPixels, glm::vec3{0.0f});
                 std::vector<glm::vec3> accAlbedo;
                 std::vector<glm::vec3> accNormal;
+                std::vector<glm::vec2> accMoments;
                 if (cfg.enableDenoise) {
                     accAlbedo.assign(totalPixels, glm::vec3{0.0f});
                     accNormal.assign(totalPixels, glm::vec3{0.0f});
+                    accMoments.assign(totalPixels, glm::vec2{0.0f});
                 }
 
                 const uint32_t tileCount = static_cast<uint32_t>(tileList.size());
@@ -2182,7 +2214,9 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                     std::vector<glm::vec3> tileLinear;
                     [[maybe_unused]] std::vector<glm::vec3> tileAlbedo;
                     [[maybe_unused]] std::vector<glm::vec3> tileNormal;
-                    const float invSamplesSoFar = 1.0f / static_cast<float>(batch.sampleEnd);
+                    [[maybe_unused]] std::vector<float> tileVariance;
+                    const uint32_t samplesSoFar = batch.sampleEnd;
+                    const float invSamplesSoFar = 1.0f / static_cast<float>(samplesSoFar);
                     const bool singleCenterRay = (ctx.spp == 1u && !ctx.dofActive);
 
                     while (!m_cancelRequested.load(std::memory_order_acquire)) {
@@ -2198,6 +2232,7 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                         if constexpr (kWriteAux) {
                             tileAlbedo.resize(tilePixelCount);
                             tileNormal.resize(tilePixelCount);
+                            tileVariance.resize(tilePixelCount);
                         }
 
                         uint64_t tileRays = 0u;
@@ -2250,10 +2285,17 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                                     Pcg32Rng rng{px, py, s};
                                     if constexpr (kCaptureAov) {
                                         PrimaryAov sampleAov{};
-                                        accPixel +=
+                                        const glm::vec3 sampleRad =
                                             tracePath(ctx, primary, rng, tileRays, &sampleAov);
+                                        accPixel += sampleRad;
                                         accAlbedo[fbIdx] += sampleAov.albedo;
                                         accNormal[fbIdx] += sampleAov.normal;
+                                        const float lum = 0.2126f * sampleRad.r +
+                                                          0.7152f * sampleRad.g +
+                                                          0.0722f * sampleRad.b;
+                                        const float yPerceptual = std::sqrt(lum / (1.0f + lum));
+                                        accMoments[fbIdx].x += yPerceptual;
+                                        accMoments[fbIdx].y += yPerceptual * yPerceptual;
                                     } else {
                                         accPixel += tracePath(ctx, primary, rng, tileRays, nullptr);
                                     }
@@ -2269,6 +2311,15 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                                         (nLenSq > 1e-6f && std::isfinite(nLenSq))
                                             ? (avgN * core::simd::fastInvSqrt(nLenSq))
                                             : glm::vec3{0.0f};
+                                    if (samplesSoFar >= 2u) {
+                                        const float meanY = accMoments[fbIdx].x * invSamplesSoFar;
+                                        const float meanY2 = accMoments[fbIdx].y * invSamplesSoFar;
+                                        const float sampleVar =
+                                            std::max(0.0f, meanY2 - meanY * meanY);
+                                        tileVariance[tileRow + tx] = sampleVar * invSamplesSoFar;
+                                    } else {
+                                        tileVariance[tileRow + tx] = -1.0f;
+                                    }
                                 }
                                 if (batch.isFirstPass) {
                                     ++tilePixels;
@@ -2292,7 +2343,7 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                                                   tileLinear, cfg.exposure, cfg.acesToneMap);
                         if constexpr (kWriteAux) {
                             framebufferPtr->writeAuxTile(tile.x0, tile.y0, tile.width, tile.height,
-                                                         tileAlbedo, tileNormal);
+                                                         tileAlbedo, tileNormal, tileVariance);
                         }
                         m_tilesCompleted.fetch_add(batch.progressWeight, std::memory_order_release);
                     }
@@ -2447,6 +2498,7 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                 accum = {};
                 accAlbedo = {};
                 accNormal = {};
+                accMoments = {};
 
                 // Optional edge-preserving À-Trous / bilateral denoise pass on completion.
                 if (!m_cancelRequested.load(std::memory_order_acquire) && cfg.enableDenoise) {

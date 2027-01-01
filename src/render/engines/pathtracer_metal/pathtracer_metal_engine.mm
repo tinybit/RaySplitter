@@ -778,11 +778,11 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
     const uint64_t pixelCount64 =
         static_cast<uint64_t>(config.width) * static_cast<uint64_t>(config.height);
     // Account for Framebuffer (16 B/px) + GPU accumBuf (16 B/px) + staging output (up to 16 B/px)
-    // + optional first-hit aux AOV GPU buffers (32 B/px) & Framebuffer AOVs (24 B/px) when denoise
-    // is enabled.
+    // + optional aux AOV & variance moment GPU buffers (40 B/px), Framebuffer AOVs/variance
+    // (28 B/px), and strip staging (28 B/px) when denoise is enabled.
     const uint64_t stripPixelCap = std::min(pixelCount64, kMaxPixelsPerSingleStrip);
     const uint64_t auxBytes =
-        config.enableDenoise ? (pixelCount64 * 56ull + stripPixelCap * 24ull) : 0ull;
+        config.enableDenoise ? (pixelCount64 * 68ull + stripPixelCap * 28ull) : 0ull;
     const uint64_t estimatedBytes = pixelCount64 * 32ull + stripPixelCap * 16ull + auxBytes;
     if (estimatedBytes > kMaxFramebufferBytes) {
         return core::Result<void>::err(
@@ -1630,6 +1630,8 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
 
                 const bool enableAuxAov = config.enableDenoise;
                 const size_t allocAuxPixels = enableAuxAov ? fullPixels : 1u;
+                const size_t allocMomentBytes =
+                    enableAuxAov ? std::max<size_t>(16u, fullPixels * 2u * sizeof(float)) : 16u;
 
                 MtlBuffer accumBuf =
                     [device newBufferWithLength:fullPixels * 4u * sizeof(float)
@@ -1649,8 +1651,12 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                 MtlBuffer auxNormalAccumBuf =
                     [device newBufferWithLength:allocAuxPixels * 4u * sizeof(float)
                                         options:MTLResourceStorageModeShared];
+                MtlBuffer auxMomentBuf =
+                    [device newBufferWithLength:allocMomentBytes
+                                        options:MTLResourceStorageModeShared];
                 if (accumBuf == nil || linearOutBuf == nil || rgba8OutBuf == nil ||
-                    counterBuf == nil || auxAlbedoAccumBuf == nil || auxNormalAccumBuf == nil) {
+                    counterBuf == nil || auxAlbedoAccumBuf == nil || auxNormalAccumBuf == nil ||
+                    auxMomentBuf == nil) {
                     markFailed("Metal failed to allocate path-tracer framebuffer/output buffers");
                     m_running.store(false, std::memory_order_release);
                     return;
@@ -1658,6 +1664,7 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                 if (!enableAuxAov) {
                     std::memset(auxAlbedoAccumBuf.contents, 0, 4u * sizeof(float));
                     std::memset(auxNormalAccumBuf.contents, 0, 4u * sizeof(float));
+                    std::memset(auxMomentBuf.contents, 0, 16u);
                 }
 
                 // 4. Populate immutable camera & path-tracing render parameters.
@@ -1869,6 +1876,7 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                                 }
                             }
                         }
+                        [enc setBuffer:auxMomentBuf offset:0 atIndex:24];
 
                         const MTLSize gridSize = MTLSizeMake(config.width, h, 1);
                         [enc dispatchThreads:gridSize threadsPerThreadgroup:tgSize];
@@ -1924,8 +1932,8 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         std::chrono::duration<double, std::milli>(now - startClock).count();
                 }
 
-                // 6. Optional first-hit AOV resolve + joint-bilateral HDR denoise after all passes
-                // complete cleanly.
+                // 6. Optional aux AOV + perceptual luminance variance resolve + joint-bilateral HDR
+                // denoise after all passes complete cleanly.
                 const bool wasCancelled = m_cancelRequested.load(std::memory_order_acquire);
                 if (!wasCancelled && config.enableDenoise) {
                     {
@@ -1935,10 +1943,13 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     if (enableAuxAov) {
                         const auto* albSrc = static_cast<const float*>(auxAlbedoAccumBuf.contents);
                         const auto* nrmSrc = static_cast<const float*>(auxNormalAccumBuf.contents);
+                        const auto* momSrc = static_cast<const float*>(auxMomentBuf.contents);
                         std::vector<glm::vec3> albedoStrip;
                         std::vector<glm::vec3> normalStrip;
+                        std::vector<float> varianceStrip;
                         albedoStrip.reserve(maxStripPixels);
                         normalStrip.reserve(maxStripPixels);
+                        varianceStrip.reserve(maxStripPixels);
 
                         for (uint32_t stripIdx = 0u; stripIdx < stripsPerPass; ++stripIdx) {
                             const uint32_t y0 = stripIdx * stripRows;
@@ -1950,14 +1961,21 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
 
                             albedoStrip.resize(stripPixelCount);
                             normalStrip.resize(stripPixelCount);
+                            varianceStrip.resize(stripPixelCount);
 
                             for (size_t i = 0; i < stripPixelCount; ++i) {
-                                const size_t srcOff = (basePixel + i) * 4u;
+                                const size_t pixelIdx = basePixel + i;
+                                const size_t srcOff = pixelIdx * 4u;
+                                const size_t momOff = pixelIdx * 2u;
 
-                                const float aCnt = albSrc[srcOff + 3u];
+                                // `auxAlbedoAccumBuf.w` holds the shared valid AOV sample count for
+                                // both albedo and normal; `auxNormalAccumBuf.w` carries the exact
+                                // finite-radiance sample count matching `auxMomentBuf`.
+                                const float aovCnt = albSrc[srcOff + 3u];
                                 glm::vec3 alb{0.0f};
-                                if (aCnt > 0.0f && std::isfinite(aCnt)) {
-                                    const float invCnt = 1.0f / aCnt;
+                                glm::vec3 nrm{0.0f};
+                                if (aovCnt > 0.0f && std::isfinite(aovCnt)) {
+                                    const float invCnt = 1.0f / aovCnt;
                                     const float ar = albSrc[srcOff + 0u] * invCnt;
                                     const float ag = albSrc[srcOff + 1u] * invCnt;
                                     const float ab = albSrc[srcOff + 2u] * invCnt;
@@ -1966,13 +1984,7 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                                         std::isfinite(ag) ? std::clamp(ag, 0.0f, 1.0f) : 0.0f,
                                         std::isfinite(ab) ? std::clamp(ab, 0.0f, 1.0f) : 0.0f,
                                     };
-                                }
-                                albedoStrip[i] = alb;
 
-                                const float nCnt = nrmSrc[srcOff + 3u];
-                                glm::vec3 nrm{0.0f};
-                                if (nCnt > 0.0f && std::isfinite(nCnt)) {
-                                    const float invCnt = 1.0f / nCnt;
                                     const glm::vec3 avgN{
                                         nrmSrc[srcOff + 0u] * invCnt,
                                         nrmSrc[srcOff + 1u] * invCnt,
@@ -1983,10 +1995,30 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                                         nrm = avgN / std::sqrt(lenSq);
                                     }
                                 }
+                                albedoStrip[i] = alb;
                                 normalStrip[i] = nrm;
+
+                                const float sampleCnt = nrmSrc[srcOff + 3u];
+                                float vMean = -1.0f;
+                                if (sampleCnt >= 1.5f && std::isfinite(sampleCnt)) {
+                                    const float sumY = momSrc[momOff + 0u];
+                                    const float sumY2 = momSrc[momOff + 1u];
+                                    if (std::isfinite(sumY) && std::isfinite(sumY2)) {
+                                        const double invCnt = 1.0 / static_cast<double>(sampleCnt);
+                                        const double meanY = static_cast<double>(sumY) * invCnt;
+                                        const double meanY2 = static_cast<double>(sumY2) * invCnt;
+                                        const double varMean =
+                                            std::max(0.0, meanY2 - meanY * meanY) * invCnt;
+                                        if (std::isfinite(varMean)) {
+                                            vMean = static_cast<float>(varMean);
+                                        }
+                                    }
+                                }
+                                varianceStrip[i] = vMean;
                             }
 
-                            framebuffer->writeAuxStrip(y0, h, albedoStrip, normalStrip);
+                            framebuffer->writeAuxStrip(y0, h, albedoStrip, normalStrip,
+                                                       varianceStrip);
                         }
                     }
                     // Release GPU accumulation buffers before denoising so peak unified RAM stays
@@ -1994,6 +2026,7 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     accumBuf = nil;
                     auxAlbedoAccumBuf = nil;
                     auxNormalAccumBuf = nil;
+                    auxMomentBuf = nil;
                     framebuffer->applyEdgePreservingDenoise(safeExposure, config.acesToneMap,
                                                             config.denoisePasses,
                                                             config.denoiseStrength);
