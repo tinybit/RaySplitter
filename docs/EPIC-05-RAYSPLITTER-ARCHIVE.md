@@ -1,6 +1,6 @@
 # Epic 5A — `.raysplitter` Self-Contained Project Archive & glTF 2.0 `.glb` Exporter
 
-> **Status: Completed** (branch `epic-05/raysplitter-archive`)
+> **Status: Completed** (merged in [PR #42](https://github.com/tinybit/RaySplitter/pull/42))
 
 Building on Epic 1–4's glTF 2.0 PBR material model, two-level SIMD mesh pipeline, and dual Whitted / Monte Carlo Path Tracing engines, **Epic 5A** introduces RaySplitter's native single-file project format (**`.raysplitter`**) and standalone **glTF 2.0 binary (`.glb`) export**.
 

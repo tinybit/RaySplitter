@@ -6,9 +6,9 @@
 
 Every major subsystem lives behind an explicit C++ interface and is built as a separate **CMake static library target**. Dependency direction is strictly top-down and enforced at compile/link time:
 
-- Lower layers (`core`, `scene`, `io`, CPU `render_*`) have **zero dependency** on `SDL3`, `Dear ImGui`, `OpenGL`, `Metal`, or `Vulkan`.
+- Lower layers (`core`, `scene`, `io`, `gfx_common`, CPU `render_*`) have **zero dependency** on `SDL3`, `Dear ImGui`, `OpenGL`, `Metal`, or `Vulkan`.
 - Higher layers never reach past an interface into a concrete graphics or rendering backend.
-- Any headless tool (unit tests, batch CLI renderer, regression image diffing) can link `core + scene + io + render_*` without ever initializing a window or GPU context.
+- Any headless tool (unit tests, batch CLI renderer, regression image diffing) can link `core + scene + io + gfx_common + render_*` without ever initializing a window or GPU context.
 
 ```text
 +------------------------------------------------------------------------+
@@ -18,23 +18,26 @@ Every major subsystem lives behind an explicit C++ interface and is built as a s
                                     |
           +-------------------------+-------------------------+
           v                                                   v
-+-----------------------------+               +------------------------------+
-| 4a. gfx  (Viewport Backend) |               | 4b. render  (Ray Tracers)    |
-|  - gfx_api (IViewportBackend)               |  - render_api (IRenderEngine)|
-|  - gfx_opengl   (Epic 1)    |               |  - whitted_cpu   (Epic 2)    |
-|  - gfx_metal    (Epic 4+)   |               |  - whitted_metal_gpu (macOS) |
-|  - gfx_vulkan   (Epic 4+)   |               |  - pathtracer_cpu  (Epic 4)  |
-+--------------+--------------+               +---------------+--------------+
-               |                                              |
-               +----------------------+-----------------------+
-                                      v
++----------------------------------+    +------------------------------------+
+| 4a. gfx  (Viewport Backends)     |    | 4b. render  (Ray Tracers)          |
+|  - rs_gfx_common (ViewportDrawList)   |  - rs_render_api (IRenderEngine)   |
+|  - rs_gfx_api (IViewportBackend) |    |  - whitted_cpu / whitted_metal_gpu |
+|  - rs_gfx_metal  (macOS default) |    |  - pathtracer_cpu                  |
+|  - rs_gfx_opengl (Win/Linux/Mac) |    |  - pathtracer_metal_gpu (HW RT)    |
+|  - rs_gfx_vulkan (planned)       |    |  - render_vulkan_gpu (planned)     |
++----------------+-----------------+    +-----------------+------------------+
+                 |                                        |
+                 +-------------------+--------------------+
+                                     v
 +------------------------------------------------------------------------+
-|  3. io   (Native .scene.json, PNG/HDR image I/O, OBJ & glTF importers) |
+|  3. io   (.raysplitter ZIP+GLB archives, .glb export, .scene.json,     |
+|           PNG/HDR image I/O, OBJ & glTF importers, RecentFiles)        |
 +-----------------------------------+------------------------------------+
                                     v
 +------------------------------------------------------------------------+
 |  2. scene  (Scene graph, Primitives, Meshes, Materials, Lights,        |
-|             Camera, Lock-Free Framebuffer, Bvh & SIMD Bvh4, Picking)   |
+|             Camera, Lock-Free Framebuffer + SVGF G-Buffer Denoiser,    |
+|             Bvh & SIMD Bvh4, BLAS Picking, UndoStack)                  |
 +-----------------------------------+------------------------------------+
                                     v
 +------------------------------------------------------------------------+
@@ -64,9 +67,11 @@ Consumes an immutable `SceneSnapshot` + `RenderConfig` and writes progressively 
 - **Epic 2 (Shipped + Optimized):**
   - `whitted_cpu` — Multithreaded CPU Whitted/Blinn-Phong ray tracer with Binned-SAH 4-wide SIMD `Bvh4` (ARM64 NEON / x86-64 SSE2), PBRT-style film-tile splatting, R2/Stratified/UniformGrid/Random AA, 5 reconstruction filters, 2-pass adaptive sampling + heatmap, thin-lens DoF, hard & colored transmissive shadows, mirror reflections, dielectric refraction/TIR, sky LUT, distance fog, and ACES tone mapping.
   - `whitted_metal_gpu` *(macOS)* — Native Apple Metal compute engine behind `IRenderEngine` with full Whitted feature parity, unified shared-memory strip dispatch, and SIMD-group counter reduction (see `docs/OPTIMIZATION.md`).
-- **Epic 4:** `render_pathtrace` — Multithreaded CPU & GPU Monte Carlo PBR path tracer (GGX metallic-roughness BSDF, global illumination, soft area-light shadows, HDRI environment sampling, progressive accumulation).
-- **Future:** `render_vulkan_gpu` (Vulkan compute / `VK_KHR_ray_tracing_pipeline`) and Apple Silicon hardware RT (`MTLAccelerationStructure`) for multi-million-triangle meshes.
-- **Selection:** Runtime registry selectable in the `Render Settings` / `Render Output` Engine dropdown and CLI (`--engine=whitted_cpu|whitted_metal_gpu|...`).
+- **Epic 4 & Epic 6A (Path Tracer v1 & v2 — Shipped):**
+  - `pathtracer_cpu` — Cross-platform multithreaded Monte Carlo PBR path tracer (Heitz VNDF anisotropic GGX, clearcoat, smooth/rough dielectric glass + Beer-Lambert volume, Area/soft lights, 2D-CDF HDRI importance sampling + Power-Heuristic MIS, Russian Roulette, progressive accumulation, first-hit G-Buffer Albedo/Normal/Variance AOVs + SVGF joint-bilateral À-Trous denoising).
+  - `pathtracer_metal_gpu` *(macOS)* — Native Apple Metal compute path tracer with full CPU feature parity, **Apple Silicon Hardware Ray Tracing (`MTLAccelerationStructure` + cached per-mesh BLASes + `metal::raytracing::intersector`, up to `2.11 GRays/s` on M5 Max)**, and first-hit G-Buffer AOVs + SVGF variance-guided denoising.
+- **Future:** `render_vulkan_gpu` (Vulkan compute / `VK_KHR_ray_tracing_pipeline`) for Linux/Windows GPU path tracing.
+- **Selection:** Runtime registry selectable in `Render Settings`, `Render Output`, the viewport **Live Preview** settings popover, and CLI (`--engine=whitted_cpu|whitted_metal_gpu|pathtracer_cpu|pathtracer_metal_gpu`).
 
 ---
 
@@ -104,7 +109,7 @@ Locking these conventions from Day 1 prevents mismatches between the 4 editor vi
 | **Epic 4** | Monte Carlo PBR Path Tracer (CPU + Apple Metal GPU) | **Completed** — `PathTracerCpuEngine` & `PathTracerMetalEngine` behind `IRenderEngine`: Heitz VNDF anisotropic GGX (`KHR_materials_anisotropy`), clearcoat (`KHR_materials_clearcoat`), dielectric glass/volume (`KHR_materials_transmission`/`ior`/`volume`), NEE + Power-Heuristic MIS, diffuse/glossy GI, Area Lights + soft Point/Sun emitters, 2D-CDF HDRI importance sampling, Russian Roulette, progressive accumulation, edge-preserving denoiser (`docs/EPIC-04-PATH-TRACER.md`) |
 | **Epic 5A** | Self-Contained `.raysplitter` Archive Format & `.glb` Export | **Completed** — Native `.raysplitter` ZIP container (`scene.glb` + `environment.hdr` + `studio.json` via vendored MIT `miniz`), standards-compliant glTF 2.0 `.glb` export (`KHR_materials_*` + `KHR_lights_punctual`), zero-reencode 4K texture caching, drag-and-drop (`SDL_EVENT_DROP_FILE`), macOS `Info.plist` document association (`docs/EPIC-05-RAYSPLITTER-ARCHIVE.md`) |
 | **Epic 5B** | `ViewportDrawList` & Native macOS Metal Viewport (`gfx_metal`) | **Completed** — Headless `rs_gfx_common` (`ViewportDrawList`, unit primitive geometry, RGBA8 downsampling), shared `imgui_setup`, refactored thin `rs_gfx_opengl`, native macOS `rs_gfx_metal` (`CAMetalLayer`, MSL shaders, instanced vertex-pulled thick cages, `imgui_impl_metal` multi-viewport, default on macOS via `--gfx=metal\|opengl`) (`docs/EPIC-05B-METAL-VIEWPORT.md`) |
-| **Epic 6A** | Path Tracer v2: G-Buffer Albedo/Normal Denoiser & Apple Silicon Hardware RT | **Completed** — First-hit Albedo & World-Normal AOVs in `Framebuffer` + Joint-Bilateral À-Trous denoiser (CPU & Metal parity), plus Apple Silicon Hardware Ray Tracing (`MTLAccelerationStructure` + cached mesh BLASes + `metal::raytracing::intersector`, **`1.68 GRays/s`** on 27k-tri 4K glTF camera on M5 Max) (`docs/EPIC-06A-PATHTRACER-V2.md`) |
+| **Epic 6A** | Path Tracer v2: G-Buffer Albedo/Normal Denoiser & Apple Silicon Hardware RT | **Completed** — First-hit Albedo, World-Normal & Per-Pixel Variance (`Var(Y)/N`) AOVs in `Framebuffer` + SVGF Joint-Bilateral À-Trous denoiser (CPU & Metal parity, zero high-SPP blur), plus Apple Silicon Hardware Ray Tracing (`MTLAccelerationStructure` + cached mesh BLASes + `metal::raytracing::intersector`, up to **`2.11 GRays/s`** raw / **`1.68 GRays/s`** @ 256 SPP + SVGF denoise on 27k-tri 4K glTF camera on M5 Max) (`docs/EPIC-06A-PATHTRACER-V2.md`) |
 | **Epic 6B** | Look-Dev Studio & Native Vulkan Viewport | **Next** — Physical Nishita sun/sky, studio material presets, Denoise A/B wipe & `.hdr` export, native `gfx_vulkan` (Windows/Linux) |
 
 ---
@@ -138,9 +143,10 @@ RaySplitter/
 │   ├── core/                      # Target: rs_core
 │   ├── scene/                     # Target: rs_scene
 │   ├── io/                        # Target: rs_io
-│   ├── render/                    # Targets: rs_render_api, rs_render_*
-│   ├── gfx/                       # Targets: rs_gfx_api, rs_gfx_opengl, (future: rs_gfx_metal, rs_gfx_vulkan)
+│   ├── render/                    # Targets: rs_render_api, rs_render_whitted (Whitted + Path Tracer, CPU & Metal GPU)
+│   ├── gfx/                       # Targets: rs_gfx_common, rs_gfx_api, rs_gfx_opengl, rs_gfx_metal (macOS), rs_gfx_factory, (future: rs_gfx_vulkan)
 │   ├── editor/                    # Target: rs_editor
-│   └── app/                       # Target: raysplitter (executable)
-└── tests/                         # Target: rs_tests (Catch2 headless unit tests)
+│   ├── cli/                       # Target: raysplitter-cli (headless CLI renderer & benchmarker)
+│   └── app/                       # Target: raysplitter (GUI executable / macOS .app bundle)
+└── tests/                         # Target: rs_tests (108 Catch2 headless unit test cases)
 ```

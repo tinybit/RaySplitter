@@ -1,6 +1,6 @@
 # Epic 6A — Path Tracer v2: G-Buffer Albedo/Normal Denoiser & Apple Silicon Hardware RT
 
-> **Status: Completed** (branch `epic-06/pathtracer-v2`)
+> **Status: Completed** (merged in [PR #45](https://github.com/tinybit/RaySplitter/pull/45))
 
 ## Overview
 Upgrades both **`Path Tracer (CPU)`** and **`Path Tracer (Metal GPU)`** with two production ray-tracing breakthroughs:
