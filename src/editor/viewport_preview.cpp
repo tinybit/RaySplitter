@@ -154,6 +154,10 @@ ViewportPreviewStatus ViewportPreview::buildStatus(bool paused) const {
         status.lastRenderMs = m_lastRenderMs;
     }
     status.progress = status.isRendering ? m_engine->progress().fraction() : 1.0f;
+    status.launchCount = m_launchCount;
+    status.cancelCount = m_cancelCount;
+    status.completedCount = m_completedCount;
+    status.failedCount = m_failedCount;
     return status;
 }
 
@@ -266,6 +270,7 @@ void ViewportPreview::syncCompletedOrProgressiveTexture(gfx::IViewportBackend& b
                         m_completedTargetH = m_inFlightTargetH;
                         m_lastRenderMs = prog.elapsedMs;
                         m_lastUploadTime = std::chrono::steady_clock::now();
+                        ++m_completedCount;
                         m_consecutiveFailures = 0;
                         m_lastFailureTime = {};
                         clearFailure();
@@ -288,7 +293,10 @@ void ViewportPreview::syncCompletedOrProgressiveTexture(gfx::IViewportBackend& b
                               m_inFlightSettings, m_inFlightTargetW, m_inFlightTargetH,
                               m_inFlightIsDraft);
             }
+        } else if (prog.state == render::RenderState::Cancelled) {
+            ++m_cancelCount;
         } else if (prog.state == render::RenderState::Failed) {
+            ++m_failedCount;
             recordFailure(prog.errorMessage.empty() ? "Preview render engine failed"
                                                     : prog.errorMessage,
                           m_inFlightSceneVersion, m_inFlightSettings, m_inFlightTargetW,
@@ -461,6 +469,7 @@ void ViewportPreview::launchRender(const scene::Scene& scene, uint64_t sceneVers
     }
 
     m_inFlight = true;
+    ++m_launchCount;
     m_inFlightIsDraft = draft;
     m_inFlightSceneVersion = sceneVersion;
     m_inFlightSettings = previewSettings;

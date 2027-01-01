@@ -9,6 +9,7 @@
 #include "render/render_engine.hpp"
 #include "scene/framebuffer.hpp"
 #include "scene/scene.hpp"
+#include "script/lua_engine.hpp"
 
 #include <algorithm>
 #include <array>
@@ -89,7 +90,16 @@ struct CliOptions {
     bool disableNee = false;
     bool addAreaLight = false;
 
+    std::optional<std::filesystem::path> luaScriptPath;
+    std::optional<std::string> luaEvalCode;
+    std::optional<std::filesystem::path> logJsonPath;
+    std::optional<rs::core::LogLevel> logLevel;
+
     bool showHelp = false;
+};
+
+struct JsonLogGuard {
+    ~JsonLogGuard() noexcept { rs::core::clearJsonLogFile(); }
 };
 
 struct EngineLimits {
@@ -345,6 +355,12 @@ void printUsage(std::string_view programName) {
         << "      --firefly-clamp <float>  Indirect bounce luminance clamp (0 = unclamped)\n"
         << "      --denoise                Apply edge-preserving denoiser on completion\n"
         << "      --no-nee                 Disable Next-Event Estimation (pure BSDF paths)\n\n"
+        << "Scripting & Observability Options:\n"
+        << "      --scene <file>           Load input .raysplitter or .scene.json scene\n"
+        << "      --lua <script.lua>       Execute embedded Lua 5.4 script headlessly\n"
+        << "      --lua-eval <code>        Execute inline Lua 5.4 snippet headlessly\n"
+        << "      --log-json <file.jsonl>  Write structured JSON-Lines logs to file\n"
+        << "      --log-level <level>      Minimum log level: debug|info|warn|error\n\n"
         << "Available engines:\n";
 
     const auto engines = rs::render::availableRenderEngines();
@@ -924,6 +940,81 @@ parseUInt32Arg(std::string_view flag, std::string_view value, uint32_t minValue,
             continue;
         }
 
+        if (!positionalOnly && flag == "--scene") {
+            auto valRes = readValue(flag, inlineValue, false);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            if (valRes.value().empty()) {
+                return rs::core::Result<CliOptions>::err("Scene path cannot be empty");
+            }
+            if (opts.scenePath.has_value()) {
+                return rs::core::Result<CliOptions>::err(
+                    "Multiple scene files provided (already set to '" +
+                    rs::io::pathToUtf8Safe(*opts.scenePath) + "')");
+            }
+            opts.scenePath = rs::io::utf8ToPathSafe(valRes.value());
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--lua") {
+            auto valRes = readValue(flag, inlineValue, false);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            if (valRes.value().empty()) {
+                return rs::core::Result<CliOptions>::err("Lua script path cannot be empty");
+            }
+            opts.luaScriptPath = rs::io::utf8ToPathSafe(valRes.value());
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--lua-eval") {
+            std::string_view code;
+            if (inlineValue.has_value()) {
+                code = *inlineValue;
+            } else {
+                if (i + 1 >= args.size()) {
+                    return rs::core::Result<CliOptions>::err(
+                        "Missing value for option '--lua-eval'");
+                }
+                code = args[++i];
+            }
+            if (code.empty()) {
+                return rs::core::Result<CliOptions>::err(
+                    "Option '--lua-eval' requires non-empty Lua code");
+            }
+            opts.luaEvalCode = std::string(code);
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--log-json") {
+            auto valRes = readValue(flag, inlineValue, false);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            if (valRes.value().empty()) {
+                return rs::core::Result<CliOptions>::err("JSON log file path cannot be empty");
+            }
+            opts.logJsonPath = rs::io::utf8ToPathSafe(valRes.value());
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--log-level") {
+            auto valRes = readValue(flag, inlineValue, false);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            rs::core::LogLevel parsedLevel = rs::core::LogLevel::Info;
+            if (!rs::core::parseLogLevel(valRes.value(), parsedLevel)) {
+                return rs::core::Result<CliOptions>::err(
+                    "Invalid value for '--log-level': '" + std::string(valRes.value()) +
+                    "' (expected debug, info, warn, or error)");
+            }
+            opts.logLevel = parsedLevel;
+            continue;
+        }
+
         if (!positionalOnly && arg.starts_with('-')) {
             return rs::core::Result<CliOptions>::err("Unknown option '" + std::string(arg) +
                                                      "' (use --help for usage)");
@@ -934,6 +1025,11 @@ parseUInt32Arg(std::string_view flag, std::string_view value, uint32_t minValue,
                                                      std::string(arg) + "'");
         }
         opts.scenePath = rs::io::utf8ToPathSafe(arg);
+    }
+
+    if (opts.luaScriptPath.has_value() && opts.luaEvalCode.has_value()) {
+        return rs::core::Result<CliOptions>::err(
+            "Cannot combine '--lua' and '--lua-eval' in the same invocation");
     }
 
     if (opts.benchmarkObjects.has_value() && opts.scenePath.has_value()) {
@@ -1445,6 +1541,7 @@ void logEngineAndAccelerationInfo(const rs::render::IRenderEngine& engine,
 }
 
 int runCli(const std::vector<std::string>& args) {
+    JsonLogGuard jsonLogGuard{};
     try {
         const std::string_view programName = (!args.empty() && !args[0].empty())
                                                  ? std::string_view(args[0])
@@ -1459,6 +1556,52 @@ int runCli(const std::vector<std::string>& args) {
         const CliOptions opts = std::move(parsedArgs).value();
         if (opts.showHelp) {
             printUsage(programName);
+            return 0;
+        }
+
+        if (opts.logLevel.has_value()) {
+            rs::core::setMinLogLevel(*opts.logLevel);
+        }
+        if (opts.logJsonPath.has_value()) {
+            if (!rs::core::setJsonLogFile(*opts.logJsonPath)) {
+                rs::core::logError("cli", "Failed to open JSON log file for writing: '" +
+                                              rs::io::pathToUtf8Safe(*opts.logJsonPath) + "'");
+                return 1;
+            }
+        }
+
+        if (opts.luaScriptPath.has_value() || opts.luaEvalCode.has_value()) {
+            rs::core::setLogCaptureEnabled(true);
+
+            rs::scene::Scene scene;
+            if (opts.benchmarkObjects.has_value()) {
+                scene = buildProceduralBenchmarkScene(*opts.benchmarkObjects);
+                rs::core::logInfo("cli", "Generated procedural benchmark scene (" +
+                                             std::to_string(scene.objects().size()) + " objects, " +
+                                             std::to_string(scene.lights().size()) + " lights)");
+            } else if (opts.scenePath.has_value()) {
+                auto loaded = rs::io::loadProjectFromFile(*opts.scenePath);
+                if (!loaded) {
+                    rs::core::logError("cli", loaded.error());
+                    return 1;
+                }
+                scene = std::move(loaded).value();
+                rs::core::logInfo("cli", "Loaded scene '" +
+                                             rs::io::pathToUtf8Safe(*opts.scenePath) + "' (" +
+                                             std::to_string(scene.objects().size()) + " objects, " +
+                                             std::to_string(scene.lights().size()) + " lights)");
+            } else {
+                scene = rs::scene::Scene::createDefaultScene();
+            }
+
+            rs::script::LuaEngine lua(scene);
+            const auto luaRes = opts.luaScriptPath.has_value()
+                                    ? lua.runFile(*opts.luaScriptPath)
+                                    : lua.runString(*opts.luaEvalCode, "=(cli-eval)");
+            if (!luaRes) {
+                rs::core::logError("lua", luaRes.error());
+                return 1;
+            }
             return 0;
         }
 

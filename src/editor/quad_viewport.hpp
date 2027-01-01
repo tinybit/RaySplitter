@@ -100,6 +100,9 @@ public:
     [[nodiscard]] bool isInRenderStudio() const noexcept { return m_renderStudioActive; }
 
     [[nodiscard]] bool isPreviewRendering() const noexcept { return m_previewStatus.isRendering; }
+    [[nodiscard]] const ViewportPreviewStatus& previewStatus() const noexcept {
+        return m_previewStatus;
+    }
 
     /// Stops and disables live viewport preview across all panes (e.g. on Escape).
     void stopAllPreviews() noexcept;

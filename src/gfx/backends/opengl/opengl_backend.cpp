@@ -737,6 +737,11 @@ void OpenGLBackend::shutdown() {
     m_window = nullptr;
     m_vsyncActive = false;
     m_lastFrameTime = {};
+    m_screenshotRequested = false;
+    m_hasCapturedScreenshot = false;
+    m_capturedWidth = 0;
+    m_capturedHeight = 0;
+    m_capturedRgba8.clear();
     m_initialized = false;
 }
 
@@ -791,6 +796,11 @@ void OpenGLBackend::endFrame() {
                 ImDrawData* mainDrawData = ImGui::GetDrawData();
                 enablePerTextureSampling(mainDrawData);
                 ImGui_ImplOpenGL3_RenderDrawData(mainDrawData);
+
+                if (m_screenshotRequested) {
+                    m_screenshotRequested = false;
+                    captureDefaultFramebuffer(pixelWidth, pixelHeight);
+                }
             }
         }
 
@@ -1296,6 +1306,29 @@ ViewportTexture OpenGLBackend::updateImageTextureRegion(uint32_t imageSlot, uint
     };
 }
 
+void OpenGLBackend::requestScreenshotCapture() {
+    m_hasCapturedScreenshot = false;
+    m_capturedWidth = 0;
+    m_capturedHeight = 0;
+    m_capturedRgba8.clear();
+    m_screenshotRequested = true;
+}
+
+bool OpenGLBackend::consumeCapturedScreenshot(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,
+                                              uint32_t& outHeight) {
+    if (!m_hasCapturedScreenshot) {
+        return false;
+    }
+    outRgba8 = std::move(m_capturedRgba8);
+    m_capturedRgba8.clear();
+    outWidth = m_capturedWidth;
+    outHeight = m_capturedHeight;
+    m_capturedWidth = 0;
+    m_capturedHeight = 0;
+    m_hasCapturedScreenshot = false;
+    return true;
+}
+
 const OpenGLBackend::CachedGlMesh*
 OpenGLBackend::getOrUploadMesh(const std::shared_ptr<const scene::TriangleMesh>& mesh) {
     if (!mesh || !mesh->id.valid() || mesh->empty()) {
@@ -1728,6 +1761,89 @@ void OpenGLBackend::drawThickLines(const glm::mat4& viewProj, const std::vector<
     glBindVertexArray(0);
     glUseProgram(0);
     glDepthFunc(GL_LESS);
+}
+
+void OpenGLBackend::captureDefaultFramebuffer(int pixelWidth, int pixelHeight) {
+    if (pixelWidth <= 0 || pixelHeight <= 0) {
+        return;
+    }
+
+    const auto width = static_cast<uint32_t>(pixelWidth);
+    const auto height = static_cast<uint32_t>(pixelHeight);
+    size_t totalBytes = 0u;
+    if (!computeRgba8ByteSize(width, height, totalBytes)) {
+        core::logWarn("OpenGL", "Screenshot capture skipped: framebuffer byte size overflow");
+        return;
+    }
+
+    std::vector<uint8_t> rawBuf(totalBytes);
+
+    GLint prevPackAlignment = 4;
+    GLint prevPackRowLength = 0;
+    GLint prevPackBuffer = 0;
+    glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlignment);
+    glGetIntegerv(GL_PACK_ROW_LENGTH, &prevPackRowLength);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPackBuffer);
+
+    drainGlErrors();
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glReadBuffer(GL_BACK);
+    if (consumeGlError() != GL_NO_ERROR) {
+        // Fallback for single-buffered headless contexts without a GL_BACK buffer.
+        glReadBuffer(GL_FRONT);
+        (void)consumeGlError();
+    }
+
+    glFinish();
+    glReadPixels(0, 0, pixelWidth, pixelHeight, GL_RGBA, GL_UNSIGNED_BYTE, rawBuf.data());
+    const GLenum readErr = consumeGlError();
+
+    glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlignment);
+    glPixelStorei(GL_PACK_ROW_LENGTH, prevPackRowLength);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(prevPackBuffer));
+
+    if (readErr != GL_NO_ERROR) {
+        core::logWarn("OpenGL",
+                      std::string("Screenshot glReadPixels failed: ") + glErrorToString(readErr));
+        return;
+    }
+
+    // Flip rows vertically in-place from OpenGL bottom-up to top-down RGBA8 and force alpha = 255
+    // so exported PNG screenshots are crisp and opaque.
+    const size_t rowBytes = static_cast<size_t>(width) * 4u;
+    const uint32_t halfHeight = height / 2u;
+    for (uint32_t y = 0; y < halfHeight; ++y) {
+        uint8_t* topRow = rawBuf.data() + static_cast<size_t>(y) * rowBytes;
+        uint8_t* botRow = rawBuf.data() + static_cast<size_t>(height - 1u - y) * rowBytes;
+        for (uint32_t x = 0; x < width; ++x) {
+            const size_t px = static_cast<size_t>(x) * 4u;
+            const uint8_t tr = topRow[px + 0u];
+            const uint8_t tg = topRow[px + 1u];
+            const uint8_t tb = topRow[px + 2u];
+            topRow[px + 0u] = botRow[px + 0u];
+            topRow[px + 1u] = botRow[px + 1u];
+            topRow[px + 2u] = botRow[px + 2u];
+            topRow[px + 3u] = 255u;
+            botRow[px + 0u] = tr;
+            botRow[px + 1u] = tg;
+            botRow[px + 2u] = tb;
+            botRow[px + 3u] = 255u;
+        }
+    }
+    if ((height & 1u) != 0u) {
+        uint8_t* midRow = rawBuf.data() + static_cast<size_t>(halfHeight) * rowBytes;
+        for (uint32_t x = 0; x < width; ++x) {
+            midRow[static_cast<size_t>(x) * 4u + 3u] = 255u;
+        }
+    }
+
+    m_capturedRgba8 = std::move(rawBuf);
+    m_capturedWidth = width;
+    m_capturedHeight = height;
+    m_hasCapturedScreenshot = true;
 }
 
 std::unique_ptr<IViewportBackend> createOpenGLBackend() {

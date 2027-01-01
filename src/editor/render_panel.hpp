@@ -67,6 +67,8 @@ public:
     [[nodiscard]] bool hasExportableImage() const noexcept {
         return !isRendering() && hasImage() && m_hasValidRenderImage;
     }
+    [[nodiscard]] float currentZoom() const noexcept { return m_zoom; }
+    [[nodiscard]] bool isFitToWindow() const noexcept { return m_fitToWindow; }
     [[nodiscard]] std::string_view selectedEngineId() const noexcept {
         if (m_selectedEngineIndex < m_engines.size()) {
             return m_engines[m_selectedEngineIndex].id;

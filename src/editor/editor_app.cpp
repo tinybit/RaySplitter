@@ -31,8 +31,8 @@ namespace rs::editor {
 
 namespace {
 
-constexpr int kDefaultWindowWidth = 1440;
-constexpr int kDefaultWindowHeight = 900;
+constexpr int kDefaultWindowWidth = 1600;
+constexpr int kDefaultWindowHeight = 960;
 constexpr int kMinWindowWidth = 960;
 constexpr int kMinWindowHeight = 600;
 constexpr float kTopToolbarHeight = 34.0f;
@@ -449,6 +449,8 @@ EditorApp::~EditorApp() {
 }
 
 core::Result<void> EditorApp::init(const AppLaunchOptions& options) {
+    m_exitCode = 0;
+
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         return core::Result<void>::err(std::string("SDL_Init(SDL_INIT_VIDEO) failed: ") +
                                        SDL_GetError());
@@ -468,14 +470,19 @@ core::Result<void> EditorApp::init(const AppLaunchOptions& options) {
 
     const SDL_WindowFlags windowFlags =
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | m_backend->requiredWindowFlags();
+    const int initialWindowWidth =
+        (options.initialWindowWidth > 0) ? options.initialWindowWidth : kDefaultWindowWidth;
+    const int initialWindowHeight =
+        (options.initialWindowHeight > 0) ? options.initialWindowHeight : kDefaultWindowHeight;
     m_window =
-        SDL_CreateWindow("RaySplitter", kDefaultWindowWidth, kDefaultWindowHeight, windowFlags);
+        SDL_CreateWindow("RaySplitter", initialWindowWidth, initialWindowHeight, windowFlags);
     if (m_window == nullptr) {
         const std::string err = std::string("SDL_CreateWindow failed: ") + SDL_GetError();
         shutdown();
         return core::Result<void>::err(err);
     }
-    SDL_SetWindowMinimumSize(m_window, kMinWindowWidth, kMinWindowHeight);
+    SDL_SetWindowMinimumSize(m_window, std::min(initialWindowWidth, kMinWindowWidth),
+                             std::min(initialWindowHeight, kMinWindowHeight));
 
     const glm::uvec2 nativeRes = queryNativeDisplayResolution();
     m_renderPanel.setNativeDisplaySize(nativeRes.x, nativeRes.y);
@@ -530,6 +537,21 @@ core::Result<void> EditorApp::init(const AppLaunchOptions& options) {
     // Install synchronous event watch so live OS window resizing on macOS/Windows renders frames
     // continuously while SDL_PollEvent() is blocked in AppKit/Win32's modal resize loop.
     m_eventWatchRegistered = SDL_AddEventWatch(&EditorApp::onSdlEventWatch, this);
+
+    if (options.luaScriptPath.has_value()) {
+        core::setLogCaptureEnabled(true);
+        m_luaRunner = std::make_unique<EditorLuaRunner>(*this);
+        const auto luaRes = m_luaRunner->startFile(*options.luaScriptPath);
+        if (luaRes.isErr()) {
+            const std::string err = luaRes.error();
+            core::logError("Editor", "Failed to start Lua automation script: " + err);
+            m_exitCode = 1;
+            shutdown();
+            return core::Result<void>::err(err);
+        }
+        core::logInfo("Editor",
+                      "Started Lua automation script: " + pathToUtf8String(*options.luaScriptPath));
+    }
 
     core::logInfo("Editor",
                   std::string("Initialized RaySplitter with backend: ") + m_backend->name());
@@ -655,13 +677,20 @@ int EditorApp::run() {
         }
 
         renderFrame(false);
+        if (m_luaRunner) {
+            m_luaRunner->tickFrame();
+        }
     }
 
-    return 0;
+    if (m_luaRunner) {
+        m_exitCode = m_luaRunner->exitCode();
+    }
+    return m_exitCode;
 }
 
 void EditorApp::shutdown() {
     m_running = false;
+    m_luaRunner.reset();
     m_quadViewport.cancelActiveInteractions();
     syncFlyMouseCapture();
     if (m_eventWatchRegistered) {

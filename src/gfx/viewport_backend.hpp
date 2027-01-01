@@ -10,6 +10,7 @@
 #include <memory>
 #include <SDL3/SDL.h>
 #include <span>
+#include <vector>
 
 namespace rs::gfx {
 
@@ -70,6 +71,20 @@ public:
         (void)dirtyW;
         (void)dirtyH;
         return updateImageTexture(imageSlot, fullWidth, fullHeight, fullRgba8);
+    }
+
+    /// Arms a one-shot capture of the main swapchain framebuffer during the next `endFrame()`
+    /// (zero OS screen-recording permissions needed; used by Lua `rs.ui.screenshot()`).
+    virtual void requestScreenshotCapture() {}
+
+    /// Consumes pixels captured by a prior `requestScreenshotCapture()` + `endFrame()` in top-down
+    /// RGBA8 row order. Returns true if a fresh frame was available.
+    [[nodiscard]] virtual bool consumeCapturedScreenshot(std::vector<uint8_t>& outRgba8,
+                                                         uint32_t& outWidth, uint32_t& outHeight) {
+        (void)outRgba8;
+        (void)outWidth;
+        (void)outHeight;
+        return false;
     }
 };
 

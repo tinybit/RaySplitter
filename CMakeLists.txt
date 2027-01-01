@@ -243,6 +243,52 @@ set_source_files_properties(third_party/miniz/miniz.c
     PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>"
 )
 
+# Vendored MIT Lua 5.4.7 library (isolated target with warnings suppressed cleanly)
+set(RS_LUA_SOURCES
+    third_party/lua/lapi.c
+    third_party/lua/lauxlib.c
+    third_party/lua/lbaselib.c
+    third_party/lua/lcode.c
+    third_party/lua/lcorolib.c
+    third_party/lua/lctype.c
+    third_party/lua/ldblib.c
+    third_party/lua/ldebug.c
+    third_party/lua/ldo.c
+    third_party/lua/ldump.c
+    third_party/lua/lfunc.c
+    third_party/lua/lgc.c
+    third_party/lua/linit.c
+    third_party/lua/liolib.c
+    third_party/lua/llex.c
+    third_party/lua/lmathlib.c
+    third_party/lua/lmem.c
+    third_party/lua/loadlib.c
+    third_party/lua/lobject.c
+    third_party/lua/lopcodes.c
+    third_party/lua/loslib.c
+    third_party/lua/lparser.c
+    third_party/lua/lstate.c
+    third_party/lua/lstring.c
+    third_party/lua/lstrlib.c
+    third_party/lua/ltable.c
+    third_party/lua/ltablib.c
+    third_party/lua/ltm.c
+    third_party/lua/lundump.c
+    third_party/lua/lutf8lib.c
+    third_party/lua/lvm.c
+    third_party/lua/lzio.c
+)
+add_library(rs_lua STATIC ${RS_LUA_SOURCES})
+target_include_directories(rs_lua SYSTEM PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua
+)
+set_source_files_properties(${RS_LUA_SOURCES}
+    PROPERTIES COMPILE_OPTIONS "$<IF:$<C_COMPILER_ID:MSVC>,/w,-w>"
+)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rs_lua PUBLIC m)
+endif()
+
 # ------------------------------------------------------------------------------
 # Layer 3: rs_io (depends strictly on rs_scene + nlohmann_json + stb/tinyobj/cgltf/miniz)
 # ------------------------------------------------------------------------------
@@ -273,6 +319,7 @@ rs_apply_warnings(rs_io)
 # ------------------------------------------------------------------------------
 add_library(rs_render_api STATIC
     src/render/scene_snapshot.cpp
+    src/render/diagnostics.cpp
 )
 target_link_libraries(rs_render_api PUBLIC rs_scene)
 rs_apply_warnings(rs_render_api)
@@ -352,6 +399,20 @@ if(APPLE)
     target_link_libraries(rs_render_whitted PRIVATE "-framework Metal" "-framework Foundation")
 endif()
 rs_apply_warnings(rs_render_whitted)
+
+# ------------------------------------------------------------------------------
+# Layer 4c: rs_script (Headless Lua 5.4 Scripting & Observability API — zero SDL/ImGui/GPU)
+# ------------------------------------------------------------------------------
+add_library(rs_script STATIC
+    src/script/lua_engine.cpp
+)
+target_link_libraries(rs_script
+    PUBLIC
+    rs_io
+    rs_render_whitted
+    rs_lua
+)
+rs_apply_warnings(rs_script)
 
 # ------------------------------------------------------------------------------
 # Layer 4a Common: rs_gfx_common (Pure C++20 viewport prep — zero SDL/ImGui/GPU)
@@ -522,6 +583,7 @@ add_library(rs_editor STATIC
     src/editor/pathtracer_settings_ui.cpp
     src/editor/render_panel.cpp
     src/editor/viewport_preview.cpp
+    src/editor/editor_lua.cpp
     src/editor/editor_app.cpp
     ${RS_EDITOR_PLATFORM_SOURCES}
 )
@@ -536,6 +598,7 @@ target_link_libraries(rs_editor PUBLIC
     rs_io
     rs_render_api
     rs_gfx_api
+    rs_script
 )
 rs_apply_warnings(rs_editor)
 
@@ -595,8 +658,7 @@ add_executable(raysplitter-cli
     src/cli/main.cpp
 )
 target_link_libraries(raysplitter-cli PRIVATE
-    rs_io
-    rs_render_whitted
+    rs_script
 )
 rs_apply_warnings(raysplitter-cli)
 
@@ -622,11 +684,11 @@ if(RS_BUILD_TESTS)
         tests/test_pathtracer.cpp
         tests/test_viewport_draw_list.cpp
         tests/test_viewport_math.cpp
+        tests/test_lua_script.cpp
     )
     target_link_libraries(rs_tests PRIVATE
-        rs_io
+        rs_script
         rs_gfx_common
-        rs_render_whitted
         rs_cgltf
         rs_miniz
         Catch2::Catch2WithMain
