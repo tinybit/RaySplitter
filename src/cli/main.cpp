@@ -71,6 +71,18 @@ struct CliOptions {
     bool disableBvh = false;
     std::optional<uint32_t> benchmarkObjects;
 
+    // Whitted-only Distributed Ray Tracing (Cook-Porter-Carpenter 1984)
+    std::optional<bool> enableSoftShadows;
+    std::optional<bool> enableGlossyReflRefr;
+    bool enableAmbientOcclusion = false;
+    std::optional<float> aoRadius;
+    std::optional<float> aoStrength;
+    std::optional<uint32_t> aoSamples;
+    bool enableVolumetricFog = false;
+    std::optional<float> fogAnisotropy;
+    std::optional<float> fogScatterStrength;
+    std::optional<uint32_t> fogSteps;
+
     std::optional<uint32_t> pathTracerBounces;
     std::optional<float> fireflyClamp;
     bool enableDenoise = false;
@@ -313,7 +325,20 @@ void printUsage(std::string_view programName) {
         << "      --no-adaptive            Disable adaptive sampling (fixed --spp)\n"
         << "      --min-spp <N>            Minimum samples per pixel before adaptive stop\n"
         << "      --threshold <float>      Adaptive noise convergence threshold (>= 0)\n"
-        << "      --heatmap                Output per-pixel adaptive sample count heatmap\n\n"
+        << "      --heatmap                Output per-pixel adaptive sample count heatmap\n"
+        << "      --soft-shadows           Enable distributed soft shadows (default: on)\n"
+        << "      --no-soft-shadows        Disable soft shadows (classic hard shadows)\n"
+        << "      --glossy                 Enable glossy reflections & frosted glass cones\n"
+        << "      --no-glossy              Disable glossy reflections & frosted glass (default)\n"
+        << "      --ao                     Enable ray-traced ambient occlusion (RTAO)\n"
+        << "      --ao-radius <float>      RTAO hemisphere radius in meters (clamped 0.05..50)\n"
+        << "      --ao-strength <float>    RTAO darkening strength (clamped 0..1)\n"
+        << "      --ao-samples <N>         RTAO hemisphere rays per primary hit (clamped 1..16)\n"
+        << "      --volumetric-fog         Enable volumetric god-rays single-scattering fog\n"
+        << "                               (implies --fog)\n"
+        << "      --fog-anisotropy <float> Volumetric fog Henyey-Greenstein g (clamped -0.9..0.9)\n"
+        << "      --fog-scatter <float>    Volumetric fog scatter multiplier (clamped 0..10)\n"
+        << "      --fog-steps <N>          Volumetric fog ray-march steps (clamped 4..128)\n\n"
         << "Path Tracer-Only Options (pathtracer_cpu, pathtracer_metal_gpu):\n"
         << "      --bounces <N>            Override path tracer max indirect bounces\n"
         << "                               (clamped to 0..64 on CPU, 1..32 on Metal GPU)\n"
@@ -483,6 +508,36 @@ parseUInt32Arg(std::string_view flag, std::string_view value, uint32_t minValue,
 
         if (!positionalOnly && arg == "--area-light") {
             opts.addAreaLight = true;
+            continue;
+        }
+
+        if (!positionalOnly && arg == "--soft-shadows") {
+            opts.enableSoftShadows = true;
+            continue;
+        }
+
+        if (!positionalOnly && arg == "--no-soft-shadows") {
+            opts.enableSoftShadows = false;
+            continue;
+        }
+
+        if (!positionalOnly && arg == "--glossy") {
+            opts.enableGlossyReflRefr = true;
+            continue;
+        }
+
+        if (!positionalOnly && arg == "--no-glossy") {
+            opts.enableGlossyReflRefr = false;
+            continue;
+        }
+
+        if (!positionalOnly && arg == "--ao") {
+            opts.enableAmbientOcclusion = true;
+            continue;
+        }
+
+        if (!positionalOnly && arg == "--volumetric-fog") {
+            opts.enableVolumetricFog = true;
             continue;
         }
 
@@ -791,6 +846,84 @@ parseUInt32Arg(std::string_view flag, std::string_view value, uint32_t minValue,
             continue;
         }
 
+        if (!positionalOnly && flag == "--ao-radius") {
+            auto valRes = readValue(flag, inlineValue, true);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseFloatArg(flag, valRes.value(), 0.0f, false);
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.aoRadius = parsed.value();
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--ao-strength") {
+            auto valRes = readValue(flag, inlineValue, true);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseFloatArg(flag, valRes.value(), 0.0f, true);
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.aoStrength = parsed.value();
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--ao-samples") {
+            auto valRes = readValue(flag, inlineValue, true);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseUInt32Arg(flag, valRes.value(), 1u);
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.aoSamples = parsed.value();
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--fog-anisotropy") {
+            auto valRes = readValue(flag, inlineValue, true);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseAnyFloatArg(flag, valRes.value());
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.fogAnisotropy = parsed.value();
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--fog-scatter") {
+            auto valRes = readValue(flag, inlineValue, true);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseFloatArg(flag, valRes.value(), 0.0f, true);
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.fogScatterStrength = parsed.value();
+            continue;
+        }
+
+        if (!positionalOnly && flag == "--fog-steps") {
+            auto valRes = readValue(flag, inlineValue, true);
+            if (!valRes) {
+                return rs::core::Result<CliOptions>::err(valRes.error());
+            }
+            auto parsed = parseUInt32Arg(flag, valRes.value(), 1u);
+            if (!parsed) {
+                return rs::core::Result<CliOptions>::err(parsed.error());
+            }
+            opts.fogSteps = parsed.value();
+            continue;
+        }
+
         if (!positionalOnly && arg.starts_with('-')) {
             return rs::core::Result<CliOptions>::err("Unknown option '" + std::string(arg) +
                                                      "' (use --help for usage)");
@@ -991,6 +1124,70 @@ void warnIncompatibleEngineOptions(const CliOptions& opts, std::string_view engi
             rs::core::logWarn("cli", "Option '--depth' is only used by Whitted engines and will be "
                                      "ignored by '" +
                                          std::string(engineId) + "' (use '--bounces' instead)");
+        }
+        if (opts.enableSoftShadows.has_value()) {
+            const std::string_view flagName =
+                *opts.enableSoftShadows ? "--soft-shadows" : "--no-soft-shadows";
+            rs::core::logWarn("cli", "Option '" + std::string(flagName) +
+                                         "' is only supported by Whitted engines and will be "
+                                         "ignored by '" +
+                                         std::string(engineId) + "'");
+        }
+        if (opts.enableGlossyReflRefr.has_value()) {
+            const std::string_view flagName =
+                *opts.enableGlossyReflRefr ? "--glossy" : "--no-glossy";
+            rs::core::logWarn("cli", "Option '" + std::string(flagName) +
+                                         "' is only supported by Whitted engines and will be "
+                                         "ignored by '" +
+                                         std::string(engineId) + "'");
+        }
+        if (opts.enableAmbientOcclusion) {
+            rs::core::logWarn("cli",
+                              "Option '--ao' is only supported by Whitted engines and will be "
+                              "ignored by '" +
+                                  std::string(engineId) + "'");
+        }
+        if (opts.aoRadius.has_value()) {
+            rs::core::logWarn("cli",
+                              "Option '--ao-radius' is only supported by Whitted engines and will "
+                              "be ignored by '" +
+                                  std::string(engineId) + "'");
+        }
+        if (opts.aoStrength.has_value()) {
+            rs::core::logWarn("cli",
+                              "Option '--ao-strength' is only supported by Whitted engines and "
+                              "will be ignored by '" +
+                                  std::string(engineId) + "'");
+        }
+        if (opts.aoSamples.has_value()) {
+            rs::core::logWarn("cli",
+                              "Option '--ao-samples' is only supported by Whitted engines and will "
+                              "be ignored by '" +
+                                  std::string(engineId) + "'");
+        }
+        if (opts.enableVolumetricFog) {
+            rs::core::logWarn("cli",
+                              "Option '--volumetric-fog' is only supported by Whitted engines and "
+                              "will be ignored by '" +
+                                  std::string(engineId) + "'");
+        }
+        if (opts.fogAnisotropy.has_value()) {
+            rs::core::logWarn("cli",
+                              "Option '--fog-anisotropy' is only supported by Whitted engines and "
+                              "will be ignored by '" +
+                                  std::string(engineId) + "'");
+        }
+        if (opts.fogScatterStrength.has_value()) {
+            rs::core::logWarn("cli",
+                              "Option '--fog-scatter' is only supported by Whitted engines and "
+                              "will be ignored by '" +
+                                  std::string(engineId) + "'");
+        }
+        if (opts.fogSteps.has_value()) {
+            rs::core::logWarn("cli",
+                              "Option '--fog-steps' is only supported by Whitted engines and will "
+                              "be ignored by '" +
+                                  std::string(engineId) + "'");
         }
     } else {
         if (opts.pathTracerBounces.has_value()) {
@@ -1453,6 +1650,79 @@ int runCli(const std::vector<std::string>& args) {
         if (opts.enableFog) {
             config.enableFog = true;
         }
+        if (opts.enableSoftShadows.has_value()) {
+            config.enableSoftShadows = *opts.enableSoftShadows;
+        }
+        if (opts.enableGlossyReflRefr.has_value()) {
+            config.enableGlossyReflRefr = *opts.enableGlossyReflRefr;
+        }
+        if (opts.enableAmbientOcclusion) {
+            config.enableAmbientOcclusion = true;
+        }
+        if (opts.aoRadius.has_value()) {
+            const float clamped = std::clamp(*opts.aoRadius, 0.05f, 50.0f);
+            if (!limits.isPathTracer && std::fabs(clamped - *opts.aoRadius) > 1e-5f) {
+                std::ostringstream warn;
+                warn << std::fixed << std::setprecision(2) << "Clamping --ao-radius from "
+                     << *opts.aoRadius << " to " << clamped;
+                rs::core::logWarn("cli", warn.str());
+            }
+            config.aoRadius = clamped;
+        }
+        if (opts.aoStrength.has_value()) {
+            const float clamped = std::clamp(*opts.aoStrength, 0.0f, 1.0f);
+            if (!limits.isPathTracer && std::fabs(clamped - *opts.aoStrength) > 1e-5f) {
+                std::ostringstream warn;
+                warn << std::fixed << std::setprecision(2) << "Clamping --ao-strength from "
+                     << *opts.aoStrength << " to " << clamped;
+                rs::core::logWarn("cli", warn.str());
+            }
+            config.aoStrength = clamped;
+        }
+        if (opts.aoSamples.has_value()) {
+            const uint32_t clamped = std::clamp(*opts.aoSamples, 1u, 16u);
+            if (!limits.isPathTracer && clamped != *opts.aoSamples) {
+                rs::core::logWarn("cli", "Clamping --ao-samples from " +
+                                             std::to_string(*opts.aoSamples) + " to " +
+                                             std::to_string(clamped));
+            }
+            config.aoSamples = clamped;
+        }
+        if (opts.enableVolumetricFog) {
+            config.enableVolumetricFog = true;
+            if (!limits.isPathTracer) {
+                config.enableFog = true;
+            }
+        }
+        if (opts.fogAnisotropy.has_value()) {
+            const float clamped = std::clamp(*opts.fogAnisotropy, -0.9f, 0.9f);
+            if (!limits.isPathTracer && std::fabs(clamped - *opts.fogAnisotropy) > 1e-5f) {
+                std::ostringstream warn;
+                warn << std::fixed << std::setprecision(2) << "Clamping --fog-anisotropy from "
+                     << *opts.fogAnisotropy << " to " << clamped;
+                rs::core::logWarn("cli", warn.str());
+            }
+            config.fogAnisotropy = clamped;
+        }
+        if (opts.fogScatterStrength.has_value()) {
+            const float clamped = std::clamp(*opts.fogScatterStrength, 0.0f, 10.0f);
+            if (!limits.isPathTracer && std::fabs(clamped - *opts.fogScatterStrength) > 1e-5f) {
+                std::ostringstream warn;
+                warn << std::fixed << std::setprecision(2) << "Clamping --fog-scatter from "
+                     << *opts.fogScatterStrength << " to " << clamped;
+                rs::core::logWarn("cli", warn.str());
+            }
+            config.fogScatterStrength = clamped;
+        }
+        if (opts.fogSteps.has_value()) {
+            const uint32_t clamped = std::clamp(*opts.fogSteps, 4u, 128u);
+            if (!limits.isPathTracer && clamped != *opts.fogSteps) {
+                rs::core::logWarn("cli", "Clamping --fog-steps from " +
+                                             std::to_string(*opts.fogSteps) + " to " +
+                                             std::to_string(clamped));
+            }
+            config.fogSteps = clamped;
+        }
         if (opts.disableSky) {
             config.useSkyGradient = false;
         }
@@ -1572,6 +1842,18 @@ int runCli(const std::vector<std::string>& args) {
             if (!limits.isPathTracer) {
                 startMsg << ", filter=" << reconstructionFilterName(config.reconstructionFilter)
                          << ", depth=" << eff.maxDepth;
+                if (!config.enableSoftShadows) {
+                    startMsg << ", soft-shadows=off";
+                }
+                if (config.enableGlossyReflRefr) {
+                    startMsg << ", glossy=on";
+                }
+                if (config.enableAmbientOcclusion) {
+                    startMsg << ", ao=on";
+                }
+                if (config.enableFog && config.enableVolumetricFog) {
+                    startMsg << ", vol-fog=on";
+                }
             } else {
                 startMsg << ", bounces=" << eff.bounces;
                 if (!config.enableNextEventEstimation) {

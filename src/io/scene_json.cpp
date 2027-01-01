@@ -881,6 +881,34 @@ renderSettingsToJson(const scene::RenderSettings& settings,
     out["enableFog"] = settings.enableFog;
     out["fogDensity"] = fogDensityRes.value();
     out["fogColor"] = std::move(fogColorRes).value();
+    auto aoRadiusRes = finiteFloatToJson(settings.aoRadius, "renderSettings.aoRadius");
+    if (!aoRadiusRes) {
+        return core::Result<Json>::err(aoRadiusRes.error());
+    }
+    auto aoStrengthRes = finiteFloatToJson(settings.aoStrength, "renderSettings.aoStrength");
+    if (!aoStrengthRes) {
+        return core::Result<Json>::err(aoStrengthRes.error());
+    }
+    auto fogAnisotropyRes =
+        finiteFloatToJson(settings.fogAnisotropy, "renderSettings.fogAnisotropy");
+    if (!fogAnisotropyRes) {
+        return core::Result<Json>::err(fogAnisotropyRes.error());
+    }
+    auto fogScatterRes =
+        finiteFloatToJson(settings.fogScatterStrength, "renderSettings.fogScatterStrength");
+    if (!fogScatterRes) {
+        return core::Result<Json>::err(fogScatterRes.error());
+    }
+    out["enableSoftShadows"] = settings.enableSoftShadows;
+    out["enableGlossyReflRefr"] = settings.enableGlossyReflRefr;
+    out["enableAmbientOcclusion"] = settings.enableAmbientOcclusion;
+    out["aoRadius"] = aoRadiusRes.value();
+    out["aoStrength"] = aoStrengthRes.value();
+    out["aoSamples"] = settings.aoSamples;
+    out["enableVolumetricFog"] = settings.enableVolumetricFog;
+    out["fogAnisotropy"] = fogAnisotropyRes.value();
+    out["fogScatterStrength"] = fogScatterRes.value();
+    out["fogSteps"] = settings.fogSteps;
     out["exposure"] = exposureRes.value();
     out["acesToneMap"] = settings.acesToneMap;
     out["threadCount"] = settings.threadCount;
@@ -1777,6 +1805,49 @@ materialToJson(const scene::Material& material, size_t index,
     if (auto res = readOptionalVec3(obj, "fogColor", settings.fogColor, kCtx); !res) {
         return core::Result<scene::RenderSettings>::err(res.error());
     }
+    if (auto res = readOptionalBool(obj, "enableSoftShadows", settings.enableSoftShadows, kCtx);
+        !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res =
+            readOptionalBool(obj, "enableGlossyReflRefr", settings.enableGlossyReflRefr, kCtx);
+        !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res =
+            readOptionalBool(obj, "enableAmbientOcclusion", settings.enableAmbientOcclusion, kCtx);
+        !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalFloat(obj, "aoRadius", settings.aoRadius, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    settings.aoRadius = std::clamp(settings.aoRadius, 0.05f, 50.0f);
+    if (auto res = readOptionalFloat(obj, "aoStrength", settings.aoStrength, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    settings.aoStrength = std::clamp(settings.aoStrength, 0.0f, 1.0f);
+    if (auto res = readOptionalUInt32(obj, "aoSamples", settings.aoSamples, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    settings.aoSamples = std::clamp(settings.aoSamples, 1u, 16u);
+    if (auto res = readOptionalBool(obj, "enableVolumetricFog", settings.enableVolumetricFog, kCtx);
+        !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    if (auto res = readOptionalFloat(obj, "fogAnisotropy", settings.fogAnisotropy, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    settings.fogAnisotropy = std::clamp(settings.fogAnisotropy, -0.9f, 0.9f);
+    if (auto res = readOptionalFloat(obj, "fogScatterStrength", settings.fogScatterStrength, kCtx);
+        !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    settings.fogScatterStrength = std::clamp(settings.fogScatterStrength, 0.0f, 10.0f);
+    if (auto res = readOptionalUInt32(obj, "fogSteps", settings.fogSteps, kCtx); !res) {
+        return core::Result<scene::RenderSettings>::err(res.error());
+    }
+    settings.fogSteps = std::clamp(settings.fogSteps, 4u, 128u);
     if (auto res = readOptionalFloat(obj, "exposure", settings.exposure, kCtx); !res) {
         return core::Result<scene::RenderSettings>::err(res.error());
     }

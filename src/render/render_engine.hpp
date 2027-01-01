@@ -65,6 +65,18 @@ struct RenderConfig {
     float fogDensity = 0.04f;
     glm::vec3 fogColor{0.10f, 0.12f, 0.16f};
 
+    // Distributed Ray Tracing (Cook-Porter-Carpenter 1984) — Whitted-only extensions
+    bool enableSoftShadows = true;
+    bool enableGlossyReflRefr = false;
+    bool enableAmbientOcclusion = false;
+    float aoRadius = 1.5f;
+    float aoStrength = 0.65f;
+    uint32_t aoSamples = 2u;
+    bool enableVolumetricFog = false;
+    float fogAnisotropy = 0.55f;
+    float fogScatterStrength = 1.0f;
+    uint32_t fogSteps = 24u;
+
     float exposure = 1.0f;
     bool acesToneMap = true;
     bool useBvh = true;
@@ -122,6 +134,16 @@ struct RenderConfig {
         cfg.enableFog = s.enableFog;
         cfg.fogDensity = safeClamp(s.fogDensity, 0.0f, 10.0f, 0.04f);
         cfg.fogColor = safeColor(s.fogColor, glm::vec3{0.10f, 0.12f, 0.16f});
+        cfg.enableSoftShadows = s.enableSoftShadows;
+        cfg.enableGlossyReflRefr = s.enableGlossyReflRefr;
+        cfg.enableAmbientOcclusion = s.enableAmbientOcclusion;
+        cfg.aoRadius = safeClamp(s.aoRadius, 0.05f, 50.0f, 1.5f);
+        cfg.aoStrength = safeClamp(s.aoStrength, 0.0f, 1.0f, 0.65f);
+        cfg.aoSamples = std::clamp(s.aoSamples, 1u, 16u);
+        cfg.enableVolumetricFog = s.enableVolumetricFog;
+        cfg.fogAnisotropy = safeClamp(s.fogAnisotropy, -0.9f, 0.9f, 0.55f);
+        cfg.fogScatterStrength = safeClamp(s.fogScatterStrength, 0.0f, 10.0f, 1.0f);
+        cfg.fogSteps = std::clamp(s.fogSteps, 4u, 128u);
         cfg.exposure = (std::isfinite(s.exposure) && s.exposure > 0.0f) ? s.exposure : 1.0f;
         cfg.acesToneMap = s.acesToneMap;
         cfg.pathTracerBounces = s.pathTracerBounces;

@@ -118,6 +118,83 @@ struct LocalObjectHit {
     bool hasTangent = false;
 };
 
+/// Deterministic per-sample PCG PRNG shared with the Metal Whitted engine for bit-near parity.
+struct DistRng {
+    uint32_t state = 1u;
+
+    [[nodiscard]] static constexpr uint32_t hash(uint32_t v) noexcept {
+        v = v * 747796405u + 2891336453u;
+        const uint32_t word = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+        return (word >> 22u) ^ word;
+    }
+
+    void seed(uint32_t px, uint32_t py, uint32_t sampleIdx) noexcept {
+        state = hash(px ^ hash(py + 0x9E3779B9u) ^ hash(sampleIdx * 0x27D4EB2Du + 0x85EBCA6Bu));
+        if (state == 0u) {
+            state = 1u;
+        }
+    }
+
+    [[nodiscard]] uint32_t nextU32() noexcept {
+        state = state * 747796405u + 2891336453u;
+        const uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+        return (word >> 22u) ^ word;
+    }
+
+    [[nodiscard]] float nextFloat() noexcept {
+        return static_cast<float>(nextU32() >> 8u) * (1.0f / 16777216.0f);
+    }
+};
+
+inline void makeOrthonormalBasis(const glm::vec3& n, glm::vec3& u, glm::vec3& v) noexcept {
+    const glm::vec3 up =
+        (std::abs(n.y) < 0.99f) ? glm::vec3{0.0f, 1.0f, 0.0f} : glm::vec3{1.0f, 0.0f, 0.0f};
+    u = safeNormalize(glm::cross(up, n), glm::vec3{1.0f, 0.0f, 0.0f});
+    v = glm::cross(n, u);
+}
+
+/// Perturbs a reflection or refraction direction within a Phong-lobe glossy cone driven by
+/// `roughness` while keeping the ray strictly on the valid side of `geomN`.
+[[nodiscard]] inline glm::vec3 perturbDirectionGlossy(const glm::vec3& baseDir,
+                                                      const glm::vec3& geomN, float roughness,
+                                                      bool preferPositiveSide,
+                                                      DistRng& rng) noexcept {
+    if (!std::isfinite(roughness) || roughness <= 0.01f) {
+        return baseDir;
+    }
+    const float alpha = std::clamp(roughness * roughness, 0.0f, 1.0f);
+    const float nExp = std::clamp(2.0f / std::max(alpha * alpha, 1e-4f) - 2.0f, 2.0f, 4096.0f);
+    const float u1 = std::max(rng.nextFloat(), 1e-6f);
+    const float u2 = rng.nextFloat();
+    const float cosTheta = std::pow(u1, 1.0f / (nExp + 1.0f));
+    const float sinTheta = std::sqrt(std::max(0.0f, 1.0f - cosTheta * cosTheta));
+    const float phi = core::kTwoPi * u2;
+
+    glm::vec3 bu{1.0f, 0.0f, 0.0f};
+    glm::vec3 bv{0.0f, 0.0f, 1.0f};
+    makeOrthonormalBasis(baseDir, bu, bv);
+    const glm::vec3 tang = bu * (sinTheta * std::cos(phi)) + bv * (sinTheta * std::sin(phi));
+    glm::vec3 dir = safeNormalize(baseDir * cosTheta + tang, baseDir);
+
+    if (preferPositiveSide) {
+        if (glm::dot(dir, geomN) <= 1e-4f) {
+            dir = safeNormalize(baseDir * cosTheta - tang, baseDir);
+            if (glm::dot(dir, geomN) <= 1e-4f) {
+                return baseDir;
+            }
+        }
+    } else {
+        const float baseSide = glm::dot(baseDir, geomN);
+        if (glm::dot(dir, geomN) * baseSide <= 0.0f) {
+            dir = safeNormalize(baseDir * cosTheta - tang, baseDir);
+            if (glm::dot(dir, geomN) * baseSide <= 0.0f) {
+                return baseDir;
+            }
+        }
+    }
+    return dir;
+}
+
 /// Fast deterministic 32-bit PCG output permutation (bit-exact across runs and thread counts).
 [[nodiscard]] uint32_t pcgHash(uint32_t input) noexcept {
     const uint32_t state = input * 747796405u + 2891336453u;
@@ -860,12 +937,192 @@ struct SkyLut {
     return blocked ? glm::vec3{0.0f} : glm::vec3{transmittance};
 }
 
-/// Recursive Whitted shader using precompiled lights/materials, surface textures, normal maps,
-/// and equirectangular HDRI / sky LUT environment sampling.
+/// Fast early-exit opaque occlusion query over `(tMin, tMax)` for short-range RTAO contact rays.
+[[nodiscard]] bool traceAnyHitOpaque(const SceneSnapshot& snapshot, const core::Ray& worldRay,
+                                     float tMin, float tMax, bool useBvh,
+                                     uint64_t& rayCount) noexcept {
+    ++rayCount;
+
+    if (!std::isfinite(tMin) || std::isnan(tMax) || tMin > tMax) {
+        return false;
+    }
+
+    auto isHit = [&](uint32_t objIndex) noexcept -> bool {
+        bool frontFace = true;
+        glm::vec3 unusedTint{1.0f};
+        return intersectCompiledObjectShadow(snapshot, snapshot.objects[objIndex], worldRay, tMin,
+                                             tMax, false, frontFace, unusedTint);
+    };
+
+    const bool effectiveUseBvh =
+        useBvh && !snapshot.bvh4.empty() && snapshot.objects.size() >= kMinObjectsForBvh;
+    if (effectiveUseBvh) {
+        return snapshot.bvh4.traverseAnyHit(worldRay, tMin, tMax, isHit);
+    }
+    if (useBvh && !snapshot.bvh.empty() && snapshot.objects.size() >= kMinObjectsForBvh) {
+        return snapshot.bvh.traverseAnyHit(worldRay, tMin, tMax, isHit);
+    }
+
+    const scene::Bvh::RaySlabData slab = scene::Bvh::makeRaySlabData(worldRay);
+    const auto& blocks = snapshot.aabb4s;
+    const size_t blockCount = blocks.size();
+    for (size_t b = 0; b < blockCount; ++b) {
+        const core::simd::Aabb4Block& blk = blocks[b];
+        alignas(16) float tNear[4]{};
+        uint32_t hitMask = core::simd::intersect4Aabbs(
+            slab.origin, slab.invDir, slab.zeroAxisMask, blk.minX, blk.maxX, blk.minY, blk.maxY,
+            blk.minZ, blk.maxZ, blk.validMask, tMin, tMax, tNear);
+        const uint32_t baseObj = static_cast<uint32_t>(b * 4u);
+        while (hitMask != 0u) {
+            const uint32_t lane = static_cast<uint32_t>(std::countr_zero(hitMask));
+            hitMask &= (hitMask - 1u);
+            if (isHit(baseObj + lane)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+[[nodiscard]] inline float hgPhase(float cosTheta, float g) noexcept {
+    const float g2 = g * g;
+    const float denom = std::max(1.0f + g2 - 2.0f * g * cosTheta, 1e-4f);
+    return (1.0f - g2) / (4.0f * core::kPi * denom * std::sqrt(denom));
+}
+
+[[nodiscard]] inline float primaryFogTStart(const SceneSnapshot& snapshot) noexcept {
+    if (snapshot.camera.projection == scene::ProjectionType::Orthographic) {
+        const float safeOrthoNear =
+            std::isfinite(snapshot.camera.orthoNear) ? snapshot.camera.orthoNear : -500.0f;
+        if (safeOrthoNear < 0.0f) {
+            return -safeOrthoNear;
+        }
+    }
+    return 0.0f;
+}
+
+/// Evaluates single-scattering volumetric god-rays along primary ray segment `[tStart, tEnd]`
+/// using stratified jittered ray marching, Henyey-Greenstein phase function, and Beer-Lambert
+/// transmittance along both camera-to-sample and sample-to-light segments.
+[[nodiscard]] glm::vec3 evaluateVolumetricFog(const SceneSnapshot& snapshot,
+                                              const core::Ray& primaryRay, float tStart, float tEnd,
+                                              const RenderConfig& config, DistRng& rng,
+                                              uint64_t& rayCount) noexcept {
+    const float safeFogDensity =
+        (std::isfinite(config.fogDensity) && config.fogDensity > 0.0f) ? config.fogDensity : 0.0f;
+    const float scatterScale = std::isfinite(config.fogScatterStrength)
+                                   ? std::clamp(config.fogScatterStrength, 0.0f, 10.0f)
+                                   : 0.0f;
+    if (!(safeFogDensity > 0.0f) || !(scatterScale > 0.0f) || snapshot.compiledLights.empty() ||
+        !std::isfinite(tStart) || std::isnan(tEnd)) {
+        return glm::vec3{0.0f};
+    }
+
+    const float marchEnd = std::min(tEnd, tStart + 80.0f);
+    if (!std::isfinite(marchEnd) || marchEnd <= tStart + 1e-4f) {
+        return glm::vec3{0.0f};
+    }
+
+    const uint32_t steps = std::clamp(config.fogSteps, 4u, 128u);
+    const float dt = (marchEnd - tStart) / static_cast<float>(steps);
+    const float g =
+        std::isfinite(config.fogAnisotropy) ? std::clamp(config.fogAnisotropy, -0.9f, 0.9f) : 0.55f;
+
+    glm::vec3 inScatter{0.0f};
+    for (uint32_t i = 0u; i < steps; ++i) {
+        const float t = tStart + (static_cast<float>(i) + rng.nextFloat()) * dt;
+        const glm::vec3 P = primaryRay.at(t);
+        const float tCam = core::simd::fastExpNeg(safeFogDensity * (t - tStart));
+
+        for (const CompiledLight& light : snapshot.compiledLights) {
+            glm::vec3 L{0.0f, 1.0f, 0.0f};
+            float dist = 0.0f;
+            float atten = 1.0f;
+            float shadowMaxT = std::numeric_limits<float>::infinity();
+            bool validLight = true;
+
+            switch (light.type) {
+            case scene::LightType::Point: {
+                const glm::vec3 toLight = light.position - P;
+                const float distSq = glm::dot(toLight, toLight);
+                if (!std::isfinite(distSq) || distSq < 1e-10f) {
+                    validLight = false;
+                    break;
+                }
+                dist = std::sqrt(distSq);
+                L = toLight / dist;
+                atten = 1.0f / std::max(distSq, 0.25f);
+                shadowMaxT = dist - 1e-3f;
+                break;
+            }
+            case scene::LightType::Area: {
+                const glm::vec3 toLight = light.position - P;
+                const float distSq = glm::dot(toLight, toLight);
+                if (!std::isfinite(distSq) || distSq < 1e-10f) {
+                    validLight = false;
+                    break;
+                }
+                dist = std::sqrt(distSq);
+                L = toLight / dist;
+                const float cosLightRaw = glm::dot(light.emitNormal, -L);
+                if (!light.doubleSided && !(cosLightRaw > 1e-6f)) {
+                    validLight = false;
+                    break;
+                }
+                const float cosLight = light.doubleSided ? std::abs(cosLightRaw) : cosLightRaw;
+                if (!(cosLight > 1e-6f)) {
+                    validLight = false;
+                    break;
+                }
+                const float safeArea = std::max(light.area, light.width * light.height);
+                atten = (safeArea * cosLight) / std::max(distSq, 0.25f);
+                shadowMaxT = dist - 1e-3f;
+                break;
+            }
+            case scene::LightType::Directional:
+                L = safeNormalize(light.dirToLight, glm::vec3{0.0f});
+                if (glm::dot(L, L) < 0.5f) {
+                    validLight = false;
+                }
+                break;
+            }
+            if (!validLight) {
+                continue;
+            }
+
+            glm::vec3 shadow{1.0f};
+            if (config.enableShadows && shadowMaxT > 1e-3f) {
+                shadow = traceShadow(snapshot, core::Ray{P, L}, 1e-3f, shadowMaxT, config.useBvh,
+                                     config.enableRefractions, rayCount);
+                if (std::max({shadow.r, shadow.g, shadow.b}) <= 0.0f) {
+                    continue;
+                }
+            }
+
+            const float tLight = (light.type == scene::LightType::Directional)
+                                     ? 1.0f
+                                     : core::simd::fastExpNeg(safeFogDensity * dist);
+            const float cosTheta = std::clamp(glm::dot(primaryRay.dir, L), -1.0f, 1.0f);
+            const glm::vec3 lightRadiance = sanitizeNonNegVec3(light.radiance);
+            const float weight =
+                atten * tCam * tLight * hgPhase(cosTheta, g) * safeFogDensity * scatterScale * dt;
+            if (std::isfinite(weight) && weight > 0.0f) {
+                inScatter += lightRadiance * shadow * weight;
+            }
+        }
+    }
+    return inScatter;
+}
+
+/// Recursive Whitted / Distributed Ray Tracing (Cook-Porter-Carpenter 1984) shader using
+/// precompiled lights/materials, surface textures, normal maps, soft shadows, glossy reflection &
+/// refraction cones, bounded primary RTAO, single-scattering volumetric god-rays, and HDRI / sky
+/// LUT environment sampling (zero diffuse multi-bounce GI recursion).
 [[nodiscard]] glm::vec3 shadeRay(const SceneSnapshot& snapshot, const core::Ray& ray,
                                  const RenderConfig& config, const SkyLut& skyLut, uint32_t depth,
                                  uint32_t effectiveMaxDepth, float throughput,
-                                 const std::atomic<bool>& cancelFlag, uint64_t& rayCount) noexcept {
+                                 const std::atomic<bool>& cancelFlag, DistRng& rng,
+                                 uint64_t& rayCount) noexcept {
     constexpr float kMinThroughput = 1e-3f;
     if (!std::isfinite(throughput) || throughput < kMinThroughput ||
         cancelFlag.load(std::memory_order_relaxed)) {
@@ -876,7 +1133,21 @@ struct SkyLut {
     const SceneHit hit = traceClosest(
         snapshot, ray, rayTMin, std::numeric_limits<float>::infinity(), config.useBvh, rayCount);
     if (!hit.hit) {
-        return sampleBackground(snapshot, config, skyLut, ray.dir);
+        glm::vec3 bg = sampleBackground(snapshot, config, skyLut, ray.dir);
+        const float safeFogDensity = (std::isfinite(config.fogDensity) && config.fogDensity > 0.0f)
+                                         ? config.fogDensity
+                                         : 0.0f;
+        const float safeScatter =
+            (std::isfinite(config.fogScatterStrength) && config.fogScatterStrength > 0.0f)
+                ? config.fogScatterStrength
+                : 0.0f;
+        if (depth == 0u && config.enableFog && config.enableVolumetricFog &&
+            safeFogDensity > 0.0f && safeScatter > 0.0f && !snapshot.compiledLights.empty()) {
+            const float tStart = primaryFogTStart(snapshot);
+            bg +=
+                evaluateVolumetricFog(snapshot, ray, tStart, tStart + 80.0f, config, rng, rayCount);
+        }
+        return bg;
     }
 
     const CompiledObject& obj = *hit.object;
@@ -1013,6 +1284,42 @@ struct SkyLut {
             direct = albedo * (ambientStrength * diffuseScale);
         }
 
+        if (depth == 0u && !isInternalDielectricExit && config.enableAmbientOcclusion &&
+            ambientStrength > 0.0f) {
+            const uint32_t aoSamples = std::clamp(config.aoSamples, 1u, 16u);
+            const float aoRadius =
+                std::isfinite(config.aoRadius) ? std::clamp(config.aoRadius, 0.05f, 50.0f) : 1.5f;
+            const float aoStrength = std::isfinite(config.aoStrength)
+                                         ? std::clamp(config.aoStrength, 0.0f, 1.0f)
+                                         : 0.65f;
+            glm::vec3 au{1.0f, 0.0f, 0.0f};
+            glm::vec3 av{0.0f, 0.0f, 1.0f};
+            makeOrthonormalBasis(N, au, av);
+            const glm::vec3 aoOrigin = hit.position + hit.geometricNormal * rayBias;
+            uint32_t occluded = 0u;
+            for (uint32_t aoIdx = 0u; aoIdx < aoSamples; ++aoIdx) {
+                const float u1 = rng.nextFloat();
+                const float u2 = rng.nextFloat();
+                const float r = std::sqrt(u1);
+                const float phi = core::kTwoPi * u2;
+                const float z = std::sqrt(std::max(0.0f, 1.0f - u1));
+                glm::vec3 aoDir =
+                    safeNormalize(au * (r * std::cos(phi)) + av * (r * std::sin(phi)) + N * z, N);
+                const float aoGeomDot = glm::dot(aoDir, hit.geometricNormal);
+                if (aoGeomDot <= 1e-3f) {
+                    aoDir = safeNormalize(aoDir + hit.geometricNormal * (0.05f - aoGeomDot),
+                                          hit.geometricNormal);
+                }
+                if (traceAnyHitOpaque(snapshot, core::Ray{aoOrigin, aoDir}, kBiasedRayTMin,
+                                      aoRadius, config.useBvh, rayCount)) {
+                    ++occluded;
+                }
+            }
+            const float aoFactor =
+                1.0f - aoStrength * (static_cast<float>(occluded) / static_cast<float>(aoSamples));
+            direct *= aoFactor;
+        }
+
         for (const CompiledLight& light : snapshot.compiledLights) {
             glm::vec3 L{0.0f, 1.0f, 0.0f};
             float atten = 1.0f;
@@ -1021,13 +1328,31 @@ struct SkyLut {
             bool validLight = true;
             switch (light.type) {
             case scene::LightType::Point: {
-                const glm::vec3 toLight = light.position - hit.position;
-                const float distSq = glm::dot(toLight, toLight);
+                glm::vec3 toLight = light.position - hit.position;
+                float distSq = glm::dot(toLight, toLight);
                 if (!std::isfinite(distSq) || distSq < 1e-10f) {
                     validLight = false;
                     break;
                 }
-                const float dist = std::sqrt(distSq);
+                float dist = std::sqrt(distSq);
+                if (config.enableSoftShadows && std::isfinite(light.radius) &&
+                    light.radius > 1e-4f) {
+                    const float u1 = rng.nextFloat();
+                    const float u2 = rng.nextFloat();
+                    const glm::vec2 d = sampleConcentricDisk(glm::vec2{u1, u2}) * light.radius;
+                    const glm::vec3 centerDir = toLight / dist;
+                    glm::vec3 lu{1.0f, 0.0f, 0.0f};
+                    glm::vec3 lv{0.0f, 0.0f, 1.0f};
+                    makeOrthonormalBasis(centerDir, lu, lv);
+                    const glm::vec3 samplePos = light.position + lu * d.x + lv * d.y;
+                    toLight = samplePos - hit.position;
+                    distSq = glm::dot(toLight, toLight);
+                    if (!std::isfinite(distSq) || distSq < 1e-10f) {
+                        validLight = false;
+                        break;
+                    }
+                    dist = std::sqrt(distSq);
+                }
                 L = toLight / dist;
                 // Physical inverse-square attenuation matching Path Tracer CPU/Metal.
                 atten = 1.0f / std::max(distSq, 1e-4f);
@@ -1035,7 +1360,14 @@ struct SkyLut {
                 break;
             }
             case scene::LightType::Area: {
-                const glm::vec3 toLight = light.position - hit.position;
+                glm::vec3 samplePos = light.position;
+                if (config.enableSoftShadows) {
+                    const float su = rng.nextFloat() - 0.5f;
+                    const float sv = rng.nextFloat() - 0.5f;
+                    samplePos = light.position + light.axisU * (su * light.width) +
+                                light.axisV * (sv * light.height);
+                }
+                const glm::vec3 toLight = samplePos - hit.position;
                 const float distSq = glm::dot(toLight, toLight);
                 if (!std::isfinite(distSq) || distSq < 1e-10f) {
                     validLight = false;
@@ -1058,12 +1390,31 @@ struct SkyLut {
                 shadowMaxT = dist - rayBias;
                 break;
             }
-            case scene::LightType::Directional:
-                L = safeNormalize(light.dirToLight, glm::vec3{0.0f});
-                if (glm::dot(L, L) < 0.5f) {
+            case scene::LightType::Directional: {
+                const glm::vec3 baseDir = safeNormalize(light.dirToLight, glm::vec3{0.0f});
+                if (glm::dot(baseDir, baseDir) < 0.5f) {
                     validLight = false;
+                    break;
+                }
+                L = baseDir;
+                if (config.enableSoftShadows && std::isfinite(light.angularRadiusRad) &&
+                    light.angularRadiusRad > 1e-5f) {
+                    const float u1 = rng.nextFloat();
+                    const float u2 = rng.nextFloat();
+                    const float cosMax =
+                        std::cos(std::clamp(light.angularRadiusRad, 0.0f, 0.49f * core::kPi));
+                    const float cosAlpha = 1.0f - u1 * (1.0f - cosMax);
+                    const float sinAlpha = std::sqrt(std::max(0.0f, 1.0f - cosAlpha * cosAlpha));
+                    const float phi = core::kTwoPi * u2;
+                    glm::vec3 lu{1.0f, 0.0f, 0.0f};
+                    glm::vec3 lv{0.0f, 0.0f, 1.0f};
+                    makeOrthonormalBasis(baseDir, lu, lv);
+                    L = safeNormalize(lu * (sinAlpha * std::cos(phi)) +
+                                          lv * (sinAlpha * std::sin(phi)) + baseDir * cosAlpha,
+                                      baseDir);
                 }
                 break;
+            }
             }
             if (!validLight) {
                 continue;
@@ -1163,10 +1514,14 @@ struct SkyLut {
                     }
                 }
                 reflectDir = safeNormalize(reflectDir, hit.geometricNormal);
+                if (config.enableGlossyReflRefr && roughness > 0.01f) {
+                    reflectDir = perturbDirectionGlossy(reflectDir, hit.geometricNormal, roughness,
+                                                        true, rng);
+                }
                 cachedReflection =
                     shadeRay(snapshot, core::Ray{offsetOriginForDir(reflectDir, true), reflectDir},
                              config, skyLut, depth + 1, effectiveMaxDepth,
-                             throughput * branchWeight, cancelFlag, rayCount);
+                             throughput * branchWeight, cancelFlag, rng, rayCount);
                 reflectionTraced = true;
             }
             return cachedReflection;
@@ -1194,14 +1549,18 @@ struct SkyLut {
                 const float fresnel =
                     f0 + (1.0f - f0) * (oneMinusCos2 * oneMinusCos2 * oneMinusCos);
 
-                const glm::vec3 refractDir =
+                glm::vec3 refractDir =
                     safeNormalize(eta * ray.dir + (eta * cosI - cosT) * N, ray.dir);
+                if (config.enableGlossyReflRefr && roughness > 0.01f) {
+                    refractDir = perturbDirectionGlossy(refractDir, hit.geometricNormal, roughness,
+                                                        false, rng);
+                }
                 const float refrFactor = config.enableReflections ? (1.0f - fresnel) : 1.0f;
                 const float refrBranchWeight = glassMixWeight * refrFactor;
                 const glm::vec3 refracted =
                     shadeRay(snapshot, core::Ray{offsetOriginForDir(refractDir, false), refractDir},
                              config, skyLut, depth + 1, effectiveMaxDepth,
-                             throughput * refrBranchWeight, cancelFlag, rayCount);
+                             throughput * refrBranchWeight, cancelFlag, rng, rayCount);
                 const glm::vec3 glassTint =
                     hit.frontFace ? glm::mix(glm::vec3{1.0f}, albedo, 0.25f) : glm::vec3{1.0f};
 
@@ -1236,13 +1595,10 @@ struct SkyLut {
         (std::isfinite(config.fogDensity) && config.fogDensity > 0.0f) ? config.fogDensity : 0.0f;
     if (!isInternalDielectricExit && config.enableFog && safeFogDensity > 0.0f) {
         float fogDist = std::isfinite(hit.t) ? std::max(0.0f, hit.t) : 0.0f;
-        if (depth == 0u && snapshot.camera.projection == scene::ProjectionType::Orthographic) {
-            const float safeOrthoNear =
-                std::isfinite(snapshot.camera.orthoNear) ? snapshot.camera.orthoNear : -500.0f;
-            if (safeOrthoNear < 0.0f) {
-                const float adjusted = fogDist + safeOrthoNear;
-                fogDist = std::isfinite(adjusted) ? std::max(0.0f, adjusted) : 0.0f;
-            }
+        const float tStart = (depth == 0u) ? primaryFogTStart(snapshot) : 0.0f;
+        if (depth == 0u && tStart > 0.0f) {
+            const float adjusted = fogDist - tStart;
+            fogDist = std::isfinite(adjusted) ? std::max(0.0f, adjusted) : 0.0f;
         }
         const float fogArg = safeFogDensity * fogDist;
         const float expVal =
@@ -1252,6 +1608,15 @@ struct SkyLut {
         const glm::vec3 safeFogColor =
             sanitizeNonNegVec3(config.fogColor, glm::vec3{0.10f, 0.12f, 0.16f});
         color = glm::mix(color, safeFogColor, fogFactor);
+
+        const float safeScatter =
+            (std::isfinite(config.fogScatterStrength) && config.fogScatterStrength > 0.0f)
+                ? config.fogScatterStrength
+                : 0.0f;
+        if (depth == 0u && config.enableVolumetricFog && safeScatter > 0.0f &&
+            !snapshot.compiledLights.empty() && std::isfinite(hit.t)) {
+            color += evaluateVolumetricFog(snapshot, ray, tStart, hit.t, config, rng, rayCount);
+        }
     }
 
     return color;
@@ -1425,9 +1790,11 @@ struct AdaptivePixelState {
                                        ctx.camForward, ctx.camRight, ctx.camUp);
         }
 
+        DistRng rng{};
+        rng.seed(px, py, s);
         const glm::vec3 sampleColor =
             shadeRay(snapshot, primary, config, skyLut, 0, ctx.effectiveMaxDepth, 1.0f,
-                     *ctx.cancelFlag, rayCount);
+                     *ctx.cancelFlag, rng, rayCount);
         if (ctx.cancelFlag->load(std::memory_order_relaxed)) {
             return false;
         }
@@ -1489,9 +1856,11 @@ struct AdaptivePixelState {
         const float sx = static_cast<float>(px) + 0.5f;
         const float sy = static_cast<float>(py) + 0.5f;
         const core::Ray primary = ctx.makePrimaryRay(sx, sy);
+        DistRng rng{};
+        rng.seed(px, py, 0u);
         const glm::vec3 sampleColor =
             shadeRay(snapshot, primary, config, skyLut, 0, ctx.effectiveMaxDepth, 1.0f,
-                     *ctx.cancelFlag, rayCount);
+                     *ctx.cancelFlag, rng, rayCount);
         if (ctx.cancelFlag->load(std::memory_order_relaxed)) {
             out.aborted = true;
             return out;
@@ -1530,9 +1899,11 @@ struct AdaptivePixelState {
                                            ctx.camForward, ctx.camRight, ctx.camUp);
             }
 
+            DistRng rng{};
+            rng.seed(px, py, s);
             const glm::vec3 sampleColor =
                 shadeRay(snapshot, primary, config, skyLut, 0, ctx.effectiveMaxDepth, 1.0f,
-                         *ctx.cancelFlag, rayCount);
+                         *ctx.cancelFlag, rng, rayCount);
             if (ctx.cancelFlag->load(std::memory_order_relaxed)) {
                 out.aborted = true;
                 return out;
