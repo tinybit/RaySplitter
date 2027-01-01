@@ -92,6 +92,20 @@ inline float3 safeNormalize(float3 v, float3 fallback) {
     return scaled / len;
 }
 
+inline float3 acesFilmic(float3 x) {
+    float3 safe = min(max(x, float3(0.0)), float3(1e6));
+    float3 num = safe * (2.51 * safe + 0.03);
+    float3 den = safe * (2.43 * safe + 0.59) + 0.14;
+    return clamp(num / den, float3(0.0), float3(1.0));
+}
+
+inline float3 linearToSrgb(float3 c) {
+    float3 clamped = clamp(c, float3(0.0), float3(1.0));
+    float3 lo = clamped * 12.92;
+    float3 hi = 1.055 * pow(max(clamped, float3(0.0031308)), float3(1.0 / 2.4)) - 0.055;
+    return mix(lo, hi, step(float3(0.0031308), clamped));
+}
+
 inline LineVertexOut culledLineVertex() {
     LineVertexOut out;
     // Strictly behind near clip plane (z < 0 in Metal [0, 1] depth) + zero area.
@@ -155,49 +169,70 @@ fragment float4 meshFragmentMain(MeshVertexOut in [[stage_in]],
                    : ((eyeLen > 1e-4 && isfinite(eyeLen)) ? (toEye / eyeLen)
                                                           : float3(0.0, 0.0, 1.0));
 
-    // Hemisphere ambient + subtle camera headlight keeps geometry legible even with zero lights.
+    // Hemisphere sky-tinted ambient + subtle camera headlight keeps geometry legible even with
+    // zero lights, while matching the physical photometric scale (1/d^2, 1/pi, ACES) of Whitted
+    // and Path Tracer renders.
+    constexpr float kInvPi = 1.0 / 3.14159265358979323846;
     int lightCount = clamp(int(frame.cameraForwardAndLightCount.w + 0.5), 0, 8);
     float hemi = 0.5 * N.y + 0.5;
-    float3 ambient = baseAlbedo * mix(float3(0.08, 0.09, 0.11), float3(0.18, 0.20, 0.24), hemi);
-    float headlightStrength = (lightCount > 0) ? 0.22 : 0.58;
+    float3 ambient = baseAlbedo * mix(float3(0.08, 0.10, 0.13), float3(0.16, 0.21, 0.30), hemi);
+    float headlightStrength = (lightCount > 0) ? 0.12 : 0.45;
     float3 lit = ambient + baseAlbedo * (headlightStrength * max(dot(N, V), 0.0));
 
     float specExp = clamp(obj.albedoAndShininess.w, 2.0, 256.0);
+    float specNorm = (specExp + 8.0) * (kInvPi * 0.125);
     float3 specularColor = obj.specularAndHasTex.xyz;
     for (int i = 0; i < lightCount; ++i) {
         float3 L;
         float atten = 1.0;
         if (frame.lightPosDirAndType[i].w < 0.5) {
             float3 toLight = frame.lightPosDirAndType[i].xyz - in.worldPos;
-            float dist = length(toLight);
-            L = (dist > 1e-4 && isfinite(dist)) ? (toLight / dist) : float3(0.0, 1.0, 0.0);
-            atten = 1.0 / (1.0 + 0.09 * dist + 0.032 * dist * dist);
+            float distSq = dot(toLight, toLight);
+            if (!(distSq > 1e-10) || !isfinite(distSq)) {
+                continue;
+            }
+            float dist = sqrt(distSq);
+            L = toLight / dist;
+            // Physical inverse-square attenuation matching Whitted & Path Tracer.
+            atten = 1.0 / max(distSq, 1e-4);
         } else {
             L = safeNormalize(-frame.lightPosDirAndType[i].xyz, float3(0.0, 1.0, 0.0));
         }
 
         float ndotl = max(dot(N, L), 0.0);
         if (ndotl > 0.0) {
+            float3 irradiance = frame.lightColorIntensity[i].xyz * (atten * ndotl);
+            float3 diffuse = baseAlbedo * kInvPi;
+            float3 specular = float3(0.0);
             float3 hv = L + V;
             float hvLen = length(hv);
-            float spec = (hvLen > 1e-5 && isfinite(hvLen))
-                             ? (pow(max(dot(N, hv / hvLen), 0.0), specExp) * 0.25)
-                             : 0.0;
-            lit += (baseAlbedo * ndotl + specularColor * spec) *
-                   frame.lightColorIntensity[i].xyz * atten;
+            if (hvLen > 1e-5 && isfinite(hvLen)) {
+                float3 H = hv / hvLen;
+                float ndoth = max(dot(N, H), 0.0);
+                if (ndoth > 0.0) {
+                    float vDotH = clamp(dot(V, H), 0.0, 1.0);
+                    float omv = 1.0 - vDotH;
+                    float omv2 = omv * omv;
+                    float omv5 = omv2 * omv2 * omv;
+                    float3 f0 = 0.04 * specularColor;
+                    float3 fresnel = f0 + (float3(1.0) - f0) * omv5;
+                    specular = fresnel * (specNorm * pow(ndoth, specExp));
+                }
+            }
+            lit += (diffuse + specular) * irradiance;
         }
     }
 
     lit += obj.emissionAndTexSrgb.xyz;
 
+    float3 displayLinear = acesFilmic(lit);
     if (obj.flags.x > 0.5) {
         float fresnel = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 2.5);
         float3 selTint = float3(1.0, 0.56, 0.14);
-        lit = mix(lit, selTint, 0.16) + selTint * (0.55 * fresnel);
+        displayLinear = mix(displayLinear, selTint, 0.16) + selTint * (0.55 * fresnel);
     }
 
-    float3 color = clamp(lit, 0.0, 1.0);
-    return float4(pow(color, float3(1.0 / 2.2)), 1.0);
+    return float4(linearToSrgb(displayLinear), 1.0);
 }
 
 // -----------------------------------------------------------------------------
