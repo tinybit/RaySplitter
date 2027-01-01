@@ -203,6 +203,8 @@ struct RenderProgress {
 /// world AABB, and resolved material so ray traversal avoids per-ray matrix inversions and
 /// wasted 4th-row multiplies.
 struct CompiledObject {
+    core::ObjectId sourceObjectId{};
+    std::string sourceObjectName;
     scene::PrimitiveType primitive = scene::PrimitiveType::Sphere;
     int32_t meshIndex = -1; // Index into SceneSnapshot::meshes (-1 for analytic primitives)
     glm::mat4 modelMatrix{1.0f};
@@ -262,6 +264,7 @@ struct HdriImportanceTable {
 struct SceneSnapshot {
     scene::Camera camera{};
     std::vector<CompiledObject> objects;
+    std::vector<core::ObjectId> objectIds; // 1:1 parallel to `objects` for diagnostics/AOVs
     std::vector<std::shared_ptr<const scene::TriangleMesh>> meshes;
     std::vector<std::shared_ptr<const scene::Texture>> textures;
     int32_t environmentTexIndex = -1; // Index into `textures` (-1 = procedural sky/bg)

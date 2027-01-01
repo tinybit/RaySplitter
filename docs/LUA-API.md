@@ -10,7 +10,7 @@ Scripting follows RaySplitter's strict compile-time module boundaries:
 
 | Target | Namespaces | Dependencies | Execution Model |
 | --- | --- | --- | --- |
-| **`rs_script`** (headless static lib) | `rs.scene`, `rs.camera`, `rs.render`, `rs.image`, `rs.log` | `rs_io`, `rs_render_whitted`, `rs_lua` (**zero** SDL3, ImGui, OpenGL, Metal, or Vulkan) | Synchronous `runFile()` / `runString()`, plus coroutine host (`startCoroutineFile()` / `resumeCoroutine()`) |
+| **`rs_script`** (headless static lib) | `rs.scene`, `rs.camera`, `rs.render`, `rs.image`, `rs.log` | `rs_io`, `rs_render_whitted`, `rs_lua` (**zero** SDL3, ImGui, OpenGL, or viewport GUI dependencies; headless Metal HW RT engines remain available in CLI on macOS) | Synchronous `runFile()` / `runString()`, plus coroutine host (`startCoroutineFile()` / `resumeCoroutine()`) |
 | **`rs_editor`** (`EditorLuaRunner`) | `rs.ui` (registered via `LuaEngine::registerExtension`) | `rs_script`, `rs_gfx_api`, `SDL3`, `ImGui` | Coroutine-driven frame stepping (`tickFrame()` after `endFrame()`) so blocking-looking Lua scripts run without freezing SDL3/Metal/OpenGL |
 
 Key invariants:
@@ -82,7 +82,7 @@ All vectors are passed/returned as 3-element arrays `{x, y, z}` (or `{r, g, b}` 
 | `rs.scene.save(path)` | `(path: string)` | Save the active scene as `.raysplitter` or `.scene.json`. |
 | `rs.scene.importModel(path [, opts])` | `(path: string [, opts: table]) -> table` | Import `.obj`/`.gltf`/`.glb` (`normalizeScale`, `targetMaxExtent`, `placeOnGroundPlane`, `centerXZ`). Returns added IDs and triangle count. |
 | `rs.scene.loadHdri(path)` | `(path: string) -> integer` | Load equirectangular `.hdr`/`.png`/`.jpg` environment map, bind it to `renderSettings.environmentTextureId`, and return `textureId`. |
-| `rs.scene.addMaterial(props)` | `(props: table) -> integer` | Create a PBR material (`name`, `albedo`, `metallic`, `roughness`, `reflectivity`, `transmission`, `ior`, `emission`, `emissiveStrength`, `clearcoat`, `clearcoatRoughness`, `anisotropy`, `anisotropyRotationDeg`, `volumeAttenuationColor`, `volumeAttenuationDistance`) and return `materialId`. |
+| `rs.scene.addMaterial(props)` | `(props: table) -> integer` | Create a PBR material (`name`, `albedo`, `specular`, `shininess`, `metallic`, `roughness`, `reflectivity`, `transmission`, `ior`, `emission`, `emissiveStrength`, `clearcoat`, `clearcoatRoughness`, `anisotropy`, `anisotropyRotationDeg`, `volumeAttenuationColor`, `volumeAttenuationDistance`) and return `materialId`. |
 | `rs.scene.addObject(primitive, props)` | `(primitive: string, props?: table) -> integer` | Add `"sphere"`, `"box"`, `"cylinder"`, `"cone"`, or `"plane"` with optional `name`, `position`, `rotation`, `scale`, `materialId`, `visible`. Returns `objectId`. |
 | `rs.scene.updateObject(id, props)` | `(id: integer, props: table)` | Patch any subset of `name`, `position`, `rotation`, `scale`, `materialId`, or `visible` on an existing object. |
 | `rs.scene.removeObject(id)` | `(id: integer) -> boolean` | Remove object by ID. |
@@ -105,22 +105,22 @@ All vectors are passed/returned as 3-element arrays `{x, y, z}` (or `{r, g, b}` 
 | Function | Arguments & Returns | Description |
 | --- | --- | --- |
 | `rs.render.engines()` | `() -> table[]` | List compiled engines (`id`, `displayName`, `details`), e.g. `whitted_cpu`, `pathtracer_cpu`, and on macOS `whitted_metal_gpu`, `pathtracer_metal_gpu`. |
-| `rs.render.render([opts])` | `(opts?: table) -> RsImage, table` | Render the active scene synchronously and return `(img, metrics)`. `opts` supports `engine`, `width`, `height`, `spp`, `bounces`, `maxDepth`, `denoise`, `denoiseStrength`, `denoisePasses`, `fireflyClamp`, `nee`, `hdriImportanceSampling`, `useBvh`, `dof`, `aperture`, `focusDistance`, `fog`, `exposure`, `acesToneMap`, `threads`, `output` (optional PNG path). `metrics` includes `elapsedMs`, `setupTimeMs`, `raysCast`, `samplesEvaluated`, `mRaysPerSec`. |
-| `rs.render.aov(mode [, opts])` | `(mode: string [, opts?: table]) -> RsImage` | Render a deterministic diagnostic false-color AOV (`"albedo"`, `"shading-normals"`, `"geom-normals"`, `"normal-deviation"`, `"depth"`, `"object-id"`). Optional `opts`: `width`, `height`, `output`. |
-| `rs.render.tracePixel(px, py [, opts])` | `(px: integer, py: integer [, opts?: table]) -> table` | Run single-pixel deterministic path tracer debugger (`tracePixelDebug`). Optional `opts`: `width`, `height`, `sampleIndex`, `bounces`, `nee`. Returns `px`, `py`, `rayOrigin`, `rayDir`, `finalRadiance`, `terminatedReason`, and `bounces[]` (`depth`, `hit`, `objectId`, `objectName`, `materialName`, `hitPos`, `hitT`, `frontFace`, `geomN`, `shadingN`, `rawShadingN`, `vDotGeomN`, `vDotRawShadingN`, `vDotShadingN`, `bsdfBranch`, `nextDir`, `nextDirDotGeomN`, `throughput`, `directRadiance`). |
+| `rs.render.render([opts])` | `(opts?: table) -> RsImage, table` | Render the active scene synchronously and return `(img, metrics)`. Defaults to `engine = "pathtracer_cpu"`, `width = 320`, `height = 240`, `spp = 16`. `opts` supports `engine`, `width`, `height`, `spp`, `bounces` (`1..32`), `maxDepth`, `denoise`, `denoiseStrength`, `denoisePasses`, `fireflyClamp`, `nee`, `hdriImportanceSampling`, `useBvh`, `dof`, `aperture`, `focusDistance`, `fog`, `exposure`, `acesToneMap`, `threads`, `output` (optional PNG path). `metrics` includes `elapsedMs`, `setupTimeMs`, `raysCast`, `samplesEvaluated`, `mRaysPerSec`. |
+| `rs.render.aov(mode [, opts])` | `(mode: string [, opts?: table]) -> RsImage` | Render a deterministic diagnostic AOV (`"albedo"` sRGB-encoded; `"shading-normals"`, `"geom-normals"`, `"normal-deviation"`, `"depth"`, `"object-id"` linearly encoded without sRGB gamma distortion). Optional `opts`: `width` (default `320`), `height` (default `240`), `output`. |
+| `rs.render.tracePixel(px, py [, opts])` | `(px: integer, py: integer [, opts?: table]) -> table` | Run deterministic single-pixel diagnostic ray debugger (`tracePixelDebug`, pixel-center ray through BVH4 + Principled BSDF, normal maps, area-light hits, and Beer–Lambert absorption). Optional `opts`: `width` (default `320`), `height` (default `240`), `sampleIndex`, `bounces` (`1..32`), `nee`. Returns `px`, `py`, `rayOrigin`, `rayDir`, `finalRadiance`, `terminatedReason`, and `bounces[]`. |
 
 ### 3.4 `rs.image` & `RsImage` — Image I/O, Quality Stats & Quantitative Diffing
 
-`RsImage` is an immutable RGBA8 image userdata returned by `rs.render.render()`, `rs.render.aov()`, `rs.image.load()`, `rs.image.diff()`, and `rs.ui.screenshot()`.
+`RsImage` is an immutable, metatable-protected RGBA8 image userdata returned by `rs.render.render()`, `rs.render.aov()`, `rs.image.load()`, `rs.image.diff()`, and `rs.ui.screenshot()`.
 
 | Function / Method | Arguments & Returns | Description |
 | --- | --- | --- |
 | `rs.image.load(path)` | `(path: string) -> RsImage` | Decode a PNG/JPG image from disk into an `RsImage` userdata. |
-| `rs.image.diff(a, b [, opts])` | `(a: RsImage, b: RsImage [, opts?: table]) -> table, RsImage?` | Compute exact per-channel error metrics between equal-sized images (`width`, `height`, `mae`, `rmse`, `psnrDb`, `maxChannelDelta`, `meanLumRatio`, `differentPixels`). Pass `opts = { amplify = 8.0, output = "diff.png" }` to generate and optionally save an amplified false-color error heatmap `RsImage`. |
+| `rs.image.diff(a, b [, opts])` | `(a: RsImage, b: RsImage [, opts?: table]) -> table, RsImage?` | Compute exact per-channel RGB error metrics between equal-sized opaque images (`width`, `height`, `mae`, `rmse`, `psnrDb` — finite `999.0` on exact match, `maxChannelDelta`, `meanLumRatio`, `differentPixels`). Returns `(stats, heatmapImg)` by default; pass `opts = { heatmap = false }` for metrics-only without allocating a heatmap, or `{ amplify = 8.0, output = "diff.png" }` to save the amplified false-color error heatmap. |
 | `img:width()` / `img:height()` | `() -> integer` | Query pixel width / height. |
 | `img:save(path)` | `(path: string)` | Atomically export `RsImage` to a PNG file on disk. |
 | `img:pixel(x, y)` | `(x: integer, y: integer) -> integer, integer, integer, integer` | Read top-down pixel `(x, y)` as 8-bit `r, g, b, a` in `[0, 255]`. |
-| `img:stats()` | `() -> table` | Compute `ImageQualityStats`: `width`, `height`, `pixelCount`, `nanInfPixels`, `clippedWhitePixels`, `clippedWhitePct`, `minLuminance`, `meanLuminance`, `p50Luminance`, `p95Luminance`, `maxLuminance`, `meanRgb`, `fireflySpeckleCount`, `laplacianSharpness`. |
+| `img:stats()` | `() -> table` | Compute `ImageQualityStats`: `width`, `height`, `pixelCount`, `nanInfPixels`, `clippedWhitePixels`, `clippedWhitePct`, `minLuminance`, `meanLuminance`, `p50Luminance`, `p95Luminance`, `maxLuminance`, `meanRgb`, `fireflySpeckleCount`, `laplacianSharpness`. Fresh `rs.render.render()` images report pre-tone-map linear HDR stats (including `nanInfPixels`); loaded PNGs, AOVs, and GUI screenshots report display-referred linear stats decoded from RGBA8. |
 
 ### 3.5 `rs.log` — Structured Logging & In-Memory Log Assertions
 
@@ -144,8 +144,8 @@ All `rs.ui.*` coordinates are logical window coordinates in points (`(0, 0)` = t
 | Function | Arguments & Returns | Description |
 | --- | --- | --- |
 | `rs.ui.waitFrames([n])` | `(n?: integer = 1)` **(yields)** | Wait until `n` full main-loop frames (`1..1000000`) have completed. |
-| `rs.ui.waitPreviewSettled([timeoutMs])` | `(timeoutMs?: number = 15000) -> boolean` **(yields)** | Wait until Live Preview (`ViewportPreview`) reports `!isRendering && ((hasTexture && !isDraft) \|\| hasError)` for 2 consecutive frames. Returns `true` if settled, `false` on timeout. |
-| `rs.ui.waitFinalRender([timeoutMs])` | `(timeoutMs?: number = 60000) -> boolean` **(yields)** | Wait until `RenderPanel` is no longer rendering. Returns `true` on completion, `false` on timeout. |
+| `rs.ui.waitPreviewSettled([timeoutMs])` | `(timeoutMs?: number = 15000) -> boolean` **(yields)** | Wait until Live Preview (`ViewportPreview`) reports `!isPaused && !isRendering && isUpToDate` for 2 consecutive frames (ensuring resize/interaction debounces and scene/engine updates have completed). Returns `true` if settled cleanly, `false` on error or timeout. |
+| `rs.ui.waitFinalRender([timeoutMs])` | `(timeoutMs?: number = 60000) -> boolean` **(yields)** | Wait until `RenderPanel` finishes rendering and uploads the completed image texture. Returns `true` on `RenderState::Completed`, `false` on failure, cancellation, or timeout. |
 | `rs.ui.setWindowSize(width, height)` | `(width: integer, height: integer)` | Resize the main SDL window (`320..7680` x `240..4320`). |
 | `rs.ui.setWorkspace(mode)` | `(mode: "edit" \| "render")` | Switch between the 2x2 Edit workspace and the maximized Render Studio workspace. |
 | `rs.ui.setRenderView(mode)` | `(mode: "live" \| "final")` | Switch Render Studio between Live Preview (`"live"`) and in-place Final Render viewer (`"final"`). |
@@ -159,10 +159,10 @@ All `rs.ui.*` coordinates are logical window coordinates in points (`(0, 0)` = t
 | `rs.ui.mouseDrag(x1, y1, x2, y2 [, steps [, button]])` | `(x1, y1, x2, y2 [, steps?: integer = 8 [, button?: string = "left"]])` **(yields)** | Press mouse button at `(x1, y1)`, interpolate motion across `steps` frames (`1..600`) to `(x2, y2)`, then release and wait one frame for release processing. |
 | `rs.ui.mouseWheel(x, y, deltaY [, deltaX])` | `(x: number, y: number, deltaY: number [, deltaX?: number = 0])` | Push mouse move to `(x, y)` followed by `SDL_EVENT_MOUSE_WHEEL`. |
 | `rs.ui.pinch(x, y, deltaScale)` | `(x: number, y: number, deltaScale: number)` | Push mouse move to `(x, y)` followed by `SDL_EVENT_PINCH_BEGIN`, `SDL_EVENT_PINCH_UPDATE(deltaScale)`, and `SDL_EVENT_PINCH_END` (`deltaScale > 1.0` zooms in, `< 1.0` zooms out). |
-| `rs.ui.keyPress(keyName [, mods])` | `(keyName: string [, mods?: table])` | Push `SDL_EVENT_KEY_DOWN` + `SDL_EVENT_KEY_UP`. Supports `"a"`..`"z"`, `"0"`..`"9"`, `"f1"`..`"f12"`, `"escape"`, `"enter"`, `"space"`, `"tab"`, `"delete"`, `"backspace"`, `"up"`, `"down"`, `"left"`, `"right"`, with optional `mods = { cmd = bool, ctrl = bool, shift = bool, alt = bool }`. |
-| `rs.ui.screenshot(path)` | `(path: string) -> RsImage` **(yields)** | Arm swapchain capture on the active Metal/OpenGL backend, yield one frame for `endFrame()` capture, save top-down RGBA8 PNG to `path`, and return the loaded `RsImage` userdata. |
+| `rs.ui.keyPress(keyName [, mods])` | `(keyName: string [, mods?: table])` | Push `SDL_EVENT_KEY_DOWN` + `SDL_EVENT_KEY_UP`. Supports `"a"`..`"z"`, `"0"`..`"9"`, `"f1"`..`"f12"`, `"escape"`, `"enter"`, `"space"`, `"tab"`, `"delete"`, `"backspace"`, `"up"`, `"down"`, `"left"`, `"right"`, with strict boolean `mods = { cmd = bool, ctrl = bool, shift = bool, alt = bool }`. Note: on macOS, AppKit native menu key equivalents (`Cmd+S`/`Z`/`D`/`N`/`O`/`I`/`R`) are handled by macOS menus rather than SDL key events; prefer direct `rs.scene.*` / `rs.ui.*` APIs for portable automation. |
+| `rs.ui.screenshot(path)` | `(path: string) -> RsImage` **(yields)** | Arm swapchain capture on the active Metal/OpenGL backend, yield one frame for `endFrame()` capture at native drawable (HiDPI) resolution, save top-down RGBA8 PNG to `path`, and return the loaded `RsImage` userdata. |
 | `rs.ui.state()` | `() -> table` | Return live diagnostic snapshot (see schema below). |
-| `rs.ui.quit([exitCode])` | `(exitCode?: integer = 0)` **(yields)** | Shut down the application cleanly with `exitCode` (default `0`). |
+| `rs.ui.quit([exitCode])` | `(exitCode?: integer = 0)` **(yields)** | Shut down the application cleanly with `exitCode` in `0..255` (default `0`). `os.exit()` is also routed through `rs.ui.quit()` in GUI mode. |
 
 ### `rs.ui.state()` Schema
 
@@ -181,13 +181,14 @@ All `rs.ui.*` coordinates are logical window coordinates in points (`(0, 0)` = t
     selectedObjectId = 2,        -- integer or nil
     preview = {
         hasTexture = true, isRendering = false, isDraft = false,
-        isPaused = false, hasError = false, progress = 1.0,
+        isPaused = false, isUpToDate = true, hasError = false, progress = 1.0,
         lastRenderMs = 18.4, launchCount = 2, cancelCount = 0,
         completedCount = 2, failedCount = 0,
         engineShortName = "Path Tracer GPU", lastError = "",
     },
     finalRender = {
         isRendering = false, hasImage = true, hasExportableImage = true,
+        state = "completed", error = "",
         zoom = 1.5, fitToWindow = false,
     },
     logErrorCount = 0,

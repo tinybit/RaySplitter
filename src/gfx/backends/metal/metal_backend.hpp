@@ -44,6 +44,7 @@ public:
                              std::span<const uint8_t> fullRgba8) override;
 
     void requestScreenshotCapture() override;
+    void cancelScreenshotCapture() override;
     [[nodiscard]] bool consumeCapturedScreenshot(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,
                                                  uint32_t& outHeight) override;
 

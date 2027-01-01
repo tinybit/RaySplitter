@@ -126,7 +126,19 @@ void printUsage(std::string_view programName) {
 [[nodiscard]] std::filesystem::path normalizeStartupPath(const std::filesystem::path& path) {
     std::error_code ec;
     std::filesystem::path resolved = std::filesystem::absolute(path, ec);
-    return (!ec && !resolved.empty()) ? resolved : path;
+    return (!ec && !resolved.empty()) ? resolved.lexically_normal() : path.lexically_normal();
+}
+
+[[nodiscard]] bool pathsAliasSameFile(const std::filesystem::path& lhs,
+                                      const std::filesystem::path& rhs) {
+    if (lhs.empty() || rhs.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    if (std::filesystem::equivalent(lhs, rhs, ec) && !ec) {
+        return true;
+    }
+    return normalizeStartupPath(lhs) == normalizeStartupPath(rhs);
 }
 
 #if defined(_WIN32)
@@ -184,17 +196,30 @@ int main(int argc, char* argv[]) {
     const std::string_view programName =
         (!utf8Args.empty() && !utf8Args[0].empty()) ? std::string_view(utf8Args[0]) : "raysplitter";
 
+    bool positionalOnly = false;
     for (size_t i = 1; i < utf8Args.size(); ++i) {
         const std::string_view arg(utf8Args[i]);
 
-        if (arg == "-h" || arg == "--help") {
+        if (!positionalOnly && arg == "--") {
+            positionalOnly = true;
+            continue;
+        }
+
+#if defined(__APPLE__)
+        // macOS LaunchServices / Finder passes legacy -psn_0_xxxxxxx arguments to .app bundles.
+        if (!positionalOnly && arg.starts_with("-psn_")) {
+            continue;
+        }
+#endif
+
+        if (!positionalOnly && (arg == "-h" || arg == "--help")) {
             printUsage(programName);
             return 0;
         }
 
         std::string_view flag = arg;
         std::optional<std::string_view> inlineValue;
-        if (arg.size() > 2u && arg.starts_with("--")) {
+        if (!positionalOnly && arg.size() > 2u && arg.starts_with("--")) {
             const size_t eqPos = arg.find('=');
             if (eqPos != std::string_view::npos) {
                 flag = arg.substr(0, eqPos);
@@ -210,10 +235,19 @@ int main(int argc, char* argv[]) {
                 rs::core::logError("CLI", "Missing value for " + std::string(flagName));
                 return std::nullopt;
             }
-            return std::string_view(utf8Args[++i]);
+            const std::string_view next(utf8Args[i + 1u]);
+            if (next.starts_with('-')) {
+                rs::core::logError("CLI", "Missing value for " + std::string(flagName) +
+                                              " (found option-like token '" + std::string(next) +
+                                              "'; use '" + std::string(flagName) +
+                                              "=...' if the value intentionally starts with '-')");
+                return std::nullopt;
+            }
+            ++i;
+            return next;
         };
 
-        if (flag == "--gfx") {
+        if (!positionalOnly && flag == "--gfx") {
             const auto value = requireValue("--gfx");
             if (!value.has_value()) {
                 return 1;
@@ -229,7 +263,7 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
-        if (flag == "--lua") {
+        if (!positionalOnly && flag == "--lua") {
             const auto value = requireValue("--lua");
             if (!value.has_value()) {
                 return 1;
@@ -244,7 +278,7 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
-        if (flag == "--window-size") {
+        if (!positionalOnly && flag == "--window-size") {
             const auto value = requireValue("--window-size");
             if (!value.has_value()) {
                 return 1;
@@ -261,7 +295,7 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
-        if (flag == "--log-json") {
+        if (!positionalOnly && flag == "--log-json") {
             const auto value = requireValue("--log-json");
             if (!value.has_value()) {
                 return 1;
@@ -274,7 +308,7 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
-        if (flag == "--log-level") {
+        if (!positionalOnly && flag == "--log-level") {
             const auto value = requireValue("--log-level");
             if (!value.has_value()) {
                 return 1;
@@ -289,7 +323,7 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
-        if (arg.starts_with('-')) {
+        if (!positionalOnly && arg.starts_with('-')) {
             rs::core::logError("CLI", "Unknown option: " + std::string(arg));
             return 1;
         }
@@ -308,6 +342,21 @@ int main(int argc, char* argv[]) {
         rs::core::setMinLogLevel(*logLevel);
     }
     if (logJsonPath.has_value()) {
+        std::error_code dirEc;
+        if (std::filesystem::is_directory(*logJsonPath, dirEc)) {
+            rs::core::logError("CLI", "Option --log-json points to a directory: '" +
+                                          rs::io::pathToUtf8Safe(*logJsonPath) + "'");
+            return 1;
+        }
+        if ((options.luaScriptPath.has_value() &&
+             pathsAliasSameFile(*logJsonPath, *options.luaScriptPath)) ||
+            (options.initialScenePath.has_value() &&
+             pathsAliasSameFile(*logJsonPath, *options.initialScenePath))) {
+            rs::core::logError("CLI", "Refusing to open --log-json path '" +
+                                          rs::io::pathToUtf8Safe(*logJsonPath) +
+                                          "' because it aliases an input file");
+            return 1;
+        }
         if (!rs::core::setJsonLogFile(*logJsonPath)) {
             rs::core::logError("CLI", "Failed to open JSON log file for writing: '" +
                                           rs::io::pathToUtf8Safe(*logJsonPath) + "'");

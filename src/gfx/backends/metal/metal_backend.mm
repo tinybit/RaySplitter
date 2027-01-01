@@ -1543,8 +1543,9 @@ core::Result<void> MetalBackend::init(SDL_Window* window) {
         m_impl->metalLayer = (__bridge CAMetalLayer*)rawLayer;
         m_impl->metalLayer.device = m_impl->device;
         m_impl->metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-        // Allow MTLBlitCommandEncoder readback from the drawable for rs.ui.screenshot().
-        m_impl->metalLayer.framebufferOnly = NO;
+        // Keep TBDR lossless framebuffer compression enabled by default; requestScreenshotCapture()
+        // lazily toggles framebufferOnly = NO only when rs.ui.screenshot() is used.
+        m_impl->metalLayer.framebufferOnly = YES;
         m_impl->metalLayer.displaySyncEnabled = YES;
         m_impl->metalLayer.maximumDrawableCount = kMaxFramesInFlight;
         configureMetalLayerSrgbColorSpace(m_impl->metalLayer);
@@ -1981,7 +1982,8 @@ void MetalBackend::endFrame() {
                             mainPassRendered = true;
                         }
 
-                        if (mainPassRendered && m_screenshotRequested) {
+                        if (mainPassRendered && m_screenshotRequested &&
+                            !drawable.texture.framebufferOnly) {
                             const NSUInteger texW = drawable.texture.width;
                             const NSUInteger texH = drawable.texture.height;
                             const auto maxU32 =
@@ -2698,7 +2700,18 @@ void MetalBackend::requestScreenshotCapture() {
     m_capturedWidth = 0;
     m_capturedHeight = 0;
     m_capturedRgba8.clear();
+    if (m_impl && m_impl->metalLayer != nil && m_impl->metalLayer.framebufferOnly) {
+        m_impl->metalLayer.framebufferOnly = NO;
+    }
     m_screenshotRequested = true;
+}
+
+void MetalBackend::cancelScreenshotCapture() {
+    m_screenshotRequested = false;
+    m_hasCapturedScreenshot = false;
+    m_capturedWidth = 0;
+    m_capturedHeight = 0;
+    m_capturedRgba8.clear();
 }
 
 bool MetalBackend::consumeCapturedScreenshot(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,

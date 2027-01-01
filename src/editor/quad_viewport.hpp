@@ -156,6 +156,10 @@ public:
     void onPinchBegin() noexcept;
     void onPinchUpdate(float scale) noexcept;
     void onPinchEnd() noexcept;
+    void clearPendingGestures() noexcept {
+        m_pinchActive = false;
+        m_pendingPinchScale = 1.0f;
+    }
 
     /// Raw relative mouse/trackpad & scroll hooks while Fly Mode is active.
     void onFlyMouseMotion(float relX, float relY) noexcept;

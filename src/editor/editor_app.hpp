@@ -223,9 +223,13 @@ private:
     HierarchyPanel m_hierarchyPanel;
     InspectorPanel m_inspectorPanel;
     RenderPanel m_renderPanel;
+    void onLuaSceneMutated();
+    void onLuaSceneReplaced(const std::optional<std::filesystem::path>& newPath);
+
     NativeMenuBar m_nativeMenu;
     FileDialogs m_fileDialogs;
     std::unique_ptr<EditorLuaRunner> m_luaRunner;
+    bool m_suppressModalDialogs = false;
     int m_exitCode = 0;
 };
 

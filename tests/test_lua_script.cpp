@@ -307,3 +307,200 @@ TEST_CASE("LuaEngine coroutine stepping and extension registration", "[lua][scri
     REQUIRE(!engine.isCoroutineActive());
     REQUIRE(err.empty());
 }
+
+TEST_CASE("R72-003 RsImage metatable is protected against script __gc tampering",
+          "[lua][lua_repro]") {
+    rs::scene::Scene scene = rs::scene::Scene::createDefaultScene();
+    rs::script::LuaEngine engine(scene);
+
+    const auto res = engine.runString(R"lua(
+        local img = rs.render.aov("depth", { width = 16, height = 16 })
+        local mt = getmetatable(img)
+        assert(type(mt) ~= "table", "RsImage metatable must not be exposed as a mutable table")
+    )lua");
+    INFO((res.isErr() ? res.error() : std::string{}));
+    REQUIRE(res.isOk());
+}
+
+TEST_CASE("R72-011 rs.image.diff dimension mismatch formats exact dimensions", "[lua][lua_repro]") {
+    rs::scene::Scene scene = rs::scene::Scene::createDefaultScene();
+    rs::script::LuaEngine engine(scene);
+
+    const auto res = engine.runString(R"lua(
+        local a = rs.render.aov("depth", { width = 16, height = 12 })
+        local b = rs.render.aov("depth", { width = 20, height = 10 })
+        local ok, err = pcall(rs.image.diff, a, b)
+        assert(not ok)
+        assert(string.find(err, "16x12", 1, true), "Expected 16x12 in error, got: " .. tostring(err))
+        assert(string.find(err, "20x10", 1, true), "Expected 20x10 in error, got: " .. tostring(err))
+    )lua");
+    INFO((res.isErr() ? res.error() : std::string{}));
+    REQUIRE(res.isOk());
+}
+
+TEST_CASE("R72-002 raw table reads block reentrant __index mutation and longjmp",
+          "[lua][lua_repro]") {
+    rs::scene::Scene scene;
+    rs::script::LuaEngine engine(scene);
+
+    const auto res = engine.runString(R"lua(
+        local id = rs.scene.addObject("sphere", { name = "Target", position = {0, 0, 0} })
+        local trapCalled = false
+        local patch = setmetatable({ name = "SafeName" }, {
+            __index = function(_, k)
+                trapCalled = true
+                rs.scene.clear()
+                error("metamethod should not execute for " .. tostring(k))
+            end
+        })
+        rs.scene.updateObject(id, patch)
+        assert(not trapCalled, "__index metamethod must not run on plain option tables")
+        assert(#rs.scene.objects() == 1 and rs.scene.objects()[1].name == "SafeName")
+    )lua");
+    INFO((res.isErr() ? res.error() : std::string{}));
+    REQUIRE(res.isOk());
+}
+
+TEST_CASE("R72-005 tracePixel and object-id AOV stay aligned after a visible missing mesh",
+          "[lua][lua_repro]") {
+    rs::scene::Scene scene;
+    rs::scene::SceneObject brokenMesh{};
+    brokenMesh.name = "BrokenMesh";
+    brokenMesh.primitive = rs::scene::PrimitiveType::Mesh;
+    brokenMesh.meshId = rs::core::MeshId{9999u};
+    brokenMesh.visible = true;
+    (void)scene.addObjectWithId(brokenMesh);
+
+    rs::core::Transform sphereXf{};
+    sphereXf.position = {0.0f, 0.0f, 0.0f};
+    sphereXf.scale = {2.0f, 2.0f, 2.0f};
+    const rs::core::ObjectId realSphereId =
+        scene.addObject(rs::scene::PrimitiveType::Sphere, "RealSphere", sphereXf);
+    scene.renderCamera().position = {0.0f, 0.0f, 4.0f};
+    scene.renderCamera().target = {0.0f, 0.0f, 0.0f};
+
+    rs::render::RenderConfig cfg{};
+    cfg.width = 32;
+    cfg.height = 32;
+    cfg.pathTracerBounces = 2;
+
+    const auto trace = rs::render::tracePixelDebug(scene, cfg, 16, 16, 0);
+    REQUIRE(!trace.bounces.empty());
+    REQUIRE(trace.bounces[0].hit);
+    REQUIRE(trace.bounces[0].objectId == realSphereId.value);
+    REQUIRE(trace.bounces[0].objectName == "RealSphere");
+}
+
+TEST_CASE("R72-010 data AOVs encode linear values without sRGB gamma distortion",
+          "[lua][lua_repro]") {
+    rs::scene::Scene scene;
+    rs::core::Transform planeXf{};
+    planeXf.position = {0.0f, 0.0f, 0.0f};
+    planeXf.scale = {20.0f, 1.0f, 20.0f};
+    (void)scene.addObject(rs::scene::PrimitiveType::Plane, "FlatPlane", planeXf);
+    scene.renderCamera().position = {0.0f, 5.0f, 0.01f};
+    scene.renderCamera().target = {0.0f, 0.0f, 0.0f};
+
+    rs::render::RenderConfig cfg{};
+    cfg.width = 16;
+    cfg.height = 16;
+
+    rs::scene::Framebuffer fb;
+    rs::render::renderDiagnosticAov(scene, cfg, rs::render::DiagnosticAovMode::GeomNormals, fb);
+    const auto rgba = fb.rgba8Pixels();
+    const size_t center = (8u * 16u + 8u) * 4u;
+    // Normal (0, 1, 0) -> (0.5, 1.0, 0.5) linearly -> (128, 255, 128), NOT sRGB (188, 255, 188)
+    REQUIRE(std::abs(static_cast<int>(rgba[center + 0u]) - 128) <= 2);
+    REQUIRE(rgba[center + 1u] >= 253u);
+    REQUIRE(std::abs(static_cast<int>(rgba[center + 2u]) - 128) <= 2);
+}
+
+TEST_CASE("R72-009 LuaEngine::runFile rejects binary bytecode chunks", "[lua][lua_repro]") {
+    TempDirGuard tmp("bytecode");
+    const std::filesystem::path binScript = tmp.dir / "compiled.luac";
+    {
+        std::ofstream ofs(binScript, std::ios::binary);
+        ofs << "\x1bLua\x54\x00";
+    }
+    rs::scene::Scene scene;
+    rs::script::LuaEngine engine(scene);
+    REQUIRE(engine.runFile(binScript).isErr());
+}
+
+TEST_CASE("R72-016 LuaEngine closes suspended coroutine to-be-closed variables",
+          "[lua][lua_repro]") {
+    TempDirGuard tmp("tbc");
+    const std::filesystem::path scriptPath = tmp.dir / "tbc.lua";
+    {
+        std::ofstream ofs(scriptPath);
+        ofs << "closed_flag = false\n"
+            << "local guard <close> = setmetatable({}, { __close = function() closed_flag = true "
+               "end })\n"
+            << "coroutine.yield()\n";
+    }
+    rs::scene::Scene scene;
+    rs::script::LuaEngine engine(scene);
+    REQUIRE(engine.startCoroutineFile(scriptPath).isOk());
+    std::string err;
+    REQUIRE(engine.resumeCoroutine(err) == rs::script::LuaEngine::CoroutineStepStatus::Yielded);
+
+    // Replacing coroutine must close the previous thread and trigger __close
+    const std::filesystem::path script2 = tmp.dir / "check.lua";
+    {
+        std::ofstream ofs(script2);
+        ofs << "assert(closed_flag == true, 'Expected <close> finalizer to run on thread close')\n";
+    }
+    REQUIRE(engine.startCoroutineFile(script2).isOk());
+    REQUIRE(engine.resumeCoroutine(err) == rs::script::LuaEngine::CoroutineStepStatus::Finished);
+}
+
+TEST_CASE("R72-017 JSON log escapes invalid UTF-8 bytes safely", "[lua][lua_repro]") {
+    TempDirGuard tmp("jsonlog");
+    const std::filesystem::path logPath = tmp.dir / "invalid_utf8.jsonl";
+    REQUIRE(rs::core::setJsonLogFile(logPath));
+    rs::core::logInfo("Test", std::string("bad\xff\xfeutf8"));
+    rs::core::clearJsonLogFile();
+
+    std::ifstream ifs(logPath, std::ios::binary);
+    const std::string content((std::istreambuf_iterator<char>(ifs)),
+                              std::istreambuf_iterator<char>());
+    REQUIRE(content.find('\xff') == std::string::npos);
+    REQUIRE(content.find('\xfe') == std::string::npos);
+}
+
+TEST_CASE("R72-018 and R72-022 reject float overflow, NUL paths, and coincident camera.set",
+          "[lua][lua_repro]") {
+    rs::scene::Scene scene = rs::scene::Scene::createDefaultScene();
+    rs::script::LuaEngine engine(scene);
+
+    REQUIRE(engine.runString(R"lua(rs.scene.addObject("sphere", { position = {1e100, 0, 0} }))lua")
+                .isErr());
+    REQUIRE(engine.runString(R"lua(rs.camera.set({ position = {1, 1, 1}, target = {1, 1, 1} }))lua")
+                .isErr());
+    REQUIRE(engine.runString("rs.scene.load('foo\\0bar.scene.json')").isErr());
+}
+
+TEST_CASE("R72-020 diagnostics rejects overflow dimensions and ranks exact PSNR above imperfect",
+          "[lua][lua_repro]") {
+    std::vector<uint8_t> empty;
+    const auto overflowDiff =
+        rs::render::computeRgba8Diff(empty, empty, 0x80000000u, 0x80000000u, 8.0f, nullptr);
+    REQUIRE(overflowDiff.width == 0u);
+    REQUIRE(overflowDiff.height == 0u);
+
+    // 1920x1080 image with 1-byte difference -> ~116 dB; exact match MUST score higher!
+    std::vector<uint8_t> imgA(64u * 64u * 4u, 128u);
+    std::vector<uint8_t> imgB = imgA;
+    const auto exactDiff = rs::render::computeRgba8Diff(imgA, imgB, 64u, 64u, 8.0f, nullptr);
+    imgB[0] = 129u;
+    const auto nearDiff = rs::render::computeRgba8Diff(imgA, imgB, 64u, 64u, 8.0f, nullptr);
+    REQUIRE(exactDiff.psnrDb > nearDiff.psnrDb);
+    REQUIRE(std::isfinite(exactDiff.psnrDb));
+
+    // Also verify Framebuffer stats directly detect injected NaN pixels
+    rs::scene::Framebuffer nanFb(4, 4);
+    nanFb.clear(glm::vec3{0.5f});
+    nanFb.setPixelLinear(1, 1, glm::vec3{std::numeric_limits<float>::quiet_NaN(), 0.5f, 0.5f});
+    const auto nanStats = rs::render::computeFramebufferStats(nanFb);
+    REQUIRE(nanStats.nanInfPixels == 1u);
+}

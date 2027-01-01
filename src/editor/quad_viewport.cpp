@@ -881,6 +881,9 @@ void QuadViewport::invalidatePreview() noexcept {
 
 void QuadViewport::pausePreviewForFinalRender() {
     m_viewportPreview.cancelAndWait();
+    m_previewStatus.isRendering = false;
+    m_previewStatus.isPaused = true;
+    m_previewStatus.isUpToDate = false;
 }
 
 void QuadViewport::enterRenderStudio() noexcept {

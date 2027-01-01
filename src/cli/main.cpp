@@ -978,6 +978,19 @@ parseUInt32Arg(std::string_view flag, std::string_view value, uint32_t minValue,
                     return rs::core::Result<CliOptions>::err(
                         "Missing value for option '--lua-eval'");
                 }
+                const std::string_view next = args[i + 1];
+                const std::string_view nextFlag = next.substr(0, next.find('='));
+                const bool looksLikeCliFlag =
+                    nextFlag == "-h" || nextFlag == "--help" || nextFlag == "--scene" ||
+                    nextFlag == "--lua" || nextFlag == "--lua-eval" || nextFlag == "--log-json" ||
+                    nextFlag == "--log-level" || nextFlag == "-o" || nextFlag == "--output" ||
+                    nextFlag == "--engine" || nextFlag == "--import" || nextFlag == "--hdri" ||
+                    nextFlag == "--width" || nextFlag == "--height" || nextFlag == "--samples";
+                if (looksLikeCliFlag) {
+                    return rs::core::Result<CliOptions>::err(
+                        "Missing value for option '--lua-eval' (got CLI flag '" +
+                        std::string(next) + "'; use --lua-eval=... if code starts with a flag)");
+                }
                 code = args[++i];
             }
             if (code.empty()) {
@@ -1563,9 +1576,40 @@ int runCli(const std::vector<std::string>& args) {
             rs::core::setMinLogLevel(*opts.logLevel);
         }
         if (opts.logJsonPath.has_value()) {
-            if (!rs::core::setJsonLogFile(*opts.logJsonPath)) {
+            const std::filesystem::path& logPath = *opts.logJsonPath;
+            std::error_code dirEc;
+            if (std::filesystem::is_directory(logPath, dirEc)) {
+                rs::core::logError("cli", "Option --log-json points to a directory: '" +
+                                              rs::io::pathToUtf8Safe(logPath) + "'");
+                return 1;
+            }
+            auto checkLogCollision = [&](const std::filesystem::path& other,
+                                         std::string_view label) -> bool {
+                if (!other.empty() && pathsReferToSameFile(logPath, other)) {
+                    rs::core::logError("cli", "Refusing to open --log-json path '" +
+                                                  rs::io::pathToUtf8Safe(logPath) +
+                                                  "' because it aliases " + std::string(label) +
+                                                  " '" + rs::io::pathToUtf8Safe(other) + "'");
+                    return true;
+                }
+                return false;
+            };
+            if ((opts.luaScriptPath.has_value() &&
+                 checkLogCollision(*opts.luaScriptPath, "Lua script")) ||
+                (opts.scenePath.has_value() && checkLogCollision(*opts.scenePath, "input scene")) ||
+                (opts.hdriPath.has_value() && checkLogCollision(*opts.hdriPath, "HDRI file")) ||
+                (!opts.luaScriptPath.has_value() && !opts.luaEvalCode.has_value() &&
+                 checkLogCollision(opts.outputPath, "output PNG"))) {
+                return 1;
+            }
+            for (const auto& imp : opts.importPaths) {
+                if (checkLogCollision(imp, "imported model")) {
+                    return 1;
+                }
+            }
+            if (!rs::core::setJsonLogFile(logPath)) {
                 rs::core::logError("cli", "Failed to open JSON log file for writing: '" +
-                                              rs::io::pathToUtf8Safe(*opts.logJsonPath) + "'");
+                                              rs::io::pathToUtf8Safe(logPath) + "'");
                 return 1;
             }
         }
@@ -1590,8 +1634,33 @@ int runCli(const std::vector<std::string>& args) {
                                              rs::io::pathToUtf8Safe(*opts.scenePath) + "' (" +
                                              std::to_string(scene.objects().size()) + " objects, " +
                                              std::to_string(scene.lights().size()) + " lights)");
+            } else if (!opts.importPaths.empty()) {
+                scene = buildStudioImportScene(opts.importPaths.size());
             } else {
                 scene = rs::scene::Scene::createDefaultScene();
+            }
+
+            for (const auto& importPath : opts.importPaths) {
+                rs::io::MeshImportOptions importOpts{};
+                importOpts.normalizeScale = true;
+                importOpts.targetMaxExtent = kImportTargetExtent;
+                importOpts.placeOnGroundPlane = true;
+                importOpts.centerXZ = true;
+                auto importRes = rs::io::importModelIntoScene(importPath, scene, importOpts);
+                if (!importRes) {
+                    rs::core::logError("cli", importRes.error());
+                    return 1;
+                }
+            }
+
+            if (opts.hdriPath.has_value()) {
+                auto envRes = rs::io::loadEnvironmentMapFromFile(*opts.hdriPath);
+                if (!envRes) {
+                    rs::core::logError("cli", envRes.error());
+                    return 1;
+                }
+                const auto envTexId = scene.addTexture(std::move(envRes).value());
+                scene.renderSettings().environmentTextureId = envTexId;
             }
 
             rs::script::LuaEngine lua(scene);

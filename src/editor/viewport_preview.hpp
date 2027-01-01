@@ -94,6 +94,7 @@ struct ViewportPreviewStatus {
     bool isRendering = false;
     bool isDraft = false;
     bool isPaused = false;
+    bool isUpToDate = false;
     bool hasError = false;
     float progress = 0.0f;
     double lastRenderMs = 0.0;

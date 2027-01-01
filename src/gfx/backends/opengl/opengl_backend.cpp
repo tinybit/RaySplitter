@@ -1314,6 +1314,14 @@ void OpenGLBackend::requestScreenshotCapture() {
     m_screenshotRequested = true;
 }
 
+void OpenGLBackend::cancelScreenshotCapture() {
+    m_screenshotRequested = false;
+    m_hasCapturedScreenshot = false;
+    m_capturedWidth = 0;
+    m_capturedHeight = 0;
+    m_capturedRgba8.clear();
+}
+
 bool OpenGLBackend::consumeCapturedScreenshot(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,
                                               uint32_t& outHeight) {
     if (!m_hasCapturedScreenshot) {
@@ -1780,16 +1788,24 @@ void OpenGLBackend::captureDefaultFramebuffer(int pixelWidth, int pixelHeight) {
 
     GLint prevPackAlignment = 4;
     GLint prevPackRowLength = 0;
+    GLint prevPackSkipRows = 0;
+    GLint prevPackSkipPixels = 0;
     GLint prevPackBuffer = 0;
+    GLint prevReadBuffer = GL_BACK;
     glGetIntegerv(GL_PACK_ALIGNMENT, &prevPackAlignment);
     glGetIntegerv(GL_PACK_ROW_LENGTH, &prevPackRowLength);
+    glGetIntegerv(GL_PACK_SKIP_ROWS, &prevPackSkipRows);
+    glGetIntegerv(GL_PACK_SKIP_PIXELS, &prevPackSkipPixels);
     glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPackBuffer);
 
     drainGlErrors();
     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+    glGetIntegerv(GL_READ_BUFFER, &prevReadBuffer);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_SKIP_ROWS, 0);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
     glReadBuffer(GL_BACK);
     if (consumeGlError() != GL_NO_ERROR) {
         // Fallback for single-buffered headless contexts without a GL_BACK buffer.
@@ -1801,8 +1817,12 @@ void OpenGLBackend::captureDefaultFramebuffer(int pixelWidth, int pixelHeight) {
     glReadPixels(0, 0, pixelWidth, pixelHeight, GL_RGBA, GL_UNSIGNED_BYTE, rawBuf.data());
     const GLenum readErr = consumeGlError();
 
+    glReadBuffer(static_cast<GLenum>(prevReadBuffer));
+    (void)consumeGlError();
     glPixelStorei(GL_PACK_ALIGNMENT, prevPackAlignment);
     glPixelStorei(GL_PACK_ROW_LENGTH, prevPackRowLength);
+    glPixelStorei(GL_PACK_SKIP_ROWS, prevPackSkipRows);
+    glPixelStorei(GL_PACK_SKIP_PIXELS, prevPackSkipPixels);
     glBindBuffer(GL_PIXEL_PACK_BUFFER, static_cast<GLuint>(prevPackBuffer));
 
     if (readErr != GL_NO_ERROR) {

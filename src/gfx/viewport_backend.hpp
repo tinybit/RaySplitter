@@ -77,6 +77,9 @@ public:
     /// (zero OS screen-recording permissions needed; used by Lua `rs.ui.screenshot()`).
     virtual void requestScreenshotCapture() {}
 
+    /// Disarms any pending screenshot capture and drops any unconsumed captured frame.
+    virtual void cancelScreenshotCapture() {}
+
     /// Consumes pixels captured by a prior `requestScreenshotCapture()` + `endFrame()` in top-down
     /// RGBA8 row order. Returns true if a fresh frame was available.
     [[nodiscard]] virtual bool consumeCapturedScreenshot(std::vector<uint8_t>& outRgba8,

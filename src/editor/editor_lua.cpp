@@ -174,7 +174,7 @@ struct KeyMapping {
         return true;
     }
 
-    if (lower.size() >= 2u && lower[0] == 'f') {
+    if (lower.size() >= 2u && lower.size() <= 3u && lower[0] == 'f') {
         int fNum = 0;
         bool validDigits = true;
         for (size_t i = 1; i < lower.size(); ++i) {
@@ -227,34 +227,63 @@ void setStringField(lua_State* L, const char* key, std::string_view value) {
     lua_setfield(L, -2, key);
 }
 
-[[nodiscard]] bool readOptionalBoolField(lua_State* L, int tableIdx, const char* key) {
-    lua_getfield(L, tableIdx, key);
-    const bool value = lua_toboolean(L, -1) != 0;
+[[nodiscard]] const char* renderStateLowerName(render::RenderState st) noexcept {
+    switch (st) {
+    case render::RenderState::Idle:
+        return "idle";
+    case render::RenderState::Running:
+        return "running";
+    case render::RenderState::Completed:
+        return "completed";
+    case render::RenderState::Cancelled:
+        return "cancelled";
+    case render::RenderState::Failed:
+        return "failed";
+    }
+    return "idle";
+}
+
+[[nodiscard]] bool isFiniteUiNumber(double v, double maxAbs = 1e6) noexcept {
+    return std::isfinite(v) && std::abs(v) <= maxAbs;
+}
+
+[[nodiscard]] bool readOptionalBoolFieldStrict(lua_State* L, int tableIdx, const char* key,
+                                               bool& outValue) {
+    const int absIdx = lua_absindex(L, tableIdx);
+    lua_pushstring(L, key);
+    lua_rawget(L, absIdx);
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        outValue = false;
+        return true;
+    }
+    if (!lua_isboolean(L, -1)) {
+        lua_pop(L, 1);
+        return false;
+    }
+    outValue = lua_toboolean(L, -1) != 0;
     lua_pop(L, 1);
-    return value;
+    return true;
 }
 
 } // namespace
 
 struct EditorLuaRunner::Impl {
     EditorApp& app;
-    script::LuaEngine lua;
 
     uint64_t frameCount = 0;
     bool active = false;
     bool finished = false;
+    bool shuttingDown = false;
     int exitCode = 0;
     std::string lastError;
-
-    // Scene snapshot used to detect any Lua-side mutation to `app.m_scene` and bump
-    // `m_sceneVersion`
-    scene::Scene lastObservedScene;
 
     // Coroutine wait state machine
     WaitKind waitKind = WaitKind::None;
     uint64_t remainingFrames = 0;
     SteadyClock::time_point waitDeadline{};
     uint32_t settledConsecutiveFrames = 0;
+    bool finalRenderSyncFramePending = false;
     bool waitBoolResult = false;
 
     // Interpolated multi-frame mouse drag state
@@ -281,20 +310,38 @@ struct EditorLuaRunner::Impl {
     std::string screenshotError;
     uint32_t screenshotWaitFrames = 0;
 
-    explicit Impl(EditorApp& editorApp) : app(editorApp), lua(editorApp.m_scene) {
-        lua.registerExtension([this](lua_State* L) { registerUiModule(L); });
+    // Declared LAST (and reset FIRST in ~Impl) so lua_close() finalizers can never touch
+    // already-destroyed Impl members during teardown.
+    std::unique_ptr<script::LuaEngine> lua;
+
+    explicit Impl(EditorApp& editorApp)
+        : app(editorApp), lua(std::make_unique<script::LuaEngine>(editorApp.m_scene)) {
+        lua->setSceneCallbacks([this]() { app.onLuaSceneMutated(); },
+                               [this](const std::optional<std::filesystem::path>& newPath) {
+                                   app.onLuaSceneReplaced(newPath);
+                               });
+        lua->registerExtension([this](lua_State* L) { registerUiModule(L); });
+    }
+
+    ~Impl() {
+        shuttingDown = true;
+        lua.reset();
     }
 
     static Impl* fromUpvalue(lua_State* L) noexcept {
-        return static_cast<Impl*>(lua_touserdata(L, lua_upvalueindex(1)));
+        auto* self = static_cast<Impl*>(lua_touserdata(L, lua_upvalueindex(1)));
+        if (self == nullptr || self->shuttingDown) {
+            return nullptr;
+        }
+        return self;
+    }
+
+    [[nodiscard]] bool isManagedCoroutine(lua_State* L) const noexcept {
+        return lua && L != nullptr && L == lua->activeCoroutine() && lua_isyieldable(L) != 0;
     }
 
     void syncSceneMutation() {
-        if (app.m_scene != lastObservedScene) {
-            app.m_selection.pruneInvalid(app.m_scene);
-            ++app.m_sceneVersion;
-            lastObservedScene = app.m_scene;
-        }
+        // Mutations are applied eagerly via LuaEngine::setSceneCallbacks; keep hook for safety.
     }
 
     void pushMouseMotion(float x, float y, SDL_MouseButtonFlags state,
@@ -497,8 +544,8 @@ struct EditorLuaRunner::Impl {
         if (count < 1 || count > kMaxWaitFrames) {
             return luaL_argerror(L, 1, "frame count must be in range 1..1000000");
         }
-        if (!lua_isyieldable(L)) {
-            return luaL_error(L, "rs.ui.waitFrames cannot yield from the current context");
+        if (!self->isManagedCoroutine(L)) {
+            return luaL_error(L, "rs.ui.waitFrames must be called on the main script coroutine");
         }
 
         self->waitKind = WaitKind::Frames;
@@ -516,8 +563,9 @@ struct EditorLuaRunner::Impl {
         if (!std::isfinite(timeoutMs) || timeoutMs < 0.0 || timeoutMs > kMaxTimeoutMs) {
             return luaL_argerror(L, 1, "timeoutMs must be finite and in range 0..86400000");
         }
-        if (!lua_isyieldable(L)) {
-            return luaL_error(L, "rs.ui.waitPreviewSettled cannot yield from the current context");
+        if (!self->isManagedCoroutine(L)) {
+            return luaL_error(
+                L, "rs.ui.waitPreviewSettled must be called on the main script coroutine");
         }
 
         bool failed = false;
@@ -532,9 +580,6 @@ struct EditorLuaRunner::Impl {
                 self->waitBoolResult = false;
             } catch (const std::exception& ex) {
                 err = ex.what();
-                failed = true;
-            } catch (...) {
-                err = "unknown C++ exception";
                 failed = true;
             }
             if (failed) {
@@ -558,13 +603,15 @@ struct EditorLuaRunner::Impl {
         if (!std::isfinite(timeoutMs) || timeoutMs < 0.0 || timeoutMs > kMaxTimeoutMs) {
             return luaL_argerror(L, 1, "timeoutMs must be finite and in range 0..86400000");
         }
-        if (!lua_isyieldable(L)) {
-            return luaL_error(L, "rs.ui.waitFinalRender cannot yield from the current context");
+        if (!self->isManagedCoroutine(L)) {
+            return luaL_error(L,
+                              "rs.ui.waitFinalRender must be called on the main script coroutine");
         }
 
         self->waitKind = WaitKind::FinalRender;
         self->waitDeadline =
             SteadyClock::now() + std::chrono::milliseconds(static_cast<int64_t>(timeoutMs));
+        self->finalRenderSyncFramePending = false;
         self->waitBoolResult = false;
         return lua_yieldk(L, 0, reinterpret_cast<lua_KContext>(self),
                           &Impl::boolResultContinuation);
@@ -624,9 +671,6 @@ struct EditorLuaRunner::Impl {
             } catch (const std::exception& ex) {
                 err = std::string("rs.ui.setWorkspace: ") + ex.what();
                 failed = true;
-            } catch (...) {
-                err = "rs.ui.setWorkspace: unknown C++ exception";
-                failed = true;
             }
             if (failed) {
                 lua_pushlstring(L, err.data(), err.size());
@@ -652,12 +696,17 @@ struct EditorLuaRunner::Impl {
             try {
                 const std::string mode = toLowerAscii(std::string_view{raw, len});
                 if (mode == "live") {
+                    if (self->app.m_renderPanel.isDetached()) {
+                        self->app.m_renderPanel.setDetached(false);
+                    }
+                    self->app.m_quadViewport.clearPendingGestures();
                     if (self->app.m_workspaceMode != EditorApp::WorkspaceMode::Render) {
                         self->app.enterRenderStudio(false);
                     } else {
                         self->app.m_showingFinalRenderInPlace = false;
                     }
                 } else if (mode == "final") {
+                    self->app.m_quadViewport.clearPendingGestures();
                     if (self->app.m_workspaceMode != EditorApp::WorkspaceMode::Render) {
                         self->app.enterRenderStudio(true);
                     } else if (self->app.m_renderPanel.isDetached()) {
@@ -673,9 +722,6 @@ struct EditorLuaRunner::Impl {
                 }
             } catch (const std::exception& ex) {
                 err = std::string("rs.ui.setRenderView: ") + ex.what();
-                failed = true;
-            } catch (...) {
-                err = "rs.ui.setRenderView: unknown C++ exception";
                 failed = true;
             }
             if (failed) {
@@ -731,9 +777,6 @@ struct EditorLuaRunner::Impl {
                 }
             } catch (const std::exception& ex) {
                 err = std::string("rs.ui.setEngine: ") + ex.what();
-                failed = true;
-            } catch (...) {
-                err = "rs.ui.setEngine: unknown C++ exception";
                 failed = true;
             }
             if (failed) {
@@ -804,9 +847,6 @@ struct EditorLuaRunner::Impl {
             } catch (const std::exception& ex) {
                 err = std::string("rs.ui.selectObject: ") + ex.what();
                 failed = true;
-            } catch (...) {
-                err = "rs.ui.selectObject: unknown C++ exception";
-                failed = true;
             }
             if (failed) {
                 lua_pushlstring(L, err.data(), err.size());
@@ -841,9 +881,6 @@ struct EditorLuaRunner::Impl {
             } catch (const std::exception& ex) {
                 err = std::string("rs.ui.triggerFinalRender: ") + ex.what();
                 failed = true;
-            } catch (...) {
-                err = "rs.ui.triggerFinalRender: unknown C++ exception";
-                failed = true;
             }
             if (failed) {
                 lua_pushlstring(L, err.data(), err.size());
@@ -860,8 +897,23 @@ struct EditorLuaRunner::Impl {
         if (self == nullptr) {
             return luaL_error(L, "rs.ui.cancelFinalRender: internal runner state unavailable");
         }
-        self->app.m_renderPanel.cancelRender();
-        self->app.m_statusMessage = "Cancelling render...";
+        bool failed = false;
+        {
+            std::string err;
+            try {
+                self->app.m_renderPanel.cancelRender();
+                self->app.m_statusMessage = "Cancelling render...";
+            } catch (const std::exception& ex) {
+                err = std::string("rs.ui.cancelFinalRender: ") + ex.what();
+                failed = true;
+            }
+            if (failed) {
+                lua_pushlstring(L, err.data(), err.size());
+            }
+        }
+        if (failed) {
+            return lua_error(L);
+        }
         return 0;
     }
 
@@ -872,8 +924,9 @@ struct EditorLuaRunner::Impl {
         }
         const double x = static_cast<double>(luaL_checknumber(L, 1));
         const double y = static_cast<double>(luaL_checknumber(L, 2));
-        if (!std::isfinite(x) || !std::isfinite(y)) {
-            return luaL_error(L, "rs.ui.mouseMove: coordinates must be finite numbers");
+        if (!isFiniteUiNumber(x) || !isFiniteUiNumber(y)) {
+            return luaL_error(L,
+                              "rs.ui.mouseMove: coordinates must be finite numbers in [-1e6, 1e6]");
         }
         self->pushMouseMotion(static_cast<float>(x), static_cast<float>(y), 0);
         return 0;
@@ -888,8 +941,9 @@ struct EditorLuaRunner::Impl {
         const double y = static_cast<double>(luaL_checknumber(L, 2));
         size_t btnLen = 0;
         const char* btnRaw = luaL_optlstring(L, 3, "left", &btnLen);
-        if (!std::isfinite(x) || !std::isfinite(y)) {
-            return luaL_error(L, "rs.ui.mouseClick: coordinates must be finite numbers");
+        if (!isFiniteUiNumber(x) || !isFiniteUiNumber(y)) {
+            return luaL_error(
+                L, "rs.ui.mouseClick: coordinates must be finite numbers in [-1e6, 1e6]");
         }
 
         Uint8 sdlBtn = SDL_BUTTON_LEFT;
@@ -919,8 +973,10 @@ struct EditorLuaRunner::Impl {
         size_t btnLen = 0;
         const char* btnRaw = luaL_optlstring(L, 6, "left", &btnLen);
 
-        if (!std::isfinite(x1) || !std::isfinite(y1) || !std::isfinite(x2) || !std::isfinite(y2)) {
-            return luaL_error(L, "rs.ui.mouseDrag: coordinates must be finite numbers");
+        if (!isFiniteUiNumber(x1) || !isFiniteUiNumber(y1) || !isFiniteUiNumber(x2) ||
+            !isFiniteUiNumber(y2)) {
+            return luaL_error(L,
+                              "rs.ui.mouseDrag: coordinates must be finite numbers in [-1e6, 1e6]");
         }
         if (steps < 1 || steps > kMaxDragSteps) {
             return luaL_argerror(L, 5, "steps must be in range 1..600");
@@ -930,8 +986,8 @@ struct EditorLuaRunner::Impl {
         if (!parseMouseButtonName(std::string_view{btnRaw, btnLen}, sdlBtn, sdlMask)) {
             return luaL_argerror(L, 6, "expected button 'left', 'right', or 'middle'");
         }
-        if (!lua_isyieldable(L)) {
-            return luaL_error(L, "rs.ui.mouseDrag cannot yield from the current context");
+        if (!self->isManagedCoroutine(L)) {
+            return luaL_error(L, "rs.ui.mouseDrag must be called on the main script coroutine");
         }
 
         const float fx1 = static_cast<float>(x1);
@@ -967,9 +1023,10 @@ struct EditorLuaRunner::Impl {
         const double y = static_cast<double>(luaL_checknumber(L, 2));
         const double deltaY = static_cast<double>(luaL_checknumber(L, 3));
         const double deltaX = static_cast<double>(luaL_optnumber(L, 4, 0.0));
-        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(deltaY) ||
-            !std::isfinite(deltaX)) {
-            return luaL_error(L, "rs.ui.mouseWheel: arguments must be finite numbers");
+        if (!isFiniteUiNumber(x) || !isFiniteUiNumber(y) || !isFiniteUiNumber(deltaY) ||
+            !isFiniteUiNumber(deltaX)) {
+            return luaL_error(L,
+                              "rs.ui.mouseWheel: arguments must be finite numbers in [-1e6, 1e6]");
         }
 
         const float fx = static_cast<float>(x);
@@ -987,7 +1044,7 @@ struct EditorLuaRunner::Impl {
         const double x = static_cast<double>(luaL_checknumber(L, 1));
         const double y = static_cast<double>(luaL_checknumber(L, 2));
         const double deltaScale = static_cast<double>(luaL_checknumber(L, 3));
-        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(deltaScale)) {
+        if (!isFiniteUiNumber(x) || !isFiniteUiNumber(y) || !isFiniteUiNumber(deltaScale, 1e4)) {
             return luaL_error(L, "rs.ui.pinch: arguments must be finite numbers");
         }
         if (deltaScale <= 0.0) {
@@ -1010,17 +1067,30 @@ struct EditorLuaRunner::Impl {
         SDL_Keymod mods = SDL_KMOD_NONE;
         if (!lua_isnoneornil(L, 2)) {
             luaL_checktype(L, 2, LUA_TTABLE);
-            if (readOptionalBoolField(L, 2, "cmd") || readOptionalBoolField(L, 2, "super") ||
-                readOptionalBoolField(L, 2, "gui")) {
+            bool modCmd = false;
+            bool modSuper = false;
+            bool modGui = false;
+            bool modCtrl = false;
+            bool modShift = false;
+            bool modAlt = false;
+            if (!readOptionalBoolFieldStrict(L, 2, "cmd", modCmd) ||
+                !readOptionalBoolFieldStrict(L, 2, "super", modSuper) ||
+                !readOptionalBoolFieldStrict(L, 2, "gui", modGui) ||
+                !readOptionalBoolFieldStrict(L, 2, "ctrl", modCtrl) ||
+                !readOptionalBoolFieldStrict(L, 2, "shift", modShift) ||
+                !readOptionalBoolFieldStrict(L, 2, "alt", modAlt)) {
+                return luaL_argerror(L, 2, "modifier table fields must be booleans");
+            }
+            if (modCmd || modSuper || modGui) {
                 mods = static_cast<SDL_Keymod>(mods | SDL_KMOD_LGUI);
             }
-            if (readOptionalBoolField(L, 2, "ctrl")) {
+            if (modCtrl) {
                 mods = static_cast<SDL_Keymod>(mods | SDL_KMOD_LCTRL);
             }
-            if (readOptionalBoolField(L, 2, "shift")) {
+            if (modShift) {
                 mods = static_cast<SDL_Keymod>(mods | SDL_KMOD_LSHIFT);
             }
-            if (readOptionalBoolField(L, 2, "alt")) {
+            if (modAlt) {
                 mods = static_cast<SDL_Keymod>(mods | SDL_KMOD_LALT);
             }
         }
@@ -1040,9 +1110,6 @@ struct EditorLuaRunner::Impl {
             } catch (const std::exception& ex) {
                 err = std::string("rs.ui.keyPress: ") + ex.what();
                 failed = true;
-            } catch (...) {
-                err = "rs.ui.keyPress: unknown C++ exception";
-                failed = true;
             }
             if (failed) {
                 lua_pushlstring(L, err.data(), err.size());
@@ -1061,11 +1128,13 @@ struct EditorLuaRunner::Impl {
         }
         size_t pathLen = 0;
         const char* pathRaw = luaL_checklstring(L, 1, &pathLen);
-        if (pathLen == 0u) {
-            return luaL_argerror(L, 1, "screenshot output path cannot be empty");
+        if (pathLen == 0u ||
+            std::string_view{pathRaw, pathLen}.find('\0') != std::string_view::npos) {
+            return luaL_argerror(L, 1,
+                                 "screenshot output path must be non-empty without NUL bytes");
         }
-        if (!lua_isyieldable(L)) {
-            return luaL_error(L, "rs.ui.screenshot cannot yield from the current context");
+        if (!self->isManagedCoroutine(L)) {
+            return luaL_error(L, "rs.ui.screenshot must be called on the main script coroutine");
         }
 
         bool failed = false;
@@ -1080,9 +1149,6 @@ struct EditorLuaRunner::Impl {
                 self->app.m_backend->requestScreenshotCapture();
             } catch (const std::exception& ex) {
                 err = std::string("rs.ui.screenshot: ") + ex.what();
-                failed = true;
-            } catch (...) {
-                err = "rs.ui.screenshot: unknown C++ exception";
                 failed = true;
             }
             if (failed) {
@@ -1161,6 +1227,7 @@ struct EditorLuaRunner::Impl {
                 setBoolField(L, "isRendering", preview.isRendering);
                 setBoolField(L, "isDraft", preview.isDraft);
                 setBoolField(L, "isPaused", preview.isPaused);
+                setBoolField(L, "isUpToDate", preview.isUpToDate);
                 setBoolField(L, "hasError", preview.hasError);
                 setNumberField(L, "progress", static_cast<double>(preview.progress));
                 setNumberField(L, "lastRenderMs", preview.lastRenderMs);
@@ -1177,6 +1244,9 @@ struct EditorLuaRunner::Impl {
                 setBoolField(L, "isRendering", self->app.m_renderPanel.isRendering());
                 setBoolField(L, "hasImage", self->app.m_renderPanel.hasImage());
                 setBoolField(L, "hasExportableImage", self->app.m_renderPanel.hasExportableImage());
+                setStringField(L, "state",
+                               renderStateLowerName(self->app.m_renderPanel.lastRenderState()));
+                setStringField(L, "error", self->app.m_renderPanel.lastRenderError());
                 setNumberField(L, "zoom",
                                static_cast<double>(self->app.m_renderPanel.currentZoom()));
                 setBoolField(L, "fitToWindow", self->app.m_renderPanel.isFitToWindow());
@@ -1186,9 +1256,6 @@ struct EditorLuaRunner::Impl {
                             static_cast<lua_Integer>(core::capturedErrorCount()));
             } catch (const std::exception& ex) {
                 err = std::string("rs.ui.state: ") + ex.what();
-                failed = true;
-            } catch (...) {
-                err = "rs.ui.state: unknown C++ exception";
                 failed = true;
             }
             if (failed) {
@@ -1206,13 +1273,22 @@ struct EditorLuaRunner::Impl {
         if (self == nullptr) {
             return luaL_error(L, "rs.ui.quit: internal runner state unavailable");
         }
-        const lua_Integer code = luaL_optinteger(L, 1, 0);
+        lua_Integer code = 0;
+        if (lua_isboolean(L, 1)) {
+            // Supports Lua `os.exit(true/false)` redirect cleanly
+            code = lua_toboolean(L, 1) ? 0 : 1;
+        } else {
+            code = luaL_optinteger(L, 1, 0);
+            if (code < 0 || code > 255) {
+                return luaL_argerror(L, 1, "exit code must be in range 0..255");
+            }
+        }
         self->exitCode = static_cast<int>(code);
         self->active = false;
         self->finished = true;
         self->waitKind = WaitKind::Quit;
         self->app.m_running = false;
-        if (lua_isyieldable(L)) {
+        if (self->isManagedCoroutine(L)) {
             return lua_yield(L, 0);
         }
         return 0;
@@ -1260,6 +1336,16 @@ struct EditorLuaRunner::Impl {
         bindFn("quit", &Impl::luaQuit);
 
         lua_setfield(L, -2, "ui");
+
+        // Route `os.exit` in GUI automation through `rs.ui.quit` so SDL3/GPU/workers shut down
+        // cleanly instead of abrupt C `exit()` crashes.
+        lua_getglobal(L, "os");
+        if (lua_istable(L, -1)) {
+            lua_pushlightuserdata(L, this);
+            lua_pushcclosure(L, &Impl::luaQuit, 1);
+            lua_setfield(L, -2, "exit");
+        }
+
         lua_settop(L, savedTop);
     }
 
@@ -1286,14 +1372,14 @@ struct EditorLuaRunner::Impl {
         case WaitKind::PreviewSettled: {
             const ViewportPreviewStatus& st = app.m_quadViewport.previewStatus();
             const bool settledNow =
-                !st.isRendering && ((st.hasTexture && !st.isDraft) || st.hasError);
+                !st.isPaused && !st.isRendering && (st.isUpToDate || st.hasError);
             if (settledNow) {
                 ++settledConsecutiveFrames;
             } else {
                 settledConsecutiveFrames = 0;
             }
             if (settledConsecutiveFrames >= 2u) {
-                waitBoolResult = true;
+                waitBoolResult = !st.hasError;
                 waitKind = WaitKind::None;
                 break;
             }
@@ -1307,11 +1393,20 @@ struct EditorLuaRunner::Impl {
 
         case WaitKind::FinalRender:
             if (!app.m_renderPanel.isRendering()) {
-                waitBoolResult = true;
+                // Allow one extra UI frame after background completion so RenderPanel uploads the
+                // final completed texture and updates `hasExportableImage()` before resuming Lua.
+                if (!finalRenderSyncFramePending) {
+                    finalRenderSyncFramePending = true;
+                    return;
+                }
+                finalRenderSyncFramePending = false;
+                waitBoolResult =
+                    (app.m_renderPanel.lastRenderState() == render::RenderState::Completed);
                 waitKind = WaitKind::None;
                 break;
             }
             if (SteadyClock::now() >= waitDeadline) {
+                finalRenderSyncFramePending = false;
                 waitBoolResult = false;
                 waitKind = WaitKind::None;
                 break;
@@ -1364,6 +1459,9 @@ struct EditorLuaRunner::Impl {
                 break;
             }
             if (screenshotWaitFrames >= kMaxScreenshotWaitFrames) {
+                if (app.m_backend) {
+                    app.m_backend->cancelScreenshotCapture();
+                }
                 screenshotError = "Timed out waiting for viewport backend screenshot capture";
                 waitKind = WaitKind::None;
                 break;
@@ -1381,10 +1479,9 @@ struct EditorLuaRunner::Impl {
             return;
         }
 
-        lastObservedScene = app.m_scene;
         std::string err;
-        const script::LuaEngine::CoroutineStepStatus stepStatus = lua.resumeCoroutine(err);
-        syncSceneMutation();
+        const script::LuaEngine::CoroutineStepStatus stepStatus =
+            lua ? lua->resumeCoroutine(err) : script::LuaEngine::CoroutineStepStatus::Idle;
 
         switch (stepStatus) {
         case script::LuaEngine::CoroutineStepStatus::Yielded:
@@ -1426,7 +1523,7 @@ core::Result<void> EditorLuaRunner::startFile(const std::filesystem::path& scrip
     m_impl->waitKind = WaitKind::None;
     m_impl->settledConsecutiveFrames = 0;
 
-    auto res = m_impl->lua.startCoroutineFile(scriptPath);
+    auto res = m_impl->lua->startCoroutineFile(scriptPath);
     if (res.isErr()) {
         m_impl->lastError = res.error();
         m_impl->exitCode = 1;
@@ -1436,7 +1533,6 @@ core::Result<void> EditorLuaRunner::startFile(const std::filesystem::path& scrip
         return res;
     }
 
-    m_impl->lastObservedScene = m_impl->app.m_scene;
     m_impl->active = true;
     return core::Result<void>::ok();
 }

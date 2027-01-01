@@ -26,18 +26,33 @@ constexpr float kBiasedRayTMin = 1e-7f;
 constexpr float kZeroNormalSqEps = 1e-30f;
 constexpr float kTiltedNormalCosThreshold = 0.81915204f; // cos(35 deg)
 constexpr size_t kMaxSceneWarnings = 64u;
-
-[[nodiscard]] std::string toLowerAscii(std::string_view text) {
-    std::string out;
-    out.reserve(text.size());
-    for (const char ch : text) {
-        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-    }
-    return out;
-}
+constexpr double kExactMatchPsnrDb = 999.0; // Strictly exceeds any possible non-zero 8-bit PSNR
 
 [[nodiscard]] inline bool isFiniteVec3(const glm::vec3& v) noexcept {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+[[nodiscard]] inline float maxAbsComponent(const glm::vec3& v) noexcept {
+    return std::max({std::abs(v.x), std::abs(v.y), std::abs(v.z)});
+}
+
+[[nodiscard]] inline float computeScaleAwareBias(const glm::vec3& pos) noexcept {
+    return kBaseRayBias * (1.0f + maxAbsComponent(pos));
+}
+
+[[nodiscard]] inline bool checkedRgba8Size(uint32_t width, uint32_t height, size_t& outPixels,
+                                           size_t& outBytes) noexcept {
+    if (width == 0u || height == 0u) {
+        return false;
+    }
+    const uint64_t pixels64 = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    constexpr uint64_t kMaxPixels = static_cast<uint64_t>(std::numeric_limits<size_t>::max() / 4u);
+    if (pixels64 == 0u || pixels64 > kMaxPixels) {
+        return false;
+    }
+    outPixels = static_cast<size_t>(pixels64);
+    outBytes = outPixels * 4u;
+    return true;
 }
 
 [[nodiscard]] inline glm::vec3 safeNormalize(const glm::vec3& v,
@@ -49,7 +64,7 @@ constexpr size_t kMaxSceneWarnings = 64u;
     if (lenSq > kZeroNormalSqEps && std::isfinite(lenSq)) {
         return v / std::sqrt(lenSq);
     }
-    const float maxC = std::max({std::abs(v.x), std::abs(v.y), std::abs(v.z)});
+    const float maxC = maxAbsComponent(v);
     if (maxC > 0.0f && std::isfinite(maxC)) {
         const glm::vec3 scaled = v / maxC;
         const float sLenSq = glm::dot(scaled, scaled);
@@ -96,8 +111,15 @@ constexpr size_t kMaxSceneWarnings = 64u;
 }
 
 [[nodiscard]] inline double srgbByteToLinear01(uint8_t byte) noexcept {
-    const double s = static_cast<double>(byte) / 255.0;
-    return (s <= 0.04045) ? (s / 12.92) : std::pow((s + 0.055) / 1.055, 2.4);
+    static const std::array<double, 256> kLut = []() {
+        std::array<double, 256> lut{};
+        for (size_t i = 0; i < 256u; ++i) {
+            const double s = static_cast<double>(i) / 255.0;
+            lut[i] = (s <= 0.04045) ? (s / 12.92) : std::pow((s + 0.055) / 1.055, 2.4);
+        }
+        return lut;
+    }();
+    return kLut[byte];
 }
 
 [[nodiscard]] inline uint8_t float01ToByte(float v) noexcept {
@@ -198,6 +220,12 @@ public:
         return static_cast<float>(nextU32() >> 8u) * (1.0f / 16777216.0f);
     }
 
+    [[nodiscard]] inline glm::vec2 next2D() noexcept {
+        const float u0 = nextFloat();
+        const float u1 = nextFloat();
+        return glm::vec2{u0, u1};
+    }
+
 private:
     uint64_t m_state = 0u;
     uint64_t m_inc = 1u;
@@ -212,9 +240,52 @@ struct DiagHit {
     glm::vec3 rawShadingN{0.0f, 1.0f, 0.0f};
     glm::vec3 shadingN{0.0f, 1.0f, 0.0f};
     glm::vec2 texCoord{0.0f};
+    glm::vec4 worldTangent{1.0f, 0.0f, 0.0f, 1.0f};
     bool frontFace = true;
     bool hasTexCoord = false;
+    bool hasTangent = false;
 };
+
+struct DiagAreaLightHit {
+    bool hit = false;
+    float t = std::numeric_limits<float>::infinity();
+    const CompiledLight* light = nullptr;
+};
+
+[[nodiscard]] DiagAreaLightHit intersectAreaLights(const SceneSnapshot& snap,
+                                                   const core::Ray& worldRay, float tMin,
+                                                   float tMax) noexcept {
+    DiagAreaLightHit best{};
+    best.t = tMax;
+    if (!snap.hasAreaLights) {
+        return best;
+    }
+    for (const CompiledLight& light : snap.compiledLights) {
+        if (light.type != scene::LightType::Area) {
+            continue;
+        }
+        const float denom = glm::dot(worldRay.dir, light.emitNormal);
+        if (std::abs(denom) < 1e-6f) {
+            continue;
+        }
+        if (!light.doubleSided && denom > 0.0f) {
+            continue;
+        }
+        const float t = glm::dot(light.position - worldRay.origin, light.emitNormal) / denom;
+        if (t <= tMin || t >= best.t) {
+            continue;
+        }
+        const glm::vec3 p = worldRay.at(t) - light.position;
+        const float u = glm::dot(p, light.axisU);
+        const float v = glm::dot(p, light.axisV);
+        if (std::abs(u) <= 0.5f * light.width && std::abs(v) <= 0.5f * light.height) {
+            best.hit = true;
+            best.t = t;
+            best.light = &light;
+        }
+    }
+    return best;
+}
 
 [[nodiscard]] DiagHit intersectSnapshot(const SceneSnapshot& snap, const core::Ray& worldRay,
                                         float tMin, float tMax) noexcept {
@@ -225,8 +296,10 @@ struct DiagHit {
     glm::vec3 bestLocalGeomN{0.0f, 1.0f, 0.0f};
     glm::vec3 bestLocalShadingN{0.0f, 1.0f, 0.0f};
     glm::vec2 bestUv{0.0f};
+    glm::vec4 bestLocalTangent{1.0f, 0.0f, 0.0f, 1.0f};
     bool bestFrontFace = true;
     bool bestHasUv = false;
+    bool bestHasTangent = false;
 
     auto testObject = [&](uint32_t idx, float& curBestT) noexcept {
         if (idx >= snap.objects.size()) {
@@ -242,9 +315,8 @@ struct DiagHit {
                 !snap.meshes[static_cast<size_t>(obj.meshIndex)]) {
                 return;
             }
-            const scene::MeshHit mh =
-                snap.meshes[static_cast<size_t>(obj.meshIndex)]->intersectLocalClosest(
-                    localRay, tMin, curBestT);
+            const auto& mesh = snap.meshes[static_cast<size_t>(obj.meshIndex)];
+            const scene::MeshHit mh = mesh->intersectLocalClosest(localRay, tMin, curBestT);
             if (mh.hit && mh.t < curBestT) {
                 curBestT = mh.t;
                 found = true;
@@ -252,8 +324,10 @@ struct DiagHit {
                 bestLocalGeomN = mh.geometricNormal;
                 bestLocalShadingN = mh.shadingNormal;
                 bestUv = mh.texCoord;
+                bestLocalTangent = mh.tangent;
                 bestFrontFace = mh.frontFace;
-                bestHasUv = true;
+                bestHasUv = mesh->hasTexCoords;
+                bestHasTangent = mesh->hasTangents;
             }
         } else {
             const scene::LocalHit lh =
@@ -265,8 +339,10 @@ struct DiagHit {
                 bestLocalGeomN = lh.normal;
                 bestLocalShadingN = lh.normal;
                 bestUv = glm::vec2{0.0f};
+                bestLocalTangent = glm::vec4{1.0f, 0.0f, 0.0f, 1.0f};
                 bestFrontFace = lh.frontFace;
                 bestHasUv = false;
+                bestHasTangent = false;
             }
         }
     };
@@ -292,6 +368,7 @@ struct DiagHit {
     best.frontFace = bestFrontFace;
     best.texCoord = bestUv;
     best.hasTexCoord = bestHasUv;
+    best.hasTangent = bestHasTangent;
 
     const glm::vec3 V = safeNormalize(-worldRay.dir, glm::vec3{0.0f, 1.0f, 0.0f});
     glm::vec3 worldGeomN = safeNormalize(hitObj.normalMatrix * bestLocalGeomN, V);
@@ -302,6 +379,32 @@ struct DiagHit {
     if (glm::dot(worldRawShadingN, worldGeomN) < 0.0f) {
         worldRawShadingN = -worldRawShadingN;
     }
+
+    // Apply tangent-space normal map when present (matches PathTracerCpuEngine)
+    if (hitObj.normalTexIndex >= 0 &&
+        static_cast<size_t>(hitObj.normalTexIndex) < snap.textures.size() &&
+        snap.textures[static_cast<size_t>(hitObj.normalTexIndex)] && best.hasTexCoord &&
+        best.hasTangent) {
+        const glm::vec3 worldT =
+            safeNormalize(glm::mat3(hitObj.modelMatrix) * glm::vec3(bestLocalTangent),
+                          glm::vec3{1.0f, 0.0f, 0.0f});
+        const glm::vec3 orthoT =
+            safeNormalize(worldT - worldRawShadingN * glm::dot(worldT, worldRawShadingN),
+                          glm::vec3{1.0f, 0.0f, 0.0f});
+        const float handedness = (bestLocalTangent.w < 0.0f) ? -1.0f : 1.0f;
+        const glm::vec3 worldB = glm::cross(worldRawShadingN, orthoT) * handedness;
+        const glm::vec4 nSample =
+            snap.textures[static_cast<size_t>(hitObj.normalTexIndex)]->sampleBilinear(
+                best.texCoord);
+        const float strength = std::clamp(hitObj.material.normalStrength, 0.0f, 4.0f);
+        const glm::vec3 tsN = safeNormalize(glm::vec3{(nSample.r * 2.0f - 1.0f) * strength,
+                                                      (nSample.g * 2.0f - 1.0f) * strength,
+                                                      std::max(1e-4f, nSample.b * 2.0f - 1.0f)},
+                                            glm::vec3{0.0f, 0.0f, 1.0f});
+        worldRawShadingN =
+            safeNormalize(orthoT * tsN.x + worldB * tsN.y + worldRawShadingN * tsN.z, worldGeomN);
+    }
+
     best.geomN = worldGeomN;
     best.rawShadingN = worldRawShadingN;
     best.shadingN = ensureValidShadingNormal(worldGeomN, V, worldRawShadingN);
@@ -353,13 +456,12 @@ struct DiagHit {
                    dir, config.environmentRotationDeg) *
                std::max(0.0f, config.environmentIntensity);
     }
-    const glm::vec3 safeBg{
-        std::max(0.0f, config.backgroundColor.r),
-        std::max(0.0f, config.backgroundColor.g),
-        std::max(0.0f, config.backgroundColor.b),
-    };
+    if (config.enableFog) {
+        return glm::max(config.fogColor, glm::vec3{0.0f});
+    }
+    const glm::vec3 safeBg = glm::max(config.backgroundColor, glm::vec3{0.0f});
     if (!config.useSkyGradient) {
-        return safeBg * std::max(0.0f, config.environmentIntensity);
+        return safeBg;
     }
     const glm::vec3 horizonColor = glm::mix(safeBg, glm::vec3{0.32f, 0.38f, 0.48f}, 0.65f);
     const glm::vec3 zenithColor{0.06f, 0.13f, 0.28f};
@@ -373,7 +475,9 @@ struct DiagHit {
         const float zenithT = std::pow(y, 0.55f);
         bg = glm::mix(horizonColor, zenithColor, zenithT);
     }
-    return bg * std::max(0.0f, config.environmentIntensity);
+    // Match PathTracerCpuEngine horizon glow band
+    const float horizonGlow = std::exp(-std::abs(y) * 9.0f) * 0.04f;
+    return bg + glm::vec3{horizonGlow * 0.85f, horizonGlow * 0.92f, horizonGlow * 1.1f};
 }
 
 void buildOrthonormalBasis(const glm::vec3& n, glm::vec3& t, glm::vec3& b) noexcept {
@@ -383,25 +487,24 @@ void buildOrthonormalBasis(const glm::vec3& n, glm::vec3& t, glm::vec3& b) noexc
     b = glm::cross(n, t);
 }
 
-[[nodiscard]] glm::vec3 sampleCosineHemisphere(const glm::vec3& n, float u1, float u2) noexcept {
-    const float r = std::sqrt(std::clamp(u1, 0.0f, 1.0f));
-    const float phi = 2.0f * core::kPi * u2;
+[[nodiscard]] glm::vec3 sampleCosineHemisphere(const glm::vec3& n, glm::vec2 u) noexcept {
+    const float r = std::sqrt(std::clamp(u.x, 0.0f, 1.0f));
+    const float phi = 2.0f * core::kPi * u.y;
     const float x = r * std::cos(phi);
     const float z = r * std::sin(phi);
-    const float y = std::sqrt(std::max(0.0f, 1.0f - u1));
+    const float y = std::sqrt(std::max(0.0f, 1.0f - u.x));
     glm::vec3 t{1.0f, 0.0f, 0.0f};
     glm::vec3 b{0.0f, 0.0f, 1.0f};
     buildOrthonormalBasis(n, t, b);
     return safeNormalize(t * x + n * y + b * z, n);
 }
 
-[[nodiscard]] glm::vec3 sampleGgxHalfVector(const glm::vec3& n, float alpha, float u1,
-                                            float u2) noexcept {
+[[nodiscard]] glm::vec3 sampleGgxHalfVector(const glm::vec3& n, float alpha, glm::vec2 u) noexcept {
     const float a2 = std::max(alpha * alpha, 1e-6f);
-    const float cosThetaSq = (1.0f - u1) / std::max(1.0f + (a2 - 1.0f) * u1, 1e-6f);
+    const float cosThetaSq = (1.0f - u.x) / std::max(1.0f + (a2 - 1.0f) * u.x, 1e-6f);
     const float cosTheta = std::sqrt(std::clamp(cosThetaSq, 0.0f, 1.0f));
     const float sinTheta = std::sqrt(std::max(0.0f, 1.0f - cosTheta * cosTheta));
-    const float phi = 2.0f * core::kPi * u2;
+    const float phi = 2.0f * core::kPi * u.y;
     glm::vec3 t{1.0f, 0.0f, 0.0f};
     glm::vec3 b{0.0f, 0.0f, 1.0f};
     buildOrthonormalBasis(n, t, b);
@@ -419,7 +522,6 @@ void buildOrthonormalBasis(const glm::vec3& n, glm::vec3& t, glm::vec3& b) noexc
 
 [[nodiscard]] glm::vec3 falseColorHeat(float t) noexcept {
     const float x = std::clamp(t, 0.0f, 1.0f);
-    // Dark navy -> cyan -> yellow -> bright magenta/red
     if (x < 0.33f) {
         const float u = x / 0.33f;
         return glm::mix(glm::vec3{0.05f, 0.07f, 0.13f}, glm::vec3{0.0f, 0.85f, 0.95f}, u);
@@ -500,7 +602,14 @@ void buildOrthonormalBasis(const glm::vec3& n, glm::vec3& t, glm::vec3& b) noexc
 } // namespace
 
 bool parseDiagnosticAovMode(std::string_view name, DiagnosticAovMode& outMode) noexcept {
-    const std::string lower = toLowerAscii(name);
+    if (name.empty() || name.size() > 24u) {
+        return false;
+    }
+    char buf[25]{};
+    for (size_t i = 0; i < name.size(); ++i) {
+        buf[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(name[i])));
+    }
+    const std::string_view lower(buf, name.size());
     if (lower == "albedo") {
         outMode = DiagnosticAovMode::Albedo;
         return true;
@@ -535,10 +644,15 @@ ImageQualityStats computeFramebufferStats(const scene::Framebuffer& fb) {
     ImageQualityStats st{};
     const uint32_t w = fb.width();
     const uint32_t h = fb.height();
+    size_t total = 0;
+    size_t totalBytes = 0;
+    if (!checkedRgba8Size(w, h, total, totalBytes)) {
+        return st;
+    }
+
     const auto linear = fb.linearPixels();
     const auto rgba8 = fb.rgba8Pixels();
-    const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
-    if (w == 0u || h == 0u || linear.size() < total) {
+    if (linear.size() < total) {
         return st;
     }
 
@@ -558,7 +672,7 @@ ImageQualityStats computeFramebufferStats(const scene::Framebuffer& fb) {
     double maxLum = 0.0;
     uint64_t validCount = 0;
 
-    const bool hasRgba8 = rgba8.size() >= total * 4u;
+    const bool hasRgba8 = rgba8.size() >= totalBytes;
 
     for (size_t i = 0; i < total; ++i) {
         const glm::vec3& px = linear[i];
@@ -618,8 +732,9 @@ ImageQualityStats computeFramebufferStats(const scene::Framebuffer& fb) {
 ImageQualityStats computeRgba8Stats(std::span<const uint8_t> rgba8, uint32_t width,
                                     uint32_t height) {
     ImageQualityStats st{};
-    const size_t total = static_cast<size_t>(width) * static_cast<size_t>(height);
-    if (width == 0u || height == 0u || rgba8.size() < total * 4u) {
+    size_t total = 0;
+    size_t totalBytes = 0;
+    if (!checkedRgba8Size(width, height, total, totalBytes) || rgba8.size() < totalBytes) {
         return st;
     }
 
@@ -680,8 +795,10 @@ ImageDiffStats computeRgba8Diff(std::span<const uint8_t> aRgba8, std::span<const
                                 uint32_t width, uint32_t height, float amplify,
                                 std::vector<uint8_t>* outDiffRgba8) {
     ImageDiffStats diff{};
-    const size_t total = static_cast<size_t>(width) * static_cast<size_t>(height);
-    if (width == 0u || height == 0u || aRgba8.size() < total * 4u || bRgba8.size() < total * 4u) {
+    size_t total = 0;
+    size_t totalBytes = 0;
+    if (!checkedRgba8Size(width, height, total, totalBytes) || aRgba8.size() < totalBytes ||
+        bRgba8.size() < totalBytes) {
         return diff;
     }
 
@@ -689,7 +806,7 @@ ImageDiffStats computeRgba8Diff(std::span<const uint8_t> aRgba8, std::span<const
     diff.height = height;
 
     if (outDiffRgba8 != nullptr) {
-        outDiffRgba8->resize(total * 4u);
+        outDiffRgba8->resize(totalBytes);
     }
 
     const float safeAmp = (std::isfinite(amplify) && amplify >= 0.0f) ? amplify : 8.0f;
@@ -740,7 +857,9 @@ ImageDiffStats computeRgba8Diff(std::span<const uint8_t> aRgba8, std::span<const
     const double channels = static_cast<double>(total) * 3.0;
     diff.mae = absSum / channels;
     diff.rmse = std::sqrt(sqSum / channels);
-    diff.psnrDb = (diff.rmse <= 1e-12) ? 99.0 : (20.0 * std::log10(1.0 / diff.rmse));
+    diff.psnrDb = (diff.rmse <= 1e-12)
+                      ? kExactMatchPsnrDb
+                      : std::min(kExactMatchPsnrDb - 1.0, 20.0 * std::log10(1.0 / diff.rmse));
     diff.maxChannelDelta = maxDelta;
     if (lumSumB > 1e-9) {
         diff.meanLumRatio = lumSumA / lumSumB;
@@ -780,9 +899,19 @@ SceneHealthReport inspectSceneHealth(const scene::Scene& scene) {
             pushWarn("Light '" + light.name + "' has non-finite or negative parameters");
         }
     }
-    if (enabledLights == 0u && !scene.renderSettings().environmentTextureId.valid() &&
+    bool hasEmissiveMaterial = false;
+    for (const auto& mat : scene.materials()) {
+        if (mat.emissiveStrength > 0.0f &&
+            (mat.emission.r > 0.0f || mat.emission.g > 0.0f || mat.emission.b > 0.0f)) {
+            hasEmissiveMaterial = true;
+            break;
+        }
+    }
+    if (enabledLights == 0u && !hasEmissiveMaterial &&
+        !scene.renderSettings().environmentTextureId.valid() &&
         !scene.renderSettings().useSkyGradient) {
-        pushWarn("Scene has zero enabled lights and no sky/HDRI environment");
+        pushWarn(
+            "Scene has zero enabled lights, no emissive materials, and no sky/HDRI environment");
     }
 
     rep.objects.reserve(scene.objects().size());
@@ -830,6 +959,9 @@ SceneHealthReport inspectSceneHealth(const scene::Scene& scene) {
                 info.missingMesh = true;
                 pushWarn("Mesh object '" + obj.name + "' references missing meshId " +
                          std::to_string(obj.meshId.value));
+            } else if (mesh->empty()) {
+                info.missingMesh = true;
+                pushWarn("Mesh object '" + obj.name + "' references an empty mesh (0 triangles)");
             } else {
                 info.vertexCount = mesh->vertexCount();
                 info.triangleCount = mesh->triangleCount();
@@ -847,27 +979,40 @@ SceneHealthReport inspectSceneHealth(const scene::Scene& scene) {
                              std::to_string(info.nonFiniteVertices) + " non-finite vertices");
                 }
 
-                // Compare per-vertex smooth normal against weighted average geometric face normal
-                if (!mesh->positions.empty() && mesh->normals.size() == mesh->positions.size()) {
-                    std::vector<glm::vec3> accumFaceN(mesh->positions.size(), glm::vec3{0.0f});
-                    const size_t triCount = mesh->indices.size() / 3u;
-                    for (size_t ti = 0; ti < triCount; ++ti) {
-                        const uint32_t i0 = mesh->indices[ti * 3u + 0u];
-                        const uint32_t i1 = mesh->indices[ti * 3u + 1u];
-                        const uint32_t i2 = mesh->indices[ti * 3u + 2u];
-                        if (i0 >= mesh->positions.size() || i1 >= mesh->positions.size() ||
-                            i2 >= mesh->positions.size()) {
-                            continue;
-                        }
-                        const glm::vec3 fn = glm::cross(mesh->positions[i1] - mesh->positions[i0],
-                                                        mesh->positions[i2] - mesh->positions[i0]);
-                        if (isFiniteVec3(fn)) {
-                            accumFaceN[i0] += fn;
-                            accumFaceN[i1] += fn;
-                            accumFaceN[i2] += fn;
-                        }
+                uint32_t invalidIndexTris = 0u;
+                uint32_t degenerateTris = 0u;
+                std::vector<glm::vec3> accumFaceN(mesh->positions.size(), glm::vec3{0.0f});
+                const size_t triCount = mesh->indices.size() / 3u;
+                for (size_t ti = 0; ti < triCount; ++ti) {
+                    const uint32_t i0 = mesh->indices[ti * 3u + 0u];
+                    const uint32_t i1 = mesh->indices[ti * 3u + 1u];
+                    const uint32_t i2 = mesh->indices[ti * 3u + 2u];
+                    if (i0 >= mesh->positions.size() || i1 >= mesh->positions.size() ||
+                        i2 >= mesh->positions.size()) {
+                        ++invalidIndexTris;
+                        continue;
                     }
+                    const glm::vec3 fn = glm::cross(mesh->positions[i1] - mesh->positions[i0],
+                                                    mesh->positions[i2] - mesh->positions[i0]);
+                    if (!isFiniteVec3(fn) || glm::dot(fn, fn) <= 1e-24f) {
+                        ++degenerateTris;
+                        continue;
+                    }
+                    accumFaceN[i0] += fn;
+                    accumFaceN[i1] += fn;
+                    accumFaceN[i2] += fn;
+                }
+                if (invalidIndexTris > 0u) {
+                    pushWarn("Mesh '" + obj.name + "' contains " +
+                             std::to_string(invalidIndexTris) +
+                             " triangles with out-of-bounds vertex indices");
+                }
+                if (degenerateTris > 0u) {
+                    pushWarn("Mesh '" + obj.name + "' contains " + std::to_string(degenerateTris) +
+                             " degenerate zero-area triangles");
+                }
 
+                if (!mesh->positions.empty() && mesh->normals.size() == mesh->positions.size()) {
                     uint32_t checkedVerts = 0u;
                     for (size_t vi = 0; vi < mesh->positions.size(); ++vi) {
                         if (glm::dot(accumFaceN[vi], accumFaceN[vi]) <= 1e-24f) {
@@ -889,7 +1034,7 @@ SceneHealthReport inspectSceneHealth(const scene::Scene& scene) {
                     if (info.tiltedNormalPct > 15.0) {
                         pushWarn("Mesh '" + obj.name + "' has " +
                                  std::to_string(info.tiltedNormalVertices) +
-                                 " smooth normals tilted >35 deg from geometric faces");
+                                 " smooth normals tilted >35 deg from averaged face normals");
                     }
                 }
             }
@@ -917,15 +1062,6 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
         return out;
     }
 
-    // Match visible object ordering inside SceneSnapshot::buildFromScene so we can report IDs/names
-    std::vector<const scene::SceneObject*> visibleObjs;
-    visibleObjs.reserve(scene.objects().size());
-    for (const auto& obj : scene.objects()) {
-        if (obj.visible) {
-            visibleObjs.push_back(&obj);
-        }
-    }
-
     const float aspect =
         static_cast<float>(config.width) / static_cast<float>(std::max(1u, config.height));
     const glm::vec2 uv{
@@ -941,14 +1077,35 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
     glm::vec3 throughput{1.0f};
     glm::vec3 radiance{0.0f};
 
-    for (uint32_t depth = 0u; depth < maxBounces; ++depth) {
+    for (uint32_t depth = 0u; depth <= maxBounces; ++depth) {
         const DiagHit hit =
             intersectSnapshot(*snap, ray, kBiasedRayTMin, std::numeric_limits<float>::infinity());
+        const DiagAreaLightHit areaHit = intersectAreaLights(
+            *snap, ray, kBiasedRayTMin, hit.hit ? hit.t : std::numeric_limits<float>::infinity());
+
         PixelBounceDebug b{};
         b.depth = depth;
-        b.hit = hit.hit;
         b.throughput = throughput;
 
+        if (areaHit.hit && areaHit.light != nullptr) {
+            b.hit = true;
+            b.objectName = "Area Light";
+            b.materialName = "<emitter>";
+            b.hitPos = ray.at(areaHit.t);
+            b.hitT = areaHit.t;
+            b.geomN = areaHit.light->emitNormal;
+            b.rawShadingN = areaHit.light->emitNormal;
+            b.shadingN = areaHit.light->emitNormal;
+            b.bsdfBranch = "area_light";
+            b.directRadiance = areaHit.light->radiance;
+            radiance += throughput * areaHit.light->radiance;
+            out.bounces.push_back(std::move(b));
+            out.terminatedReason = "area_light";
+            out.finalRadiance = radiance;
+            return out;
+        }
+
+        b.hit = hit.hit;
         if (!hit.hit) {
             const glm::vec3 sky = evaluateSkyRadiance(*snap, config, ray.dir);
             b.directRadiance = sky;
@@ -962,10 +1119,8 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
 
         const CompiledObject& obj = snap->objects[hit.objectIndex];
         const scene::Material& mat = obj.material;
-        if (hit.objectIndex < visibleObjs.size() && visibleObjs[hit.objectIndex] != nullptr) {
-            b.objectId = visibleObjs[hit.objectIndex]->id.value;
-            b.objectName = visibleObjs[hit.objectIndex]->name;
-        }
+        b.objectId = obj.sourceObjectId.value;
+        b.objectName = obj.sourceObjectName;
         b.materialName = mat.name;
         b.hitPos = hit.position;
         b.hitT = hit.t;
@@ -979,6 +1134,15 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
         b.vDotRawShadingN = glm::dot(V, hit.rawShadingN);
         b.vDotShadingN = glm::dot(V, hit.shadingN);
 
+        // Apply Beer-Lambert volume absorption when exiting a transmissive dielectric
+        if (!hit.frontFace && mat.transmission > 0.01f && mat.volumeAttenuationDistance > 1e-6f) {
+            const glm::vec3 attColor =
+                glm::clamp(mat.volumeAttenuationColor, glm::vec3{1e-4f}, glm::vec3{1.0f});
+            const glm::vec3 sigmaA = -glm::log(attColor) / mat.volumeAttenuationDistance;
+            throughput *= glm::exp(-sigmaA * std::max(0.0f, hit.t));
+            b.throughput = throughput;
+        }
+
         glm::vec3 albedo = glm::clamp(mat.albedo, glm::vec3{0.0f}, glm::vec3{1.0f});
         if (obj.albedoTexIndex >= 0 &&
             static_cast<size_t>(obj.albedoTexIndex) < snap->textures.size() &&
@@ -988,12 +1152,35 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
                     hit.texCoord));
         }
 
-        // Emission + direct lighting (NEE) on non-pure-delta surfaces
-        glm::vec3 direct =
+        float rough = std::clamp(mat.roughness, 0.01f, 1.0f);
+        float metallic = std::clamp(mat.metallic, 0.0f, 1.0f);
+        if (obj.metallicRoughnessTexIndex >= 0 &&
+            static_cast<size_t>(obj.metallicRoughnessTexIndex) < snap->textures.size() &&
+            snap->textures[static_cast<size_t>(obj.metallicRoughnessTexIndex)] && hit.hasTexCoord) {
+            const glm::vec4 mrSample =
+                snap->textures[static_cast<size_t>(obj.metallicRoughnessTexIndex)]->sampleBilinear(
+                    hit.texCoord);
+            rough = std::clamp(rough * mrSample.g, 0.01f, 1.0f);
+            metallic = std::clamp(metallic * mrSample.b, 0.0f, 1.0f);
+        }
+
+        glm::vec3 emission =
             glm::max(mat.emission, glm::vec3{0.0f}) * std::max(0.0f, mat.emissiveStrength);
-        if (config.enableNextEventEstimation && mat.transmission < 0.5f && mat.metallic < 0.99f) {
-            const float diffuseWeight = (1.0f - std::clamp(mat.metallic, 0.0f, 1.0f)) *
-                                        (1.0f - std::clamp(mat.transmission, 0.0f, 1.0f));
+        if (obj.emissiveTexIndex >= 0 &&
+            static_cast<size_t>(obj.emissiveTexIndex) < snap->textures.size() &&
+            snap->textures[static_cast<size_t>(obj.emissiveTexIndex)] && hit.hasTexCoord) {
+            emission *=
+                glm::vec3(snap->textures[static_cast<size_t>(obj.emissiveTexIndex)]->sampleBilinear(
+                    hit.texCoord));
+        }
+
+        const float rayBias = computeScaleAwareBias(hit.position);
+
+        // Emission + direct lighting (NEE) on non-pure-delta surfaces
+        glm::vec3 direct = emission;
+        if (config.enableNextEventEstimation && mat.transmission < 0.5f && metallic < 0.99f) {
+            const float diffuseWeight =
+                (1.0f - metallic) * (1.0f - std::clamp(mat.transmission, 0.0f, 1.0f));
             for (const CompiledLight& light : snap->compiledLights) {
                 glm::vec3 toLight{0.0f, 1.0f, 0.0f};
                 float lightDist = std::numeric_limits<float>::infinity();
@@ -1019,9 +1206,9 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
                 if (nDotL <= 0.0f || gDotL <= 0.0f || atten <= 0.0f) {
                     continue;
                 }
-                const core::Ray shadowRay{hit.position + hit.geomN * kBaseRayBias, toLight};
+                const core::Ray shadowRay{hit.position + hit.geomN * rayBias, toLight};
                 if (!config.enableShadows ||
-                    !isShadowOccluded(*snap, shadowRay, kBiasedRayTMin, lightDist - kBaseRayBias)) {
+                    !isShadowOccluded(*snap, shadowRay, kBiasedRayTMin, lightDist - rayBias)) {
                     direct +=
                         (albedo * (diffuseWeight / core::kPi)) * light.radiance * (nDotL * atten);
                 }
@@ -1031,10 +1218,15 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
         b.directRadiance = direct;
         radiance += throughput * direct;
 
-        // Choose BSDF bounce deterministically
-        const float rough = std::clamp(mat.roughness, 0.01f, 1.0f);
+        if (depth == maxBounces) {
+            b.bsdfBranch = "terminal";
+            out.bounces.push_back(std::move(b));
+            out.terminatedReason = "max_bounces";
+            out.finalRadiance = radiance;
+            return out;
+        }
+
         const float alpha = rough * rough;
-        const float metallic = std::clamp(mat.metallic, 0.0f, 1.0f);
         const float transmission = std::clamp(mat.transmission, 0.0f, 1.0f);
         const float ior = std::clamp(mat.ior, 1.01f, 3.5f);
 
@@ -1046,10 +1238,9 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
             const float etaI = hit.frontFace ? 1.0f : ior;
             const float etaT = hit.frontFace ? ior : 1.0f;
             const float eta = etaI / etaT;
+            const glm::vec2 uGgx = rng.next2D();
             const glm::vec3 H =
-                (rough < 0.03f)
-                    ? hit.shadingN
-                    : sampleGgxHalfVector(hit.shadingN, alpha, rng.nextFloat(), rng.nextFloat());
+                (rough < 0.03f) ? hit.shadingN : sampleGgxHalfVector(hit.shadingN, alpha, uGgx);
             const float cosTheta = std::clamp(glm::dot(V, H), 0.0f, 1.0f);
             const float fresnel = schlickFresnelScalar(cosTheta, etaI, etaT);
             const glm::vec3 refrDir = glm::refract(-V, H, eta);
@@ -1066,8 +1257,8 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
             }
         } else if (metallic > 0.01f && rng.nextFloat() < metallic) {
             b.bsdfBranch = "metallic_ggx";
-            const glm::vec3 H =
-                sampleGgxHalfVector(hit.shadingN, alpha, rng.nextFloat(), rng.nextFloat());
+            const glm::vec2 uGgx = rng.next2D();
+            const glm::vec3 H = sampleGgxHalfVector(hit.shadingN, alpha, uGgx);
             nextDir = safeNormalize(glm::reflect(-V, H), hit.geomN);
             nextWeight = albedo;
         } else {
@@ -1076,13 +1267,14 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
                 0.95f);
             if (rng.nextFloat() < specProb) {
                 b.bsdfBranch = "specular_ggx";
-                const glm::vec3 H =
-                    sampleGgxHalfVector(hit.shadingN, alpha, rng.nextFloat(), rng.nextFloat());
+                const glm::vec2 uGgx = rng.next2D();
+                const glm::vec3 H = sampleGgxHalfVector(hit.shadingN, alpha, uGgx);
                 nextDir = safeNormalize(glm::reflect(-V, H), hit.geomN);
                 nextWeight = glm::vec3{1.0f};
             } else {
                 b.bsdfBranch = "diffuse_lambert";
-                nextDir = sampleCosineHemisphere(hit.shadingN, rng.nextFloat(), rng.nextFloat());
+                const glm::vec2 uCos = rng.next2D();
+                nextDir = sampleCosineHemisphere(hit.shadingN, uCos);
                 nextWeight = albedo;
             }
         }
@@ -1110,7 +1302,7 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
         }
 
         const glm::vec3 offsetN = transmitSide ? -hit.geomN : hit.geomN;
-        ray = core::Ray{hit.position + offsetN * kBaseRayBias, nextDir};
+        ray = core::Ray{hit.position + offsetN * rayBias, nextDir};
     }
 
     out.terminatedReason = "max_bounces";
@@ -1122,6 +1314,12 @@ void renderDiagnosticAov(const scene::Scene& scene, const RenderConfig& config,
                          DiagnosticAovMode mode, scene::Framebuffer& outFramebuffer) {
     const uint32_t w = std::max(1u, config.width);
     const uint32_t h = std::max(1u, config.height);
+    size_t totalPixels = 0;
+    size_t totalBytes = 0;
+    if (!checkedRgba8Size(w, h, totalPixels, totalBytes)) {
+        return;
+    }
+
     outFramebuffer.resizeAndClear(w, h, glm::vec3{0.0f}, 1.0f, false);
 
     const auto snap = SceneSnapshot::buildFromScene(scene);
@@ -1129,17 +1327,13 @@ void renderDiagnosticAov(const scene::Scene& scene, const RenderConfig& config,
         return;
     }
 
-    std::vector<uint64_t> visibleIds;
-    visibleIds.reserve(scene.objects().size());
-    for (const auto& obj : scene.objects()) {
-        if (obj.visible) {
-            visibleIds.push_back(obj.id.value);
-        }
-    }
-
     const float aspect = static_cast<float>(w) / static_cast<float>(h);
-    std::vector<glm::vec3> linearTile(static_cast<size_t>(w) * static_cast<size_t>(h),
-                                      glm::vec3{0.0f});
+    const bool applySrgb = (mode == DiagnosticAovMode::Albedo);
+    std::vector<glm::vec3> linearTile(totalPixels, glm::vec3{0.0f});
+    std::vector<uint8_t> rgba8Strip;
+    if (!applySrgb) {
+        rgba8Strip.resize(totalBytes, 255u);
+    }
 
     for (uint32_t y = 0u; y < h; ++y) {
         const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(h);
@@ -1186,19 +1380,31 @@ void renderDiagnosticAov(const scene::Scene& scene, const RenderConfig& config,
                     break;
                 }
                 case DiagnosticAovMode::ObjectId: {
-                    const uint64_t oid = (hit.objectIndex < visibleIds.size())
-                                             ? visibleIds[hit.objectIndex]
+                    const uint64_t oid = obj.sourceObjectId.valid()
+                                             ? obj.sourceObjectId.value
                                              : static_cast<uint64_t>(hit.objectIndex + 1u);
                     color = objectIdHashColor(oid);
                     break;
                 }
                 }
             }
-            linearTile[static_cast<size_t>(y) * w + x] = color;
+            const size_t idx = static_cast<size_t>(y) * w + x;
+            linearTile[idx] = color;
+            if (!applySrgb) {
+                const size_t o = idx * 4u;
+                rgba8Strip[o + 0u] = float01ToByte(color.r);
+                rgba8Strip[o + 1u] = float01ToByte(color.g);
+                rgba8Strip[o + 2u] = float01ToByte(color.b);
+                rgba8Strip[o + 3u] = 255u;
+            }
         }
     }
 
-    outFramebuffer.writeTile(0u, 0u, w, h, linearTile, 1.0f, false);
+    if (applySrgb) {
+        outFramebuffer.writeTile(0u, 0u, w, h, linearTile, 1.0f, false);
+    } else {
+        outFramebuffer.writePreResolvedStrip(0u, h, linearTile, rgba8Strip, w);
+    }
 }
 
 } // namespace rs::render

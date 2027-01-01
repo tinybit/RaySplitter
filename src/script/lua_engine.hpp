@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -19,6 +20,8 @@ namespace rs::script {
 class LuaEngine {
 public:
     using ExternalModuleFn = std::function<void(lua_State* L)>;
+    using SceneMutatedFn = std::function<void()>;
+    using SceneReplacedFn = std::function<void(const std::optional<std::filesystem::path>& path)>;
 
     /// Constructs a LuaEngine operating on `scene` (must outlive `LuaEngine`).
     explicit LuaEngine(scene::Scene& scene);
@@ -29,6 +32,9 @@ public:
 
     /// Registers an additional sub-table onto the global `rs` namespace (e.g. `rs.ui`).
     void registerExtension(ExternalModuleFn registrar);
+
+    /// Registers optional host callbacks fired whenever Lua mutates or replaces `scene`.
+    void setSceneCallbacks(SceneMutatedFn onMutated, SceneReplacedFn onReplaced);
 
     /// Synchronously executes a Lua file or code snippet to completion (for CLI & headless tests).
     [[nodiscard]] core::Result<void> runFile(const std::filesystem::path& path);
@@ -50,6 +56,7 @@ public:
     [[nodiscard]] CoroutineStepStatus resumeCoroutine(std::string& outError);
 
     [[nodiscard]] bool isCoroutineActive() const noexcept;
+    [[nodiscard]] lua_State* activeCoroutine() noexcept;
     [[nodiscard]] lua_State* rawState() noexcept;
     [[nodiscard]] scene::Scene& scene() noexcept { return m_scene; }
 

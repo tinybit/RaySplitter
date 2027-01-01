@@ -282,9 +282,16 @@ add_library(rs_lua STATIC ${RS_LUA_SOURCES})
 target_include_directories(rs_lua SYSTEM PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua
 )
+# Compile Lua 5.4.7 as C++ so Lua errors/yields unwind C++ RAII locals via C++ exceptions
+# instead of C longjmp (ldo.c LUAI_THROW), eliminating UB across C++ host callbacks.
 set_source_files_properties(${RS_LUA_SOURCES}
-    PROPERTIES COMPILE_OPTIONS "$<IF:$<C_COMPILER_ID:MSVC>,/w,-w>"
+    PROPERTIES
+    LANGUAGE CXX
+    COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w;/EHsc,-w>"
 )
+if(UNIX)
+    target_compile_definitions(rs_lua PRIVATE LUA_USE_POSIX)
+endif()
 if(UNIX AND NOT APPLE)
     target_link_libraries(rs_lua PUBLIC m)
 endif()

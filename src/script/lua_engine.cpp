@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <lua.hpp>
 #include <new>
@@ -37,13 +38,92 @@ constexpr const char* kImageMetatableName = "rs.Image";
 constexpr uint32_t kDefaultRenderWidth = 320u;
 constexpr uint32_t kDefaultRenderHeight = 240u;
 constexpr uint32_t kMaxLuaRenderDim = 8192u;
+constexpr uint64_t kMaxLuaScriptBytes = 64ull * 1024ull * 1024ull;
 
 struct RsImage {
+    bool alive = true;
     uint32_t width = 0;
     uint32_t height = 0;
     std::vector<uint8_t> rgba8;
     std::optional<render::ImageQualityStats> hdrStats;
 };
+
+[[nodiscard]] bool isRepresentableFloat(double v) noexcept {
+    if (!std::isfinite(v)) {
+        return false;
+    }
+    const double maxF = static_cast<double>(std::numeric_limits<float>::max());
+    return v >= -maxF && v <= maxF;
+}
+
+[[nodiscard]] bool validateLuaPathString(std::string_view raw, std::string& err,
+                                         std::string_view label) {
+    if (raw.empty()) {
+        err = std::string(label) + ": path cannot be empty";
+        return false;
+    }
+    if (raw.find('\0') != std::string_view::npos) {
+        err = std::string(label) + ": path cannot contain embedded NUL bytes";
+        return false;
+    }
+    return true;
+}
+
+/// Raw table field lookup (`lua_rawget`) so untrusted option tables can never invoke `__index`
+/// metamethods that `longjmp` across live C++ locals or reentrantly mutate the Scene.
+void rawGetField(lua_State* L, int absTableIdx, const char* key) {
+    lua_pushstring(L, key);
+    lua_rawget(L, absTableIdx);
+}
+
+[[nodiscard]] core::Result<std::string> readScriptFileText(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) {
+        return core::Result<std::string>::err("Lua script file not found: '" +
+                                              io::pathToUtf8Safe(path) + "'");
+    }
+    if (!std::filesystem::is_regular_file(path, ec) || ec) {
+        return core::Result<std::string>::err("Lua script path is not a regular file: '" +
+                                              io::pathToUtf8Safe(path) + "'");
+    }
+    const uint64_t fileSize = std::filesystem::file_size(path, ec);
+    if (ec || fileSize > kMaxLuaScriptBytes) {
+        return core::Result<std::string>::err("Lua script file exceeds 64 MiB limit or is "
+                                              "unreadable: '" +
+                                              io::pathToUtf8Safe(path) + "'");
+    }
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        return core::Result<std::string>::err("Failed to open Lua script file: '" +
+                                              io::pathToUtf8Safe(path) + "'");
+    }
+    std::string text(static_cast<size_t>(fileSize), '\0');
+    if (fileSize > 0u) {
+        ifs.read(text.data(), static_cast<std::streamsize>(fileSize));
+        if (!ifs) {
+            return core::Result<std::string>::err("Failed to read Lua script file: '" +
+                                                  io::pathToUtf8Safe(path) + "'");
+        }
+    }
+    // Strip optional UTF-8 BOM and Unix #! shebang first line while preserving line numbers
+    size_t offset = 0;
+    if (text.size() >= 3u && static_cast<unsigned char>(text[0]) == 0xEFu &&
+        static_cast<unsigned char>(text[1]) == 0xBBu &&
+        static_cast<unsigned char>(text[2]) == 0xBFu) {
+        offset = 3u;
+    }
+    if (offset < text.size() && text[offset] == '#') {
+        const size_t nl = text.find('\n', offset);
+        if (nl == std::string::npos) {
+            text.clear();
+        } else {
+            text.erase(0, nl); // Keep leading '\n' so error line numbers stay exact
+        }
+    } else if (offset > 0u) {
+        text.erase(0, offset);
+    }
+    return core::Result<std::string>::ok(std::move(text));
+}
 
 [[nodiscard]] std::string toLowerAscii(std::string_view text) {
     std::string out;
@@ -117,17 +197,21 @@ void setDVec3Field(lua_State* L, const char* key, const glm::dvec3& v) {
         lua_rawgeti(L, absIdx, arrayIdx);
         if (lua_isnil(L, -1)) {
             lua_pop(L, 1);
-            lua_getfield(L, absIdx, namedA);
+            rawGetField(L, absIdx, namedA);
         }
         if (lua_isnil(L, -1) && namedB != nullptr) {
             lua_pop(L, 1);
-            lua_getfield(L, absIdx, namedB);
+            rawGetField(L, absIdx, namedB);
         }
-        int isNum = 0;
-        const lua_Number val = lua_tonumberx(L, -1, &isNum);
-        lua_pop(L, 1);
-        if (isNum == 0 || !std::isfinite(static_cast<double>(val))) {
+        if (lua_type(L, -1) != LUA_TNUMBER) {
+            lua_pop(L, 1);
             err = std::string(label) + ": expected 3 finite numeric components";
+            return false;
+        }
+        const double val = static_cast<double>(lua_tonumber(L, -1));
+        lua_pop(L, 1);
+        if (!isRepresentableFloat(val)) {
+            err = std::string(label) + ": numeric component out of finite float range";
             return false;
         }
         dst = static_cast<float>(val);
@@ -147,7 +231,7 @@ void setDVec3Field(lua_State* L, const char* key, const glm::dvec3& v) {
                                          glm::vec3& inOut, std::string& err,
                                          bool allowUniformScalar = false) {
     const int absIdx = lua_absindex(L, tableIdx);
-    lua_getfield(L, absIdx, key);
+    rawGetField(L, absIdx, key);
     if (lua_isnil(L, -1)) {
         lua_pop(L, 1);
         return true;
@@ -155,8 +239,8 @@ void setDVec3Field(lua_State* L, const char* key, const glm::dvec3& v) {
     if (allowUniformScalar && lua_type(L, -1) == LUA_TNUMBER) {
         const double s = static_cast<double>(lua_tonumber(L, -1));
         lua_pop(L, 1);
-        if (!std::isfinite(s)) {
-            err = std::string("field '") + key + "' must be finite";
+        if (!isRepresentableFloat(s)) {
+            err = std::string("field '") + key + "' must be within finite float range";
             return false;
         }
         inOut = glm::vec3{static_cast<float>(s)};
@@ -171,15 +255,19 @@ void setDVec3Field(lua_State* L, const char* key, const glm::dvec3& v) {
                                           std::string& err, float minVal = -1e30f,
                                           float maxVal = 1e30f) {
     const int absIdx = lua_absindex(L, tableIdx);
-    lua_getfield(L, absIdx, key);
+    rawGetField(L, absIdx, key);
     if (lua_isnil(L, -1)) {
         lua_pop(L, 1);
         return true;
     }
-    int isNum = 0;
-    const double val = static_cast<double>(lua_tonumberx(L, -1, &isNum));
+    if (lua_type(L, -1) != LUA_TNUMBER) {
+        lua_pop(L, 1);
+        err = std::string("field '") + key + "' must be a finite number";
+        return false;
+    }
+    const double val = static_cast<double>(lua_tonumber(L, -1));
     lua_pop(L, 1);
-    if (isNum == 0 || !std::isfinite(val)) {
+    if (!isRepresentableFloat(val)) {
         err = std::string("field '") + key + "' must be a finite number";
         return false;
     }
@@ -195,13 +283,13 @@ void setDVec3Field(lua_State* L, const char* key, const glm::dvec3& v) {
                                          uint32_t& inOut, std::string& err, uint32_t minVal = 0u,
                                          uint32_t maxVal = std::numeric_limits<uint32_t>::max()) {
     const int absIdx = lua_absindex(L, tableIdx);
-    lua_getfield(L, absIdx, key);
+    rawGetField(L, absIdx, key);
     if (lua_isnil(L, -1)) {
         lua_pop(L, 1);
         return true;
     }
     int isInt = 0;
-    const lua_Integer val = lua_tointegerx(L, -1, &isInt);
+    const lua_Integer val = (lua_type(L, -1) == LUA_TNUMBER) ? lua_tointegerx(L, -1, &isInt) : 0;
     lua_pop(L, 1);
     if (isInt == 0 || val < static_cast<lua_Integer>(minVal) ||
         static_cast<uint64_t>(val) > static_cast<uint64_t>(maxVal)) {
@@ -217,13 +305,13 @@ void setDVec3Field(lua_State* L, const char* key, const glm::dvec3& v) {
                                            uint64_t& inOut, bool& wasSet, std::string& err) {
     wasSet = false;
     const int absIdx = lua_absindex(L, tableIdx);
-    lua_getfield(L, absIdx, key);
+    rawGetField(L, absIdx, key);
     if (lua_isnil(L, -1)) {
         lua_pop(L, 1);
         return true;
     }
     int isInt = 0;
-    const lua_Integer val = lua_tointegerx(L, -1, &isInt);
+    const lua_Integer val = (lua_type(L, -1) == LUA_TNUMBER) ? lua_tointegerx(L, -1, &isInt) : 0;
     lua_pop(L, 1);
     if (isInt == 0 || val <= 0) {
         err = std::string("field '") + key + "' must be a positive integer";
@@ -237,7 +325,7 @@ void setDVec3Field(lua_State* L, const char* key, const glm::dvec3& v) {
 [[nodiscard]] bool readOptionalBoolFieldStrict(lua_State* L, int tableIdx, const char* key,
                                                bool& inOut, std::string& err) {
     const int absIdx = lua_absindex(L, tableIdx);
-    lua_getfield(L, absIdx, key);
+    rawGetField(L, absIdx, key);
     if (lua_isnil(L, -1)) {
         lua_pop(L, 1);
         return true;
@@ -256,7 +344,7 @@ void setDVec3Field(lua_State* L, const char* key, const glm::dvec3& v) {
                                            std::string& inOut, bool& wasSet, std::string& err) {
     wasSet = false;
     const int absIdx = lua_absindex(L, tableIdx);
-    lua_getfield(L, absIdx, key);
+    rawGetField(L, absIdx, key);
     if (lua_isnil(L, -1)) {
         lua_pop(L, 1);
         return true;
@@ -341,25 +429,42 @@ void pushAabbTable(lua_State* L, const core::Aabb& box) {
     setVec3Field(L, "max", box.valid() ? box.max : glm::vec3{0.0f});
 }
 
-RsImage* pushNewImage(lua_State* L, uint32_t width, uint32_t height, std::vector<uint8_t> rgba8,
+RsImage* pushNewImage(lua_State* L, uint32_t width, uint32_t height, std::vector<uint8_t>& rgba8,
                       std::optional<render::ImageQualityStats> hdrStats = std::nullopt) {
+    const size_t approxKb = (rgba8.size() + 1023u) / 1024u;
     void* mem = lua_newuserdatauv(L, sizeof(RsImage), 0);
     auto* img = new (mem) RsImage{};
+    // Attach metatable immediately before moving heap buffers so GC always cleans up on any error.
+    luaL_setmetatable(L, kImageMetatableName);
+    img->alive = true;
     img->width = width;
     img->height = height;
     img->rgba8 = std::move(rgba8);
     img->hdrStats = std::move(hdrStats);
-    luaL_setmetatable(L, kImageMetatableName);
+    if (approxKb >= 64u) {
+        const int stepKb = static_cast<int>(std::min<size_t>(approxKb, 65536u));
+        lua_gc(L, LUA_GCSTEP, stepKb);
+    }
     return img;
 }
 
 RsImage* checkImageArg(lua_State* L, int idx) {
-    return static_cast<RsImage*>(luaL_checkudata(L, idx, kImageMetatableName));
+    auto* img = static_cast<RsImage*>(luaL_checkudata(L, idx, kImageMetatableName));
+    if (img == nullptr || !img->alive) {
+        luaL_error(L, "RsImage: attempted to access a finalized image");
+    }
+    return img;
 }
 
 int luaImageGc(lua_State* L) {
     auto* img = static_cast<RsImage*>(luaL_checkudata(L, 1, kImageMetatableName));
-    if (img != nullptr) {
+    if (img != nullptr && img->alive) {
+        img->alive = false;
+        img->width = 0;
+        img->height = 0;
+        img->rgba8.clear();
+        img->rgba8.shrink_to_fit();
+        img->hdrStats.reset();
         img->~RsImage();
     }
     return 0;
@@ -403,8 +508,8 @@ int luaImageSave(lua_State* L) {
     const RsImage* img = checkImageArg(L, 1);
     size_t pathLen = 0;
     const char* pathRaw = luaL_checklstring(L, 2, &pathLen);
-    if (pathLen == 0u) {
-        return luaL_argerror(L, 2, "output path cannot be empty");
+    if (pathLen == 0u || std::string_view{pathRaw, pathLen}.find('\0') != std::string_view::npos) {
+        return luaL_argerror(L, 2, "output path must be non-empty without embedded NUL bytes");
     }
 
     bool failed = false;
@@ -424,9 +529,6 @@ int luaImageSave(lua_State* L) {
             }
         } catch (const std::exception& ex) {
             err = std::string("RsImage:save failed: ") + ex.what();
-            failed = true;
-        } catch (...) {
-            err = "RsImage:save failed: unknown C++ exception";
             failed = true;
         }
         if (failed) {
@@ -453,9 +555,6 @@ int luaImageStats(lua_State* L) {
         } catch (const std::exception& ex) {
             err = std::string("RsImage:stats failed: ") + ex.what();
             failed = true;
-        } catch (...) {
-            err = "RsImage:stats failed: unknown C++ exception";
-            failed = true;
         }
         if (failed) {
             lua_pushlstring(L, err.data(), err.size());
@@ -470,8 +569,8 @@ int luaImageStats(lua_State* L) {
 int luaImageLoad(lua_State* L) {
     size_t pathLen = 0;
     const char* pathRaw = luaL_checklstring(L, 1, &pathLen);
-    if (pathLen == 0u) {
-        return luaL_argerror(L, 1, "image path cannot be empty");
+    if (pathLen == 0u || std::string_view{pathRaw, pathLen}.find('\0') != std::string_view::npos) {
+        return luaL_argerror(L, 1, "image path must be non-empty without embedded NUL bytes");
     }
 
     bool failed = false;
@@ -492,14 +591,11 @@ int luaImageLoad(lua_State* L) {
                     err = "rs.image.load: loaded image did not contain valid RGBA8 data";
                     failed = true;
                 } else {
-                    pushNewImage(L, tex.width, tex.height, std::move(tex.rgba8));
+                    pushNewImage(L, tex.width, tex.height, tex.rgba8);
                 }
             }
         } catch (const std::exception& ex) {
             err = std::string("rs.image.load failed: ") + ex.what();
-            failed = true;
-        } catch (...) {
-            err = "rs.image.load failed: unknown C++ exception";
             failed = true;
         }
         if (failed) {
@@ -519,32 +615,44 @@ int luaImageDiff(lua_State* L) {
         luaL_checktype(L, 3, LUA_TTABLE);
     }
     if (imgA->width != imgB->width || imgA->height != imgB->height) {
-        return luaL_error(L, "rs.image.diff: image dimensions mismatch (%ux%u vs %ux%u)",
-                          imgA->width, imgA->height, imgB->width, imgB->height);
+        return luaL_error(
+            L, "rs.image.diff: image dimensions mismatch (%Ix%I vs %Ix%I)",
+            static_cast<lua_Integer>(imgA->width), static_cast<lua_Integer>(imgA->height),
+            static_cast<lua_Integer>(imgB->width), static_cast<lua_Integer>(imgB->height));
     }
     if (imgA->width == 0u || imgA->height == 0u) {
         return luaL_error(L, "rs.image.diff: cannot diff empty images");
     }
 
+    int returnCount = 2;
     bool failed = false;
     {
         std::string err;
         try {
             float amplify = 8.0f;
+            bool generateHeatmap = true;
             std::string outputPathStr;
             bool hasOutputPath = false;
 
             if (!lua_isnoneornil(L, 3)) {
                 if (!readOptionalFloatField(L, 3, "amplify", amplify, err, 0.0f, 1024.0f) ||
+                    !readOptionalBoolFieldStrict(L, 3, "heatmap", generateHeatmap, err) ||
                     !readOptionalStringField(L, 3, "output", outputPathStr, hasOutputPath, err)) {
                     failed = true;
                 }
             }
+            if (!failed && hasOutputPath && !validateLuaPathString(outputPathStr, err, "output")) {
+                failed = true;
+            }
+            if (!failed && hasOutputPath) {
+                generateHeatmap = true;
+            }
 
             if (!failed) {
                 std::vector<uint8_t> heatmapRgba8;
-                const render::ImageDiffStats diff = render::computeRgba8Diff(
-                    imgA->rgba8, imgB->rgba8, imgA->width, imgA->height, amplify, &heatmapRgba8);
+                const render::ImageDiffStats diff =
+                    render::computeRgba8Diff(imgA->rgba8, imgB->rgba8, imgA->width, imgA->height,
+                                             amplify, generateHeatmap ? &heatmapRgba8 : nullptr);
 
                 if (hasOutputPath && !outputPathStr.empty()) {
                     const std::filesystem::path outPath = io::utf8ToPathSafe(outputPathStr);
@@ -572,14 +680,16 @@ int luaImageDiff(lua_State* L) {
                     setIntField(L, "differentPixels",
                                 static_cast<lua_Integer>(diff.differentPixels));
 
-                    pushNewImage(L, imgA->width, imgA->height, std::move(heatmapRgba8));
+                    if (generateHeatmap) {
+                        pushNewImage(L, imgA->width, imgA->height, heatmapRgba8);
+                        returnCount = 2;
+                    } else {
+                        returnCount = 1;
+                    }
                 }
             }
         } catch (const std::exception& ex) {
             err = std::string("rs.image.diff failed: ") + ex.what();
-            failed = true;
-        } catch (...) {
-            err = "rs.image.diff failed: unknown C++ exception";
             failed = true;
         }
         if (failed) {
@@ -589,7 +699,7 @@ int luaImageDiff(lua_State* L) {
     if (failed) {
         return lua_error(L);
     }
-    return 2;
+    return returnCount;
 }
 
 int luaTracebackHandler(lua_State* L) {
@@ -611,6 +721,8 @@ struct LuaEngine::Impl {
     lua_State* L = nullptr;
     lua_State* co = nullptr;
     int coroutineRef = LUA_NOREF;
+    SceneMutatedFn onSceneMutated;
+    SceneReplacedFn onSceneReplaced;
 
     explicit Impl(scene::Scene& targetScene) : scene(targetScene) {
         L = luaL_newstate();
@@ -630,7 +742,26 @@ struct LuaEngine::Impl {
         }
     }
 
+    void notifySceneMutated() {
+        if (onSceneMutated) {
+            onSceneMutated();
+        }
+    }
+
+    void notifySceneReplaced(const std::optional<std::filesystem::path>& newPath = std::nullopt) {
+        if (onSceneReplaced) {
+            onSceneReplaced(newPath);
+        } else if (onSceneMutated) {
+            onSceneMutated();
+        }
+    }
+
     void clearCoroutine() noexcept {
+        if (L != nullptr && co != nullptr) {
+            // Explicitly close Lua 5.4 to-be-closed (<close>) variables on suspended/errored
+            // threads
+            (void)lua_closethread(co, L);
+        }
         if (L != nullptr && coroutineRef != LUA_NOREF) {
             luaL_unref(L, LUA_REGISTRYINDEX, coroutineRef);
         }
@@ -644,6 +775,9 @@ struct LuaEngine::Impl {
 
     void registerImageMetatable() {
         if (luaL_newmetatable(L, kImageMetatableName) != 0) {
+            lua_pushstring(L, kImageMetatableName);
+            lua_setfield(L, -2, "__metatable");
+
             lua_pushcfunction(L, &luaImageGc);
             lua_setfield(L, -2, "__gc");
 
@@ -672,11 +806,9 @@ struct LuaEngine::Impl {
             std::string err;
             try {
                 self->scene = scene::Scene::createDefaultScene();
+                self->notifySceneReplaced(std::nullopt);
             } catch (const std::exception& ex) {
                 err = std::string("rs.scene.reset: ") + ex.what();
-                failed = true;
-            } catch (...) {
-                err = "rs.scene.reset: unknown C++ exception";
                 failed = true;
             }
             if (failed) {
@@ -696,11 +828,9 @@ struct LuaEngine::Impl {
             std::string err;
             try {
                 self->scene = scene::Scene{};
+                self->notifySceneReplaced(std::nullopt);
             } catch (const std::exception& ex) {
                 err = std::string("rs.scene.clear: ") + ex.what();
-                failed = true;
-            } catch (...) {
-                err = "rs.scene.clear: unknown C++ exception";
                 failed = true;
             }
             if (failed) {
@@ -717,8 +847,8 @@ struct LuaEngine::Impl {
         auto* self = fromUpvalue(L);
         size_t len = 0;
         const char* raw = luaL_checklstring(L, 1, &len);
-        if (len == 0u) {
-            return luaL_argerror(L, 1, "scene path cannot be empty");
+        if (len == 0u || std::string_view{raw, len}.find('\0') != std::string_view::npos) {
+            return luaL_argerror(L, 1, "scene path must be non-empty without embedded NUL bytes");
         }
 
         bool failed = false;
@@ -732,12 +862,10 @@ struct LuaEngine::Impl {
                     failed = true;
                 } else {
                     self->scene = std::move(res.value());
+                    self->notifySceneReplaced(p);
                 }
             } catch (const std::exception& ex) {
                 err = std::string("rs.scene.load: ") + ex.what();
-                failed = true;
-            } catch (...) {
-                err = "rs.scene.load: unknown C++ exception";
                 failed = true;
             }
             if (failed) {
@@ -754,8 +882,8 @@ struct LuaEngine::Impl {
         auto* self = fromUpvalue(L);
         size_t len = 0;
         const char* raw = luaL_checklstring(L, 1, &len);
-        if (len == 0u) {
-            return luaL_argerror(L, 1, "scene path cannot be empty");
+        if (len == 0u || std::string_view{raw, len}.find('\0') != std::string_view::npos) {
+            return luaL_argerror(L, 1, "scene path must be non-empty without embedded NUL bytes");
         }
 
         bool failed = false;
@@ -775,9 +903,6 @@ struct LuaEngine::Impl {
             } catch (const std::exception& ex) {
                 err = std::string("rs.scene.save: ") + ex.what();
                 failed = true;
-            } catch (...) {
-                err = "rs.scene.save: unknown C++ exception";
-                failed = true;
             }
             if (failed) {
                 lua_pushlstring(L, err.data(), err.size());
@@ -793,8 +918,8 @@ struct LuaEngine::Impl {
         auto* self = fromUpvalue(L);
         size_t len = 0;
         const char* raw = luaL_checklstring(L, 1, &len);
-        if (len == 0u) {
-            return luaL_argerror(L, 1, "model path cannot be empty");
+        if (len == 0u || std::string_view{raw, len}.find('\0') != std::string_view::npos) {
+            return luaL_argerror(L, 1, "model path must be non-empty without embedded NUL bytes");
         }
         if (!lua_isnoneornil(L, 2)) {
             luaL_checktype(L, 2, LUA_TTABLE);
@@ -823,6 +948,7 @@ struct LuaEngine::Impl {
                         err = "rs.scene.importModel failed: " + res.error();
                         failed = true;
                     } else {
+                        self->notifySceneMutated();
                         const io::MeshImportSummary& s = res.value();
                         lua_newtable(L);
 
@@ -869,9 +995,6 @@ struct LuaEngine::Impl {
             } catch (const std::exception& ex) {
                 err = std::string("rs.scene.importModel: ") + ex.what();
                 failed = true;
-            } catch (...) {
-                err = "rs.scene.importModel: unknown C++ exception";
-                failed = true;
             }
             if (failed) {
                 lua_pushlstring(L, err.data(), err.size());
@@ -887,8 +1010,8 @@ struct LuaEngine::Impl {
         auto* self = fromUpvalue(L);
         size_t len = 0;
         const char* raw = luaL_checklstring(L, 1, &len);
-        if (len == 0u) {
-            return luaL_argerror(L, 1, "HDRI path cannot be empty");
+        if (len == 0u || std::string_view{raw, len}.find('\0') != std::string_view::npos) {
+            return luaL_argerror(L, 1, "HDRI path must be non-empty without embedded NUL bytes");
         }
 
         bool failed = false;
@@ -903,13 +1026,11 @@ struct LuaEngine::Impl {
                 } else {
                     const core::TextureId texId = self->scene.addTexture(std::move(texRes.value()));
                     self->scene.renderSettings().environmentTextureId = texId;
+                    self->notifySceneMutated();
                     lua_pushinteger(L, static_cast<lua_Integer>(texId.value));
                 }
             } catch (const std::exception& ex) {
                 err = std::string("rs.scene.loadHdri: ") + ex.what();
-                failed = true;
-            } catch (...) {
-                err = "rs.scene.loadHdri: unknown C++ exception";
                 failed = true;
             }
             if (failed) {
@@ -968,13 +1089,11 @@ struct LuaEngine::Impl {
                 }
                 if (!failed) {
                     const core::MaterialId id = self->scene.addMaterial(std::move(mat));
+                    self->notifySceneMutated();
                     lua_pushinteger(L, static_cast<lua_Integer>(id.value));
                 }
             } catch (const std::exception& ex) {
                 err = std::string("rs.scene.addMaterial: ") + ex.what();
-                failed = true;
-            } catch (...) {
-                err = "rs.scene.addMaterial: unknown C++ exception";
                 failed = true;
             }
             if (failed) {
@@ -1040,14 +1159,12 @@ struct LuaEngine::Impl {
                         if (auto* obj = self->scene.findObject(id)) {
                             obj->visible = visible;
                         }
+                        self->notifySceneMutated();
                         lua_pushinteger(L, static_cast<lua_Integer>(id.value));
                     }
                 }
             } catch (const std::exception& ex) {
                 err = std::string("rs.scene.addObject: ") + ex.what();
-                failed = true;
-            } catch (...) {
-                err = "rs.scene.addObject: unknown C++ exception";
                 failed = true;
             }
             if (failed) {
@@ -1072,13 +1189,13 @@ struct LuaEngine::Impl {
         {
             std::string err;
             try {
-                scene::SceneObject* obj =
+                const scene::SceneObject* existing =
                     self->scene.findObject(core::ObjectId{static_cast<uint64_t>(idArg)});
-                if (obj == nullptr) {
+                if (existing == nullptr) {
                     err = "rs.scene.updateObject: no object with id " + std::to_string(idArg);
                     failed = true;
                 } else {
-                    scene::SceneObject patched = *obj;
+                    scene::SceneObject patched = *existing;
                     bool nameSet = false;
                     uint64_t matIdRaw = 0;
                     bool matIdSet = false;
@@ -1103,14 +1220,21 @@ struct LuaEngine::Impl {
                         }
                     }
                     if (!failed) {
-                        *obj = std::move(patched);
+                        // Re-acquire pointer right before commit so no stale vector pointer exists
+                        scene::SceneObject* target =
+                            self->scene.findObject(core::ObjectId{static_cast<uint64_t>(idArg)});
+                        if (target == nullptr) {
+                            err = "rs.scene.updateObject: object " + std::to_string(idArg) +
+                                  " no longer exists";
+                            failed = true;
+                        } else {
+                            *target = std::move(patched);
+                            self->notifySceneMutated();
+                        }
                     }
                 }
             } catch (const std::exception& ex) {
                 err = std::string("rs.scene.updateObject: ") + ex.what();
-                failed = true;
-            } catch (...) {
-                err = "rs.scene.updateObject: unknown C++ exception";
                 failed = true;
             }
             if (failed) {
@@ -1130,6 +1254,9 @@ struct LuaEngine::Impl {
             return luaL_argerror(L, 1, "object id must be a positive integer");
         }
         const bool removed = self->scene.removeObject(core::ObjectId{static_cast<uint64_t>(idArg)});
+        if (removed) {
+            self->notifySceneMutated();
+        }
         lua_pushboolean(L, removed ? 1 : 0);
         return 1;
     }
@@ -1216,14 +1343,12 @@ struct LuaEngine::Impl {
                             light->doubleSided = doubleSided;
                             light->enabled = enabled;
                         }
+                        self->notifySceneMutated();
                         lua_pushinteger(L, static_cast<lua_Integer>(id.value));
                     }
                 }
             } catch (const std::exception& ex) {
                 err = std::string("rs.scene.addLight: ") + ex.what();
-                failed = true;
-            } catch (...) {
-                err = "rs.scene.addLight: unknown C++ exception";
                 failed = true;
             }
             if (failed) {
@@ -1243,6 +1368,9 @@ struct LuaEngine::Impl {
             return luaL_argerror(L, 1, "light id must be a positive integer");
         }
         const bool removed = self->scene.removeLight(core::LightId{static_cast<uint64_t>(idArg)});
+        if (removed) {
+            self->notifySceneMutated();
+        }
         lua_pushboolean(L, removed ? 1 : 0);
         return 1;
     }
@@ -1325,9 +1453,6 @@ struct LuaEngine::Impl {
             } catch (const std::exception& ex) {
                 err = std::string("rs.scene.health: ") + ex.what();
                 failed = true;
-            } catch (...) {
-                err = "rs.scene.health: unknown C++ exception";
-                failed = true;
             }
             if (failed) {
                 lua_pushlstring(L, err.data(), err.size());
@@ -1396,18 +1521,20 @@ struct LuaEngine::Impl {
                     err = "rs.camera.set: farPlane must be greater than nearPlane";
                     failed = true;
                 }
+                if (!failed && glm::length(cam.target - cam.position) < 1e-6f) {
+                    err = "rs.camera.set: position and target cannot coincide";
+                    failed = true;
+                }
                 if (!failed && glm::length(cam.up) < 1e-6f) {
                     err = "rs.camera.set: up vector cannot be zero-length";
                     failed = true;
                 }
                 if (!failed) {
                     self->scene.renderCamera() = cam;
+                    self->notifySceneMutated();
                 }
             } catch (const std::exception& ex) {
                 err = std::string("rs.camera.set: ") + ex.what();
-                failed = true;
-            } catch (...) {
-                err = "rs.camera.set: unknown C++ exception";
                 failed = true;
             }
             if (failed) {
@@ -1450,12 +1577,10 @@ struct LuaEngine::Impl {
                     cam.position = pos;
                     cam.target = target;
                     cam.up = glm::normalize(up);
+                    self->notifySceneMutated();
                 }
             } catch (const std::exception& ex) {
                 err = std::string("rs.camera.lookAt: ") + ex.what();
-                failed = true;
-            } catch (...) {
-                err = "rs.camera.lookAt: unknown C++ exception";
                 failed = true;
             }
             if (failed) {
@@ -1471,14 +1596,29 @@ struct LuaEngine::Impl {
     // ==================== rs.render ====================
 
     static int luaRenderEngines(lua_State* L) {
-        const auto engines = render::availableRenderEngines();
-        lua_createtable(L, static_cast<int>(engines.size()), 0);
-        for (size_t i = 0; i < engines.size(); ++i) {
-            lua_newtable(L);
-            setStringField(L, "id", engines[i].id);
-            setStringField(L, "displayName", engines[i].displayName);
-            setStringField(L, "details", engines[i].details);
-            lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1u));
+        bool failed = false;
+        {
+            std::string err;
+            try {
+                const auto engines = render::availableRenderEngines();
+                lua_createtable(L, static_cast<int>(engines.size()), 0);
+                for (size_t i = 0; i < engines.size(); ++i) {
+                    lua_newtable(L);
+                    setStringField(L, "id", engines[i].id);
+                    setStringField(L, "displayName", engines[i].displayName);
+                    setStringField(L, "details", engines[i].details);
+                    lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1u));
+                }
+            } catch (const std::exception& ex) {
+                err = std::string("rs.render.engines: ") + ex.what();
+                failed = true;
+            }
+            if (failed) {
+                lua_pushlstring(L, err.data(), err.size());
+            }
+        }
+        if (failed) {
+            return lua_error(L);
         }
         return 1;
     }
@@ -1522,7 +1662,7 @@ struct LuaEngine::Impl {
                         !readOptionalUintField(L, 1, "samples", cfg.samplesPerPixel, err, 1u,
                                                16384u) ||
                         !readOptionalUintField(L, 1, "bounces", cfg.pathTracerBounces, err, 1u,
-                                               64u) ||
+                                               32u) ||
                         !readOptionalUintField(L, 1, "maxDepth", cfg.maxDepth, err, 1u, 32u) ||
                         !readOptionalBoolFieldStrict(L, 1, "denoise", cfg.enableDenoise, err) ||
                         !readOptionalFloatField(L, 1, "denoiseStrength", cfg.denoiseStrength, err,
@@ -1548,7 +1688,15 @@ struct LuaEngine::Impl {
                     }
                 }
 
+                if (!failed && hasOutputPath &&
+                    !validateLuaPathString(outputPathStr, err, "output")) {
+                    failed = true;
+                }
+
                 if (!failed) {
+                    // Declare Framebuffer BEFORE IRenderEngine so reverse destruction joins worker
+                    // threads before releasing framebuffer memory even during unwinding.
+                    scene::Framebuffer fb;
                     auto engineRes = render::createRenderEngine(engineId);
                     if (engineRes.isErr()) {
                         err = "rs.render.render: " + engineRes.error();
@@ -1556,7 +1704,6 @@ struct LuaEngine::Impl {
                     } else {
                         auto engine = std::move(engineRes.value());
                         auto snapshot = render::SceneSnapshot::buildFromScene(self->scene);
-                        scene::Framebuffer fb;
                         const auto startRes = engine->startRender(snapshot, cfg, fb);
                         if (startRes.isErr()) {
                             err = "rs.render.render failed to start: " + startRes.error();
@@ -1597,7 +1744,7 @@ struct LuaEngine::Impl {
                                     if (!failed) {
                                         const render::ImageQualityStats hdrStats =
                                             render::computeFramebufferStats(fb);
-                                        pushNewImage(L, outW, outH, std::move(rgba8), hdrStats);
+                                        pushNewImage(L, outW, outH, rgba8, hdrStats);
 
                                         lua_newtable(L);
                                         setStringField(L, "engine", engineId);
@@ -1624,9 +1771,6 @@ struct LuaEngine::Impl {
                 }
             } catch (const std::exception& ex) {
                 err = std::string("rs.render.render: ") + ex.what();
-                failed = true;
-            } catch (...) {
-                err = "rs.render.render: unknown C++ exception";
                 failed = true;
             }
             if (failed) {
@@ -1676,6 +1820,11 @@ struct LuaEngine::Impl {
                         }
                     }
 
+                    if (!failed && hasOutputPath &&
+                        !validateLuaPathString(outputPathStr, err, "output")) {
+                        failed = true;
+                    }
+
                     if (!failed) {
                         scene::Framebuffer fb;
                         render::renderDiagnosticAov(self->scene, cfg, mode, fb);
@@ -1701,16 +1850,13 @@ struct LuaEngine::Impl {
                                 }
                             }
                             if (!failed) {
-                                pushNewImage(L, outW, outH, std::move(rgba8));
+                                pushNewImage(L, outW, outH, rgba8);
                             }
                         }
                     }
                 }
             } catch (const std::exception& ex) {
                 err = std::string("rs.render.aov: ") + ex.what();
-                failed = true;
-            } catch (...) {
-                err = "rs.render.aov: unknown C++ exception";
                 failed = true;
             }
             if (failed) {
@@ -1749,7 +1895,7 @@ struct LuaEngine::Impl {
                         !readOptionalUintField(L, 3, "sampleIndex", sampleIndex, err, 0u,
                                                1'000'000u) ||
                         !readOptionalUintField(L, 3, "bounces", cfg.pathTracerBounces, err, 1u,
-                                               64u) ||
+                                               32u) ||
                         !readOptionalBoolFieldStrict(L, 3, "nee", cfg.enableNextEventEstimation,
                                                      err)) {
                         failed = true;
@@ -1808,9 +1954,6 @@ struct LuaEngine::Impl {
             } catch (const std::exception& ex) {
                 err = std::string("rs.render.tracePixel: ") + ex.what();
                 failed = true;
-            } catch (...) {
-                err = "rs.render.tracePixel: unknown C++ exception";
-                failed = true;
             }
             if (failed) {
                 lua_pushlstring(L, err.data(), err.size());
@@ -1829,7 +1972,23 @@ struct LuaEngine::Impl {
         const char* msgRaw = luaL_checklstring(L, 1, &msgLen);
         size_t catLen = 0;
         const char* catRaw = luaL_optlstring(L, 2, "Lua", &catLen);
-        core::logMessage(level, std::string_view{catRaw, catLen}, std::string_view{msgRaw, msgLen});
+        bool failed = false;
+        {
+            std::string err;
+            try {
+                core::logMessage(level, std::string_view{catRaw, catLen},
+                                 std::string_view{msgRaw, msgLen});
+            } catch (const std::exception& ex) {
+                err = std::string("rs.log: ") + ex.what();
+                failed = true;
+            }
+            if (failed) {
+                lua_pushlstring(L, err.data(), err.size());
+            }
+        }
+        if (failed) {
+            return lua_error(L);
+        }
         return 0;
     }
 
@@ -1850,16 +2009,31 @@ struct LuaEngine::Impl {
     }
 
     static int luaLogEntries(lua_State* L) {
-        const auto entries = core::capturedLogEntries();
-        lua_createtable(L, static_cast<int>(entries.size()), 0);
-        for (size_t i = 0; i < entries.size(); ++i) {
-            const core::LogEntry& e = entries[i];
-            lua_newtable(L);
-            setIntField(L, "timestampMs", static_cast<lua_Integer>(e.timestampMs));
-            setStringField(L, "level", core::logLevelName(e.level));
-            setStringField(L, "category", e.category);
-            setStringField(L, "message", e.message);
-            lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1u));
+        bool failed = false;
+        {
+            std::string err;
+            try {
+                const auto entries = core::capturedLogEntries();
+                lua_createtable(L, static_cast<int>(entries.size()), 0);
+                for (size_t i = 0; i < entries.size(); ++i) {
+                    const core::LogEntry& e = entries[i];
+                    lua_newtable(L);
+                    setIntField(L, "timestampMs", static_cast<lua_Integer>(e.timestampMs));
+                    setStringField(L, "level", core::logLevelName(e.level));
+                    setStringField(L, "category", e.category);
+                    setStringField(L, "message", e.message);
+                    lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1u));
+                }
+            } catch (const std::exception& ex) {
+                err = std::string("rs.log.entries: ") + ex.what();
+                failed = true;
+            }
+            if (failed) {
+                lua_pushlstring(L, err.data(), err.size());
+            }
+        }
+        if (failed) {
+            return lua_error(L);
         }
         return 1;
     }
@@ -1977,12 +2151,25 @@ void LuaEngine::registerExtension(ExternalModuleFn registrar) {
     }
 }
 
+void LuaEngine::setSceneCallbacks(SceneMutatedFn onMutated, SceneReplacedFn onReplaced) {
+    if (m_impl) {
+        m_impl->onSceneMutated = std::move(onMutated);
+        m_impl->onSceneReplaced = std::move(onReplaced);
+    }
+}
+
 core::Result<void> LuaEngine::runFile(const std::filesystem::path& path) {
     if (!m_impl || m_impl->L == nullptr) {
         return core::Result<void>::err("LuaEngine is not initialized");
     }
-    const std::string utf8Path = io::pathToUtf8Safe(path);
-    const int loadStatus = luaL_loadfile(m_impl->L, utf8Path.c_str());
+    auto textRes = readScriptFileText(path);
+    if (textRes.isErr()) {
+        return core::Result<void>::err(textRes.error());
+    }
+    const std::string& code = textRes.value();
+    const std::string chunkName = "@" + io::pathToUtf8Safe(path);
+    const int loadStatus =
+        luaL_loadbufferx(m_impl->L, code.data(), code.size(), chunkName.c_str(), "t");
     if (loadStatus != LUA_OK) {
         std::string err = lua_isstring(m_impl->L, -1) ? std::string(lua_tostring(m_impl->L, -1))
                                                       : std::string("Failed to load Lua file");
@@ -2014,14 +2201,21 @@ core::Result<void> LuaEngine::startCoroutineFile(const std::filesystem::path& pa
     }
     m_impl->clearCoroutine();
 
+    auto textRes = readScriptFileText(path);
+    if (textRes.isErr()) {
+        return core::Result<void>::err(textRes.error());
+    }
+    const std::string& code = textRes.value();
+    const std::string chunkName = "@" + io::pathToUtf8Safe(path);
+
     lua_State* co = lua_newthread(m_impl->L);
     const int ref = luaL_ref(m_impl->L, LUA_REGISTRYINDEX);
-    const std::string utf8Path = io::pathToUtf8Safe(path);
-    const int loadStatus = luaL_loadfile(co, utf8Path.c_str());
+    const int loadStatus = luaL_loadbufferx(co, code.data(), code.size(), chunkName.c_str(), "t");
     if (loadStatus != LUA_OK) {
         std::string err = lua_isstring(co, -1) ? std::string(lua_tostring(co, -1))
                                                : std::string("Failed to load Lua script file");
         lua_pop(co, 1);
+        (void)lua_closethread(co, m_impl->L);
         luaL_unref(m_impl->L, LUA_REGISTRYINDEX, ref);
         return core::Result<void>::err(std::move(err));
     }
@@ -2064,6 +2258,10 @@ LuaEngine::CoroutineStepStatus LuaEngine::resumeCoroutine(std::string& outError)
 
 bool LuaEngine::isCoroutineActive() const noexcept {
     return m_impl && m_impl->co != nullptr;
+}
+
+lua_State* LuaEngine::activeCoroutine() noexcept {
+    return m_impl ? m_impl->co : nullptr;
 }
 
 lua_State* LuaEngine::rawState() noexcept {
