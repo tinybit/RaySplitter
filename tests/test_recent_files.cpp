@@ -106,3 +106,45 @@ TEST_CASE("RecentFiles::displayLabel disambiguates duplicate filenames using par
     REQUIRE(rs::io::RecentFiles::displayLabel(entries[1], entries) == "demo.scene.json  (v2)");
     REQUIRE(rs::io::RecentFiles::displayLabel(entries[2], entries) == "unique.scene.json");
 }
+
+TEST_CASE("Audit Wave 2: RecentFiles version validation, multi-level disambiguation, and MRU merge",
+          "[io][recent][audit]") {
+    const std::filesystem::path dir = makeTempDir("recent_audit");
+    const std::filesystem::path storePath = dir / "recent_files.json";
+
+    // Unsupported schema version must fail cleanly.
+    {
+        std::ofstream out(storePath, std::ios::binary | std::ios::trunc);
+        out << R"({"version": 99, "recentFiles": []})";
+    }
+    rs::io::RecentFiles rf(10);
+    CHECK(rf.loadFromFile(storePath).isErr());
+
+    // Multi-level parent disambiguation when immediate parent folders share the same name.
+    const std::vector<std::filesystem::path> colliding = {
+        std::filesystem::path("/work/projA/scenes/main.raysplitter"),
+        std::filesystem::path("/work/projB/scenes/main.raysplitter"),
+    };
+    CHECK(rs::io::RecentFiles::displayLabel(colliding[0], colliding) ==
+          "main.raysplitter  (projA/scenes)");
+    CHECK(rs::io::RecentFiles::displayLabel(colliding[1], colliding) ==
+          "main.raysplitter  (projB/scenes)");
+
+    // Multi-instance merge preserves entries written by another instance.
+    rs::io::RecentFiles instA(10);
+    instA.add(dir / "a.raysplitter");
+    REQUIRE(instA.saveToFile(storePath).isOk());
+
+    rs::io::RecentFiles instB(10);
+    instB.add(dir / "b.raysplitter");
+    REQUIRE(instB.saveToFile(storePath).isOk());
+
+    rs::io::RecentFiles reloaded(10);
+    REQUIRE(reloaded.loadFromFile(storePath).isOk());
+    CHECK(reloaded.size() == 2u);
+    CHECK(reloaded.entries()[0].filename() == "b.raysplitter");
+    CHECK(reloaded.entries()[1].filename() == "a.raysplitter");
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}

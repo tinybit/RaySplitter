@@ -820,3 +820,161 @@ TEST_CASE("Mesh and texture loaders reject invalid paths and corrupt data cleanl
     writeMultiMaterialObjFixture(tmp.dir, objPath);
     REQUIRE(rs::io::loadSubmeshFromFile(objPath, 99u).isErr());
 }
+
+TEST_CASE("Audit Wave 2: mesh_import security, UTF-8/JSON escaping, sparse accessors, glTF "
+          "defaults, vertex compaction, and atomic rollback",
+          "[io][mesh_import][audit]") {
+    TempDirGuard tmp("wave2_mesh_audit");
+
+    SECTION("C2-003 & C2-008: Latin-1 MTL name sanitized to valid UTF-8 and traversal blocked") {
+        // Latin-1 byte 0xE9 ('é') in material name + path traversal map_Kd ../secret.png
+        const std::string mtlText = "newmtl M\xE9tal\n"
+                                    "Kd 0.0 0.0 0.0\n"
+                                    "map_Kd ../secret.png\n";
+        writeTextFile(tmp.dir / "latin1.mtl", mtlText);
+        writeTextFile(tmp.dir / "latin1.obj", "mtllib latin1.mtl\n"
+                                              "v 0 0 0\nv 1 0 0\nv 0 1 0\n"
+                                              "usemtl M\xE9tal\n"
+                                              "f 1 2 3\n");
+
+        rs::scene::Scene scene;
+        const auto res = rs::io::importModelIntoScene(tmp.dir / "latin1.obj", scene);
+        REQUIRE(res.isOk());
+        // Serializing to JSON must NOT throw nlohmann::json::type_error.316!
+        const auto jsonRes = rs::io::serializeSceneToJson(scene);
+        REQUIRE(jsonRes.isOk());
+        // Traversal map_Kd must be rejected (no texture loaded).
+        CHECK(res.value().addedTextures.empty());
+        // Explicit Kd 0 0 0 must NOT be overwritten to white.
+        const auto* mat = scene.findMaterial(res.value().addedMaterials.front());
+        REQUIRE(mat != nullptr);
+        CHECK(mat->albedo.r == Catch::Approx(0.0f));
+    }
+
+    SECTION("C2-001, C2-005, C2-017, C2-023, C2-028, C2-029: glTF bounds, Draco rejection, "
+            "sparse indices, flat normals, omitted PBR defaults, compaction, and atomic rollback") {
+        // 1. Unsupported required extension (Draco) must fail and leave scene untouched (C2-017,
+        // C2-028).
+        const std::filesystem::path dracoPath = tmp.dir / "draco.gltf";
+        writeTextFile(dracoPath, R"({
+            "asset": { "version": "2.0" },
+            "extensionsRequired": ["KHR_draco_mesh_compression"]
+        })");
+        rs::scene::Scene untouched;
+        const size_t origObjCount = untouched.objects().size();
+        CHECK(rs::io::importModelIntoScene(dracoPath, untouched).isErr());
+        CHECK(untouched.objects().size() == origObjCount);
+
+        // 2. Overflowing accessor stride * count must fail pre-validation cleanly (C2-001).
+        const std::filesystem::path overflowPath = tmp.dir / "overflow.gltf";
+        writeTextFile(overflowPath, R"({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 64 }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 64, "byteStride": 16 }],
+            "accessors": [{
+                "bufferView": 0, "componentType": 5126, "count": 500000000, "type": "VEC3"
+            }]
+        })");
+        CHECK(rs::io::importModelIntoScene(overflowPath, untouched).isErr());
+
+        // 3. Multi-primitive glTF sharing 6-vertex buffer, missing NORMAL -> flat normals,
+        //    omitted pbrMetallicRoughness -> glTF defaults (1,1,1), m=1, r=1, escaped JSON name,
+        //    and vertex compaction per primitive!
+        std::vector<uint8_t> bin;
+        const std::array<float, 18> pos = {
+            // Prim 0 triangle (indices 0,1,2) on z = 0 (+Z normal)
+            0.0f,
+            0.0f,
+            0.0f,
+            1.0f,
+            0.0f,
+            0.0f,
+            0.0f,
+            1.0f,
+            0.0f,
+            // Prim 1 triangle (indices 3,4,5) on y = 0 (+Y normal)
+            0.0f,
+            0.0f,
+            0.0f,
+            0.0f,
+            0.0f,
+            1.0f,
+            1.0f,
+            0.0f,
+            0.0f,
+        };
+        const std::array<uint16_t, 3> idx0 = {0, 1, 2};
+        const std::array<uint16_t, 3> idx1 = {3, 4, 5};
+        const size_t posOff = bin.size();
+        appendBytes(bin, pos.data(), sizeof(pos));
+        const size_t idx0Off = bin.size();
+        appendBytes(bin, idx0.data(), sizeof(idx0));
+        while (bin.size() % 4u != 0u)
+            bin.push_back(0u);
+        const size_t idx1Off = bin.size();
+        appendBytes(bin, idx1.data(), sizeof(idx1));
+        while (bin.size() % 4u != 0u)
+            bin.push_back(0u);
+        writeBinaryFile(tmp.dir / "shared.bin", bin);
+
+        nlohmann::json gltf = {
+            {"asset", {{"version", "2.0"}}},
+            {"scene", 0},
+            {"scenes", nlohmann::json::array({{{"nodes", {0}}}})},
+            {"nodes", nlohmann::json::array({{{"name", "Node \"Quoted\" \\ Slash"}, {"mesh", 0}}})},
+            {"meshes",
+             nlohmann::json::array(
+                 {{{"name", "SharedMesh"},
+                   {"primitives",
+                    nlohmann::json::array({
+                        {{"attributes", {{"POSITION", 0}}}, {"indices", 1}, {"material", 0}},
+                        {{"attributes", {{"POSITION", 0}}}, {"indices", 2}, {"material", 0}},
+                    })}}})},
+            {"materials", nlohmann::json::array({{{"name", "DefaultPbrMat"}}})},
+            {"buffers",
+             nlohmann::json::array({{{"uri", "shared.bin"}, {"byteLength", bin.size()}}})},
+            {"bufferViews",
+             nlohmann::json::array({
+                 {{"buffer", 0}, {"byteOffset", posOff}, {"byteLength", sizeof(pos)}},
+                 {{"buffer", 0}, {"byteOffset", idx0Off}, {"byteLength", sizeof(idx0)}},
+                 {{"buffer", 0}, {"byteOffset", idx1Off}, {"byteLength", sizeof(idx1)}},
+             })},
+            {"accessors",
+             nlohmann::json::array({
+                 {{"bufferView", 0}, {"componentType", 5126}, {"count", 6}, {"type", "VEC3"}},
+                 {{"bufferView", 1}, {"componentType", 5123}, {"count", 3}, {"type", "SCALAR"}},
+                 {{"bufferView", 2}, {"componentType", 5123}, {"count", 3}, {"type", "SCALAR"}},
+             })},
+        };
+        const std::filesystem::path sharedGltf = tmp.dir / "shared.gltf";
+        writeTextFile(sharedGltf, gltf.dump(2));
+
+        rs::scene::Scene loaded;
+        const auto res = rs::io::importModelIntoScene(sharedGltf, loaded);
+        REQUIRE(res.isOk());
+        REQUIRE(res.value().addedMeshes.size() == 2u);
+        REQUIRE(res.value().addedObjects.size() == 2u);
+
+        // Escaped JSON node name unescaped cleanly (C2-005).
+        const auto* obj0 = loaded.findObject(res.value().addedObjects[0]);
+        REQUIRE(obj0 != nullptr);
+        CHECK(obj0->name == "Node \"Quoted\" \\ Slash_0");
+
+        // Each primitive compacted to 3 vertices, not 6 (C2-029), with flat face normal (C2-023a).
+        const auto mesh0 = loaded.findMesh(res.value().addedMeshes[0]);
+        const auto mesh1 = loaded.findMesh(res.value().addedMeshes[1]);
+        REQUIRE(mesh0 != nullptr);
+        REQUIRE(mesh1 != nullptr);
+        CHECK(mesh0->vertexCount() == 3u);
+        CHECK(mesh1->vertexCount() == 3u);
+        CHECK(mesh0->normals[0].z == Catch::Approx(1.0f).margin(1e-4f));
+        CHECK(mesh1->normals[0].y == Catch::Approx(1.0f).margin(1e-4f));
+
+        // Omitted pbrMetallicRoughness uses glTF 2.0 spec defaults (1,1,1), m=1, r=1 (C2-023b).
+        const auto* mat = loaded.findMaterial(res.value().addedMaterials[0]);
+        REQUIRE(mat != nullptr);
+        CHECK(mat->albedo.r == Catch::Approx(1.0f));
+        CHECK(mat->metallic == Catch::Approx(1.0f));
+        CHECK(mat->roughness == Catch::Approx(1.0f));
+    }
+}

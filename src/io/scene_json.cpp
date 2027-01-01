@@ -1,25 +1,62 @@
 #include "io/scene_json.hpp"
 
+#include "core/log.hpp"
+#include "io/io_utils.hpp"
 #include "io/mesh_import.hpp"
-#include "io/recent_files.hpp"
 #include "io/texture_io.hpp"
 
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#define STBI_WRITE_NO_STDIO
+
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Weverything"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wconversion"
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#pragma GCC diagnostic ignored "-Wimplicit-fallthrough"
+#pragma GCC diagnostic ignored "-Wtype-limits"
+#pragma GCC diagnostic ignored "-Wpedantic"
+#elif defined(_MSC_VER)
+#pragma warning(push, 0)
+#endif
+
+#include <stb_image_write.h>
+
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#elif defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 namespace rs::io {
 namespace {
@@ -27,6 +64,438 @@ namespace {
 using Json = nlohmann::json;
 
 constexpr std::string_view kAppName = "RaySplitter";
+constexpr uint32_t kMaxRenderThreadCount = 256u;
+constexpr uint32_t kRgbaChannels = 4u;
+constexpr uint32_t kHdrChannels = 3u;
+constexpr size_t kMaxEmbeddedTextureBytes = 64ull * 1024ull * 1024ull; // 64 MiB raw/encoded cap
+constexpr uint64_t kMaxDecodedTexturePixels =
+    static_cast<uint64_t>(kMaxImageDimension) * static_cast<uint64_t>(kMaxImageDimension);
+
+// -----------------------------------------------------------------------------
+// Base64 & Embedded Texture Payload Helpers (C2-002)
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] std::string encodeBase64(std::span<const uint8_t> bytes) {
+    static constexpr char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if (bytes.empty()) {
+        return {};
+    }
+
+    std::string out;
+    out.reserve(((bytes.size() + 2u) / 3u) * 4u);
+
+    size_t i = 0;
+    while (i + 3u <= bytes.size()) {
+        const uint32_t triple = (static_cast<uint32_t>(bytes[i + 0u]) << 16u) |
+                                (static_cast<uint32_t>(bytes[i + 1u]) << 8u) |
+                                static_cast<uint32_t>(bytes[i + 2u]);
+        out.push_back(kAlphabet[(triple >> 18u) & 0x3Fu]);
+        out.push_back(kAlphabet[(triple >> 12u) & 0x3Fu]);
+        out.push_back(kAlphabet[(triple >> 6u) & 0x3Fu]);
+        out.push_back(kAlphabet[triple & 0x3Fu]);
+        i += 3u;
+    }
+
+    const size_t rem = bytes.size() - i;
+    if (rem == 1u) {
+        const uint32_t v = static_cast<uint32_t>(bytes[i]) << 16u;
+        out.push_back(kAlphabet[(v >> 18u) & 0x3Fu]);
+        out.push_back(kAlphabet[(v >> 12u) & 0x3Fu]);
+        out.push_back('=');
+        out.push_back('=');
+    } else if (rem == 2u) {
+        const uint32_t v =
+            (static_cast<uint32_t>(bytes[i]) << 16u) | (static_cast<uint32_t>(bytes[i + 1u]) << 8u);
+        out.push_back(kAlphabet[(v >> 18u) & 0x3Fu]);
+        out.push_back(kAlphabet[(v >> 12u) & 0x3Fu]);
+        out.push_back(kAlphabet[(v >> 6u) & 0x3Fu]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+[[nodiscard]] core::Result<std::vector<uint8_t>>
+decodeBase64(std::string_view encoded, size_t maxDecodedBytes, std::string_view context) {
+    static constexpr auto kDecodeTable = []() constexpr {
+        std::array<int8_t, 256> table{};
+        for (auto& v : table) {
+            v = -1;
+        }
+        for (int i = 0; i < 26; ++i) {
+            table[static_cast<size_t>('A' + i)] = static_cast<int8_t>(i);
+            table[static_cast<size_t>('a' + i)] = static_cast<int8_t>(26 + i);
+        }
+        for (int i = 0; i < 10; ++i) {
+            table[static_cast<size_t>('0' + i)] = static_cast<int8_t>(52 + i);
+        }
+        table[static_cast<size_t>('+')] = 62;
+        table[static_cast<size_t>('/')] = 63;
+        return table;
+    }();
+
+    std::vector<uint8_t> out;
+    const size_t estimatedBytes = (encoded.size() / 4u) * 3u;
+    out.reserve(std::min(estimatedBytes, maxDecodedBytes));
+
+    uint32_t accum = 0u;
+    int bits = 0;
+    size_t dataChars = 0u;
+    size_t padChars = 0u;
+
+    for (const char ch : encoded) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            continue;
+        }
+        if (ch == '=') {
+            ++padChars;
+            if (padChars > 2u) {
+                return core::Result<std::vector<uint8_t>>::err(std::string(context) +
+                                                               ": invalid base64 padding");
+            }
+            continue;
+        }
+        if (padChars > 0u) {
+            return core::Result<std::vector<uint8_t>>::err(
+                std::string(context) + ": invalid base64 data after '=' padding");
+        }
+        const int8_t val = kDecodeTable[static_cast<unsigned char>(ch)];
+        if (val < 0) {
+            return core::Result<std::vector<uint8_t>>::err(std::string(context) +
+                                                           ": invalid base64 character");
+        }
+        ++dataChars;
+        accum = (accum << 6u) | static_cast<uint32_t>(val);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (out.size() >= maxDecodedBytes) {
+                return core::Result<std::vector<uint8_t>>::err(
+                    std::string(context) + ": embedded base64 payload exceeds safe size limit");
+            }
+            out.push_back(static_cast<uint8_t>((accum >> bits) & 0xFFu));
+        }
+    }
+
+    if ((dataChars % 4u) == 1u) {
+        return core::Result<std::vector<uint8_t>>::err(std::string(context) +
+                                                       ": truncated base64 payload");
+    }
+    if (padChars > 0u && ((dataChars + padChars) % 4u) != 0u) {
+        return core::Result<std::vector<uint8_t>>::err(std::string(context) +
+                                                       ": misaligned base64 padding");
+    }
+
+    return core::Result<std::vector<uint8_t>>::ok(std::move(out));
+}
+
+struct MemoryPngWriteContext {
+    std::vector<uint8_t>* buffer = nullptr;
+    size_t maxBytes = 0;
+    bool failed = false;
+};
+
+void writePngToVectorCallback(void* context, void* data, int size) {
+    auto* ctx = static_cast<MemoryPngWriteContext*>(context);
+    if (ctx == nullptr || ctx->buffer == nullptr || ctx->failed) {
+        return;
+    }
+    if (size < 0 || (size > 0 && data == nullptr)) {
+        ctx->failed = true;
+        return;
+    }
+    if (size == 0) {
+        return;
+    }
+    const size_t chunkSize = static_cast<size_t>(size);
+    if (chunkSize > ctx->maxBytes || ctx->buffer->size() > ctx->maxBytes - chunkSize) {
+        ctx->failed = true;
+        return;
+    }
+    try {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        ctx->buffer->insert(ctx->buffer->end(), bytes, bytes + chunkSize);
+    } catch (...) {
+        ctx->failed = true;
+    }
+}
+
+[[nodiscard]] core::Result<std::vector<uint8_t>>
+encodeRgba8TextureToPng(const scene::Texture& texture, std::string_view context) {
+    if (texture.width == 0u || texture.height == 0u) {
+        return core::Result<std::vector<uint8_t>>::err(
+            std::string(context) + ": cannot encode embedded texture with zero dimensions");
+    }
+
+    constexpr uint64_t kMaxFilteredBytes =
+        static_cast<uint64_t>(std::numeric_limits<int>::max()) / 2u;
+    const uint64_t stride64 =
+        static_cast<uint64_t>(texture.width) * static_cast<uint64_t>(kRgbaChannels);
+    const uint64_t filteredBytes = (stride64 + 1u) * static_cast<uint64_t>(texture.height);
+    if (texture.width > kMaxImageDimension || texture.height > kMaxImageDimension ||
+        filteredBytes > kMaxPngFilteredBytes || filteredBytes > kMaxFilteredBytes) {
+        return core::Result<std::vector<uint8_t>>::err(
+            std::string(context) + ": embedded texture dimensions exceed safe PNG encoder limits");
+    }
+
+    const uint64_t pixelCount =
+        static_cast<uint64_t>(texture.width) * static_cast<uint64_t>(texture.height);
+    const size_t requiredBytes =
+        static_cast<size_t>(pixelCount * static_cast<uint64_t>(kRgbaChannels));
+    if (texture.rgba8.size() < requiredBytes) {
+        return core::Result<std::vector<uint8_t>>::err(
+            std::string(context) + ": embedded texture rgba8 buffer is undersized");
+    }
+
+    std::vector<uint8_t> pngBytes;
+    MemoryPngWriteContext ctx{&pngBytes, kMaxEmbeddedTextureBytes, false};
+    const int encodedOk =
+        stbi_write_png_to_func(&writePngToVectorCallback, &ctx, static_cast<int>(texture.width),
+                               static_cast<int>(texture.height), static_cast<int>(kRgbaChannels),
+                               texture.rgba8.data(), static_cast<int>(stride64));
+    if (encodedOk == 0 || ctx.failed || pngBytes.empty()) {
+        return core::Result<std::vector<uint8_t>>::err(
+            std::string(context) + ": failed to encode embedded texture to PNG");
+    }
+
+    return core::Result<std::vector<uint8_t>>::ok(std::move(pngBytes));
+}
+
+[[nodiscard]] core::Result<std::vector<uint8_t>>
+encodeHdrFloatToBytes(const scene::Texture& texture, std::string_view context) {
+    if (texture.width == 0u || texture.height == 0u || texture.width > kMaxImageDimension ||
+        texture.height > kMaxImageDimension) {
+        return core::Result<std::vector<uint8_t>>::err(
+            std::string(context) + ": embedded HDR texture dimensions out of safe bounds");
+    }
+
+    const uint64_t pixelCount =
+        static_cast<uint64_t>(texture.width) * static_cast<uint64_t>(texture.height);
+    const uint64_t floatCount = pixelCount * static_cast<uint64_t>(kHdrChannels);
+    const uint64_t byteCount = floatCount * sizeof(uint32_t);
+    if (pixelCount > kMaxDecodedTexturePixels || byteCount > kMaxEmbeddedTextureBytes) {
+        return core::Result<std::vector<uint8_t>>::err(
+            std::string(context) + ": embedded HDR texture exceeds safe JSON payload limit");
+    }
+    if (texture.rgbFloat.size() < static_cast<size_t>(floatCount)) {
+        return core::Result<std::vector<uint8_t>>::err(
+            std::string(context) + ": embedded HDR texture rgbFloat buffer is undersized");
+    }
+
+    std::vector<uint8_t> out;
+    out.resize(static_cast<size_t>(byteCount));
+    for (size_t i = 0; i < static_cast<size_t>(floatCount); ++i) {
+        const float v = texture.rgbFloat[i];
+        if (!std::isfinite(v)) {
+            return core::Result<std::vector<uint8_t>>::err(
+                std::string(context) + ": embedded HDR texture contains non-finite float values");
+        }
+        const uint32_t bits = std::bit_cast<uint32_t>(v);
+        const size_t offset = i * 4u;
+        out[offset + 0u] = static_cast<uint8_t>(bits & 0xFFu);
+        out[offset + 1u] = static_cast<uint8_t>((bits >> 8u) & 0xFFu);
+        out[offset + 2u] = static_cast<uint8_t>((bits >> 16u) & 0xFFu);
+        out[offset + 3u] = static_cast<uint8_t>((bits >> 24u) & 0xFFu);
+    }
+
+    return core::Result<std::vector<uint8_t>>::ok(std::move(out));
+}
+
+[[nodiscard]] core::Result<std::vector<float>>
+decodeHdrFloatFromBytes(std::span<const uint8_t> bytes, uint32_t width, uint32_t height,
+                        std::string_view context) {
+    if (width == 0u || height == 0u || width > kMaxImageDimension || height > kMaxImageDimension) {
+        return core::Result<std::vector<float>>::err(
+            std::string(context) + ": embedded HDR texture dimensions out of safe bounds");
+    }
+    const uint64_t pixelCount = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    const uint64_t floatCount = pixelCount * static_cast<uint64_t>(kHdrChannels);
+    const uint64_t expectedBytes = floatCount * sizeof(uint32_t);
+    if (pixelCount > kMaxDecodedTexturePixels || expectedBytes > kMaxEmbeddedTextureBytes ||
+        bytes.size() != static_cast<size_t>(expectedBytes)) {
+        return core::Result<std::vector<float>>::err(
+            std::string(context) + ": embedded HDR float payload size does not match dimensions");
+    }
+
+    std::vector<float> out(static_cast<size_t>(floatCount), 0.0f);
+    for (size_t i = 0; i < out.size(); ++i) {
+        const size_t offset = i * 4u;
+        const uint32_t bits = static_cast<uint32_t>(bytes[offset + 0u]) |
+                              (static_cast<uint32_t>(bytes[offset + 1u]) << 8u) |
+                              (static_cast<uint32_t>(bytes[offset + 2u]) << 16u) |
+                              (static_cast<uint32_t>(bytes[offset + 3u]) << 24u);
+        const float v = std::bit_cast<float>(bits);
+        if (!std::isfinite(v)) {
+            return core::Result<std::vector<float>>::err(
+                std::string(context) + ": embedded HDR float payload contains non-finite values");
+        }
+        out[i] = v;
+    }
+
+    return core::Result<std::vector<float>>::ok(std::move(out));
+}
+
+// -----------------------------------------------------------------------------
+// Portable Path Resolution & Rebasing Helpers (C2-016)
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] std::string pathToGenericUtf8Safe(const std::filesystem::path& path) {
+    try {
+        if (path.empty()) {
+            return {};
+        }
+        const std::u8string u8 = path.generic_u8string();
+        std::string out;
+        out.reserve(u8.size());
+        for (const char8_t ch : u8) {
+            out.push_back(static_cast<char>(static_cast<unsigned char>(ch)));
+        }
+        return out;
+    } catch (...) {
+        return {};
+    }
+}
+
+[[nodiscard]] std::string makePathCacheKey(const std::filesystem::path& path) {
+    std::error_code ec;
+    const std::filesystem::path canon = std::filesystem::weakly_canonical(path, ec);
+    if (!ec && !canon.empty()) {
+        return pathToUtf8Safe(canon);
+    }
+    return pathToUtf8Safe(path.lexically_normal());
+}
+
+[[nodiscard]] std::string rebaseAssetPathForSave(std::string_view rawSourcePath,
+                                                 const std::filesystem::path& sceneDir) {
+    if (rawSourcePath.empty()) {
+        return {};
+    }
+    const std::string cleanRaw = sanitizeUtf8(rawSourcePath);
+    if (sceneDir.empty()) {
+        return cleanRaw;
+    }
+
+    const std::filesystem::path assetPath = utf8ToPathSafe(cleanRaw);
+    if (assetPath.empty()) {
+        return cleanRaw;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path absSceneDir = std::filesystem::weakly_canonical(sceneDir, ec);
+    if (ec || absSceneDir.empty()) {
+        return cleanRaw;
+    }
+
+    std::filesystem::path absAsset;
+    if (assetPath.is_absolute()) {
+        absAsset = std::filesystem::weakly_canonical(assetPath, ec);
+        if (ec || absAsset.empty()) {
+            absAsset = assetPath.lexically_normal();
+        }
+    } else {
+        const std::filesystem::path underSceneDir = absSceneDir / assetPath;
+        if (std::filesystem::exists(underSceneDir, ec) && !ec) {
+            absAsset = std::filesystem::weakly_canonical(underSceneDir, ec);
+            if (ec || absAsset.empty()) {
+                absAsset = underSceneDir.lexically_normal();
+            }
+        } else {
+            ec.clear();
+            if (std::filesystem::exists(assetPath, ec) && !ec) {
+                absAsset = std::filesystem::weakly_canonical(assetPath, ec);
+                if (ec || absAsset.empty()) {
+                    absAsset = std::filesystem::absolute(assetPath, ec);
+                }
+            } else {
+                return sanitizeUtf8(pathToGenericUtf8Safe(assetPath.lexically_normal()));
+            }
+        }
+    }
+
+    const std::filesystem::path rel = absAsset.lexically_relative(absSceneDir);
+    if (!rel.empty() && !rel.is_absolute()) {
+        const auto firstComp = rel.begin();
+        if (firstComp != rel.end() && *firstComp != "..") {
+            return sanitizeUtf8(pathToGenericUtf8Safe(rel));
+        }
+    }
+
+    return sanitizeUtf8(pathToUtf8Safe(absAsset));
+}
+
+struct ResolvedAssetPath {
+    std::filesystem::path diskPath;
+    std::string storedSourcePath;
+};
+
+[[nodiscard]] ResolvedAssetPath resolveSceneAssetPath(std::string_view rawUtf8,
+                                                      const std::filesystem::path& baseDir) {
+    const std::filesystem::path rawPath = utf8ToPathSafe(rawUtf8);
+    if (rawPath.empty()) {
+        return {};
+    }
+
+    if (rawPath.is_absolute()) {
+        return ResolvedAssetPath{rawPath, sanitizeUtf8(rawUtf8)};
+    }
+
+    std::error_code ec;
+    if (!baseDir.empty()) {
+        // Check scene file's parent directory FIRST before ever falling back to CWD.
+        const std::filesystem::path candidate = (baseDir / rawPath).lexically_normal();
+        if (std::filesystem::exists(candidate, ec) && !ec) {
+            if (baseDir.is_absolute()) {
+                return ResolvedAssetPath{candidate, sanitizeUtf8(pathToUtf8Safe(candidate))};
+            }
+            const std::filesystem::path canon = std::filesystem::weakly_canonical(candidate, ec);
+            const std::filesystem::path& stored = (!ec && !canon.empty()) ? canon : candidate;
+            return ResolvedAssetPath{candidate, sanitizeUtf8(pathToUtf8Safe(stored))};
+        }
+
+        // Handle Windows-style relative separators when loading on POSIX.
+        if (rawUtf8.find('\\') != std::string_view::npos) {
+            std::string slashNormalized(rawUtf8);
+            std::replace(slashNormalized.begin(), slashNormalized.end(), '\\', '/');
+            const std::filesystem::path altCandidate =
+                (baseDir / utf8ToPathSafe(slashNormalized)).lexically_normal();
+            ec.clear();
+            if (std::filesystem::exists(altCandidate, ec) && !ec) {
+                if (baseDir.is_absolute()) {
+                    return ResolvedAssetPath{altCandidate,
+                                             sanitizeUtf8(pathToUtf8Safe(altCandidate))};
+                }
+                const std::filesystem::path canon =
+                    std::filesystem::weakly_canonical(altCandidate, ec);
+                const std::filesystem::path& stored =
+                    (!ec && !canon.empty()) ? canon : altCandidate;
+                return ResolvedAssetPath{altCandidate, sanitizeUtf8(pathToUtf8Safe(stored))};
+            }
+        }
+
+        // Retry against canonical baseDir in case baseDir is a symlink traversed with '..'.
+        ec.clear();
+        const std::filesystem::path canonBase = std::filesystem::weakly_canonical(baseDir, ec);
+        if (!ec && !canonBase.empty()) {
+            const std::filesystem::path canonCand = (canonBase / rawPath).lexically_normal();
+            ec.clear();
+            if (std::filesystem::exists(canonCand, ec) && !ec) {
+                return ResolvedAssetPath{canonCand, sanitizeUtf8(pathToUtf8Safe(canonCand))};
+            }
+        }
+
+        // Fallback to CWD only when the asset does not exist relative to the scene directory.
+        ec.clear();
+        if (std::filesystem::exists(rawPath, ec) && !ec) {
+            const std::filesystem::path canon = std::filesystem::weakly_canonical(rawPath, ec);
+            const std::filesystem::path& stored = (!ec && !canon.empty()) ? canon : rawPath;
+            return ResolvedAssetPath{rawPath, sanitizeUtf8(pathToUtf8Safe(stored))};
+        }
+
+        return ResolvedAssetPath{candidate, sanitizeUtf8(rawUtf8)};
+    }
+
+    return ResolvedAssetPath{rawPath, sanitizeUtf8(rawUtf8)};
+}
 
 [[nodiscard]] std::string toLowerAscii(std::string_view text) {
     std::string out;
@@ -324,7 +793,9 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     return core::Result<Json>::ok(std::move(out));
 }
 
-[[nodiscard]] core::Result<Json> renderSettingsToJson(const scene::RenderSettings& settings) {
+[[nodiscard]] core::Result<Json>
+renderSettingsToJson(const scene::RenderSettings& settings,
+                     const std::unordered_set<uint64_t>& validTextureIds) {
     auto bgRes = vec3ToJson(settings.backgroundColor, "renderSettings.backgroundColor");
     if (!bgRes) {
         return bgRes;
@@ -378,6 +849,11 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
         return core::Result<Json>::err(fireflyClampRes.error());
     }
 
+    const uint64_t envTexIdValue = (settings.environmentTextureId.valid() &&
+                                    validTextureIds.contains(settings.environmentTextureId.value))
+                                       ? settings.environmentTextureId.value
+                                       : 0u;
+
     Json out = Json::object();
     out["width"] = settings.width;
     out["height"] = settings.height;
@@ -395,7 +871,7 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     out["aperture"] = apertureRes.value();
     out["focusDistance"] = focusDistanceRes.value();
     out["useSkyGradient"] = settings.useSkyGradient;
-    out["environmentTextureId"] = settings.environmentTextureId.value;
+    out["environmentTextureId"] = envTexIdValue;
     out["environmentIntensity"] = envIntensityRes.value();
     out["environmentRotationDeg"] = envRotationRes.value();
     out["ambientStrength"] = ambientRes.value();
@@ -476,7 +952,9 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     return core::Result<Json>::ok(std::move(out));
 }
 
-[[nodiscard]] core::Result<Json> materialToJson(const scene::Material& material, size_t index) {
+[[nodiscard]] core::Result<Json>
+materialToJson(const scene::Material& material, size_t index,
+               const std::unordered_set<uint64_t>& validTextureIds) {
     const std::string ctx = indexedContext("materials", index);
     auto albedoRes = vec3ToJson(material.albedo, joinContext(ctx, "albedo"));
     if (!albedoRes) {
@@ -553,9 +1031,13 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
         return core::Result<Json>::err(normalStrengthRes.error());
     }
 
+    const auto sanitizeTexId = [&](core::TextureId id) -> uint64_t {
+        return (id.valid() && validTextureIds.contains(id.value)) ? id.value : 0u;
+    };
+
     Json out = Json::object();
     out["id"] = material.id.value;
-    out["name"] = material.name;
+    out["name"] = sanitizeUtf8(material.name);
     out["albedo"] = std::move(albedoRes).value();
     out["specular"] = std::move(specRes).value();
     out["shininess"] = shininessRes.value();
@@ -572,31 +1054,72 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     out["clearcoatRoughness"] = clearcoatRoughRes.value();
     out["volumeAttenuationColor"] = std::move(volColorRes).value();
     out["volumeAttenuationDistance"] = volDistRes.value();
-    out["albedoTextureId"] = material.albedoTextureId.value;
-    out["normalTextureId"] = material.normalTextureId.value;
-    out["metallicRoughnessTextureId"] = material.metallicRoughnessTextureId.value;
-    out["emissiveTextureId"] = material.emissiveTextureId.value;
+    out["albedoTextureId"] = sanitizeTexId(material.albedoTextureId);
+    out["normalTextureId"] = sanitizeTexId(material.normalTextureId);
+    out["metallicRoughnessTextureId"] = sanitizeTexId(material.metallicRoughnessTextureId);
+    out["emissiveTextureId"] = sanitizeTexId(material.emissiveTextureId);
     out["normalStrength"] = normalStrengthRes.value();
     return core::Result<Json>::ok(std::move(out));
 }
 
-[[nodiscard]] core::Result<Json> textureToJson(const scene::Texture& texture) {
+[[nodiscard]] core::Result<Json> textureToJson(const scene::Texture& texture, size_t index,
+                                               const std::filesystem::path& sceneDir) {
+    const std::string ctx = indexedContext("textures", index);
     Json out = Json::object();
     out["id"] = texture.id.value;
-    out["name"] = texture.name;
-    out["sourcePath"] = texture.sourcePath;
+    out["name"] = sanitizeUtf8(texture.name);
     out["colorSpace"] = textureColorSpaceToString(texture.colorSpace);
+
+    if (!texture.sourcePath.empty()) {
+        out["sourcePath"] = rebaseAssetPathForSave(texture.sourcePath, sceneDir);
+        return core::Result<Json>::ok(std::move(out));
+    }
+
+    // Embedded / procedural texture with empty sourcePath: serialize payload losslessly so
+    // `.scene.json` never silently drops procedural or GLB-embedded textures (C2-002).
+    out["sourcePath"] = "";
+    if (!texture.valid()) {
+        return core::Result<Json>::ok(std::move(out));
+    }
+
+    const std::string_view magicMime = detectImageMimeFromMagic(texture.encodedBytes);
+    const bool encodedMatchesSpace =
+        !magicMime.empty() && ((magicMime == "image/vnd.radiance") == texture.isHdr());
+    if (encodedMatchesSpace && texture.encodedBytes.size() <= kMaxEmbeddedTextureBytes) {
+        out["embeddedMimeType"] = std::string(magicMime);
+        out["embeddedBytesBase64"] = encodeBase64(texture.encodedBytes);
+        return core::Result<Json>::ok(std::move(out));
+    }
+
+    if (!texture.isHdr()) {
+        auto pngRes = encodeRgba8TextureToPng(texture, ctx);
+        if (!pngRes) {
+            return core::Result<Json>::err(pngRes.error());
+        }
+        out["embeddedMimeType"] = "image/png";
+        out["embeddedBytesBase64"] = encodeBase64(pngRes.value());
+        return core::Result<Json>::ok(std::move(out));
+    }
+
+    auto hdrRes = encodeHdrFloatToBytes(texture, ctx);
+    if (!hdrRes) {
+        return core::Result<Json>::err(hdrRes.error());
+    }
+    out["width"] = texture.width;
+    out["height"] = texture.height;
+    out["embeddedHdrFloatBase64"] = encodeBase64(hdrRes.value());
     return core::Result<Json>::ok(std::move(out));
 }
 
-[[nodiscard]] core::Result<Json> meshToJson(const scene::TriangleMesh& mesh, size_t index) {
+[[nodiscard]] core::Result<Json> meshToJson(const scene::TriangleMesh& mesh, size_t index,
+                                            const std::filesystem::path& sceneDir) {
     const std::string ctx = indexedContext("meshes", index);
     Json out = Json::object();
     out["id"] = mesh.id.value;
-    out["name"] = mesh.name;
+    out["name"] = sanitizeUtf8(mesh.name);
 
     if (!mesh.sourcePath.empty()) {
-        out["sourcePath"] = mesh.sourcePath;
+        out["sourcePath"] = rebaseAssetPathForSave(mesh.sourcePath, sceneDir);
         out["sourceSubmeshIndex"] = mesh.sourceSubmeshIndex;
         return core::Result<Json>::ok(std::move(out));
     }
@@ -651,7 +1174,8 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     return core::Result<Json>::ok(std::move(out));
 }
 
-[[nodiscard]] core::Result<Json> objectToJson(const scene::SceneObject& object, size_t index) {
+[[nodiscard]] core::Result<Json> objectToJson(const scene::SceneObject& object, size_t index,
+                                              const std::unordered_set<uint64_t>& validMeshIds) {
     const std::string ctx = indexedContext("objects", index);
     auto transformRes = transformToJson(object.transform, joinContext(ctx, "transform"));
     if (!transformRes) {
@@ -660,12 +1184,13 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
 
     Json out = Json::object();
     out["id"] = object.id.value;
-    out["name"] = object.name;
+    out["name"] = sanitizeUtf8(object.name);
     if (!object.groupName.empty()) {
-        out["groupName"] = object.groupName;
+        out["groupName"] = sanitizeUtf8(object.groupName);
     }
     out["primitive"] = primitiveToString(object.primitive);
-    if (object.meshId.valid()) {
+    if (object.primitive == scene::PrimitiveType::Mesh && object.meshId.valid() &&
+        validMeshIds.contains(object.meshId.value)) {
         out["meshId"] = object.meshId.value;
     }
     out["visible"] = object.visible;
@@ -708,7 +1233,7 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
 
     Json out = Json::object();
     out["id"] = light.id.value;
-    out["name"] = light.name;
+    out["name"] = sanitizeUtf8(light.name);
     out["type"] = lightTypeToString(light.type);
     out["enabled"] = light.enabled;
     out["color"] = std::move(colorRes).value();
@@ -967,6 +1492,18 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     return core::Result<uint64_t>::ok(static_cast<uint64_t>(raw));
 }
 
+[[nodiscard]] core::Result<uint64_t> parseEntityId(const Json& value, std::string_view context) {
+    auto idRes = parseUInt64(value, context);
+    if (!idRes) {
+        return idRes;
+    }
+    if (idRes.value() == std::numeric_limits<uint64_t>::max()) {
+        return core::Result<uint64_t>::err(std::string(context) +
+                                           ": entity ID cannot be UINT64_MAX (reserved sentinel)");
+    }
+    return idRes;
+}
+
 [[nodiscard]] core::Result<bool> parseBool(const Json& value, std::string_view context) {
     if (!value.is_boolean()) {
         return core::Result<bool>::err(std::string(context) + ": expected a boolean");
@@ -978,7 +1515,7 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     if (!value.is_string()) {
         return core::Result<std::string>::err(std::string(context) + ": expected a string");
     }
-    return core::Result<std::string>::ok(value.get<std::string>());
+    return core::Result<std::string>::ok(sanitizeUtf8(value.get<std::string>()));
 }
 
 [[nodiscard]] core::Result<void> readOptionalFloat(const Json& obj, const char* key, float& out,
@@ -1052,7 +1589,7 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     if (!obj.contains(key)) {
         return core::Result<void>::ok();
     }
-    auto res = parseUInt64(obj.at(key), joinContext(parent, key));
+    auto res = parseEntityId(obj.at(key), joinContext(parent, key));
     if (!res) {
         return core::Result<void>::err(res.error());
     }
@@ -1060,37 +1597,17 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     return core::Result<void>::ok();
 }
 
-[[nodiscard]] std::filesystem::path resolveSceneAssetPath(std::string_view rawUtf8,
-                                                          const std::filesystem::path& baseDir) {
-    const std::filesystem::path p = RecentFiles::utf8ToPath(rawUtf8);
-    if (p.is_absolute() || baseDir.empty()) {
-        return p;
-    }
-    std::error_code ec;
-    if (std::filesystem::exists(p, ec) && !ec) {
-        return p;
-    }
-    const std::filesystem::path candidate = baseDir / p;
-    if (std::filesystem::exists(candidate, ec) && !ec) {
-        return candidate;
-    }
-    return candidate;
-}
-
-[[nodiscard]] core::Result<void> validateSchemaVersion(const Json& root) {
-    if (!root.contains("schemaVersion")) {
-        return core::Result<void>::err("Missing required field 'schemaVersion'");
-    }
-    const Json& versionNode = root.at("schemaVersion");
+[[nodiscard]] core::Result<void> validateVersionField(const Json& versionNode,
+                                                      std::string_view fieldName) {
     if (!versionNode.is_number_integer()) {
-        return core::Result<void>::err("Field 'schemaVersion' must be an integer");
+        return core::Result<void>::err("Field '" + std::string(fieldName) + "' must be an integer");
     }
 
     if (versionNode.is_number_unsigned()) {
         const uint64_t version = versionNode.get<uint64_t>();
         if (version != static_cast<uint64_t>(kSceneSchemaVersion)) {
-            return core::Result<void>::err("Unsupported schemaVersion " + std::to_string(version) +
-                                           " (supported version is " +
+            return core::Result<void>::err("Unsupported " + std::string(fieldName) + " " +
+                                           std::to_string(version) + " (supported version is " +
                                            std::to_string(kSceneSchemaVersion) + ")");
         }
         return core::Result<void>::ok();
@@ -1098,9 +1615,24 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
 
     const int64_t version = versionNode.get<int64_t>();
     if (version != static_cast<int64_t>(kSceneSchemaVersion)) {
-        return core::Result<void>::err("Unsupported schemaVersion " + std::to_string(version) +
-                                       " (supported version is " +
+        return core::Result<void>::err("Unsupported " + std::string(fieldName) + " " +
+                                       std::to_string(version) + " (supported version is " +
                                        std::to_string(kSceneSchemaVersion) + ")");
+    }
+    return core::Result<void>::ok();
+}
+
+[[nodiscard]] core::Result<void> validateSchemaVersion(const Json& root) {
+    if (!root.contains("schemaVersion")) {
+        return core::Result<void>::err("Missing required field 'schemaVersion'");
+    }
+    if (auto res = validateVersionField(root.at("schemaVersion"), "schemaVersion"); !res) {
+        return res;
+    }
+    if (root.contains("version")) {
+        if (auto res = validateVersionField(root.at("version"), "version"); !res) {
+            return res;
+        }
     }
     return core::Result<void>::ok();
 }
@@ -1254,6 +1786,7 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     if (auto res = readOptionalUInt32(obj, "threadCount", settings.threadCount, kCtx); !res) {
         return core::Result<scene::RenderSettings>::err(res.error());
     }
+    settings.threadCount = std::min(settings.threadCount, kMaxRenderThreadCount);
     if (auto res = readOptionalUInt32(obj, "pathTracerBounces", settings.pathTracerBounces, kCtx);
         !res) {
         return core::Result<scene::RenderSettings>::err(res.error());
@@ -1348,7 +1881,7 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
 
     scene::Material material{};
     if (obj.contains("id")) {
-        auto idRes = parseUInt64(obj.at("id"), joinContext(ctx, "id"));
+        auto idRes = parseEntityId(obj.at("id"), joinContext(ctx, "id"));
         if (!idRes) {
             return core::Result<scene::Material>::err(idRes.error());
         }
@@ -1436,8 +1969,174 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     return core::Result<scene::Material>::ok(std::move(material));
 }
 
+struct TextureCacheKey {
+    std::string pathKey;
+    scene::TextureColorSpace colorSpace = scene::TextureColorSpace::Srgb;
+
+    [[nodiscard]] bool operator==(const TextureCacheKey&) const noexcept = default;
+};
+
+struct TextureCacheKeyHash {
+    [[nodiscard]] size_t operator()(const TextureCacheKey& k) const noexcept {
+        const size_t h1 = std::hash<std::string>{}(k.pathKey);
+        const size_t h2 = std::hash<int>{}(static_cast<int>(k.colorSpace));
+        return static_cast<size_t>(h1 ^ (h2 + 0x9e3779b9u + (h1 << 6u) + (h1 >> 2u)));
+    }
+};
+
+using TextureFileCache =
+    std::unordered_map<TextureCacheKey, std::shared_ptr<const scene::Texture>, TextureCacheKeyHash>;
+
+struct CachedMeshFile {
+    bool attemptedBulkLoad = false;
+    std::unordered_map<uint32_t, std::shared_ptr<const scene::TriangleMesh>> submeshes;
+};
+
+using MeshFileCache = std::unordered_map<std::string, CachedMeshFile>;
+using MeshSubmeshCountMap = std::unordered_map<std::string, std::unordered_set<uint32_t>>;
+
 [[nodiscard]] core::Result<std::optional<scene::Texture>>
-parseTexture(const Json& obj, size_t index, const std::filesystem::path& baseDir) {
+tryDecodeEmbeddedTexture(const Json& obj, std::string_view ctx, core::TextureId parsedId,
+                         const std::string& parsedName, scene::TextureColorSpace colorSpace) {
+    if (obj.contains("embeddedBytesBase64")) {
+        if (obj.contains("embeddedMimeType")) {
+            auto mimeRes =
+                parseString(obj.at("embeddedMimeType"), joinContext(ctx, "embeddedMimeType"));
+            if (!mimeRes) {
+                return core::Result<std::optional<scene::Texture>>::err(mimeRes.error());
+            }
+        }
+        auto b64Res =
+            parseString(obj.at("embeddedBytesBase64"), joinContext(ctx, "embeddedBytesBase64"));
+        if (!b64Res) {
+            return core::Result<std::optional<scene::Texture>>::err(b64Res.error());
+        }
+        auto bytesRes = decodeBase64(b64Res.value(), kMaxEmbeddedTextureBytes,
+                                     joinContext(ctx, "embeddedBytesBase64"));
+        if (!bytesRes) {
+            return core::Result<std::optional<scene::Texture>>::err(bytesRes.error());
+        }
+        auto texRes = loadTextureFromMemory(bytesRes.value(), colorSpace, parsedName);
+        if (!texRes) {
+            return core::Result<std::optional<scene::Texture>>::err(std::string(ctx) + ": " +
+                                                                    texRes.error());
+        }
+        scene::Texture texture = std::move(texRes).value();
+        texture.id = parsedId;
+        if (!parsedName.empty()) {
+            texture.name = parsedName;
+        }
+        texture.sourcePath.clear();
+        return core::Result<std::optional<scene::Texture>>::ok(std::move(texture));
+    }
+
+    if (obj.contains("embeddedHdrFloatBase64")) {
+        if (colorSpace != scene::TextureColorSpace::HdrFloat) {
+            return core::Result<std::optional<scene::Texture>>::err(
+                std::string(ctx) + ": embeddedHdrFloatBase64 requires colorSpace 'hdr_float'");
+        }
+        if (!obj.contains("width") || !obj.contains("height")) {
+            return core::Result<std::optional<scene::Texture>>::err(
+                std::string(ctx) + ": embeddedHdrFloatBase64 requires 'width' and 'height'");
+        }
+        auto widthRes = parseUInt32(obj.at("width"), joinContext(ctx, "width"));
+        if (!widthRes) {
+            return core::Result<std::optional<scene::Texture>>::err(widthRes.error());
+        }
+        auto heightRes = parseUInt32(obj.at("height"), joinContext(ctx, "height"));
+        if (!heightRes) {
+            return core::Result<std::optional<scene::Texture>>::err(heightRes.error());
+        }
+        auto b64Res = parseString(obj.at("embeddedHdrFloatBase64"),
+                                  joinContext(ctx, "embeddedHdrFloatBase64"));
+        if (!b64Res) {
+            return core::Result<std::optional<scene::Texture>>::err(b64Res.error());
+        }
+        auto bytesRes = decodeBase64(b64Res.value(), kMaxEmbeddedTextureBytes,
+                                     joinContext(ctx, "embeddedHdrFloatBase64"));
+        if (!bytesRes) {
+            return core::Result<std::optional<scene::Texture>>::err(bytesRes.error());
+        }
+        auto floatsRes =
+            decodeHdrFloatFromBytes(bytesRes.value(), widthRes.value(), heightRes.value(), ctx);
+        if (!floatsRes) {
+            return core::Result<std::optional<scene::Texture>>::err(floatsRes.error());
+        }
+
+        scene::Texture texture{};
+        texture.id = parsedId;
+        texture.name = parsedName.empty() ? std::string("Texture") : parsedName;
+        texture.sourcePath.clear();
+        texture.colorSpace = scene::TextureColorSpace::HdrFloat;
+        texture.width = widthRes.value();
+        texture.height = heightRes.value();
+        texture.rgbFloat = std::move(floatsRes).value();
+        return core::Result<std::optional<scene::Texture>>::ok(std::move(texture));
+    }
+
+    if (obj.contains("embeddedRgba8Base64")) {
+        if (colorSpace == scene::TextureColorSpace::HdrFloat) {
+            return core::Result<std::optional<scene::Texture>>::err(
+                std::string(ctx) + ": embeddedRgba8Base64 cannot use colorSpace 'hdr_float'");
+        }
+        if (!obj.contains("width") || !obj.contains("height")) {
+            return core::Result<std::optional<scene::Texture>>::err(
+                std::string(ctx) + ": embeddedRgba8Base64 requires 'width' and 'height'");
+        }
+        auto widthRes = parseUInt32(obj.at("width"), joinContext(ctx, "width"));
+        if (!widthRes) {
+            return core::Result<std::optional<scene::Texture>>::err(widthRes.error());
+        }
+        auto heightRes = parseUInt32(obj.at("height"), joinContext(ctx, "height"));
+        if (!heightRes) {
+            return core::Result<std::optional<scene::Texture>>::err(heightRes.error());
+        }
+        const uint32_t width = widthRes.value();
+        const uint32_t height = heightRes.value();
+        if (width == 0u || height == 0u || width > kMaxImageDimension ||
+            height > kMaxImageDimension) {
+            return core::Result<std::optional<scene::Texture>>::err(
+                std::string(ctx) + ": embeddedRgba8Base64 dimensions out of safe bounds");
+        }
+        const uint64_t pixelCount = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+        const uint64_t expectedBytes = pixelCount * static_cast<uint64_t>(kRgbaChannels);
+        if (pixelCount > kMaxDecodedTexturePixels || expectedBytes > kMaxEmbeddedTextureBytes) {
+            return core::Result<std::optional<scene::Texture>>::err(
+                std::string(ctx) + ": embeddedRgba8Base64 exceeds safe payload limit");
+        }
+        auto b64Res =
+            parseString(obj.at("embeddedRgba8Base64"), joinContext(ctx, "embeddedRgba8Base64"));
+        if (!b64Res) {
+            return core::Result<std::optional<scene::Texture>>::err(b64Res.error());
+        }
+        auto bytesRes = decodeBase64(b64Res.value(), kMaxEmbeddedTextureBytes,
+                                     joinContext(ctx, "embeddedRgba8Base64"));
+        if (!bytesRes) {
+            return core::Result<std::optional<scene::Texture>>::err(bytesRes.error());
+        }
+        if (bytesRes.value().size() != static_cast<size_t>(expectedBytes)) {
+            return core::Result<std::optional<scene::Texture>>::err(
+                std::string(ctx) + ": embeddedRgba8Base64 byte length does not match dimensions");
+        }
+
+        scene::Texture texture{};
+        texture.id = parsedId;
+        texture.name = parsedName.empty() ? std::string("Texture") : parsedName;
+        texture.sourcePath.clear();
+        texture.colorSpace = colorSpace;
+        texture.width = width;
+        texture.height = height;
+        texture.rgba8 = std::move(bytesRes).value();
+        return core::Result<std::optional<scene::Texture>>::ok(std::move(texture));
+    }
+
+    return core::Result<std::optional<scene::Texture>>::ok(std::nullopt);
+}
+
+[[nodiscard]] core::Result<std::optional<scene::Texture>>
+parseTexture(const Json& obj, size_t index, const std::filesystem::path& baseDir,
+             TextureFileCache& texCache, std::optional<uint64_t>& outDeclaredId) {
+    outDeclaredId.reset();
     const std::string ctx = indexedContext("textures", index);
     if (!obj.is_object()) {
         return core::Result<std::optional<scene::Texture>>::err(ctx + ": expected a JSON object");
@@ -1445,11 +2144,14 @@ parseTexture(const Json& obj, size_t index, const std::filesystem::path& baseDir
 
     core::TextureId parsedId{};
     if (obj.contains("id")) {
-        auto idRes = parseUInt64(obj.at("id"), joinContext(ctx, "id"));
+        auto idRes = parseEntityId(obj.at("id"), joinContext(ctx, "id"));
         if (!idRes) {
             return core::Result<std::optional<scene::Texture>>::err(idRes.error());
         }
         parsedId = core::TextureId{idRes.value()};
+        if (parsedId.valid()) {
+            outDeclaredId = parsedId.value;
+        }
     }
 
     std::string parsedName;
@@ -1460,6 +2162,10 @@ parseTexture(const Json& obj, size_t index, const std::filesystem::path& baseDir
     std::string sourcePath;
     if (auto res = readOptionalString(obj, "sourcePath", sourcePath, ctx); !res) {
         return core::Result<std::optional<scene::Texture>>::err(res.error());
+    }
+    if (sourcePath.find('\0') != std::string::npos) {
+        return core::Result<std::optional<scene::Texture>>::err(joinContext(ctx, "sourcePath") +
+                                                                ": path cannot contain NUL bytes");
     }
 
     scene::TextureColorSpace colorSpace = scene::TextureColorSpace::Srgb;
@@ -1475,101 +2181,181 @@ parseTexture(const Json& obj, size_t index, const std::filesystem::path& baseDir
         colorSpace = csRes.value();
     }
 
-    // Embedded or procedural textures without a disk sourcePath are skipped gracefully on reload.
+    // Embedded / procedural textures without a disk sourcePath: decode embedded payload if present,
+    // or skip legacy payload-less entries gracefully (references are scrubbed below).
     if (sourcePath.empty()) {
+        return tryDecodeEmbeddedTexture(obj, ctx, parsedId, parsedName, colorSpace);
+    }
+
+    const ResolvedAssetPath resolved = resolveSceneAssetPath(sourcePath, baseDir);
+    std::error_code ec;
+    const bool fileExists = std::filesystem::exists(resolved.diskPath, ec);
+    if (!fileExists && !ec) {
+        auto fallbackRes = tryDecodeEmbeddedTexture(obj, ctx, parsedId, parsedName, colorSpace);
+        if (!fallbackRes) {
+            return fallbackRes;
+        }
+        if (fallbackRes.value().has_value()) {
+            return fallbackRes;
+        }
+        core::logWarn("scene_json", ctx + ": external texture file not found, skipping: '" +
+                                        pathToUtf8Safe(resolved.diskPath) + "'");
         return core::Result<std::optional<scene::Texture>>::ok(std::nullopt);
     }
 
-    const std::filesystem::path resolvedPath = resolveSceneAssetPath(sourcePath, baseDir);
-    auto texRes = loadTextureFromFile(resolvedPath, colorSpace);
-    if (!texRes) {
-        return core::Result<std::optional<scene::Texture>>::err(ctx + ": " + texRes.error());
+    const TextureCacheKey cacheKey{makePathCacheKey(resolved.diskPath), colorSpace};
+    std::shared_ptr<const scene::Texture> loadedTex;
+    if (const auto it = texCache.find(cacheKey); it != texCache.end()) {
+        loadedTex = it->second;
+    } else {
+        auto texRes = loadTextureFromFile(resolved.diskPath, colorSpace);
+        if (!texRes) {
+            return core::Result<std::optional<scene::Texture>>::err(ctx + ": " + texRes.error());
+        }
+        loadedTex = std::make_shared<const scene::Texture>(std::move(texRes).value());
+        texCache.emplace(cacheKey, loadedTex);
     }
 
-    scene::Texture texture = std::move(texRes).value();
+    scene::Texture texture = *loadedTex;
     texture.id = parsedId;
     if (!parsedName.empty()) {
         texture.name = std::move(parsedName);
     }
-    texture.sourcePath = std::move(sourcePath);
+    texture.sourcePath = resolved.storedSourcePath;
     return core::Result<std::optional<scene::Texture>>::ok(std::move(texture));
 }
 
-[[nodiscard]] core::Result<scene::TriangleMesh> parseMesh(const Json& obj, size_t index,
-                                                          const std::filesystem::path& baseDir) {
+[[nodiscard]] core::Result<std::optional<scene::TriangleMesh>>
+parseMesh(const Json& obj, size_t index, const std::filesystem::path& baseDir,
+          MeshFileCache& meshCache, const MeshSubmeshCountMap& distinctSubmeshes,
+          std::optional<uint64_t>& outDeclaredId) {
+    outDeclaredId.reset();
     const std::string ctx = indexedContext("meshes", index);
     if (!obj.is_object()) {
-        return core::Result<scene::TriangleMesh>::err(ctx + ": expected a JSON object");
+        return core::Result<std::optional<scene::TriangleMesh>>::err(ctx +
+                                                                     ": expected a JSON object");
     }
 
     core::MeshId parsedId{};
     if (obj.contains("id")) {
-        auto idRes = parseUInt64(obj.at("id"), joinContext(ctx, "id"));
+        auto idRes = parseEntityId(obj.at("id"), joinContext(ctx, "id"));
         if (!idRes) {
-            return core::Result<scene::TriangleMesh>::err(idRes.error());
+            return core::Result<std::optional<scene::TriangleMesh>>::err(idRes.error());
         }
         parsedId = core::MeshId{idRes.value()};
+        if (parsedId.valid()) {
+            outDeclaredId = parsedId.value;
+        }
     }
 
     std::string parsedName;
     if (auto res = readOptionalString(obj, "name", parsedName, ctx); !res) {
-        return core::Result<scene::TriangleMesh>::err(res.error());
+        return core::Result<std::optional<scene::TriangleMesh>>::err(res.error());
     }
 
     std::string sourcePath;
     if (auto res = readOptionalString(obj, "sourcePath", sourcePath, ctx); !res) {
-        return core::Result<scene::TriangleMesh>::err(res.error());
+        return core::Result<std::optional<scene::TriangleMesh>>::err(res.error());
+    }
+    if (sourcePath.find('\0') != std::string::npos) {
+        return core::Result<std::optional<scene::TriangleMesh>>::err(
+            joinContext(ctx, "sourcePath") + ": path cannot contain NUL bytes");
     }
 
     uint32_t sourceSubmeshIndex = 0;
     if (auto res = readOptionalUInt32(obj, "sourceSubmeshIndex", sourceSubmeshIndex, ctx); !res) {
-        return core::Result<scene::TriangleMesh>::err(res.error());
+        return core::Result<std::optional<scene::TriangleMesh>>::err(res.error());
     }
 
     if (!sourcePath.empty()) {
-        const std::filesystem::path resolvedPath = resolveSceneAssetPath(sourcePath, baseDir);
-        auto meshRes = loadSubmeshFromFile(resolvedPath, sourceSubmeshIndex);
-        if (!meshRes) {
-            return core::Result<scene::TriangleMesh>::err(ctx + ": " + meshRes.error());
+        const ResolvedAssetPath resolved = resolveSceneAssetPath(sourcePath, baseDir);
+        std::error_code ec;
+        const bool fileExists = std::filesystem::exists(resolved.diskPath, ec);
+        if (!fileExists && !ec) {
+            core::logWarn("scene_json", ctx + ": external mesh file not found, skipping: '" +
+                                            pathToUtf8Safe(resolved.diskPath) + "'");
+            return core::Result<std::optional<scene::TriangleMesh>>::ok(std::nullopt);
         }
-        scene::TriangleMesh mesh = std::move(meshRes).value();
+
+        const std::string cacheKey = makePathCacheKey(resolved.diskPath);
+        CachedMeshFile& cacheEntry = meshCache[cacheKey];
+        std::shared_ptr<const scene::TriangleMesh> loadedMesh;
+
+        if (const auto it = cacheEntry.submeshes.find(sourceSubmeshIndex);
+            it != cacheEntry.submeshes.end()) {
+            loadedMesh = it->second;
+        } else {
+            const auto countIt = distinctSubmeshes.find(cacheKey);
+            const bool multipleSubmeshesRequested =
+                (countIt != distinctSubmeshes.end() && countIt->second.size() > 1u);
+            if (multipleSubmeshesRequested && !cacheEntry.attemptedBulkLoad) {
+                cacheEntry.attemptedBulkLoad = true;
+                scene::Scene scratchScene;
+                auto importRes =
+                    importModelIntoScene(resolved.diskPath, scratchScene, MeshImportOptions{});
+                if (importRes) {
+                    for (const auto& meshPtr : scratchScene.meshes()) {
+                        if (meshPtr) {
+                            cacheEntry.submeshes.emplace(meshPtr->sourceSubmeshIndex, meshPtr);
+                        }
+                    }
+                    if (const auto subIt = cacheEntry.submeshes.find(sourceSubmeshIndex);
+                        subIt != cacheEntry.submeshes.end()) {
+                        loadedMesh = subIt->second;
+                    }
+                }
+            }
+
+            if (!loadedMesh) {
+                auto meshRes = loadSubmeshFromFile(resolved.diskPath, sourceSubmeshIndex);
+                if (!meshRes) {
+                    return core::Result<std::optional<scene::TriangleMesh>>::err(ctx + ": " +
+                                                                                 meshRes.error());
+                }
+                loadedMesh =
+                    std::make_shared<const scene::TriangleMesh>(std::move(meshRes).value());
+                cacheEntry.submeshes.emplace(sourceSubmeshIndex, loadedMesh);
+            }
+        }
+
+        scene::TriangleMesh mesh = *loadedMesh;
         mesh.id = parsedId;
         if (!parsedName.empty()) {
             mesh.name = std::move(parsedName);
         }
-        mesh.sourcePath = std::move(sourcePath);
+        mesh.sourcePath = resolved.storedSourcePath;
         mesh.sourceSubmeshIndex = sourceSubmeshIndex;
-        return core::Result<scene::TriangleMesh>::ok(std::move(mesh));
+        return core::Result<std::optional<scene::TriangleMesh>>::ok(std::move(mesh));
     }
 
     // Inline / procedural TriangleMesh geometry
     if (!obj.contains("positions")) {
-        return core::Result<scene::TriangleMesh>::err(
+        return core::Result<std::optional<scene::TriangleMesh>>::err(
             joinContext(ctx, "positions") +
             ": missing required field for inline mesh (no sourcePath)");
     }
     if (!obj.contains("indices")) {
-        return core::Result<scene::TriangleMesh>::err(
+        return core::Result<std::optional<scene::TriangleMesh>>::err(
             joinContext(ctx, "indices") +
             ": missing required field for inline mesh (no sourcePath)");
     }
 
     auto posRes = parseVec3Array(obj.at("positions"), joinContext(ctx, "positions"));
     if (!posRes) {
-        return core::Result<scene::TriangleMesh>::err(posRes.error());
+        return core::Result<std::optional<scene::TriangleMesh>>::err(posRes.error());
     }
     if (posRes.value().empty()) {
-        return core::Result<scene::TriangleMesh>::err(joinContext(ctx, "positions") +
-                                                      ": inline mesh must have at least 1 vertex");
+        return core::Result<std::optional<scene::TriangleMesh>>::err(
+            joinContext(ctx, "positions") + ": inline mesh must have at least 1 vertex");
     }
 
     const Json& idxNode = obj.at("indices");
     if (!idxNode.is_array()) {
-        return core::Result<scene::TriangleMesh>::err(joinContext(ctx, "indices") +
-                                                      ": expected a JSON array");
+        return core::Result<std::optional<scene::TriangleMesh>>::err(joinContext(ctx, "indices") +
+                                                                     ": expected a JSON array");
     }
     if (idxNode.size() < 3u || (idxNode.size() % 3u) != 0u) {
-        return core::Result<scene::TriangleMesh>::err(
+        return core::Result<std::optional<scene::TriangleMesh>>::err(
             joinContext(ctx, "indices") +
             ": inline mesh indices must contain a non-empty multiple of 3 entries");
     }
@@ -1580,10 +2366,10 @@ parseTexture(const Json& obj, size_t index, const std::filesystem::path& baseDir
     for (size_t i = 0; i < idxNode.size(); ++i) {
         auto idxRes = parseUInt32(idxNode.at(i), indexedContext(joinContext(ctx, "indices"), i));
         if (!idxRes) {
-            return core::Result<scene::TriangleMesh>::err(idxRes.error());
+            return core::Result<std::optional<scene::TriangleMesh>>::err(idxRes.error());
         }
         if (static_cast<size_t>(idxRes.value()) >= vertexCount) {
-            return core::Result<scene::TriangleMesh>::err(
+            return core::Result<std::optional<scene::TriangleMesh>>::err(
                 indexedContext(joinContext(ctx, "indices"), i) + ": vertex index " +
                 std::to_string(idxRes.value()) + " out of range (vertex count " +
                 std::to_string(vertexCount) + ")");
@@ -1602,11 +2388,11 @@ parseTexture(const Json& obj, size_t index, const std::filesystem::path& baseDir
     if (obj.contains("normals")) {
         auto normRes = parseVec3Array(obj.at("normals"), joinContext(ctx, "normals"));
         if (!normRes) {
-            return core::Result<scene::TriangleMesh>::err(normRes.error());
+            return core::Result<std::optional<scene::TriangleMesh>>::err(normRes.error());
         }
         if (!normRes.value().empty()) {
             if (normRes.value().size() != vertexCount) {
-                return core::Result<scene::TriangleMesh>::err(
+                return core::Result<std::optional<scene::TriangleMesh>>::err(
                     joinContext(ctx, "normals") + ": count (" +
                     std::to_string(normRes.value().size()) + ") must match positions (" +
                     std::to_string(vertexCount) + ")");
@@ -1618,11 +2404,11 @@ parseTexture(const Json& obj, size_t index, const std::filesystem::path& baseDir
     if (obj.contains("texCoords")) {
         auto uvRes = parseVec2Array(obj.at("texCoords"), joinContext(ctx, "texCoords"));
         if (!uvRes) {
-            return core::Result<scene::TriangleMesh>::err(uvRes.error());
+            return core::Result<std::optional<scene::TriangleMesh>>::err(uvRes.error());
         }
         if (!uvRes.value().empty()) {
             if (uvRes.value().size() != vertexCount) {
-                return core::Result<scene::TriangleMesh>::err(
+                return core::Result<std::optional<scene::TriangleMesh>>::err(
                     joinContext(ctx, "texCoords") + ": count (" +
                     std::to_string(uvRes.value().size()) + ") must match positions (" +
                     std::to_string(vertexCount) + ")");
@@ -1635,11 +2421,11 @@ parseTexture(const Json& obj, size_t index, const std::filesystem::path& baseDir
     if (obj.contains("tangents")) {
         auto tanRes = parseVec4Array(obj.at("tangents"), joinContext(ctx, "tangents"));
         if (!tanRes) {
-            return core::Result<scene::TriangleMesh>::err(tanRes.error());
+            return core::Result<std::optional<scene::TriangleMesh>>::err(tanRes.error());
         }
         if (!tanRes.value().empty()) {
             if (tanRes.value().size() != vertexCount) {
-                return core::Result<scene::TriangleMesh>::err(
+                return core::Result<std::optional<scene::TriangleMesh>>::err(
                     joinContext(ctx, "tangents") + ": count (" +
                     std::to_string(tanRes.value().size()) + ") must match positions (" +
                     std::to_string(vertexCount) + ")");
@@ -1650,7 +2436,7 @@ parseTexture(const Json& obj, size_t index, const std::filesystem::path& baseDir
     }
 
     mesh.finalize();
-    return core::Result<scene::TriangleMesh>::ok(std::move(mesh));
+    return core::Result<std::optional<scene::TriangleMesh>>::ok(std::move(mesh));
 }
 
 [[nodiscard]] core::Result<scene::SceneObject> parseObject(const Json& obj, size_t index,
@@ -1662,7 +2448,7 @@ parseTexture(const Json& obj, size_t index, const std::filesystem::path& baseDir
 
     scene::SceneObject sceneObj{};
     if (obj.contains("id")) {
-        auto idRes = parseUInt64(obj.at("id"), joinContext(ctx, "id"));
+        auto idRes = parseEntityId(obj.at("id"), joinContext(ctx, "id"));
         if (!idRes) {
             return core::Result<scene::SceneObject>::err(idRes.error());
         }
@@ -1690,7 +2476,7 @@ parseTexture(const Json& obj, size_t index, const std::filesystem::path& baseDir
     sceneObj.primitive = primRes.value();
 
     if (obj.contains("meshId")) {
-        auto meshIdRes = parseUInt64(obj.at("meshId"), joinContext(ctx, "meshId"));
+        auto meshIdRes = parseEntityId(obj.at("meshId"), joinContext(ctx, "meshId"));
         if (!meshIdRes) {
             return core::Result<scene::SceneObject>::err(meshIdRes.error());
         }
@@ -1702,7 +2488,7 @@ parseTexture(const Json& obj, size_t index, const std::filesystem::path& baseDir
     }
 
     if (obj.contains("materialId")) {
-        auto matIdRes = parseUInt64(obj.at("materialId"), joinContext(ctx, "materialId"));
+        auto matIdRes = parseEntityId(obj.at("materialId"), joinContext(ctx, "materialId"));
         if (!matIdRes) {
             return core::Result<scene::SceneObject>::err(matIdRes.error());
         }
@@ -1732,7 +2518,7 @@ parseTexture(const Json& obj, size_t index, const std::filesystem::path& baseDir
 
     scene::Light light{};
     if (obj.contains("id")) {
-        auto idRes = parseUInt64(obj.at("id"), joinContext(ctx, "id"));
+        auto idRes = parseEntityId(obj.at("id"), joinContext(ctx, "id"));
         if (!idRes) {
             return core::Result<scene::Light>::err(idRes.error());
         }
@@ -1795,15 +2581,30 @@ parseTexture(const Json& obj, size_t index, const std::filesystem::path& baseDir
 }
 
 template <typename Entity, typename IdType>
-[[nodiscard]] core::Result<void> validateAndAssignIds(std::vector<Entity>& entities,
-                                                      std::string_view kindName) {
-    std::unordered_set<uint64_t> seenIds;
-    seenIds.reserve(entities.size());
+[[nodiscard]] core::Result<void>
+validateAndAssignIds(std::vector<Entity>& entities, std::string_view kindName,
+                     const std::unordered_set<uint64_t>& reservedIds = {}) {
+    std::unordered_set<uint64_t> seenIds = reservedIds;
+    seenIds.reserve(reservedIds.size() + entities.size());
     uint64_t maxId = 0;
+
+    for (const uint64_t reservedId : reservedIds) {
+        if (reservedId == std::numeric_limits<uint64_t>::max()) {
+            return core::Result<void>::err("Invalid " + std::string(kindName) +
+                                           " id: UINT64_MAX is reserved");
+        }
+        if (reservedId > maxId) {
+            maxId = reservedId;
+        }
+    }
 
     for (const auto& entity : entities) {
         if (!entity.id.valid()) {
             continue;
+        }
+        if (entity.id.value == std::numeric_limits<uint64_t>::max()) {
+            return core::Result<void>::err("Invalid " + std::string(kindName) +
+                                           " id: UINT64_MAX is reserved");
         }
         if (!seenIds.insert(entity.id.value).second) {
             return core::Result<void>::err("Duplicate " + std::string(kindName) + " id " +
@@ -1816,7 +2617,7 @@ template <typename Entity, typename IdType>
 
     for (auto& entity : entities) {
         if (!entity.id.valid()) {
-            if (maxId == std::numeric_limits<uint64_t>::max()) {
+            if (maxId >= std::numeric_limits<uint64_t>::max() - 1u) {
                 return core::Result<void>::err("Cannot allocate new " + std::string(kindName) +
                                                " id: uint64 overflow");
             }
@@ -1827,13 +2628,120 @@ template <typename Entity, typename IdType>
     return core::Result<void>::ok();
 }
 
-[[nodiscard]] std::string pathToUtf8(const std::filesystem::path& path) {
-    return RecentFiles::pathToUtf8(path);
+[[nodiscard]] core::Result<std::string>
+serializeSceneToJsonImpl(const scene::Scene& scene, const std::filesystem::path& sceneDir) {
+    try {
+        std::unordered_set<uint64_t> validTextureIds;
+        validTextureIds.reserve(scene.textures().size());
+        for (const auto& texPtr : scene.textures()) {
+            if (texPtr && texPtr->id.valid() && (!texPtr->sourcePath.empty() || texPtr->valid())) {
+                validTextureIds.insert(texPtr->id.value);
+            }
+        }
+
+        std::unordered_set<uint64_t> validMeshIds;
+        validMeshIds.reserve(scene.meshes().size());
+        for (const auto& meshPtr : scene.meshes()) {
+            if (meshPtr && meshPtr->id.valid()) {
+                validMeshIds.insert(meshPtr->id.value);
+            }
+        }
+
+        auto settingsRes = renderSettingsToJson(scene.renderSettings(), validTextureIds);
+        if (!settingsRes) {
+            return core::Result<std::string>::err(settingsRes.error());
+        }
+        auto cameraRes = cameraToJson(scene.renderCamera());
+        if (!cameraRes) {
+            return core::Result<std::string>::err(cameraRes.error());
+        }
+        const std::string safeCamName = sanitizeUtf8(scene.renderCameraName());
+        if (!safeCamName.empty() && safeCamName != "Render Camera") {
+            cameraRes.value()["name"] = safeCamName;
+        }
+
+        Json texturesJson = Json::array();
+        for (size_t i = 0; i < scene.textures().size(); ++i) {
+            const auto& texPtr = scene.textures()[i];
+            if (!texPtr) {
+                continue;
+            }
+            auto texRes = textureToJson(*texPtr, i, sceneDir);
+            if (!texRes) {
+                return core::Result<std::string>::err(texRes.error());
+            }
+            texturesJson.push_back(std::move(texRes).value());
+        }
+
+        Json meshesJson = Json::array();
+        for (size_t i = 0; i < scene.meshes().size(); ++i) {
+            if (!scene.meshes()[i]) {
+                continue;
+            }
+            auto meshRes = meshToJson(*scene.meshes()[i], i, sceneDir);
+            if (!meshRes) {
+                return core::Result<std::string>::err(meshRes.error());
+            }
+            meshesJson.push_back(std::move(meshRes).value());
+        }
+
+        Json materialsJson = Json::array();
+        for (size_t i = 0; i < scene.materials().size(); ++i) {
+            auto matRes = materialToJson(scene.materials()[i], i, validTextureIds);
+            if (!matRes) {
+                return core::Result<std::string>::err(matRes.error());
+            }
+            materialsJson.push_back(std::move(matRes).value());
+        }
+
+        Json objectsJson = Json::array();
+        for (size_t i = 0; i < scene.objects().size(); ++i) {
+            auto objRes = objectToJson(scene.objects()[i], i, validMeshIds);
+            if (!objRes) {
+                return core::Result<std::string>::err(objRes.error());
+            }
+            objectsJson.push_back(std::move(objRes).value());
+        }
+
+        Json lightsJson = Json::array();
+        for (size_t i = 0; i < scene.lights().size(); ++i) {
+            auto lightRes = lightToJson(scene.lights()[i], i);
+            if (!lightRes) {
+                return core::Result<std::string>::err(lightRes.error());
+            }
+            lightsJson.push_back(std::move(lightRes).value());
+        }
+
+        Json root = Json::object();
+        root["schemaVersion"] = kSceneSchemaVersion;
+        root["app"] = std::string(kAppName);
+        root["renderSettings"] = std::move(settingsRes).value();
+        root["renderCamera"] = std::move(cameraRes).value();
+        root["textures"] = std::move(texturesJson);
+        root["meshes"] = std::move(meshesJson);
+        root["materials"] = std::move(materialsJson);
+        root["objects"] = std::move(objectsJson);
+        root["lights"] = std::move(lightsJson);
+
+        return core::Result<std::string>::ok(dumpJsonSafe(root, 2));
+    } catch (const std::exception& ex) {
+        return core::Result<std::string>::err(std::string("Failed to serialize scene to JSON: ") +
+                                              ex.what());
+    } catch (...) {
+        return core::Result<std::string>::err("Unknown error serializing scene to JSON");
+    }
 }
 
 [[nodiscard]] core::Result<scene::Scene>
 deserializeSceneFromJsonImpl(std::string_view jsonText, const std::filesystem::path& baseDir) {
     try {
+        if (jsonText.size() > kMaxJsonFileBytes) {
+            return core::Result<scene::Scene>::err(
+                "Scene JSON input exceeds maximum supported size (" +
+                std::to_string(jsonText.size()) + " bytes, limit " +
+                std::to_string(kMaxJsonFileBytes) + " bytes)");
+        }
+
         const Json root = Json::parse(jsonText.begin(), jsonText.end());
         if (!root.is_object()) {
             return core::Result<scene::Scene>::err("Scene JSON root must be a JSON object");
@@ -1887,19 +2795,27 @@ deserializeSceneFromJsonImpl(std::string_view jsonText, const std::filesystem::p
             if (!texturesNode.is_array()) {
                 return core::Result<scene::Scene>::err("Field 'textures' must be a JSON array");
             }
+            TextureFileCache texCache;
             std::vector<scene::Texture> parsedTextures;
             parsedTextures.reserve(texturesNode.size());
+            std::unordered_set<uint64_t> reservedTextureIds;
             for (size_t i = 0; i < texturesNode.size(); ++i) {
-                auto texRes = parseTexture(texturesNode.at(i), i, baseDir);
+                std::optional<uint64_t> declaredId;
+                auto texRes = parseTexture(texturesNode.at(i), i, baseDir, texCache, declaredId);
                 if (!texRes) {
                     return core::Result<scene::Scene>::err(texRes.error());
                 }
                 if (texRes.value().has_value()) {
                     parsedTextures.push_back(std::move(*texRes.value()));
+                } else if (declaredId.has_value()) {
+                    if (!reservedTextureIds.insert(*declaredId).second) {
+                        return core::Result<scene::Scene>::err("Duplicate texture id " +
+                                                               std::to_string(*declaredId));
+                    }
                 }
             }
-            if (auto idRes = validateAndAssignIds<scene::Texture, core::TextureId>(parsedTextures,
-                                                                                   "texture");
+            if (auto idRes = validateAndAssignIds<scene::Texture, core::TextureId>(
+                    parsedTextures, "texture", reservedTextureIds);
                 !idRes) {
                 return core::Result<scene::Scene>::err(idRes.error());
             }
@@ -1908,22 +2824,68 @@ deserializeSceneFromJsonImpl(std::string_view jsonText, const std::filesystem::p
             }
         }
 
+        // Scrub dangling environment texture reference (C2-002 / C2-016).
+        if (scene.renderSettings().environmentTextureId.valid() &&
+            !scene.findTexture(scene.renderSettings().environmentTextureId)) {
+            core::logWarn("scene_json",
+                          "Scrubbing dangling renderSettings.environmentTextureId " +
+                              std::to_string(scene.renderSettings().environmentTextureId.value));
+            scene.renderSettings().environmentTextureId = core::TextureId{};
+        }
+
         if (root.contains("meshes")) {
             const Json& meshesNode = root.at("meshes");
             if (!meshesNode.is_array()) {
                 return core::Result<scene::Scene>::err("Field 'meshes' must be a JSON array");
             }
+
+            // Pre-scan distinct submeshes per external sourcePath so multi-submesh .obj/.gltf/.glb
+            // files are parsed ONCE per unique path instead of N times (C2-016).
+            MeshSubmeshCountMap distinctSubmeshes;
+            for (size_t i = 0; i < meshesNode.size(); ++i) {
+                const Json& entry = meshesNode.at(i);
+                if (!entry.is_object() || !entry.contains("sourcePath") ||
+                    !entry.at("sourcePath").is_string()) {
+                    continue;
+                }
+                const std::string rawPath = sanitizeUtf8(entry.at("sourcePath").get<std::string>());
+                if (rawPath.empty() || rawPath.find('\0') != std::string::npos) {
+                    continue;
+                }
+                uint32_t submeshIdx = 0;
+                if (entry.contains("sourceSubmeshIndex")) {
+                    auto subRes =
+                        parseUInt32(entry.at("sourceSubmeshIndex"), indexedContext("meshes", i));
+                    if (subRes) {
+                        submeshIdx = subRes.value();
+                    }
+                }
+                const ResolvedAssetPath resolved = resolveSceneAssetPath(rawPath, baseDir);
+                distinctSubmeshes[makePathCacheKey(resolved.diskPath)].insert(submeshIdx);
+            }
+
+            MeshFileCache meshCache;
             std::vector<scene::TriangleMesh> parsedMeshes;
             parsedMeshes.reserve(meshesNode.size());
+            std::unordered_set<uint64_t> reservedMeshIds;
             for (size_t i = 0; i < meshesNode.size(); ++i) {
-                auto meshRes = parseMesh(meshesNode.at(i), i, baseDir);
+                std::optional<uint64_t> declaredId;
+                auto meshRes = parseMesh(meshesNode.at(i), i, baseDir, meshCache, distinctSubmeshes,
+                                         declaredId);
                 if (!meshRes) {
                     return core::Result<scene::Scene>::err(meshRes.error());
                 }
-                parsedMeshes.push_back(std::move(meshRes).value());
+                if (meshRes.value().has_value()) {
+                    parsedMeshes.push_back(std::move(*meshRes.value()));
+                } else if (declaredId.has_value()) {
+                    if (!reservedMeshIds.insert(*declaredId).second) {
+                        return core::Result<scene::Scene>::err("Duplicate mesh id " +
+                                                               std::to_string(*declaredId));
+                    }
+                }
             }
-            if (auto idRes =
-                    validateAndAssignIds<scene::TriangleMesh, core::MeshId>(parsedMeshes, "mesh");
+            if (auto idRes = validateAndAssignIds<scene::TriangleMesh, core::MeshId>(
+                    parsedMeshes, "mesh", reservedMeshIds);
                 !idRes) {
                 return core::Result<scene::Scene>::err(idRes.error());
             }
@@ -1964,7 +2926,20 @@ deserializeSceneFromJsonImpl(std::string_view jsonText, const std::filesystem::p
             }
         }
 
+        // Scrub dangling texture foreign-key references on all materials (C2-002).
         for (auto& mat : parsedMaterials) {
+            const auto scrubTexSlot = [&](core::TextureId& slot, std::string_view slotName) {
+                if (slot.valid() && !scene.findTexture(slot)) {
+                    core::logWarn("scene_json", "Scrubbing dangling " + std::string(slotName) +
+                                                    " " + std::to_string(slot.value) +
+                                                    " on material '" + mat.name + "'");
+                    slot = core::TextureId{};
+                }
+            };
+            scrubTexSlot(mat.albedoTextureId, "albedoTextureId");
+            scrubTexSlot(mat.normalTextureId, "normalTextureId");
+            scrubTexSlot(mat.metallicRoughnessTextureId, "metallicRoughnessTextureId");
+            scrubTexSlot(mat.emissiveTextureId, "emissiveTextureId");
             scene.addMaterialWithId(std::move(mat));
         }
 
@@ -1991,6 +2966,23 @@ deserializeSceneFromJsonImpl(std::string_view jsonText, const std::filesystem::p
                 return core::Result<scene::Scene>::err(idRes.error());
             }
             for (auto& obj : parsedObjects) {
+                // Scrub dangling materialId and meshId foreign-key references (C2-002 / C2-004).
+                if (!obj.materialId.valid() || !scene.findMaterial(obj.materialId)) {
+                    if (obj.materialId.valid()) {
+                        core::logWarn("scene_json", "Scrubbing dangling materialId " +
+                                                        std::to_string(obj.materialId.value) +
+                                                        " on object '" + obj.name + "'");
+                    }
+                    obj.materialId = defaultMaterialId;
+                }
+                if (obj.primitive != scene::PrimitiveType::Mesh) {
+                    obj.meshId = core::MeshId{};
+                } else if (obj.meshId.valid() && !scene.findMesh(obj.meshId)) {
+                    core::logWarn("scene_json", "Scrubbing dangling meshId " +
+                                                    std::to_string(obj.meshId.value) +
+                                                    " on object '" + obj.name + "'");
+                    obj.meshId = core::MeshId{};
+                }
                 scene.addObjectWithId(std::move(obj));
             }
         }
@@ -2032,88 +3024,7 @@ deserializeSceneFromJsonImpl(std::string_view jsonText, const std::filesystem::p
 } // namespace
 
 core::Result<std::string> serializeSceneToJson(const scene::Scene& scene) {
-    try {
-        auto settingsRes = renderSettingsToJson(scene.renderSettings());
-        if (!settingsRes) {
-            return core::Result<std::string>::err(settingsRes.error());
-        }
-        auto cameraRes = cameraToJson(scene.renderCamera());
-        if (!cameraRes) {
-            return core::Result<std::string>::err(cameraRes.error());
-        }
-        if (!scene.renderCameraName().empty() && scene.renderCameraName() != "Render Camera") {
-            cameraRes.value()["name"] = scene.renderCameraName();
-        }
-
-        Json texturesJson = Json::array();
-        for (const auto& texPtr : scene.textures()) {
-            if (!texPtr) {
-                continue;
-            }
-            auto texRes = textureToJson(*texPtr);
-            if (!texRes) {
-                return core::Result<std::string>::err(texRes.error());
-            }
-            texturesJson.push_back(std::move(texRes).value());
-        }
-
-        Json meshesJson = Json::array();
-        for (size_t i = 0; i < scene.meshes().size(); ++i) {
-            if (!scene.meshes()[i]) {
-                continue;
-            }
-            auto meshRes = meshToJson(*scene.meshes()[i], i);
-            if (!meshRes) {
-                return core::Result<std::string>::err(meshRes.error());
-            }
-            meshesJson.push_back(std::move(meshRes).value());
-        }
-
-        Json materialsJson = Json::array();
-        for (size_t i = 0; i < scene.materials().size(); ++i) {
-            auto matRes = materialToJson(scene.materials()[i], i);
-            if (!matRes) {
-                return core::Result<std::string>::err(matRes.error());
-            }
-            materialsJson.push_back(std::move(matRes).value());
-        }
-
-        Json objectsJson = Json::array();
-        for (size_t i = 0; i < scene.objects().size(); ++i) {
-            auto objRes = objectToJson(scene.objects()[i], i);
-            if (!objRes) {
-                return core::Result<std::string>::err(objRes.error());
-            }
-            objectsJson.push_back(std::move(objRes).value());
-        }
-
-        Json lightsJson = Json::array();
-        for (size_t i = 0; i < scene.lights().size(); ++i) {
-            auto lightRes = lightToJson(scene.lights()[i], i);
-            if (!lightRes) {
-                return core::Result<std::string>::err(lightRes.error());
-            }
-            lightsJson.push_back(std::move(lightRes).value());
-        }
-
-        Json root = Json::object();
-        root["schemaVersion"] = kSceneSchemaVersion;
-        root["app"] = std::string(kAppName);
-        root["renderSettings"] = std::move(settingsRes).value();
-        root["renderCamera"] = std::move(cameraRes).value();
-        root["textures"] = std::move(texturesJson);
-        root["meshes"] = std::move(meshesJson);
-        root["materials"] = std::move(materialsJson);
-        root["objects"] = std::move(objectsJson);
-        root["lights"] = std::move(lightsJson);
-
-        return core::Result<std::string>::ok(root.dump(2));
-    } catch (const std::exception& ex) {
-        return core::Result<std::string>::err(std::string("Failed to serialize scene to JSON: ") +
-                                              ex.what());
-    } catch (...) {
-        return core::Result<std::string>::err("Unknown error serializing scene to JSON");
-    }
+    return serializeSceneToJsonImpl(scene, {});
 }
 
 core::Result<scene::Scene> deserializeSceneFromJson(std::string_view jsonText) {
@@ -2129,82 +3040,25 @@ core::Result<void> saveSceneToFile(const scene::Scene& scene, const std::filesys
         std::error_code ec;
         if (std::filesystem::is_directory(path, ec)) {
             return core::Result<void>::err("Target path is a directory, not a file: '" +
-                                           pathToUtf8(path) + "'");
+                                           pathToUtf8Safe(path) + "'");
+        }
+        if (!path.has_filename()) {
+            return core::Result<void>::err("Target scene path must specify a file name: '" +
+                                           pathToUtf8Safe(path) + "'");
         }
 
-        auto jsonRes = serializeSceneToJson(scene);
+        std::filesystem::path sceneDir = path.parent_path();
+        if (sceneDir.empty()) {
+            ec.clear();
+            sceneDir = std::filesystem::current_path(ec);
+        }
+
+        auto jsonRes = serializeSceneToJsonImpl(scene, sceneDir);
         if (!jsonRes) {
             return core::Result<void>::err(jsonRes.error());
         }
-        const std::string& jsonText = jsonRes.value();
 
-        // Write to a sibling temporary file in the same directory so rename stays on one volume.
-        std::filesystem::path tempPath = path;
-        tempPath += ".tmp";
-
-        {
-            std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
-            if (!out.is_open()) {
-                return core::Result<void>::err("Failed to open temporary file for writing: '" +
-                                               pathToUtf8(tempPath) + "'");
-            }
-
-            out.write(jsonText.data(), static_cast<std::streamsize>(jsonText.size()));
-            out.flush();
-            const bool writeOk = static_cast<bool>(out);
-            out.close();
-
-            if (!writeOk || out.fail()) {
-                std::error_code removeEc;
-                std::filesystem::remove(tempPath, removeEc);
-                return core::Result<void>::err("Failed to write scene JSON to temporary file: '" +
-                                               pathToUtf8(tempPath) + "'");
-            }
-        }
-
-        std::error_code renameEc;
-        std::filesystem::rename(tempPath, path, renameEc);
-
-#if defined(_WIN32)
-        if (renameEc) {
-            // Fallback for Windows filesystems where rename rejects an existing destination.
-            // Use a RaySplitter-specific backup suffix so unrelated user .bak files are untouched.
-            std::filesystem::path backupPath = path;
-            backupPath += ".raysplitter.bak";
-            std::error_code cleanupEc;
-            std::filesystem::remove(backupPath, cleanupEc);
-
-            std::error_code existsEc;
-            const bool targetExisted = std::filesystem::exists(path, existsEc);
-            bool movedToBackup = false;
-            if (targetExisted && !existsEc) {
-                std::error_code backupEc;
-                std::filesystem::rename(path, backupPath, backupEc);
-                if (!backupEc) {
-                    movedToBackup = true;
-                }
-            }
-
-            renameEc.clear();
-            std::filesystem::rename(tempPath, path, renameEc);
-            if (!renameEc) {
-                if (movedToBackup) {
-                    std::filesystem::remove(backupPath, cleanupEc);
-                }
-            } else if (movedToBackup) {
-                std::filesystem::rename(backupPath, path, cleanupEc);
-            }
-        }
-#endif
-
-        if (renameEc) {
-            std::error_code removeEc;
-            std::filesystem::remove(tempPath, removeEc);
-            return core::Result<void>::err("Failed to replace target scene file '" +
-                                           pathToUtf8(path) + "': " + renameEc.message());
-        }
-
-        return core::Result<void>::ok();
+        return atomicWriteFile(path, jsonRes.value());
     } catch (const std::exception& ex) {
         return core::Result<void>::err(std::string("Failed to save scene file: ") + ex.what());
     } catch (...) {
@@ -2219,35 +3073,78 @@ core::Result<scene::Scene> loadSceneFromFile(const std::filesystem::path& path) 
         }
 
         std::error_code ec;
+        if (std::filesystem::is_directory(path, ec)) {
+            return core::Result<scene::Scene>::err("Scene path is a directory, not a file: '" +
+                                                   pathToUtf8Safe(path) + "'");
+        }
+        if (!path.has_filename()) {
+            return core::Result<scene::Scene>::err("Scene path must specify a file name: '" +
+                                                   pathToUtf8Safe(path) + "'");
+        }
+
+        ec.clear();
         if (!std::filesystem::exists(path, ec)) {
             if (ec) {
                 return core::Result<scene::Scene>::err("Failed to check scene file '" +
-                                                       pathToUtf8(path) + "': " + ec.message());
+                                                       pathToUtf8Safe(path) + "': " + ec.message());
             }
             return core::Result<scene::Scene>::err("Scene file does not exist: '" +
-                                                   pathToUtf8(path) + "'");
+                                                   pathToUtf8Safe(path) + "'");
         }
 
-        if (std::filesystem::is_directory(path, ec)) {
-            return core::Result<scene::Scene>::err("Scene path is a directory, not a file: '" +
-                                                   pathToUtf8(path) + "'");
+        ec.clear();
+        if (!std::filesystem::is_regular_file(path, ec) || ec) {
+            if (ec) {
+                return core::Result<scene::Scene>::err("Failed to inspect scene file '" +
+                                                       pathToUtf8Safe(path) + "': " + ec.message());
+            }
+            return core::Result<scene::Scene>::err("Scene path is not a regular file: '" +
+                                                   pathToUtf8Safe(path) + "'");
+        }
+
+        ec.clear();
+        const auto fileSize = std::filesystem::file_size(path, ec);
+        if (ec) {
+            return core::Result<scene::Scene>::err("Failed to determine scene file size '" +
+                                                   pathToUtf8Safe(path) + "': " + ec.message());
+        }
+        if (fileSize > static_cast<std::uintmax_t>(kMaxJsonFileBytes)) {
+            return core::Result<scene::Scene>::err("Scene file exceeds maximum supported size (" +
+                                                   std::to_string(fileSize) + " bytes, limit " +
+                                                   std::to_string(kMaxJsonFileBytes) +
+                                                   " bytes): '" + pathToUtf8Safe(path) + "'");
         }
 
         std::ifstream in(path, std::ios::binary);
         if (!in.is_open()) {
             return core::Result<scene::Scene>::err("Failed to open scene file for reading: '" +
-                                                   pathToUtf8(path) + "'");
+                                                   pathToUtf8Safe(path) + "'");
         }
 
         std::string content;
-        const auto fileSize = std::filesystem::file_size(path, ec);
-        if (!ec && fileSize > 0 && fileSize <= static_cast<std::uintmax_t>(content.max_size())) {
+        if (fileSize > 0u) {
             content.reserve(static_cast<std::size_t>(fileSize));
         }
-        content.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+
+        constexpr std::size_t kChunkBytes = 64u * 1024u;
+        std::vector<char> chunk(kChunkBytes);
+        while (in) {
+            in.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+            const std::streamsize got = in.gcount();
+            if (got <= 0) {
+                break;
+            }
+            const std::size_t chunkCount = static_cast<std::size_t>(got);
+            if (content.size() > kMaxJsonFileBytes - chunkCount) {
+                return core::Result<scene::Scene>::err(
+                    "Scene file exceeds maximum supported size (limit " +
+                    std::to_string(kMaxJsonFileBytes) + " bytes): '" + pathToUtf8Safe(path) + "'");
+            }
+            content.append(chunk.data(), chunkCount);
+        }
         if (in.bad()) {
             return core::Result<scene::Scene>::err("I/O error while reading scene file: '" +
-                                                   pathToUtf8(path) + "'");
+                                                   pathToUtf8Safe(path) + "'");
         }
 
         return deserializeSceneFromJsonImpl(content, path.parent_path());

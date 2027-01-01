@@ -1,5 +1,6 @@
 #include "io/texture_io.hpp"
 
+#include "io/io_utils.hpp"
 #include "io/recent_files.hpp"
 
 #include <algorithm>
@@ -22,6 +23,8 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
+#define STBI_MAX_DIMENSIONS 16384
+#define STBI_THREAD_LOCAL thread_local
 
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -56,6 +59,9 @@ namespace {
 
 constexpr uint32_t kLdrChannels = 4;
 constexpr uint32_t kHdrChannels = 3;
+constexpr uint64_t kMaxDecodedTexturePixels =
+    static_cast<uint64_t>(kMaxImageDimension) * static_cast<uint64_t>(kMaxImageDimension);
+constexpr uint64_t kMaxTextureFileBytes = 512ull * 1024ull * 1024ull; // 512 MiB
 
 struct StbiDeleter {
     void operator()(void* ptr) const noexcept {
@@ -80,48 +86,19 @@ void ensureTopLeftOrigin() noexcept {
                                                     : std::string("unknown image decode error");
 }
 
-[[nodiscard]] bool hasMagicPrefix(std::span<const uint8_t> bytes,
-                                  std::span<const uint8_t> magic) noexcept {
-    if (bytes.size() < magic.size()) {
-        return false;
+void preserveEncodedBytesIfSupported(scene::Texture& texture, std::span<const uint8_t> bytes) {
+    // Sniff strictly from magic bytes and preserve only when the container format matches the
+    // decoded color space (e.g. never attach image/jpeg bytes to an HdrFloat texture).
+    const std::string_view mimeType = detectImageMimeFromMagic(bytes);
+    if (mimeType.empty()) {
+        return;
     }
-    return std::memcmp(bytes.data(), magic.data(), magic.size()) == 0;
-}
-
-[[nodiscard]] bool hasAsciiPrefix(std::span<const uint8_t> bytes,
-                                  std::string_view prefix) noexcept {
-    if (bytes.size() < prefix.size()) {
-        return false;
+    const bool isRadiance = (mimeType == "image/vnd.radiance");
+    if (texture.isHdr() != isRadiance) {
+        return;
     }
-    return std::memcmp(bytes.data(), prefix.data(), prefix.size()) == 0;
-}
-
-[[nodiscard]] std::string_view detectEncodedMimeType(std::span<const uint8_t> bytes,
-                                                     bool isHdrFile) noexcept {
-    static constexpr std::array<uint8_t, 8> kPngMagic = {
-        0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au,
-    };
-    static constexpr std::array<uint8_t, 3> kJpegMagic = {0xFFu, 0xD8u, 0xFFu};
-
-    if (hasMagicPrefix(bytes, kPngMagic)) {
-        return "image/png";
-    }
-    if (hasMagicPrefix(bytes, kJpegMagic)) {
-        return "image/jpeg";
-    }
-    if (hasAsciiPrefix(bytes, "#?RADIANCE") || hasAsciiPrefix(bytes, "#?RGBE") || isHdrFile) {
-        return "image/vnd.radiance";
-    }
-    return {};
-}
-
-void preserveEncodedBytesIfSupported(scene::Texture& texture, std::span<const uint8_t> bytes,
-                                     bool isHdrFile) {
-    const std::string_view mimeType = detectEncodedMimeType(bytes, isHdrFile);
-    if (!mimeType.empty()) {
-        texture.encodedBytes.assign(bytes.begin(), bytes.end());
-        texture.encodedMimeType = std::string(mimeType);
-    }
+    texture.encodedBytes.assign(bytes.begin(), bytes.end());
+    texture.encodedMimeType = std::string(mimeType);
 }
 
 [[nodiscard]] core::Result<std::vector<uint8_t>> readFileBytes(const std::filesystem::path& path) {
@@ -129,10 +106,11 @@ void preserveEncodedBytesIfSupported(scene::Texture& texture, std::span<const ui
         return core::Result<std::vector<uint8_t>>::err("Texture file path cannot be empty");
     }
 
-    const std::string utf8Path = RecentFiles::pathToUtf8(path);
+    const std::string utf8Path = pathToUtf8Safe(path);
 
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) {
+    const std::filesystem::file_status st = std::filesystem::status(path, ec);
+    if (ec || !std::filesystem::exists(st)) {
         if (ec) {
             return core::Result<std::vector<uint8_t>>::err("Failed to check texture file '" +
                                                            utf8Path + "': " + ec.message());
@@ -141,9 +119,13 @@ void preserveEncodedBytesIfSupported(scene::Texture& texture, std::span<const ui
                                                        "'");
     }
 
-    if (std::filesystem::is_directory(path, ec)) {
+    if (std::filesystem::is_directory(st)) {
         return core::Result<std::vector<uint8_t>>::err(
             "Texture path is a directory, not a file: '" + utf8Path + "'");
+    }
+    if (!std::filesystem::is_regular_file(st)) {
+        return core::Result<std::vector<uint8_t>>::err("Texture path is not a regular file: '" +
+                                                       utf8Path + "'");
     }
 
     std::ifstream in(path, std::ios::binary | std::ios::ate);
@@ -162,7 +144,8 @@ void preserveEncodedBytesIfSupported(scene::Texture& texture, std::span<const ui
     if (byteCount == 0) {
         return core::Result<std::vector<uint8_t>>::err("Texture file is empty: '" + utf8Path + "'");
     }
-    if (byteCount > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+    if (byteCount > kMaxTextureFileBytes ||
+        byteCount > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
         return core::Result<std::vector<uint8_t>>::err(
             "Texture file exceeds maximum supported decode size: '" + utf8Path + "'");
     }
@@ -188,19 +171,36 @@ core::Result<scene::Texture> loadTextureFromMemory(std::span<const uint8_t> byte
             return core::Result<scene::Texture>::err(
                 "Cannot decode texture from empty memory buffer");
         }
-        if (bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        if (bytes.size() > kMaxTextureFileBytes ||
+            bytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
             return core::Result<scene::Texture>::err(
-                "Texture memory buffer exceeds stb_image size limit");
+                "Texture memory buffer exceeds safe decode size limit");
         }
 
         ensureTopLeftOrigin();
 
         const int byteLen = static_cast<int>(bytes.size());
+
+        // Pre-validate image header dimensions before full pixel allocation (blocks PNG/HDR bombs).
+        int probeW = 0;
+        int probeH = 0;
+        int probeComp = 0;
+        if (stbi_info_from_memory(bytes.data(), byteLen, &probeW, &probeH, &probeComp) != 0) {
+            if (probeW <= 0 || probeH <= 0 || static_cast<uint32_t>(probeW) > kMaxImageDimension ||
+                static_cast<uint32_t>(probeH) > kMaxImageDimension ||
+                static_cast<uint64_t>(probeW) * static_cast<uint64_t>(probeH) >
+                    kMaxDecodedTexturePixels) {
+                return core::Result<scene::Texture>::err(
+                    "Texture dimensions exceed safe limit (" + std::to_string(probeW) + "x" +
+                    std::to_string(probeH) + ", max " + std::to_string(kMaxImageDimension) + "px)");
+            }
+        }
+
         const bool isHdrFile = stbi_is_hdr_from_memory(bytes.data(), byteLen) != 0;
         const bool decodeAsHdr = (colorSpace == scene::TextureColorSpace::HdrFloat) || isHdrFile;
 
         scene::Texture texture;
-        texture.name = name.empty() ? std::string("Texture") : std::move(name);
+        texture.name = name.empty() ? std::string("Texture") : sanitizeUtf8(name);
 
         if (decodeAsHdr) {
             int width = 0;
@@ -216,10 +216,12 @@ core::Result<scene::Texture> loadTextureFromMemory(std::span<const uint8_t> byte
 
             const uint64_t pixelCount =
                 static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
-            if (pixelCount > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) /
+            if (static_cast<uint32_t>(width) > kMaxImageDimension ||
+                static_cast<uint32_t>(height) > kMaxImageDimension ||
+                pixelCount > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) /
                                  static_cast<uint64_t>(kHdrChannels)) {
                 return core::Result<scene::Texture>::err(
-                    "HDR texture dimensions overflow memory: '" + texture.name + "'");
+                    "HDR texture dimensions exceed safe limit: '" + texture.name + "'");
             }
 
             const size_t valueCount =
@@ -234,7 +236,7 @@ core::Result<scene::Texture> loadTextureFromMemory(std::span<const uint8_t> byte
                 const float v = src[i];
                 texture.rgbFloat[i] = std::isfinite(v) ? std::max(0.0f, v) : 0.0f;
             }
-            preserveEncodedBytesIfSupported(texture, bytes, isHdrFile);
+            preserveEncodedBytesIfSupported(texture, bytes);
             return core::Result<scene::Texture>::ok(std::move(texture));
         }
 
@@ -249,9 +251,11 @@ core::Result<scene::Texture> loadTextureFromMemory(std::span<const uint8_t> byte
         }
 
         const uint64_t pixelCount = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
-        if (pixelCount > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) /
+        if (static_cast<uint32_t>(width) > kMaxImageDimension ||
+            static_cast<uint32_t>(height) > kMaxImageDimension ||
+            pixelCount > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) /
                              static_cast<uint64_t>(kLdrChannels)) {
-            return core::Result<scene::Texture>::err("Texture dimensions overflow memory: '" +
+            return core::Result<scene::Texture>::err("Texture dimensions exceed safe limit: '" +
                                                      texture.name + "'");
         }
 
@@ -261,7 +265,7 @@ core::Result<scene::Texture> loadTextureFromMemory(std::span<const uint8_t> byte
         texture.width = static_cast<uint32_t>(width);
         texture.height = static_cast<uint32_t>(height);
         texture.rgba8.assign(pixels.get(), pixels.get() + byteCount);
-        preserveEncodedBytesIfSupported(texture, bytes, isHdrFile);
+        preserveEncodedBytesIfSupported(texture, bytes);
         return core::Result<scene::Texture>::ok(std::move(texture));
     } catch (const std::exception& ex) {
         return core::Result<scene::Texture>::err(std::string("Failed to decode texture: ") +
@@ -279,8 +283,8 @@ core::Result<scene::Texture> loadTextureFromFile(const std::filesystem::path& pa
             return core::Result<scene::Texture>::err(bytesRes.error());
         }
 
-        const std::string utf8Path = RecentFiles::pathToUtf8(path);
-        std::string texName = RecentFiles::pathToUtf8(path.filename());
+        const std::string utf8Path = pathToUtf8Safe(path);
+        std::string texName = pathToUtf8Safe(path.filename());
         if (texName.empty()) {
             texName = utf8Path;
         }
@@ -316,8 +320,8 @@ core::Result<scene::Texture> loadEnvironmentMapFromFile(const std::filesystem::p
         const scene::TextureColorSpace colorSpace =
             isHdr ? scene::TextureColorSpace::HdrFloat : scene::TextureColorSpace::Srgb;
 
-        const std::string utf8Path = RecentFiles::pathToUtf8(path);
-        std::string texName = RecentFiles::pathToUtf8(path.filename());
+        const std::string utf8Path = pathToUtf8Safe(path);
+        std::string texName = pathToUtf8Safe(path.filename());
         if (texName.empty()) {
             texName = utf8Path;
         }

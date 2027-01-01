@@ -1,7 +1,7 @@
 #include "io/gltf_export.hpp"
 
 #include "core/math.hpp"
-#include "io/recent_files.hpp"
+#include "io/io_utils.hpp"
 #include "scene/camera.hpp"
 #include "scene/material.hpp"
 #include "scene/texture.hpp"
@@ -10,13 +10,11 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <filesystem>
-#include <fstream>
 #include <glm/glm.hpp>
 #include <glm/gtc/quaternion.hpp>
 #include <limits>
@@ -30,7 +28,12 @@
 #include <utility>
 #include <vector>
 
+#ifndef STBI_NO_STDIO
+#define STBI_NO_STDIO
+#endif
+#ifndef STBI_WRITE_NO_STDIO
 #define STBI_WRITE_NO_STDIO
+#endif
 
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -49,6 +52,7 @@
 #pragma warning(push, 0)
 #endif
 
+#include <stb_image.h>
 #include <stb_image_write.h>
 
 #if defined(__clang__)
@@ -95,6 +99,122 @@ constexpr float kZeroLenSqEps = 1e-20f;
         return fallback;
     }
     return std::clamp(value, minVal, maxVal);
+}
+
+[[nodiscard]] float clampFiniteDouble(double value, float minVal, float maxVal,
+                                      float fallback) noexcept {
+    if (!std::isfinite(value)) {
+        return fallback;
+    }
+    const double clamped =
+        std::clamp(value, static_cast<double>(minVal), static_cast<double>(maxVal));
+    const float out = static_cast<float>(clamped);
+    return std::isfinite(out) ? out : fallback;
+}
+
+[[nodiscard]] float finiteMulNonNeg(float a, float b, float fallback) noexcept {
+    if (!std::isfinite(a) || !std::isfinite(b)) {
+        return fallback;
+    }
+    const double prod = static_cast<double>(a) * static_cast<double>(b);
+    if (!std::isfinite(prod) || prod < 0.0) {
+        return fallback;
+    }
+    if (prod >= static_cast<double>(std::numeric_limits<float>::max())) {
+        return std::numeric_limits<float>::max();
+    }
+    const float out = static_cast<float>(prod);
+    return std::isfinite(out) ? out : std::numeric_limits<float>::max();
+}
+
+/// Validates `tex.encodedBytes` strictly from magic bytes and image header dimensions matching
+/// `tex.width x tex.height` and `tex.isHdr()`, ignoring caller MIME hints when inconsistent.
+[[nodiscard]] std::string_view validateConsistentEncodedBytes(const scene::Texture& tex) noexcept {
+    if (tex.encodedBytes.empty() ||
+        tex.encodedBytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return {};
+    }
+    const std::string_view magicMime = detectImageMimeFromMagic(tex.encodedBytes);
+    if (magicMime.empty()) {
+        return {};
+    }
+    const bool isRadiance = (magicMime == "image/vnd.radiance");
+    if (tex.isHdr() != isRadiance) {
+        return {};
+    }
+    int probeW = 0;
+    int probeH = 0;
+    int probeComp = 0;
+    if (stbi_info_from_memory(tex.encodedBytes.data(), static_cast<int>(tex.encodedBytes.size()),
+                              &probeW, &probeH, &probeComp) == 0) {
+        return {};
+    }
+    if (probeW <= 0 || probeH <= 0 || static_cast<uint32_t>(probeW) != tex.width ||
+        static_cast<uint32_t>(probeH) != tex.height) {
+        return {};
+    }
+    return magicMime;
+}
+
+[[nodiscard]] std::vector<glm::vec2>
+generateCanonicalPlanarUvs(std::span<const glm::vec3> positions) {
+    std::vector<glm::vec2> uvs;
+    uvs.reserve(positions.size());
+    if (positions.empty()) {
+        return uvs;
+    }
+
+    glm::vec3 minP{std::numeric_limits<float>::max()};
+    glm::vec3 maxP{std::numeric_limits<float>::lowest()};
+    for (const glm::vec3& p : positions) {
+        const glm::vec3 clean{
+            finiteOr(p.x, 0.0f),
+            finiteOr(p.y, 0.0f),
+            finiteOr(p.z, 0.0f),
+        };
+        minP = glm::min(minP, clean);
+        maxP = glm::max(maxP, clean);
+    }
+
+    const double extX = static_cast<double>(maxP.x) - static_cast<double>(minP.x);
+    const double extY = static_cast<double>(maxP.y) - static_cast<double>(minP.y);
+    const double extZ = static_cast<double>(maxP.z) - static_cast<double>(minP.z);
+
+    glm::length_t uAxis = 0;
+    glm::length_t vAxis = 2;
+    if (extY >= extX && extZ >= extX) {
+        uAxis = 1;
+        vAxis = 2;
+    } else if (extX >= extZ && extY >= extZ) {
+        uAxis = 0;
+        vAxis = 1;
+    }
+
+    const double extU = static_cast<double>(maxP[uAxis]) - static_cast<double>(minP[uAxis]);
+    const double extV = static_cast<double>(maxP[vAxis]) - static_cast<double>(minP[vAxis]);
+    const double invU =
+        (std::isfinite(extU) && extU > static_cast<double>(core::kEpsilon)) ? (1.0 / extU) : 0.0;
+    const double invV =
+        (std::isfinite(extV) && extV > static_cast<double>(core::kEpsilon)) ? (1.0 / extV) : 0.0;
+
+    for (const glm::vec3& p : positions) {
+        const glm::vec3 clean{
+            finiteOr(p.x, 0.0f),
+            finiteOr(p.y, 0.0f),
+            finiteOr(p.z, 0.0f),
+        };
+        const double u =
+            (invU > 0.0)
+                ? ((static_cast<double>(clean[uAxis]) - static_cast<double>(minP[uAxis])) * invU)
+                : 0.0;
+        const double v =
+            (invV > 0.0)
+                ? ((static_cast<double>(clean[vAxis]) - static_cast<double>(minP[vAxis])) * invV)
+                : 0.0;
+        uvs.emplace_back(clampFiniteDouble(u, 0.0f, 1.0f, 0.0f),
+                         clampFiniteDouble(v, 0.0f, 1.0f, 0.0f));
+    }
+    return uvs;
 }
 
 [[nodiscard]] glm::vec3 sanitizeVec3(const glm::vec3& v, const glm::vec3& fallback) noexcept {
@@ -187,40 +307,41 @@ void writePngToVectorCallback(void* context, void* data, int size) {
 [[nodiscard]] core::Result<std::vector<uint8_t>>
 encodeRgba8ToPngBytes(uint32_t width, uint32_t height, std::span<const uint8_t> rgba8,
                       std::string_view textureName) {
+    const std::string safeName = sanitizeUtf8(textureName);
     if (width == 0u || height == 0u) {
         return core::Result<std::vector<uint8_t>>::err("Cannot encode empty PNG texture '" +
-                                                       std::string(textureName) + "'");
+                                                       safeName + "'");
     }
 
-    constexpr uint32_t kMaxPngDimension = 16384u;
-    constexpr uint64_t kMaxFilteredBytes =
-        static_cast<uint64_t>(std::numeric_limits<int>::max()) / 2u;
     const uint64_t stride64 = static_cast<uint64_t>(width) * static_cast<uint64_t>(kRgbaChannels);
     const uint64_t filteredBytes = (stride64 + 1u) * static_cast<uint64_t>(height);
-    if (width > kMaxPngDimension || height > kMaxPngDimension ||
-        filteredBytes > kMaxFilteredBytes) {
+    if (width > kMaxImageDimension || height > kMaxImageDimension ||
+        filteredBytes > kMaxPngFilteredBytes) {
         return core::Result<std::vector<uint8_t>>::err(
-            "Texture '" + std::string(textureName) + "' dimensions (" + std::to_string(width) +
-            "x" + std::to_string(height) + ") exceed PNG encoder limits");
+            "Texture '" + safeName + "' dimensions (" + std::to_string(width) + "x" +
+            std::to_string(height) + ") exceed PNG encoder limits");
     }
 
     const uint64_t requiredBytes =
         static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * kRgbaChannels;
-    if (rgba8.size() < requiredBytes) {
-        return core::Result<std::vector<uint8_t>>::err("Texture '" + std::string(textureName) +
+    if (requiredBytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+        rgba8.size() < static_cast<size_t>(requiredBytes)) {
+        return core::Result<std::vector<uint8_t>>::err("Texture '" + safeName +
                                                        "' RGBA8 buffer is truncated");
     }
 
     std::vector<uint8_t> pngBytes;
-    pngBytes.reserve(static_cast<size_t>(requiredBytes / 2u + 1024u));
+    const uint64_t reserveHint =
+        std::min<uint64_t>(requiredBytes / 2u + 1024u, 64ull * 1024ull * 1024ull);
+    pngBytes.reserve(static_cast<size_t>(reserveHint));
     VectorPngWriteContext ctx{&pngBytes, false};
 
     const int encodedOk = stbi_write_png_to_func(
         &writePngToVectorCallback, &ctx, static_cast<int>(width), static_cast<int>(height),
         static_cast<int>(kRgbaChannels), rgba8.data(), static_cast<int>(stride64));
     if (encodedOk == 0 || ctx.failed || pngBytes.empty()) {
-        return core::Result<std::vector<uint8_t>>::err(
-            "Failed to encode texture '" + std::string(textureName) + "' to PNG for GLB export");
+        return core::Result<std::vector<uint8_t>>::err("Failed to encode texture '" + safeName +
+                                                       "' to PNG for GLB export");
     }
 
     return core::Result<std::vector<uint8_t>>::ok(std::move(pngBytes));
@@ -574,6 +695,7 @@ struct MeshVariantKey {
     GeometryKey geometry{};
     bool hasMaterial = false;
     uint32_t gltfMaterialIndex = 0;
+    bool useGeneratedTexCoord = false;
 
     [[nodiscard]] bool operator==(const MeshVariantKey&) const noexcept = default;
 };
@@ -584,6 +706,8 @@ struct MeshVariantKeyHash {
         h ^= std::hash<bool>{}(key.hasMaterial) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         h ^= std::hash<uint32_t>{}(key.gltfMaterialIndex) + 0x9e3779b97f4a7c15ULL + (h << 6) +
              (h >> 2);
+        h ^= std::hash<bool>{}(key.useGeneratedTexCoord) + 0x9e3779b97f4a7c15ULL + (h << 6) +
+             (h >> 2);
         return h;
     }
 };
@@ -593,6 +717,7 @@ struct GeometryAccessors {
     uint32_t positionAccessor = 0;
     std::optional<uint32_t> normalAccessor;
     std::optional<uint32_t> texCoordAccessor;
+    std::optional<uint32_t> generatedTexCoordAccessor;
     std::optional<uint32_t> tangentAccessor;
     uint32_t indicesAccessor = 0;
 };
@@ -614,7 +739,7 @@ public:
             return core::Result<GlbExportResult>::err(res.error());
         }
         exportCamera(scene, result);
-        exportLights(scene, result);
+        exportLights(scene, options, result);
 
         auto bytesRes = assembleGlb();
         if (!bytesRes) {
@@ -817,8 +942,8 @@ private:
         return core::Result<uint32_t>::ok(accIndex);
     }
 
-    [[nodiscard]] core::Result<std::optional<uint32_t>> ensureTexture(const scene::Scene& scene,
-                                                                      core::TextureId texId) {
+    [[nodiscard]] core::Result<std::optional<uint32_t>>
+    ensureTexture(const scene::Scene& scene, core::TextureId texId, GlbExportResult& result) {
         if (!texId.valid()) {
             return core::Result<std::optional<uint32_t>>::ok(std::nullopt);
         }
@@ -832,10 +957,11 @@ private:
             return core::Result<std::optional<uint32_t>>::ok(std::nullopt);
         }
 
-        // Fast path: embed original PNG/JPEG bytes directly without re-encoding.
+        // Fast path: embed original PNG/JPEG bytes ONLY when verified strictly from magic bytes
+        // and decoded header dimensions matching the texture (never trust encodedMimeType alone).
+        const std::string_view verifiedMime = validateConsistentEncodedBytes(*tex);
         const bool useOriginalEncoded =
-            !tex->encodedBytes.empty() &&
-            (tex->encodedMimeType == "image/png" || tex->encodedMimeType == "image/jpeg");
+            (verifiedMime == "image/png" || verifiedMime == "image/jpeg");
 
         std::vector<uint8_t> encodedPngFallback;
         std::span<const uint8_t> payloadBytes;
@@ -843,7 +969,7 @@ private:
 
         if (useOriginalEncoded) {
             payloadBytes = tex->encodedBytes;
-            mimeType = tex->encodedMimeType;
+            mimeType = verifiedMime;
         } else {
             auto pngRes = encodeRgba8ToPngBytes(tex->width, tex->height, tex->rgba8, tex->name);
             if (!pngRes) {
@@ -860,11 +986,13 @@ private:
             return core::Result<std::optional<uint32_t>>::err(bvRes.error());
         }
 
+        const std::string safeTexName = sanitizeUtf8(tex->name);
+
         Json imageJson = Json::object();
         imageJson["bufferView"] = bvRes.value();
         imageJson["mimeType"] = std::string(mimeType);
-        if (!tex->name.empty()) {
-            imageJson["name"] = tex->name;
+        if (!safeTexName.empty()) {
+            imageJson["name"] = safeTexName;
         }
         const auto imageIndex = static_cast<uint32_t>(m_imagesJson.size());
         m_imagesJson.push_back(std::move(imageJson));
@@ -872,24 +1000,32 @@ private:
         Json texJson = Json::object();
         texJson["sampler"] = 0u;
         texJson["source"] = imageIndex;
-        if (!tex->name.empty()) {
-            texJson["name"] = tex->name;
+        if (!safeTexName.empty()) {
+            texJson["name"] = safeTexName;
         }
         const auto gltfTexIndex = static_cast<uint32_t>(m_texturesJson.size());
         m_texturesJson.push_back(std::move(texJson));
 
         m_textureCache.emplace(texId, gltfTexIndex);
+        result.textures.push_back(GlbTextureMapping{
+            .gltfTextureIndex = gltfTexIndex,
+            .gltfImageIndex = imageIndex,
+            .textureId = texId,
+        });
         return core::Result<std::optional<uint32_t>>::ok(gltfTexIndex);
     }
 
     [[nodiscard]] core::Result<void> exportMaterials(const scene::Scene& scene,
                                                      GlbExportResult& result) {
         result.materials.reserve(scene.materials().size());
+        m_materialHasTextures.reserve(scene.materials().size());
 
         for (const scene::Material& mat : scene.materials()) {
+            bool matHasTextures = false;
             Json matJson = Json::object();
-            if (!mat.name.empty()) {
-                matJson["name"] = mat.name;
+            const std::string safeMatName = sanitizeUtf8(mat.name);
+            if (!safeMatName.empty()) {
+                matJson["name"] = safeMatName;
             }
 
             // Core pbrMetallicRoughness
@@ -905,7 +1041,7 @@ private:
             pbr["roughnessFactor"] =
                 static_cast<double>(clampFinite(mat.roughness, 0.0f, 1.0f, 0.5f));
 
-            auto albedoTexRes = ensureTexture(scene, mat.albedoTextureId);
+            auto albedoTexRes = ensureTexture(scene, mat.albedoTextureId, result);
             if (!albedoTexRes) {
                 return core::Result<void>::err(albedoTexRes.error());
             }
@@ -913,9 +1049,10 @@ private:
                 Json texInfo = Json::object();
                 texInfo["index"] = *albedoTexRes.value();
                 pbr["baseColorTexture"] = std::move(texInfo);
+                matHasTextures = true;
             }
 
-            auto mrTexRes = ensureTexture(scene, mat.metallicRoughnessTextureId);
+            auto mrTexRes = ensureTexture(scene, mat.metallicRoughnessTextureId, result);
             if (!mrTexRes) {
                 return core::Result<void>::err(mrTexRes.error());
             }
@@ -923,11 +1060,12 @@ private:
                 Json texInfo = Json::object();
                 texInfo["index"] = *mrTexRes.value();
                 pbr["metallicRoughnessTexture"] = std::move(texInfo);
+                matHasTextures = true;
             }
             matJson["pbrMetallicRoughness"] = std::move(pbr);
 
             // Normal map
-            auto normalTexRes = ensureTexture(scene, mat.normalTextureId);
+            auto normalTexRes = ensureTexture(scene, mat.normalTextureId, result);
             if (!normalTexRes) {
                 return core::Result<void>::err(normalTexRes.error());
             }
@@ -937,10 +1075,11 @@ private:
                 normalTex["scale"] =
                     static_cast<double>(std::max(0.0f, finiteOr(mat.normalStrength, 1.0f)));
                 matJson["normalTexture"] = std::move(normalTex);
+                matHasTextures = true;
             }
 
             // Emissive factor & KHR_materials_emissive_strength
-            auto emissiveTexRes = ensureTexture(scene, mat.emissiveTextureId);
+            auto emissiveTexRes = ensureTexture(scene, mat.emissiveTextureId, result);
             if (!emissiveTexRes) {
                 return core::Result<void>::err(emissiveTexRes.error());
             }
@@ -958,23 +1097,29 @@ private:
             float effectiveEmissiveStrength = cleanStrength;
             if (maxEmissiveComp > 1.0f) {
                 // Keep glTF 2.0 emissiveFactor strictly within [0, 1] and fold the scale into
-                // KHR_materials_emissive_strength so radiance stays exact and validator-clean.
-                emissiveFactor = cleanEmission / maxEmissiveComp;
-                effectiveEmissiveStrength = cleanStrength * maxEmissiveComp;
+                // KHR_materials_emissive_strength while clamping against float32 overflow (+Inf).
+                emissiveFactor = glm::vec3{
+                    clampFinite(cleanEmission.r / maxEmissiveComp, 0.0f, 1.0f, 0.0f),
+                    clampFinite(cleanEmission.g / maxEmissiveComp, 0.0f, 1.0f, 0.0f),
+                    clampFinite(cleanEmission.b / maxEmissiveComp, 0.0f, 1.0f, 0.0f),
+                };
+                effectiveEmissiveStrength =
+                    finiteMulNonNeg(cleanStrength, maxEmissiveComp, cleanStrength);
             }
 
             const bool hasEmission = (maxEmissiveComp > 0.0f) || emissiveTexRes.value().has_value();
             if (hasEmission) {
                 matJson["emissiveFactor"] = Json::array({
-                    static_cast<double>(std::clamp(emissiveFactor.r, 0.0f, 1.0f)),
-                    static_cast<double>(std::clamp(emissiveFactor.g, 0.0f, 1.0f)),
-                    static_cast<double>(std::clamp(emissiveFactor.b, 0.0f, 1.0f)),
+                    static_cast<double>(clampFinite(emissiveFactor.r, 0.0f, 1.0f, 0.0f)),
+                    static_cast<double>(clampFinite(emissiveFactor.g, 0.0f, 1.0f, 0.0f)),
+                    static_cast<double>(clampFinite(emissiveFactor.b, 0.0f, 1.0f, 0.0f)),
                 });
             }
             if (emissiveTexRes.value().has_value()) {
                 Json texInfo = Json::object();
                 texInfo["index"] = *emissiveTexRes.value();
                 matJson["emissiveTexture"] = std::move(texInfo);
+                matHasTextures = true;
             }
 
             // Ratified KHR_materials_* extensions (emitted only when active)
@@ -982,7 +1127,8 @@ private:
 
             if (hasEmission && std::abs(effectiveEmissiveStrength - 1.0f) > kExtThreshold) {
                 Json ext = Json::object();
-                ext["emissiveStrength"] = static_cast<double>(effectiveEmissiveStrength);
+                ext["emissiveStrength"] =
+                    static_cast<double>(std::max(0.0f, finiteOr(effectiveEmissiveStrength, 1.0f)));
                 matExtensions["KHR_materials_emissive_strength"] = std::move(ext);
                 addExtensionUsed("KHR_materials_emissive_strength");
             }
@@ -1022,8 +1168,10 @@ private:
 
             const float anisotropy = clampFinite(mat.anisotropy, 0.0f, 1.0f, 0.0f);
             if (anisotropy > kExtThreshold) {
-                const float rotationRad =
-                    finiteOr(mat.anisotropyRotationDeg, 0.0f) * core::kDegToRad;
+                const float rotationRad = clampFiniteDouble(
+                    static_cast<double>(finiteOr(mat.anisotropyRotationDeg, 0.0f)) *
+                        static_cast<double>(core::kDegToRad),
+                    -std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), 0.0f);
                 Json ext = Json::object();
                 ext["anisotropyStrength"] = static_cast<double>(anisotropy);
                 ext["anisotropyRotation"] = static_cast<double>(rotationRad);
@@ -1048,6 +1196,7 @@ private:
 
             const auto gltfMatIndex = static_cast<uint32_t>(m_materialsJson.size());
             m_materialsJson.push_back(std::move(matJson));
+            m_materialHasTextures.push_back(matHasTextures);
             m_materialIdToIndex.emplace(mat.id, gltfMatIndex);
 
             result.materials.push_back(GlbMaterialMapping{
@@ -1077,7 +1226,8 @@ private:
             const size_t vertCount = mesh->positions.size();
             if (vertCount >= static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
                 return core::Result<std::optional<GeometryAccessors>>::err(
-                    "TriangleMesh '" + mesh->name + "' exceeds glTF 2.0 uint32 vertex index limit");
+                    "TriangleMesh '" + sanitizeUtf8(mesh->name) +
+                    "' exceeds glTF 2.0 uint32 vertex index limit");
             }
 
             // Filter any malformed/out-of-range triangles defensively so cgltf_validate passes.
@@ -1181,16 +1331,7 @@ private:
 
     [[nodiscard]] core::Result<std::optional<uint32_t>>
     ensureMeshVariant(const scene::Scene& scene, const GeometryKey& geomKey,
-                      std::optional<uint32_t> gltfMaterialIndex) {
-        const MeshVariantKey variantKey{
-            .geometry = geomKey,
-            .hasMaterial = gltfMaterialIndex.has_value(),
-            .gltfMaterialIndex = gltfMaterialIndex.value_or(0u),
-        };
-        if (const auto it = m_meshVariantCache.find(variantKey); it != m_meshVariantCache.end()) {
-            return core::Result<std::optional<uint32_t>>::ok(it->second);
-        }
-
+                      std::optional<uint32_t> gltfMaterialIndex, const GlbExportOptions& options) {
         auto accRes = ensureGeometryAccessors(scene, geomKey);
         if (!accRes) {
             return core::Result<std::optional<uint32_t>>::err(accRes.error());
@@ -1198,7 +1339,58 @@ private:
         if (!accRes.value().has_value()) {
             return core::Result<std::optional<uint32_t>>::ok(std::nullopt);
         }
-        const GeometryAccessors& acc = *accRes.value();
+
+        const bool materialHasTextures =
+            gltfMaterialIndex.has_value() &&
+            static_cast<size_t>(*gltfMaterialIndex) < m_materialHasTextures.size() &&
+            m_materialHasTextures[*gltfMaterialIndex];
+
+        auto cacheIt = m_geometryCache.find(geomKey);
+        if (cacheIt == m_geometryCache.end()) {
+            return core::Result<std::optional<uint32_t>>::ok(std::nullopt);
+        }
+        GeometryAccessors& acc = cacheIt->second;
+
+        std::optional<uint32_t> effectiveMatIndex = gltfMaterialIndex;
+        bool useGeneratedTexCoord = false;
+        if (!acc.texCoordAccessor.has_value() && materialHasTextures) {
+            if (options.archiveMode) {
+                // In archive mode, preserve UV-less mesh fidelity (`hasTexCoords == false`) by
+                // omitting textured material binding on the glTF primitive; studio.json restores
+                // the exact materialId on load while keeping scene.glb validator-clean.
+                effectiveMatIndex = std::nullopt;
+            } else {
+                // In standalone .glb mode, synthesize canonical planar TEXCOORD_0 UVs so textured
+                // materials never bind to UV-less primitives (Khronos glTF Validator compliance).
+                if (!acc.generatedTexCoordAccessor.has_value() && geomKey.isMesh) {
+                    const auto mesh = scene.findMesh(core::MeshId{geomKey.idOrPrimitive});
+                    if (mesh && !mesh->positions.empty()) {
+                        const std::vector<glm::vec2> planarUvs =
+                            generateCanonicalPlanarUvs(mesh->positions);
+                        auto uvRes = addTexCoordAccessor(planarUvs);
+                        if (!uvRes) {
+                            return core::Result<std::optional<uint32_t>>::err(uvRes.error());
+                        }
+                        acc.generatedTexCoordAccessor = uvRes.value();
+                    }
+                }
+                if (acc.generatedTexCoordAccessor.has_value()) {
+                    useGeneratedTexCoord = true;
+                } else {
+                    effectiveMatIndex = std::nullopt;
+                }
+            }
+        }
+
+        const MeshVariantKey variantKey{
+            .geometry = geomKey,
+            .hasMaterial = effectiveMatIndex.has_value(),
+            .gltfMaterialIndex = effectiveMatIndex.value_or(0u),
+            .useGeneratedTexCoord = useGeneratedTexCoord,
+        };
+        if (const auto it = m_meshVariantCache.find(variantKey); it != m_meshVariantCache.end()) {
+            return core::Result<std::optional<uint32_t>>::ok(it->second);
+        }
 
         Json attributes = Json::object();
         attributes["POSITION"] = acc.positionAccessor;
@@ -1207,6 +1399,8 @@ private:
         }
         if (acc.texCoordAccessor.has_value()) {
             attributes["TEXCOORD_0"] = *acc.texCoordAccessor;
+        } else if (useGeneratedTexCoord && acc.generatedTexCoordAccessor.has_value()) {
+            attributes["TEXCOORD_0"] = *acc.generatedTexCoordAccessor;
         }
         if (acc.tangentAccessor.has_value()) {
             attributes["TANGENT"] = *acc.tangentAccessor;
@@ -1216,16 +1410,17 @@ private:
         primitive["attributes"] = std::move(attributes);
         primitive["indices"] = acc.indicesAccessor;
         primitive["mode"] = kPrimitiveModeTriangles;
-        if (gltfMaterialIndex.has_value()) {
-            primitive["material"] = *gltfMaterialIndex;
+        if (effectiveMatIndex.has_value()) {
+            primitive["material"] = *effectiveMatIndex;
         }
 
         Json primitivesArr = Json::array();
         primitivesArr.push_back(std::move(primitive));
 
         Json meshJson = Json::object();
-        if (!acc.name.empty()) {
-            meshJson["name"] = acc.name;
+        const std::string safeMeshName = sanitizeUtf8(acc.name);
+        if (!safeMeshName.empty()) {
+            meshJson["name"] = safeMeshName;
         }
         meshJson["primitives"] = std::move(primitivesArr);
 
@@ -1246,17 +1441,18 @@ private:
     }
 
     [[nodiscard]] uint32_t getOrCreateGroupNode(const std::string& groupName) {
-        if (const auto it = m_groupNodeCache.find(groupName); it != m_groupNodeCache.end()) {
+        const std::string safeGroupName = sanitizeUtf8(groupName);
+        if (const auto it = m_groupNodeCache.find(safeGroupName); it != m_groupNodeCache.end()) {
             return it->second;
         }
         Json groupNode = Json::object();
-        groupNode["name"] = groupName;
+        groupNode["name"] = safeGroupName;
         groupNode["children"] = Json::array();
 
         const auto groupNodeIndex = static_cast<uint32_t>(m_nodesJson.size());
         m_nodesJson.push_back(std::move(groupNode));
         m_rootNodes.push_back(groupNodeIndex);
-        m_groupNodeCache.emplace(groupName, groupNodeIndex);
+        m_groupNodeCache.emplace(safeGroupName, groupNodeIndex);
         return groupNodeIndex;
     }
 
@@ -1277,7 +1473,7 @@ private:
                                   .idOrPrimitive = static_cast<uint64_t>(obj.primitive)};
 
             const std::optional<uint32_t> gltfMatIndex = resolveMaterialIndex(obj.materialId);
-            auto meshIdxRes = ensureMeshVariant(scene, geomKey, gltfMatIndex);
+            auto meshIdxRes = ensureMeshVariant(scene, geomKey, gltfMatIndex, options);
             if (!meshIdxRes) {
                 return core::Result<void>::err(meshIdxRes.error());
             }
@@ -1285,8 +1481,9 @@ private:
             // Ensure the parent group node exists before creating the child node so every group
             // node has identity transform and strictly non-empty children.
             std::optional<uint32_t> parentGroupNodeIndex;
-            if (!obj.groupName.empty()) {
-                parentGroupNodeIndex = getOrCreateGroupNode(obj.groupName);
+            const std::string safeGroupName = sanitizeUtf8(obj.groupName);
+            if (!safeGroupName.empty()) {
+                parentGroupNodeIndex = getOrCreateGroupNode(safeGroupName);
             }
 
             const glm::vec3 pos = sanitizeVec3(obj.transform.position, glm::vec3{0.0f});
@@ -1294,8 +1491,9 @@ private:
             const glm::vec3 scl = obj.transform.safeScale();
 
             Json nodeJson = Json::object();
-            if (!obj.name.empty()) {
-                nodeJson["name"] = obj.name;
+            const std::string safeObjName = sanitizeUtf8(obj.name);
+            if (!safeObjName.empty()) {
+                nodeJson["name"] = safeObjName;
             }
             if (meshIdxRes.value().has_value()) {
                 nodeJson["mesh"] = *meshIdxRes.value();
@@ -1321,15 +1519,43 @@ private:
                 m_rootNodes.push_back(nodeIndex);
             }
 
+            const bool hasMeshGeometry =
+                (obj.primitive != scene::PrimitiveType::Mesh) || meshIdxRes.value().has_value();
+
             result.objects.push_back(GlbObjectMapping{
                 .gltfNodeIndex = nodeIndex,
                 .objectId = obj.id,
                 .primitive = obj.primitive,
                 .meshId = obj.meshId,
                 .materialId = obj.materialId,
-                .groupName = obj.groupName,
+                .groupName = safeGroupName,
                 .visible = obj.visible,
+                .hasMeshGeometry = hasMeshGeometry,
             });
+        }
+
+        // In archive mode, also embed any unreferenced meshes into glTF `meshes[]` (with no scene
+        // node referencing them) so `studio.json` can preserve the complete mesh asset library.
+        if (options.archiveMode) {
+            for (const auto& mesh : scene.meshes()) {
+                if (!mesh || !mesh->id.valid() || mesh->empty()) {
+                    continue;
+                }
+                const GeometryKey geomKey{.isMesh = true, .idOrPrimitive = mesh->id.value};
+                if (m_geometryCache.find(geomKey) != m_geometryCache.end()) {
+                    continue;
+                }
+                auto meshIdxRes = ensureMeshVariant(scene, geomKey, std::nullopt, options);
+                if (!meshIdxRes) {
+                    return core::Result<void>::err(meshIdxRes.error());
+                }
+                if (meshIdxRes.value().has_value()) {
+                    result.unreferencedMeshes.push_back(GlbMeshMapping{
+                        .gltfMeshIndex = *meshIdxRes.value(),
+                        .meshId = mesh->id,
+                    });
+                }
+            }
         }
 
         return core::Result<void>::ok();
@@ -1337,12 +1563,22 @@ private:
 
     void exportCamera(const scene::Scene& scene, GlbExportResult& result) {
         const scene::Camera& cam = scene.renderCamera();
-        const std::string camName = scene.renderCameraName().empty() ? std::string("Render Camera")
-                                                                     : scene.renderCameraName();
+        const std::string camName =
+            sanitizeUtf8(scene.renderCameraName().empty() ? std::string("Render Camera")
+                                                          : scene.renderCameraName());
 
         const float rawAspect = scene.renderSettings().aspectRatio();
         const float aspect =
             (std::isfinite(rawAspect) && rawAspect > core::kEpsilon) ? rawAspect : (16.0f / 9.0f);
+
+        // glTF cameras look along local -Z with +Y up: basis columns = (right, orthoUp, -forward).
+        const glm::vec3 camRight = safeNormalize(cam.right(), glm::vec3{1.0f, 0.0f, 0.0f});
+        const glm::vec3 camUp = safeNormalize(cam.orthoUp(), glm::vec3{0.0f, 1.0f, 0.0f});
+        const glm::vec3 camForward = safeNormalize(cam.forward(), glm::vec3{0.0f, 0.0f, -1.0f});
+        const glm::vec3 camBack = -camForward;
+        const glm::mat3 camRotMat{camRight, camUp, camBack};
+        const glm::quat camQuat = glm::normalize(glm::quat_cast(camRotMat));
+        glm::vec3 camNodePos = sanitizeVec3(cam.position, glm::vec3{0.0f});
 
         Json camJson = Json::object();
         camJson["name"] = camName;
@@ -1352,24 +1588,73 @@ private:
                 (std::isfinite(cam.orthoHalfHeight) && cam.orthoHalfHeight > core::kMinScale)
                     ? cam.orthoHalfHeight
                     : 5.0f;
-            const float xmag = ymag * aspect;
-            constexpr float kOrthoZNear = 0.05f;
-            const float zfar = std::max(1.0f, finiteOr(cam.orthoFar, 500.0f));
+            const float xmag = std::max(core::kMinScale, finiteMulNonNeg(ymag, aspect, ymag));
+
+            float safeNear = std::isfinite(cam.orthoNear) ? cam.orthoNear : -500.0f;
+            float safeFar = std::isfinite(cam.orthoFar) ? cam.orthoFar : 500.0f;
+            if (safeNear > safeFar) {
+                std::swap(safeNear, safeFar);
+            }
+            const double rawSpan = static_cast<double>(safeFar) - static_cast<double>(safeNear);
+            const double clampedSpan =
+                (std::isfinite(rawSpan) && rawSpan >= 1e-3) ? rawSpan : 1000.0;
+
+            float znear = 1e-3f;
+            float zfar = 1000.0f;
+            if (safeNear < 0.0f) {
+                // glTF 2.0 orthographic cameras require znear >= 0 (and zfar > znear). When
+                // orthoNear < 0, translate the camera node backward along -forward by |orthoNear|
+                // (equivalently +forward * orthoNear) so znear > 0 and zfar = orthoFar - orthoNear
+                // match the true world-space orthographic clip frustum.
+                const double shiftAlongForward = static_cast<double>(safeNear);
+                constexpr float kMaxF = std::numeric_limits<float>::max();
+                camNodePos = glm::vec3{
+                    clampFiniteDouble(static_cast<double>(camNodePos.x) +
+                                          static_cast<double>(camForward.x) * shiftAlongForward,
+                                      -kMaxF, kMaxF, camNodePos.x),
+                    clampFiniteDouble(static_cast<double>(camNodePos.y) +
+                                          static_cast<double>(camForward.y) * shiftAlongForward,
+                                      -kMaxF, kMaxF, camNodePos.y),
+                    clampFiniteDouble(static_cast<double>(camNodePos.z) +
+                                          static_cast<double>(camForward.z) * shiftAlongForward,
+                                      -kMaxF, kMaxF, camNodePos.z),
+                };
+                zfar = clampFiniteDouble(clampedSpan, 1e-3f, kMaxF, 1000.0f);
+                znear = std::min(1e-3f, zfar * 0.25f);
+            } else {
+                const float maxNear = std::numeric_limits<float>::max() * 0.25f;
+                znear = std::clamp(safeNear, 1e-4f, maxNear);
+                const double minFar =
+                    static_cast<double>(znear) + std::max(1e-3, static_cast<double>(znear) * 1e-3);
+                const double desiredFar =
+                    (std::isfinite(safeFar) && static_cast<double>(safeFar) > minFar)
+                        ? static_cast<double>(safeFar)
+                        : (static_cast<double>(znear) + clampedSpan);
+                zfar = clampFiniteDouble(desiredFar, znear * 1.001f + 1e-3f,
+                                         std::numeric_limits<float>::max(), znear + 1000.0f);
+            }
 
             camJson["type"] = "orthographic";
             Json ortho = Json::object();
             ortho["xmag"] = static_cast<double>(xmag);
             ortho["ymag"] = static_cast<double>(ymag);
-            ortho["znear"] = static_cast<double>(kOrthoZNear);
+            ortho["znear"] = static_cast<double>(znear);
             ortho["zfar"] = static_cast<double>(zfar);
             camJson["orthographic"] = std::move(ortho);
         } else {
             const float yfovRad = clampFinite(cam.fovYDeg, 1.0f, 179.0f, 45.0f) * core::kDegToRad;
-            const float znear =
-                (std::isfinite(cam.nearPlane) && cam.nearPlane > 1e-4f) ? cam.nearPlane : 0.05f;
-            const float zfar = (std::isfinite(cam.farPlane) && cam.farPlane > znear + 1e-3f)
-                                   ? cam.farPlane
-                                   : (znear + 100.0f);
+            const float maxNear = std::numeric_limits<float>::max() * 0.25f;
+            const float znear = (std::isfinite(cam.nearPlane) && cam.nearPlane > 1e-4f)
+                                    ? std::min(cam.nearPlane, maxNear)
+                                    : 0.05f;
+            const double minFar =
+                static_cast<double>(znear) + std::max(1e-3, static_cast<double>(znear) * 1e-3);
+            const double rawFar =
+                (std::isfinite(cam.farPlane) && static_cast<double>(cam.farPlane) > minFar)
+                    ? static_cast<double>(cam.farPlane)
+                    : (static_cast<double>(znear) + 100.0);
+            const float zfar = clampFiniteDouble(rawFar, znear * 1.001f + 1e-3f,
+                                                 std::numeric_limits<float>::max(), znear + 100.0f);
 
             camJson["type"] = "perspective";
             Json persp = Json::object();
@@ -1383,21 +1668,13 @@ private:
         const auto cameraIndex = static_cast<uint32_t>(m_camerasJson.size());
         m_camerasJson.push_back(std::move(camJson));
 
-        // glTF cameras look along local -Z with +Y up: basis columns = (right, orthoUp, -forward).
-        const glm::vec3 camRight = safeNormalize(cam.right(), glm::vec3{1.0f, 0.0f, 0.0f});
-        const glm::vec3 camUp = safeNormalize(cam.orthoUp(), glm::vec3{0.0f, 1.0f, 0.0f});
-        const glm::vec3 camBack = safeNormalize(-cam.forward(), glm::vec3{0.0f, 0.0f, 1.0f});
-        const glm::mat3 camRotMat{camRight, camUp, camBack};
-        const glm::quat camQuat = glm::normalize(glm::quat_cast(camRotMat));
-        const glm::vec3 camPos = sanitizeVec3(cam.position, glm::vec3{0.0f});
-
         Json camNode = Json::object();
         camNode["name"] = camName;
         camNode["camera"] = cameraIndex;
         camNode["translation"] = Json::array({
-            static_cast<double>(camPos.x),
-            static_cast<double>(camPos.y),
-            static_cast<double>(camPos.z),
+            static_cast<double>(camNodePos.x),
+            static_cast<double>(camNodePos.y),
+            static_cast<double>(camNodePos.z),
         });
         camNode["rotation"] = quatToGltfJson(camQuat);
 
@@ -1407,12 +1684,12 @@ private:
         result.cameraNodeIndex = static_cast<int32_t>(camNodeIndex);
     }
 
-    void exportLights(const scene::Scene& scene, GlbExportResult& result) {
+    void exportLights(const scene::Scene& scene, const GlbExportOptions& options,
+                      GlbExportResult& result) {
         if (scene.lights().empty()) {
             return;
         }
 
-        addExtensionUsed("KHR_lights_punctual");
         result.lights.reserve(scene.lights().size());
 
         // RaySplitter lights emit along local -Y with local +X right and local +Z up, whereas
@@ -1423,6 +1700,10 @@ private:
             glm::angleAxis(-0.5f * core::kPi, glm::vec3{1.0f, 0.0f, 0.0f});
 
         for (const scene::Light& light : scene.lights()) {
+            if (options.skipDisabledLights && !light.enabled) {
+                continue;
+            }
+
             const glm::vec3 cleanColor{
                 std::max(0.0f, finiteOr(light.color.r, 1.0f)),
                 std::max(0.0f, finiteOr(light.color.g, 1.0f)),
@@ -1432,8 +1713,13 @@ private:
             glm::vec3 gltfColor = cleanColor;
             const float maxColorComp = std::max({cleanColor.r, cleanColor.g, cleanColor.b});
             if (maxColorComp > 1.0f) {
-                gltfColor = cleanColor / maxColorComp;
-                effectiveIntensity *= maxColorComp;
+                gltfColor = glm::vec3{
+                    clampFinite(cleanColor.r / maxColorComp, 0.0f, 1.0f, 0.0f),
+                    clampFinite(cleanColor.g / maxColorComp, 0.0f, 1.0f, 0.0f),
+                    clampFinite(cleanColor.b / maxColorComp, 0.0f, 1.0f, 0.0f),
+                };
+                effectiveIntensity =
+                    finiteMulNonNeg(effectiveIntensity, maxColorComp, effectiveIntensity);
             }
 
             const char* gltfLightType = "point";
@@ -1450,17 +1736,20 @@ private:
                 break;
             }
 
+            const std::string safeLightName = sanitizeUtf8(light.name);
+
             Json lightJson = Json::object();
-            if (!light.name.empty()) {
-                lightJson["name"] = light.name;
+            if (!safeLightName.empty()) {
+                lightJson["name"] = safeLightName;
             }
             lightJson["type"] = gltfLightType;
             lightJson["color"] = Json::array({
-                static_cast<double>(std::clamp(gltfColor.r, 0.0f, 1.0f)),
-                static_cast<double>(std::clamp(gltfColor.g, 0.0f, 1.0f)),
-                static_cast<double>(std::clamp(gltfColor.b, 0.0f, 1.0f)),
+                static_cast<double>(clampFinite(gltfColor.r, 0.0f, 1.0f, 1.0f)),
+                static_cast<double>(clampFinite(gltfColor.g, 0.0f, 1.0f, 1.0f)),
+                static_cast<double>(clampFinite(gltfColor.b, 0.0f, 1.0f, 1.0f)),
             });
-            lightJson["intensity"] = static_cast<double>(effectiveIntensity);
+            lightJson["intensity"] =
+                static_cast<double>(std::max(0.0f, finiteOr(effectiveIntensity, 1.0f)));
 
             const auto gltfLightIndex = static_cast<uint32_t>(m_lightsJson.size());
             m_lightsJson.push_back(std::move(lightJson));
@@ -1470,8 +1759,8 @@ private:
                 glm::normalize(safeRotationQuat(light.transform) * kLocalMinusZToMinusY);
 
             Json lightNode = Json::object();
-            if (!light.name.empty()) {
-                lightNode["name"] = light.name;
+            if (!safeLightName.empty()) {
+                lightNode["name"] = safeLightName;
             }
             lightNode["translation"] = Json::array({
                 static_cast<double>(pos.x),
@@ -1500,6 +1789,10 @@ private:
                 .doubleSided = light.doubleSided,
                 .enabled = light.enabled,
             });
+        }
+
+        if (!m_lightsJson.empty()) {
+            addExtensionUsed("KHR_lights_punctual");
         }
     }
 
@@ -1579,7 +1872,7 @@ private:
             root["extensionsUsed"] = m_extensionsUsed;
         }
 
-        const std::string jsonStr = root.dump();
+        const std::string jsonStr = dumpJsonSafe(root);
         std::vector<uint8_t> jsonBytes(jsonStr.begin(), jsonStr.end());
         // glTF 2.0 spec requires JSON chunk padding with ASCII space (0x20) to a 4-byte boundary.
         padTo4Bytes(jsonBytes, 0x20u);
@@ -1636,6 +1929,7 @@ private:
 
     std::unordered_map<core::TextureId, uint32_t> m_textureCache;
     std::unordered_map<core::MaterialId, uint32_t> m_materialIdToIndex;
+    std::vector<bool> m_materialHasTextures;
     std::unordered_map<GeometryKey, GeometryAccessors, GeometryKeyHash> m_geometryCache;
     std::unordered_map<MeshVariantKey, uint32_t, MeshVariantKeyHash> m_meshVariantCache;
     std::unordered_map<std::string, uint32_t> m_groupNodeCache;
@@ -1664,99 +1958,18 @@ core::Result<void> exportSceneToGlbFile(const scene::Scene& scene,
             return core::Result<void>::err("GLB output path cannot be empty");
         }
 
-        const std::string utf8Path = RecentFiles::pathToUtf8(path);
         std::error_code ec;
         if (std::filesystem::is_directory(path, ec) || !path.has_filename()) {
             return core::Result<void>::err("Target GLB path is a directory, not a file: '" +
-                                           utf8Path + "'");
+                                           pathToUtf8Safe(path) + "'");
         }
 
         auto glbRes = serializeSceneToGlb(scene, options);
         if (!glbRes) {
             return core::Result<void>::err(glbRes.error());
         }
-        const std::vector<uint8_t>& glbBytes = glbRes.value().glbBytes;
 
-        // Write to a sibling temporary file in the same directory so rename stays on one volume.
-        std::filesystem::path tempPath = path;
-        tempPath += ".tmp";
-
-        {
-            errno = 0;
-            std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
-            if (!out.is_open()) {
-                const int errCode = errno;
-                const std::string osReason = (errCode != 0)
-                                                 ? (": " + std::generic_category().message(errCode))
-                                                 : std::string{};
-                return core::Result<void>::err("Failed to open temporary GLB file for writing: '" +
-                                               RecentFiles::pathToUtf8(tempPath) + "'" + osReason);
-            }
-
-            errno = 0;
-            if (!glbBytes.empty()) {
-                out.write(reinterpret_cast<const char*>(glbBytes.data()),
-                          static_cast<std::streamsize>(glbBytes.size()));
-            }
-            out.flush();
-            const bool streamOk = static_cast<bool>(out);
-            const int writeErrCode = errno;
-            out.close();
-
-            if (!streamOk || out.fail()) {
-                std::error_code removeEc;
-                std::filesystem::remove(tempPath, removeEc);
-                const std::string osReason =
-                    (writeErrCode != 0) ? (": " + std::generic_category().message(writeErrCode))
-                                        : std::string{};
-                return core::Result<void>::err("Failed to write GLB data to temporary file: '" +
-                                               RecentFiles::pathToUtf8(tempPath) + "'" + osReason);
-            }
-        }
-
-        std::error_code renameEc;
-        std::filesystem::rename(tempPath, path, renameEc);
-
-#if defined(_WIN32)
-        if (renameEc) {
-            // Fallback for Windows filesystems where rename rejects an existing destination.
-            // Use a RaySplitter-specific backup suffix so unrelated user .bak files are untouched.
-            std::filesystem::path backupPath = path;
-            backupPath += ".raysplitter.bak";
-            std::error_code cleanupEc;
-            std::filesystem::remove(backupPath, cleanupEc);
-
-            std::error_code existsEc;
-            const bool targetExisted = std::filesystem::exists(path, existsEc);
-            bool movedToBackup = false;
-            if (targetExisted && !existsEc) {
-                std::error_code backupEc;
-                std::filesystem::rename(path, backupPath, backupEc);
-                if (!backupEc) {
-                    movedToBackup = true;
-                }
-            }
-
-            renameEc.clear();
-            std::filesystem::rename(tempPath, path, renameEc);
-            if (!renameEc) {
-                if (movedToBackup) {
-                    std::filesystem::remove(backupPath, cleanupEc);
-                }
-            } else if (movedToBackup) {
-                std::filesystem::rename(backupPath, path, cleanupEc);
-            }
-        }
-#endif
-
-        if (renameEc) {
-            std::error_code removeEc;
-            std::filesystem::remove(tempPath, removeEc);
-            return core::Result<void>::err("Failed to replace target GLB file '" + utf8Path +
-                                           "': " + renameEc.message());
-        }
-
-        return core::Result<void>::ok();
+        return atomicWriteFile(path, glbRes.value().glbBytes);
     } catch (const std::exception& ex) {
         return core::Result<void>::err(std::string("Failed to save GLB file: ") + ex.what());
     } catch (...) {

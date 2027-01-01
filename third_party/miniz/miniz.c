@@ -4500,6 +4500,10 @@ mz_bool mz_zip_reader_extract_to_mem_no_alloc1(mz_zip_archive *pZip, mz_uint fil
     if (!mz_zip_reader_file_stat(pZip, file_index, &file_stat))
         return MZ_FALSE;
 
+    /* Reject malformed ZIP64 entries claiming non-zero uncompressed bytes with zero compressed bytes. */
+    if (!file_stat.m_is_directory && !file_stat.m_comp_size && file_stat.m_uncomp_size)
+        return mz_zip_set_error(pZip, MZ_ZIP_INVALID_HEADER_OR_CORRUPTED);
+
     /* A directory or zero length file */
     if ((file_stat.m_is_directory) || (!file_stat.m_comp_size))
         return MZ_TRUE;
@@ -4716,6 +4720,10 @@ mz_bool mz_zip_reader_extract_to_callback(mz_zip_archive *pZip, mz_uint file_ind
 
     if (!mz_zip_reader_file_stat(pZip, file_index, &file_stat))
         return MZ_FALSE;
+
+    /* Reject malformed ZIP64 entries claiming non-zero uncompressed bytes with zero compressed bytes. */
+    if (!file_stat.m_is_directory && !file_stat.m_comp_size && file_stat.m_uncomp_size)
+        return mz_zip_set_error(pZip, MZ_ZIP_INVALID_HEADER_OR_CORRUPTED);
 
     /* A directory or zero length file */
     if ((file_stat.m_is_directory) || (!file_stat.m_comp_size))

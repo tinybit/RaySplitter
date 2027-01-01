@@ -14,10 +14,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <glm/glm.hpp>
+#include <limits>
 #include <memory>
+#include <nlohmann/json.hpp>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -1111,5 +1115,775 @@ TEST_CASE("Corrupt and missing .raysplitter archives are rejected cleanly", "[io
         const auto res = rs::io::loadSceneArchiveFromFile(zipPath);
         REQUIRE(res.isErr());
         REQUIRE_FALSE(res.error().empty());
+    }
+}
+
+TEST_CASE("Audit Wave 2: glTF export & .raysplitter fidelity, escaping, ZIP64/bounds safety, and "
+          "standalone glTF interop",
+          "[io][archive][gltf][audit]") {
+    TempDirGuard tmp("audit_wave2");
+
+    const auto makeMinimalGlbFromJson = [](std::string jsonText) -> std::vector<uint8_t> {
+        while ((jsonText.size() % 4u) != 0u) {
+            jsonText.push_back(' ');
+        }
+        const uint32_t jsonLen = static_cast<uint32_t>(jsonText.size());
+        const uint32_t totalLen = 12u + 8u + jsonLen;
+        std::vector<uint8_t> glb;
+        glb.reserve(totalLen);
+        const auto pushU32 = [&](uint32_t v) {
+            glb.push_back(static_cast<uint8_t>(v & 0xFFu));
+            glb.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+            glb.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+            glb.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+        };
+        pushU32(0x46546C67u); // "glTF"
+        pushU32(2u);          // version 2
+        pushU32(totalLen);
+        pushU32(jsonLen);
+        pushU32(0x4E4F534Au); // "JSON"
+        glb.insert(glb.end(), jsonText.begin(), jsonText.end());
+        return glb;
+    };
+
+    const auto writeZipBinaryEntries =
+        [](const std::filesystem::path& zipPath,
+           const std::vector<std::pair<std::string, std::vector<uint8_t>>>& entries,
+           mz_uint level = static_cast<mz_uint>(MZ_DEFAULT_LEVEL)) {
+            struct ZipCleanup {
+                mz_zip_archive zip{};
+                bool active = false;
+                ZipCleanup() noexcept { mz_zip_zero_struct(&zip); }
+                ~ZipCleanup() noexcept {
+                    if (active) {
+                        (void)mz_zip_writer_end(&zip);
+                    }
+                }
+            } writer;
+
+            REQUIRE(mz_zip_writer_init_heap(&writer.zip, 0u, 4096u) != MZ_FALSE);
+            writer.active = true;
+            for (const auto& entry : entries) {
+                REQUIRE(mz_zip_writer_add_mem(&writer.zip, entry.first.c_str(), entry.second.data(),
+                                              entry.second.size(), level) != MZ_FALSE);
+            }
+            void* rawMem = nullptr;
+            size_t memSize = 0u;
+            const mz_bool fin = mz_zip_writer_finalize_heap_archive(&writer.zip, &rawMem, &memSize);
+            MzHeapPtr heapMem(rawMem);
+            REQUIRE(fin != MZ_FALSE);
+            writer.active = false;
+            REQUIRE(mz_zip_writer_end(&writer.zip) != MZ_FALSE);
+            REQUIRE(heapMem != nullptr);
+            REQUIRE(memSize > 0u);
+            writeBinaryFile(zipPath, heapMem.get(), memSize);
+        };
+
+    SECTION("C2-003: Non-UTF-8 names never throw during GLB export or .raysplitter save/load") {
+        rs::scene::Scene scene;
+
+        rs::scene::Texture tex = rs::scene::Texture::makeCheckerboard(4u, 4u, 2u);
+        tex.name = std::string("Tex\xFF\xFE\xED\xA0\x80");
+        const auto texId = scene.addTexture(std::move(tex));
+
+        rs::scene::Material mat{};
+        mat.name = std::string("Mat\x80\x81\xFF");
+        mat.albedoTextureId = texId;
+        const auto matId = scene.addMaterial(std::move(mat));
+
+        const auto objId =
+            scene.addObject(rs::scene::PrimitiveType::Box, std::string("Obj\xC0\xAF\xFF"),
+                            rs::core::Transform{}, matId);
+        if (auto* obj = scene.findObject(objId)) {
+            obj->groupName = std::string("Grp\xF0\x28\x8C\xBC");
+        }
+
+        scene.addLight(rs::scene::LightType::Point, std::string("Lgt\xFE\xFF"));
+        scene.renderCameraName() = std::string("Cam\xFF");
+
+        const auto glbRes = rs::io::serializeSceneToGlb(scene);
+        REQUIRE(glbRes.isOk());
+        (void)parseAndValidateGlb(glbRes.value().glbBytes);
+
+        const std::filesystem::path archivePath = tmp.dir / "non_utf8.raysplitter";
+        REQUIRE(rs::io::saveSceneArchiveToFile(scene, archivePath).isOk());
+
+        const auto loadedRes = rs::io::loadSceneArchiveFromFile(archivePath);
+        REQUIRE(loadedRes.isOk());
+        REQUIRE(loadedRes.value().objects().size() == 1u);
+        REQUIRE(loadedRes.value().lights().size() == 1u);
+    }
+
+    SECTION(
+        "C2-004: Dangling and empty meshId objects round-trip cleanly while corrupt meshes fail") {
+        rs::scene::Scene scene;
+        rs::scene::TriangleMesh ico = rs::scene::TriangleMesh::makeIcosphere(1u);
+        ico.name = "Valid Ico";
+        const auto validMeshId = scene.addMesh(std::move(ico));
+
+        const auto validObjId = scene.addMeshObject(validMeshId, "Valid Mesh Obj");
+        const auto danglingObjId =
+            scene.addMeshObject(rs::core::MeshId{9999u}, "Dangling Mesh Obj");
+        const auto emptyMeshObjId = scene.addMeshObject(rs::core::MeshId{}, "Empty MeshId Obj");
+
+        const std::filesystem::path archivePath = tmp.dir / "dangling_mesh.raysplitter";
+        REQUIRE(rs::io::saveSceneArchiveToFile(scene, archivePath).isOk());
+
+        const auto loadedRes = rs::io::loadSceneArchiveFromFile(archivePath);
+        REQUIRE(loadedRes.isOk());
+        const auto& loaded = loadedRes.value();
+
+        const auto* loadedValid = loaded.findObject(validObjId);
+        const auto* loadedDangling = loaded.findObject(danglingObjId);
+        const auto* loadedEmpty = loaded.findObject(emptyMeshObjId);
+        REQUIRE(loadedValid != nullptr);
+        REQUIRE(loadedDangling != nullptr);
+        REQUIRE(loadedEmpty != nullptr);
+
+        REQUIRE(loadedValid->primitive == rs::scene::PrimitiveType::Mesh);
+        REQUIRE(loadedValid->meshId == validMeshId);
+        REQUIRE(loaded.findMesh(loadedValid->meshId) != nullptr);
+
+        REQUIRE(loadedDangling->primitive == rs::scene::PrimitiveType::Mesh);
+        REQUIRE_FALSE(loadedDangling->meshId.valid());
+        REQUIRE(loadedEmpty->primitive == rs::scene::PrimitiveType::Mesh);
+        REQUIRE_FALSE(loadedEmpty->meshId.valid());
+
+        // Second-generation save/load stays clean.
+        const std::filesystem::path archivePath2 = tmp.dir / "dangling_mesh_gen2.raysplitter";
+        REQUIRE(rs::io::saveSceneArchiveToFile(loaded, archivePath2).isOk());
+        REQUIRE(rs::io::loadSceneArchiveFromFile(archivePath2).isOk());
+
+        // Valid mesh entries (hasMeshGeometry omitted / true) pointing to a meshless node must
+        // STILL fail cleanly with an error.
+        const std::vector<uint8_t> meshlessGlb = makeMinimalGlbFromJson(
+            R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"NoMesh"}]})");
+        const std::string badStudio =
+            R"({"archiveVersion":1,"objects":[{"gltfNodeIndex":0,"id":1,"primitive":"mesh","meshId":1}],"lights":[]})";
+        const std::filesystem::path badPath = tmp.dir / "corrupt_meshless.raysplitter";
+        writeZipBinaryEntries(
+            badPath, {{"scene.glb", meshlessGlb},
+                      {"studio.json", std::vector<uint8_t>(badStudio.begin(), badStudio.end())}});
+        const auto badRes = rs::io::loadSceneArchiveFromFile(badPath);
+        REQUIRE(badRes.isErr());
+    }
+
+    SECTION("C2-005: Quotes and backslashes in names survive double round-trip verbatim") {
+        const std::string kObjName = R"(Hero "Quoted" \Path\To\Obj)";
+        const std::string kGroupName = R"(Group "A" \B)";
+        const std::string kMatName = R"(Mat "Gold" \\Rough\1)";
+        const std::string kMeshName = R"(Mesh "Ico" \Sub\0)";
+        const std::string kLightName = R"(Light "Key" \Rig)";
+        const std::string kCamName = R"(Cam "Hero" \Shot1)";
+        const std::string kTexName = R"(Tex "Albedo" \Map.png)";
+
+        rs::scene::Scene original;
+
+        rs::scene::Texture tex = rs::scene::Texture::makeCheckerboard(4u, 4u, 2u);
+        tex.name = kTexName;
+        const auto texId = original.addTexture(std::move(tex));
+
+        rs::scene::Material mat{};
+        mat.name = kMatName;
+        mat.albedoTextureId = texId;
+        const auto matId = original.addMaterial(std::move(mat));
+
+        rs::scene::TriangleMesh mesh = rs::scene::TriangleMesh::makeIcosphere(1u);
+        mesh.name = kMeshName;
+        const auto meshId = original.addMesh(std::move(mesh));
+
+        const auto objId = original.addMeshObject(meshId, kObjName, rs::core::Transform{}, matId);
+        if (auto* obj = original.findObject(objId)) {
+            obj->groupName = kGroupName;
+        }
+        const auto lightId = original.addLight(rs::scene::LightType::Point, kLightName);
+        original.renderCameraName() = kCamName;
+
+        const std::filesystem::path p1 = tmp.dir / "escape_rt1.raysplitter";
+        const std::filesystem::path p2 = tmp.dir / "escape_rt2.raysplitter";
+
+        REQUIRE(rs::io::saveSceneArchiveToFile(original, p1).isOk());
+        const auto load1 = rs::io::loadSceneArchiveFromFile(p1);
+        REQUIRE(load1.isOk());
+
+        REQUIRE(rs::io::saveSceneArchiveToFile(load1.value(), p2).isOk());
+        const auto load2 = rs::io::loadSceneArchiveFromFile(p2);
+        REQUIRE(load2.isOk());
+
+        for (const rs::scene::Scene* s : {&load1.value(), &load2.value()}) {
+            REQUIRE(s->findObject(objId) != nullptr);
+            REQUIRE(s->findObject(objId)->name == kObjName);
+            REQUIRE(s->findObject(objId)->groupName == kGroupName);
+            REQUIRE(s->findMaterial(matId) != nullptr);
+            REQUIRE(s->findMaterial(matId)->name == kMatName);
+            REQUIRE(s->findMesh(meshId) != nullptr);
+            REQUIRE(s->findMesh(meshId)->name == kMeshName);
+            REQUIRE(s->findLight(lightId) != nullptr);
+            REQUIRE(s->findLight(lightId)->name == kLightName);
+            REQUIRE(s->renderCameraName() == kCamName);
+            REQUIRE(s->findTexture(texId) != nullptr);
+            REQUIRE(s->findTexture(texId)->name == kTexName);
+        }
+    }
+
+    SECTION("C2-001 & C2-007(a): GLB bounds pre-validation and malformed ZIP header rejection") {
+        // C2-001: Unsupported required extension (Draco) rejected by validateGltfDataBounds().
+        const std::vector<uint8_t> dracoGlb = makeMinimalGlbFromJson(
+            R"({"asset":{"version":"2.0"},"extensionsRequired":["KHR_draco_mesh_compression"],"scene":0,"scenes":[{}]})");
+        const std::string emptyStudio = R"({"archiveVersion":1,"objects":[],"lights":[]})";
+        const std::filesystem::path dracoPath = tmp.dir / "draco_rejected.raysplitter";
+        writeZipBinaryEntries(
+            dracoPath,
+            {{"scene.glb", dracoGlb},
+             {"studio.json", std::vector<uint8_t>(emptyStudio.begin(), emptyStudio.end())}});
+        REQUIRE(rs::io::loadSceneArchiveFromFile(dracoPath).isErr());
+
+        // C2-007(a) / C2-020: Forge central-directory compressed size == 0 for a stored non-empty
+        // entry and verify extractZipEntry rejects it before extraction.
+        const std::vector<uint8_t> minimalGlb =
+            makeMinimalGlbFromJson(R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{}]})");
+        const std::filesystem::path forgedZipPath = tmp.dir / "forged_zip64.raysplitter";
+        writeZipBinaryEntries(
+            forgedZipPath,
+            {{"scene.glb", minimalGlb},
+             {"studio.json", std::vector<uint8_t>(emptyStudio.begin(), emptyStudio.end())}},
+            static_cast<mz_uint>(MZ_NO_COMPRESSION));
+
+        std::vector<uint8_t> zipBytes = readBinaryFileBytes(forgedZipPath);
+        // Locate Central Directory File Header signature (0x02014B50) for "studio.json" and zero
+        // its compressed size field (offset +20, 4 bytes LE) while keeping uncompressed size > 0.
+        bool patched = false;
+        for (size_t i = 0; i + 46u + 11u <= zipBytes.size(); ++i) {
+            if (zipBytes[i] == 0x50u && zipBytes[i + 1u] == 0x4Bu && zipBytes[i + 2u] == 0x01u &&
+                zipBytes[i + 3u] == 0x02u) {
+                const uint16_t nameLen = static_cast<uint16_t>(zipBytes[i + 28u]) |
+                                         (static_cast<uint16_t>(zipBytes[i + 29u]) << 8u);
+                if (nameLen == 11u &&
+                    std::memcmp(zipBytes.data() + i + 46u, "studio.json", 11u) == 0) {
+                    zipBytes[i + 20u] = 0u;
+                    zipBytes[i + 21u] = 0u;
+                    zipBytes[i + 22u] = 0u;
+                    zipBytes[i + 23u] = 0u;
+                    patched = true;
+                    break;
+                }
+            }
+        }
+        REQUIRE(patched);
+        writeBinaryFile(forgedZipPath, zipBytes.data(), zipBytes.size());
+        REQUIRE(rs::io::loadSceneArchiveFromFile(forgedZipPath).isErr());
+    }
+
+    SECTION("C2-009, C2-024, C2-033: Reject UINT64_MAX IDs, missing objects/lights, cap threads") {
+        const std::vector<uint8_t> minimalGlb = makeMinimalGlbFromJson(
+            R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"name":"N0"}],"materials":[{"name":"M0"}]})");
+
+        // C2-009: UINT64_MAX on object id rejected.
+        {
+            const std::string json =
+                R"({"archiveVersion":1,"objects":[{"gltfNodeIndex":0,"id":18446744073709551615,"primitive":"sphere"}],"lights":[]})";
+            const std::filesystem::path p = tmp.dir / "u64max_obj.raysplitter";
+            writeZipBinaryEntries(
+                p, {{"scene.glb", minimalGlb},
+                    {"studio.json", std::vector<uint8_t>(json.begin(), json.end())}});
+            REQUIRE(rs::io::loadSceneArchiveFromFile(p).isErr());
+        }
+
+        // C2-009: UINT64_MAX on material id rejected.
+        {
+            const std::string json =
+                R"({"archiveVersion":1,"materials":[{"gltfMaterialIndex":0,"id":18446744073709551615}],"objects":[],"lights":[]})";
+            const std::filesystem::path p = tmp.dir / "u64max_mat.raysplitter";
+            writeZipBinaryEntries(
+                p, {{"scene.glb", minimalGlb},
+                    {"studio.json", std::vector<uint8_t>(json.begin(), json.end())}});
+            REQUIRE(rs::io::loadSceneArchiveFromFile(p).isErr());
+        }
+
+        // C2-033: Missing 'objects' array rejected.
+        {
+            const std::string json = R"({"archiveVersion":1,"lights":[]})";
+            const std::filesystem::path p = tmp.dir / "missing_objects.raysplitter";
+            writeZipBinaryEntries(
+                p, {{"scene.glb", minimalGlb},
+                    {"studio.json", std::vector<uint8_t>(json.begin(), json.end())}});
+            REQUIRE(rs::io::loadSceneArchiveFromFile(p).isErr());
+        }
+
+        // C2-033: Missing 'lights' array rejected.
+        {
+            const std::string json = R"({"archiveVersion":1,"objects":[]})";
+            const std::filesystem::path p = tmp.dir / "missing_lights.raysplitter";
+            writeZipBinaryEntries(
+                p, {{"scene.glb", minimalGlb},
+                    {"studio.json", std::vector<uint8_t>(json.begin(), json.end())}});
+            REQUIRE(rs::io::loadSceneArchiveFromFile(p).isErr());
+        }
+
+        // C2-024: threadCount capped <= 256.
+        {
+            const std::string json =
+                R"({"archiveVersion":1,"renderSettings":{"threadCount":99999},"objects":[],"lights":[]})";
+            const std::filesystem::path p = tmp.dir / "cap_threads.raysplitter";
+            writeZipBinaryEntries(
+                p, {{"scene.glb", minimalGlb},
+                    {"studio.json", std::vector<uint8_t>(json.begin(), json.end())}});
+            const auto loadedRes = rs::io::loadSceneArchiveFromFile(p);
+            REQUIRE(loadedRes.isOk());
+            REQUIRE(loadedRes.value().renderSettings().threadCount == 256u);
+        }
+    }
+
+    SECTION(
+        "C2-012: Exact Euler (0,135,0), negative Y/Z scale, and kMinScale round-trip bit-exact") {
+        rs::scene::Scene original;
+        const rs::core::Transform t1{
+            glm::vec3{1.25f, -4.5f, 7.75f},
+            glm::vec3{0.0f, 135.0f, 0.0f},
+            glm::vec3{1.5f, -2.25f, -3.5f},
+        };
+        const rs::core::Transform t2{
+            glm::vec3{-2.0f, 0.5f, 3.0f},
+            glm::vec3{25.0f, -145.0f, 60.0f},
+            glm::vec3{rs::core::kMinScale, -rs::core::kMinScale, rs::core::kMinScale},
+        };
+
+        const auto id1 = original.addObject(rs::scene::PrimitiveType::Box, "NegScaleBox", t1);
+        const auto id2 = original.addObject(rs::scene::PrimitiveType::Sphere, "MinScaleSphere", t2);
+
+        const std::filesystem::path archivePath = tmp.dir / "exact_transform.raysplitter";
+        REQUIRE(rs::io::saveSceneArchiveToFile(original, archivePath).isOk());
+
+        const auto loadedRes = rs::io::loadSceneArchiveFromFile(archivePath);
+        REQUIRE(loadedRes.isOk());
+
+        const auto* o1 = loadedRes.value().findObject(id1);
+        const auto* o2 = loadedRes.value().findObject(id2);
+        REQUIRE(o1 != nullptr);
+        REQUIRE(o2 != nullptr);
+
+        REQUIRE(o1->transform.position == t1.position);
+        REQUIRE(o1->transform.rotationDeg == t1.rotationDeg);
+        REQUIRE(o1->transform.scale == t1.scale);
+
+        REQUIRE(o2->transform.position == t2.position);
+        REQUIRE(o2->transform.rotationDeg == t2.rotationDeg);
+        REQUIRE(o2->transform.scale == t2.scale);
+    }
+
+    SECTION(
+        "C2-013 & C2-036: Dormant material fields, shared TextureId, HDR surface maps, lossless "
+        "procedural HDRI, and unreferenced assets") {
+        rs::scene::Scene original;
+
+        // Shared LDR texture used on BOTH albedo and normal slots.
+        rs::scene::Texture sharedTex = rs::scene::Texture::makeCheckerboard(8u, 8u, 2u);
+        sharedTex.name = "Shared Albedo+Normal";
+        const auto sharedTexId = original.addTexture(std::move(sharedTex));
+
+        // HDR float32 surface texture map (not environment!).
+        rs::scene::Texture hdrSurf{};
+        hdrSurf.name = "HDR Emissive Map";
+        hdrSurf.colorSpace = rs::scene::TextureColorSpace::HdrFloat;
+        hdrSurf.width = 4u;
+        hdrSurf.height = 2u;
+        hdrSurf.rgbFloat.assign(4u * 2u * 3u, 0.0f);
+        hdrSurf.rgbFloat[0] = 12.5f;
+        hdrSurf.rgbFloat[1] = 3.25e-6f;
+        hdrSurf.rgbFloat[2] = 0.00025f;
+        const auto hdrSurfId = original.addTexture(std::move(hdrSurf));
+
+        // Procedural float32 HDRI environment with tiny channels (< 1e-5) that RGBE would lose.
+        rs::scene::Texture procEnv{};
+        procEnv.name = "Lossless Small-Channel HDRI";
+        procEnv.colorSpace = rs::scene::TextureColorSpace::HdrFloat;
+        procEnv.width = 8u;
+        procEnv.height = 4u;
+        procEnv.rgbFloat.assign(8u * 4u * 3u, 0.0f);
+        procEnv.rgbFloat[0] = 3.5e-7f;
+        procEnv.rgbFloat[1] = 1.2e-6f;
+        procEnv.rgbFloat[2] = 9.75e-8f;
+        procEnv.rgbFloat[3] = 15.0f;
+        procEnv.rgbFloat[4] = 6.25f;
+        procEnv.rgbFloat[5] = 2.5f;
+        const auto envTexId = original.addTexture(std::move(procEnv));
+        original.renderSettings().environmentTextureId = envTexId;
+
+        // Unreferenced texture and unreferenced mesh.
+        rs::scene::Texture unrefTex = rs::scene::Texture::makeCheckerboard(4u, 4u, 1u);
+        unrefTex.name = "Unreferenced Tex";
+        const auto unrefTexId = original.addTexture(std::move(unrefTex));
+
+        rs::scene::TriangleMesh unrefMesh = rs::scene::TriangleMesh::makeIcosphere(1u);
+        unrefMesh.name = "Unreferenced Mesh";
+        const auto unrefMeshId = original.addMesh(std::move(unrefMesh));
+
+        // Material with dormant extension fields (clearcoat == 0, anisotropy == 0,
+        // transmission == 0) + over-bright (emission, emissiveStrength) + shared TextureId + HDR
+        // emissive map.
+        rs::scene::Material mat{};
+        mat.name = "Fidelity Stress Mat";
+        mat.albedo = {0.33f, 0.66f, 0.99f};
+        mat.specular = {0.42f, 0.52f, 0.62f};
+        mat.shininess = 88.5f;
+        mat.reflectivity = 0.27f;
+        mat.metallic = 0.15f;
+        mat.roughness = 0.44f;
+        mat.clearcoat = 0.0f;
+        mat.clearcoatRoughness = 0.37f;
+        mat.anisotropy = 0.0f;
+        mat.anisotropyRotationDeg = 123.5f;
+        mat.transmission = 0.0f;
+        mat.ior = 1.72f;
+        mat.volumeAttenuationColor = {0.15f, 0.45f, 0.85f};
+        mat.volumeAttenuationDistance = 4.25f;
+        mat.emission = {3.5f, 1.5f, 0.5f};
+        mat.emissiveStrength = 2.25f;
+        mat.normalStrength = 2.35f;
+        mat.albedoTextureId = sharedTexId;
+        mat.normalTextureId = sharedTexId;
+        mat.emissiveTextureId = hdrSurfId;
+        const auto matId = original.addMaterial(std::move(mat));
+
+        original.addObject(rs::scene::PrimitiveType::Sphere, "Test Sphere", rs::core::Transform{},
+                           matId);
+
+        const auto lightId = original.addLight(rs::scene::LightType::Point, "Overbright Point");
+        if (auto* l = original.findLight(lightId)) {
+            l->color = {2.5f, 1.25f, 0.75f};
+            l->intensity = 3.0f;
+        }
+
+        const std::filesystem::path archivePath = tmp.dir / "fidelity_full.raysplitter";
+        REQUIRE(rs::io::saveSceneArchiveToFile(original, archivePath).isOk());
+
+        // Verify archive contains both environment.hdr (compat) and environment.rsf32 (lossless).
+        {
+            const std::vector<uint8_t> zipBytes = readBinaryFileBytes(archivePath);
+            mz_zip_archive zip{};
+            mz_zip_zero_struct(&zip);
+            REQUIRE(mz_zip_reader_init_mem(&zip, zipBytes.data(), zipBytes.size(), 0u) != MZ_FALSE);
+            REQUIRE(mz_zip_reader_locate_file(&zip, "environment.hdr", nullptr, 0u) >= 0);
+            REQUIRE(mz_zip_reader_locate_file(&zip, "environment.rsf32", nullptr, 0u) >= 0);
+            (void)mz_zip_reader_end(&zip);
+        }
+
+        const auto loadedRes = rs::io::loadSceneArchiveFromFile(archivePath);
+        REQUIRE(loadedRes.isOk());
+        const auto& loaded = loadedRes.value();
+
+        // Shared TextureId preserved with zero duplication (exact texture count).
+        REQUIRE(loaded.textures().size() == original.textures().size());
+        const auto* loadedMat = loaded.findMaterial(matId);
+        REQUIRE(loadedMat != nullptr);
+        REQUIRE(loadedMat->albedoTextureId == sharedTexId);
+        REQUIRE(loadedMat->normalTextureId == sharedTexId);
+        REQUIRE(loadedMat->emissiveTextureId == hdrSurfId);
+
+        // Dormant material fields and exact (emission, emissiveStrength) preserved verbatim.
+        REQUIRE(loadedMat->clearcoat == 0.0f);
+        REQUIRE(loadedMat->clearcoatRoughness == Catch::Approx(0.37f).margin(kStrictEps));
+        REQUIRE(loadedMat->anisotropy == 0.0f);
+        REQUIRE(loadedMat->anisotropyRotationDeg == Catch::Approx(123.5f).margin(kStrictEps));
+        REQUIRE(loadedMat->transmission == 0.0f);
+        REQUIRE(loadedMat->ior == Catch::Approx(1.72f).margin(kStrictEps));
+        requireVec3Near(loadedMat->volumeAttenuationColor, {0.15f, 0.45f, 0.85f}, kStrictEps);
+        REQUIRE(loadedMat->volumeAttenuationDistance == Catch::Approx(4.25f).margin(kStrictEps));
+        REQUIRE(loadedMat->normalStrength == Catch::Approx(2.35f).margin(kStrictEps));
+        requireVec3Near(loadedMat->emission, {3.5f, 1.5f, 0.5f}, kStrictEps);
+        REQUIRE(loadedMat->emissiveStrength == Catch::Approx(2.25f).margin(kStrictEps));
+
+        // Exact overbright light (color, intensity) preserved.
+        const auto* loadedLight = loaded.findLight(lightId);
+        REQUIRE(loadedLight != nullptr);
+        requireVec3Near(loadedLight->color, {2.5f, 1.25f, 0.75f}, kStrictEps);
+        REQUIRE(loadedLight->intensity == Catch::Approx(3.0f).margin(kStrictEps));
+
+        // HDR surface texture preserved as HdrFloat bit-exact.
+        const auto loadedHdrSurf = loaded.findTexture(hdrSurfId);
+        REQUIRE(loadedHdrSurf != nullptr);
+        REQUIRE(loadedHdrSurf->isHdr());
+        REQUIRE(loadedHdrSurf->rgbFloat[0] == 12.5f);
+        REQUIRE(loadedHdrSurf->rgbFloat[1] == 3.25e-6f);
+        REQUIRE(loadedHdrSurf->rgbFloat[2] == 0.00025f);
+
+        // Lossless procedural HDRI tiny channels (< 1e-5) preserved bit-exact.
+        REQUIRE(loaded.renderSettings().environmentTextureId == envTexId);
+        const auto loadedEnv = loaded.findTexture(envTexId);
+        REQUIRE(loadedEnv != nullptr);
+        REQUIRE(loadedEnv->isHdr());
+        REQUIRE(loadedEnv->rgbFloat[0] == 3.5e-7f);
+        REQUIRE(loadedEnv->rgbFloat[1] == 1.2e-6f);
+        REQUIRE(loadedEnv->rgbFloat[2] == 9.75e-8f);
+        REQUIRE(loadedEnv->rgbFloat[3] == 15.0f);
+        REQUIRE(loadedEnv->rgbFloat[4] == 6.25f);
+        REQUIRE(loadedEnv->rgbFloat[5] == 2.5f);
+
+        // Unreferenced texture & mesh preserved.
+        REQUIRE(loaded.findTexture(unrefTexId) != nullptr);
+        REQUIRE(loaded.findMesh(unrefMeshId) != nullptr);
+    }
+
+    SECTION(
+        "C2-014: meshId 0 fallback is never overwritten by a later object's explicit meshId 1") {
+        rs::scene::Scene src;
+
+        // Mesh A: single triangle (3 vertices).
+        rs::scene::TriangleMesh meshA{};
+        meshA.name = "Mesh A Tri";
+        meshA.positions = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+        meshA.indices = {0u, 1u, 2u};
+        meshA.finalize();
+        const auto idA = src.addMesh(std::move(meshA));
+
+        // Mesh B: icosphere (many vertices).
+        rs::scene::TriangleMesh meshB = rs::scene::TriangleMesh::makeIcosphere(1u);
+        meshB.name = "Mesh B Ico";
+        const size_t meshBVerts = meshB.vertexCount();
+        REQUIRE(meshBVerts > 3u);
+        const auto idB = src.addMesh(std::move(meshB));
+
+        src.addMeshObject(idA, "Obj0 Fallback");
+        src.addMeshObject(idB, "Obj1 Explicit");
+
+        const auto glbRes =
+            rs::io::serializeSceneToGlb(src, rs::io::GlbExportOptions{.archiveMode = true});
+        REQUIRE(glbRes.isOk());
+        REQUIRE(glbRes.value().objects.size() == 2u);
+
+        const uint32_t node0 = glbRes.value().objects[0].gltfNodeIndex;
+        const uint32_t node1 = glbRes.value().objects[1].gltfNodeIndex;
+
+        nlohmann::json studio = {
+            {"archiveVersion", 1},
+            {"objects",
+             nlohmann::json::array({
+                 {{"gltfNodeIndex", node0}, {"id", 10}, {"primitive", "mesh"}, {"meshId", 0}},
+                 {{"gltfNodeIndex", node1}, {"id", 11}, {"primitive", "mesh"}, {"meshId", 1}},
+             })},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::string studioStr = studio.dump();
+
+        const std::filesystem::path archivePath = tmp.dir / "meshid_collision.raysplitter";
+        writeZipBinaryEntries(
+            archivePath,
+            {{"scene.glb", glbRes.value().glbBytes},
+             {"studio.json", std::vector<uint8_t>(studioStr.begin(), studioStr.end())}});
+
+        const auto loadedRes = rs::io::loadSceneArchiveFromFile(archivePath);
+        REQUIRE(loadedRes.isOk());
+        const auto& loaded = loadedRes.value();
+
+        const auto* obj0 = loaded.findObject(rs::core::ObjectId{10});
+        const auto* obj1 = loaded.findObject(rs::core::ObjectId{11});
+        REQUIRE(obj0 != nullptr);
+        REQUIRE(obj1 != nullptr);
+        REQUIRE(obj0->meshId.valid());
+        REQUIRE(obj1->meshId == rs::core::MeshId{1});
+        REQUIRE(obj0->meshId != obj1->meshId);
+        REQUIRE(loaded.meshes().size() == 2u);
+
+        const auto loadedMesh0 = loaded.findMesh(obj0->meshId);
+        const auto loadedMesh1 = loaded.findMesh(obj1->meshId);
+        REQUIRE(loadedMesh0 != nullptr);
+        REQUIRE(loadedMesh1 != nullptr);
+        REQUIRE(loadedMesh0->vertexCount() == 3u);
+        REQUIRE(loadedMesh1->vertexCount() == meshBVerts);
+    }
+
+    SECTION(
+        "C2-015: Mislabeled encodedMimeType and dimension-mismatched encodedBytes are ignored") {
+        // 1. Fake BMP bytes mislabeled as "image/png".
+        rs::scene::Scene scene;
+        rs::scene::Texture bmpMislabeled = rs::scene::Texture::makeCheckerboard(4u, 4u, 2u);
+        bmpMislabeled.name = "Mislabeled BMP";
+        bmpMislabeled.encodedBytes = {uint8_t{'B'}, uint8_t{'M'}, 0x36u, 0x00u,
+                                      0x00u,        0x00u,        0x00u, 0x00u};
+        bmpMislabeled.encodedMimeType = "image/png";
+        const auto bmpTexId = scene.addTexture(std::move(bmpMislabeled));
+
+        // 2. Real 2x2 PNG bytes attached to a 4x4 texture (dimension mismatch).
+        const std::filesystem::path png2x2Path = tmp.dir / "tiny_2x2.png";
+        const std::vector<uint8_t> rgba2x2(2u * 2u * 4u, 128u);
+        REQUIRE(rs::io::saveRgba8ToPng(2u, 2u, rgba2x2, png2x2Path).isOk());
+        const std::vector<uint8_t> png2x2Bytes = readBinaryFileBytes(png2x2Path);
+
+        rs::scene::Texture dimMismatch = rs::scene::Texture::makeCheckerboard(4u, 4u, 2u);
+        dimMismatch.name = "Dim Mismatch";
+        dimMismatch.encodedBytes = png2x2Bytes;
+        dimMismatch.encodedMimeType = "image/png";
+        const auto mismatchTexId = scene.addTexture(std::move(dimMismatch));
+
+        rs::scene::Material mat{};
+        mat.name = "Texture Sanity Mat";
+        mat.albedoTextureId = bmpTexId;
+        mat.normalTextureId = mismatchTexId;
+        const auto matId = scene.addMaterial(std::move(mat));
+        scene.addObject(rs::scene::PrimitiveType::Box, "Textured Box", rs::core::Transform{},
+                        matId);
+
+        const auto glbRes = rs::io::serializeSceneToGlb(scene);
+        REQUIRE(glbRes.isOk());
+        CgltfDataPtr data = parseAndValidateGlb(glbRes.value().glbBytes);
+        REQUIRE(data->images_count == 2u);
+
+        constexpr std::array<uint8_t, 8> kPngSig = {0x89u, uint8_t{'P'}, uint8_t{'N'}, uint8_t{'G'},
+                                                    0x0Du, 0x0Au,        0x1Au,        0x0Au};
+        for (cgltf_size i = 0; i < data->images_count; ++i) {
+            const cgltf_image& img = data->images[i];
+            REQUIRE(img.buffer_view != nullptr);
+            const uint8_t* ptr = cgltf_buffer_view_data(img.buffer_view);
+            REQUIRE(ptr != nullptr);
+            REQUIRE(img.buffer_view->size >= kPngSig.size());
+            REQUIRE(std::memcmp(ptr, kPngSig.data(), kPngSig.size()) == 0);
+
+            const auto decoded = rs::io::loadTextureFromMemory(
+                std::span<const uint8_t>(ptr, static_cast<size_t>(img.buffer_view->size)),
+                rs::scene::TextureColorSpace::Srgb, "decoded");
+            REQUIRE(decoded.isOk());
+            REQUIRE(decoded.value().width == 4u);
+            REQUIRE(decoded.value().height == 4u);
+        }
+    }
+
+    SECTION("C2-021: Overflowing emission/intensity/ortho products never emit JSON null in GLB") {
+        rs::scene::Scene scene;
+        rs::scene::Material mat{};
+        mat.name = "Overflow Emissive";
+        mat.emission = {1e30f, 2e30f, 0.0f};
+        mat.emissiveStrength = 1e20f;
+        const auto matId = scene.addMaterial(std::move(mat));
+        scene.addObject(rs::scene::PrimitiveType::Sphere, "Bright Sphere", rs::core::Transform{},
+                        matId);
+
+        const auto lightId = scene.addLight(rs::scene::LightType::Point, "Overflow Point");
+        if (auto* l = scene.findLight(lightId)) {
+            l->color = {1e30f, 1e30f, 1e30f};
+            l->intensity = 1e20f;
+        }
+
+        scene.renderSettings().width = 4000u;
+        scene.renderSettings().height = 1000u;
+        auto& cam = scene.renderCamera();
+        cam.projection = rs::scene::ProjectionType::Orthographic;
+        cam.orthoHalfHeight = 1e38f;
+        cam.orthoNear = -3e38f;
+        cam.orthoFar = 3e38f;
+
+        const auto glbRes = rs::io::serializeSceneToGlb(scene);
+        REQUIRE(glbRes.isOk());
+        const std::vector<uint8_t>& glbBytes = glbRes.value().glbBytes;
+
+        const uint32_t jsonChunkLen = readLeU32(glbBytes, 12u);
+        REQUIRE(glbBytes.size() >= 20u + jsonChunkLen);
+        const std::string jsonChunk(reinterpret_cast<const char*>(glbBytes.data() + 20u),
+                                    jsonChunkLen);
+        REQUIRE(jsonChunk.find("null") == std::string::npos);
+
+        const auto parsedJson = nlohmann::json::parse(jsonChunk);
+        REQUIRE(parsedJson.is_object());
+        (void)parseAndValidateGlb(glbBytes);
+    }
+
+    SECTION(
+        "C2-022: Standalone GLB skips disabled lights, protects UV-less textured primitives, and "
+        "translates orthographic camera frustum") {
+        rs::scene::Scene scene;
+
+        // Textured material + UV-less triangle mesh.
+        rs::scene::Texture tex = rs::scene::Texture::makeCheckerboard(4u, 4u, 2u);
+        const auto texId = scene.addTexture(std::move(tex));
+        rs::scene::Material texMat{};
+        texMat.name = "Textured Mat";
+        texMat.albedoTextureId = texId;
+        const auto texMatId = scene.addMaterial(std::move(texMat));
+
+        rs::scene::TriangleMesh uvLess{};
+        uvLess.name = "UV-less Tri";
+        uvLess.positions = {{0.0f, 0.0f, 0.0f}, {2.0f, 0.0f, 0.0f}, {0.0f, 2.0f, 0.0f}};
+        uvLess.indices = {0u, 1u, 2u};
+        uvLess.finalize();
+        REQUIRE_FALSE(uvLess.hasTexCoords);
+        const auto uvLessMeshId = scene.addMesh(std::move(uvLess));
+        const auto uvLessObjId =
+            scene.addMeshObject(uvLessMeshId, "UV-less Obj", rs::core::Transform{}, texMatId);
+
+        // One enabled light and one disabled light.
+        scene.addLight(rs::scene::LightType::Point, "Enabled Point");
+        const auto disabledLightId =
+            scene.addLight(rs::scene::LightType::Directional, "Disabled Sun");
+        if (auto* l = scene.findLight(disabledLightId)) {
+            l->enabled = false;
+        }
+
+        // Orthographic camera with negative orthoNear.
+        auto& cam = scene.renderCamera();
+        cam.projection = rs::scene::ProjectionType::Orthographic;
+        cam.position = {0.0f, 0.0f, 10.0f};
+        cam.target = {0.0f, 0.0f, 0.0f}; // forward = (0, 0, -1), -forward = (0, 0, +1)
+        cam.up = {0.0f, 1.0f, 0.0f};
+        cam.orthoHalfHeight = 4.0f;
+        cam.orthoNear = -200.0f;
+        cam.orthoFar = 300.0f;
+
+        // 1. Standalone GLB checks.
+        const auto standaloneRes = rs::io::serializeSceneToGlb(scene);
+        REQUIRE(standaloneRes.isOk());
+        CgltfDataPtr data = parseAndValidateGlb(standaloneRes.value().glbBytes);
+
+        // Disabled light omitted in standalone .glb.
+        REQUIRE(data->lights_count == 1u);
+        REQUIRE(data->lights[0].name != nullptr);
+        REQUIRE(std::string_view(data->lights[0].name) == "Enabled Point");
+
+        // Every primitive bound to a textured material has TEXCOORD_0.
+        for (cgltf_size m = 0; m < data->meshes_count; ++m) {
+            for (cgltf_size p = 0; p < data->meshes[m].primitives_count; ++p) {
+                const cgltf_primitive& prim = data->meshes[m].primitives[p];
+                if (prim.material != nullptr) {
+                    const bool hasMatTex =
+                        prim.material->pbr_metallic_roughness.base_color_texture.texture !=
+                            nullptr ||
+                        prim.material->pbr_metallic_roughness.metallic_roughness_texture.texture !=
+                            nullptr ||
+                        prim.material->normal_texture.texture != nullptr ||
+                        prim.material->emissive_texture.texture != nullptr;
+                    if (hasMatTex) {
+                        REQUIRE(cgltf_find_accessor(&prim, cgltf_attribute_type_texcoord, 0) !=
+                                nullptr);
+                    }
+                }
+            }
+        }
+
+        // Orthographic camera node translated backward along -forward by |orthoNear| (= 200 ->
+        // z = 210), with znear > 0 and zfar = orthoFar - orthoNear (= 500).
+        REQUIRE(standaloneRes.value().cameraNodeIndex >= 0);
+        const cgltf_node& camNode = data->nodes[standaloneRes.value().cameraNodeIndex];
+        REQUIRE(camNode.camera != nullptr);
+        REQUIRE(camNode.camera->type == cgltf_camera_type_orthographic);
+        REQUIRE(camNode.has_translation != 0);
+        REQUIRE(camNode.translation[0] == Catch::Approx(0.0f).margin(kEps));
+        REQUIRE(camNode.translation[1] == Catch::Approx(0.0f).margin(kEps));
+        REQUIRE(camNode.translation[2] == Catch::Approx(210.0f).margin(kEps));
+        REQUIRE(camNode.camera->data.orthographic.znear > 0.0f);
+        REQUIRE(camNode.camera->data.orthographic.zfar == Catch::Approx(500.0f).margin(kEps));
+
+        // 2. Archive round-trip still preserves the disabled light AND UV-less mesh fidelity.
+        const std::filesystem::path archivePath = tmp.dir / "interop_archive.raysplitter";
+        REQUIRE(rs::io::saveSceneArchiveToFile(scene, archivePath).isOk());
+        const auto loadedRes = rs::io::loadSceneArchiveFromFile(archivePath);
+        REQUIRE(loadedRes.isOk());
+        const auto& loaded = loadedRes.value();
+        REQUIRE(loaded.lights().size() == 2u);
+        REQUIRE(loaded.findLight(disabledLightId) != nullptr);
+        REQUIRE_FALSE(loaded.findLight(disabledLightId)->enabled);
+        const auto* loadedUvLessObj = loaded.findObject(uvLessObjId);
+        REQUIRE(loadedUvLessObj != nullptr);
+        REQUIRE(loadedUvLessObj->materialId == texMatId);
+        const auto loadedUvLessMesh = loaded.findMesh(loadedUvLessObj->meshId);
+        REQUIRE(loadedUvLessMesh != nullptr);
+        REQUIRE_FALSE(loadedUvLessMesh->hasTexCoords);
     }
 }
