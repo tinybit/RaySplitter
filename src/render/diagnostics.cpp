@@ -1046,19 +1046,16 @@ SceneHealthReport inspectSceneHealth(const scene::Scene& scene) {
     return rep;
 }
 
-PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& config, uint32_t px,
-                                uint32_t py, uint32_t sampleIndex) {
+namespace {
+
+[[nodiscard]] PixelTraceDebug tracePixelOnSnapshot(const SceneSnapshot& snap,
+                                                   const RenderConfig& config, uint32_t px,
+                                                   uint32_t py, uint32_t sampleIndex) {
     PixelTraceDebug out{};
     out.px = px;
     out.py = py;
     if (config.width == 0u || config.height == 0u || px >= config.width || py >= config.height) {
         out.terminatedReason = "out_of_bounds";
-        return out;
-    }
-
-    const auto snap = SceneSnapshot::buildFromScene(scene);
-    if (!snap) {
-        out.terminatedReason = "snapshot_error";
         return out;
     }
 
@@ -1068,7 +1065,7 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
         (static_cast<float>(px) + 0.5f) / static_cast<float>(config.width),
         (static_cast<float>(py) + 0.5f) / static_cast<float>(config.height),
     };
-    core::Ray ray = snap->camera.screenPointToRay(uv, aspect);
+    core::Ray ray = snap.camera.screenPointToRay(uv, aspect);
     out.rayOrigin = ray.origin;
     out.rayDir = ray.dir;
 
@@ -1079,9 +1076,9 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
 
     for (uint32_t depth = 0u; depth <= maxBounces; ++depth) {
         const DiagHit hit =
-            intersectSnapshot(*snap, ray, kBiasedRayTMin, std::numeric_limits<float>::infinity());
+            intersectSnapshot(snap, ray, kBiasedRayTMin, std::numeric_limits<float>::infinity());
         const DiagAreaLightHit areaHit = intersectAreaLights(
-            *snap, ray, kBiasedRayTMin, hit.hit ? hit.t : std::numeric_limits<float>::infinity());
+            snap, ray, kBiasedRayTMin, hit.hit ? hit.t : std::numeric_limits<float>::infinity());
 
         PixelBounceDebug b{};
         b.depth = depth;
@@ -1107,7 +1104,7 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
 
         b.hit = hit.hit;
         if (!hit.hit) {
-            const glm::vec3 sky = evaluateSkyRadiance(*snap, config, ray.dir);
+            const glm::vec3 sky = evaluateSkyRadiance(snap, config, ray.dir);
             b.directRadiance = sky;
             b.bsdfBranch = "sky";
             radiance += throughput * sky;
@@ -1117,7 +1114,7 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
             return out;
         }
 
-        const CompiledObject& obj = snap->objects[hit.objectIndex];
+        const CompiledObject& obj = snap.objects[hit.objectIndex];
         const scene::Material& mat = obj.material;
         b.objectId = obj.sourceObjectId.value;
         b.objectName = obj.sourceObjectName;
@@ -1134,7 +1131,6 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
         b.vDotRawShadingN = glm::dot(V, hit.rawShadingN);
         b.vDotShadingN = glm::dot(V, hit.shadingN);
 
-        // Apply Beer-Lambert volume absorption when exiting a transmissive dielectric
         if (!hit.frontFace && mat.transmission > 0.01f && mat.volumeAttenuationDistance > 1e-6f) {
             const glm::vec3 attColor =
                 glm::clamp(mat.volumeAttenuationColor, glm::vec3{1e-4f}, glm::vec3{1.0f});
@@ -1145,20 +1141,20 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
 
         glm::vec3 albedo = glm::clamp(mat.albedo, glm::vec3{0.0f}, glm::vec3{1.0f});
         if (obj.albedoTexIndex >= 0 &&
-            static_cast<size_t>(obj.albedoTexIndex) < snap->textures.size() &&
-            snap->textures[static_cast<size_t>(obj.albedoTexIndex)] && hit.hasTexCoord) {
+            static_cast<size_t>(obj.albedoTexIndex) < snap.textures.size() &&
+            snap.textures[static_cast<size_t>(obj.albedoTexIndex)] && hit.hasTexCoord) {
             albedo *=
-                glm::vec3(snap->textures[static_cast<size_t>(obj.albedoTexIndex)]->sampleBilinear(
+                glm::vec3(snap.textures[static_cast<size_t>(obj.albedoTexIndex)]->sampleBilinear(
                     hit.texCoord));
         }
 
         float rough = std::clamp(mat.roughness, 0.01f, 1.0f);
         float metallic = std::clamp(mat.metallic, 0.0f, 1.0f);
         if (obj.metallicRoughnessTexIndex >= 0 &&
-            static_cast<size_t>(obj.metallicRoughnessTexIndex) < snap->textures.size() &&
-            snap->textures[static_cast<size_t>(obj.metallicRoughnessTexIndex)] && hit.hasTexCoord) {
+            static_cast<size_t>(obj.metallicRoughnessTexIndex) < snap.textures.size() &&
+            snap.textures[static_cast<size_t>(obj.metallicRoughnessTexIndex)] && hit.hasTexCoord) {
             const glm::vec4 mrSample =
-                snap->textures[static_cast<size_t>(obj.metallicRoughnessTexIndex)]->sampleBilinear(
+                snap.textures[static_cast<size_t>(obj.metallicRoughnessTexIndex)]->sampleBilinear(
                     hit.texCoord);
             rough = std::clamp(rough * mrSample.g, 0.01f, 1.0f);
             metallic = std::clamp(metallic * mrSample.b, 0.0f, 1.0f);
@@ -1167,21 +1163,20 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
         glm::vec3 emission =
             glm::max(mat.emission, glm::vec3{0.0f}) * std::max(0.0f, mat.emissiveStrength);
         if (obj.emissiveTexIndex >= 0 &&
-            static_cast<size_t>(obj.emissiveTexIndex) < snap->textures.size() &&
-            snap->textures[static_cast<size_t>(obj.emissiveTexIndex)] && hit.hasTexCoord) {
+            static_cast<size_t>(obj.emissiveTexIndex) < snap.textures.size() &&
+            snap.textures[static_cast<size_t>(obj.emissiveTexIndex)] && hit.hasTexCoord) {
             emission *=
-                glm::vec3(snap->textures[static_cast<size_t>(obj.emissiveTexIndex)]->sampleBilinear(
+                glm::vec3(snap.textures[static_cast<size_t>(obj.emissiveTexIndex)]->sampleBilinear(
                     hit.texCoord));
         }
 
         const float rayBias = computeScaleAwareBias(hit.position);
 
-        // Emission + direct lighting (NEE) on non-pure-delta surfaces
         glm::vec3 direct = emission;
         if (config.enableNextEventEstimation && mat.transmission < 0.5f && metallic < 0.99f) {
             const float diffuseWeight =
                 (1.0f - metallic) * (1.0f - std::clamp(mat.transmission, 0.0f, 1.0f));
-            for (const CompiledLight& light : snap->compiledLights) {
+            for (const CompiledLight& light : snap.compiledLights) {
                 glm::vec3 toLight{0.0f, 1.0f, 0.0f};
                 float lightDist = std::numeric_limits<float>::infinity();
                 float atten = 1.0f;
@@ -1208,7 +1203,7 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
                 }
                 const core::Ray shadowRay{hit.position + hit.geomN * rayBias, toLight};
                 if (!config.enableShadows ||
-                    !isShadowOccluded(*snap, shadowRay, kBiasedRayTMin, lightDist - rayBias)) {
+                    !isShadowOccluded(snap, shadowRay, kBiasedRayTMin, lightDist - rayBias)) {
                     direct +=
                         (albedo * (diffuseWeight / core::kPi)) * light.radiance * (nDotL * atten);
                 }
@@ -1308,6 +1303,50 @@ PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& c
     out.terminatedReason = "max_bounces";
     out.finalRadiance = radiance;
     return out;
+}
+
+} // namespace
+
+PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& config, uint32_t px,
+                                uint32_t py, uint32_t sampleIndex) {
+    PixelTraceDebug out{};
+    out.px = px;
+    out.py = py;
+    if (config.width == 0u || config.height == 0u || px >= config.width || py >= config.height) {
+        out.terminatedReason = "out_of_bounds";
+        return out;
+    }
+
+    const auto snap = SceneSnapshot::buildFromScene(scene);
+    if (!snap) {
+        out.terminatedReason = "snapshot_error";
+        return out;
+    }
+    return tracePixelOnSnapshot(*snap, config, px, py, sampleIndex);
+}
+
+std::vector<PixelTraceDebug> tracePixelsDebug(const scene::Scene& scene, const RenderConfig& config,
+                                              std::span<const glm::uvec2> pixels,
+                                              uint32_t sampleIndex) {
+    std::vector<PixelTraceDebug> results;
+    results.reserve(pixels.size());
+    if (pixels.empty()) {
+        return results;
+    }
+
+    const auto snap = SceneSnapshot::buildFromScene(scene);
+    for (const glm::uvec2 coord : pixels) {
+        if (!snap) {
+            PixelTraceDebug errTrace{};
+            errTrace.px = coord.x;
+            errTrace.py = coord.y;
+            errTrace.terminatedReason = "snapshot_error";
+            results.push_back(std::move(errTrace));
+        } else {
+            results.push_back(tracePixelOnSnapshot(*snap, config, coord.x, coord.y, sampleIndex));
+        }
+    }
+    return results;
 }
 
 void renderDiagnosticAov(const scene::Scene& scene, const RenderConfig& config,
