@@ -73,6 +73,7 @@ private:
     void actionExportGlbDialog();
     void actionSavePngDialog();
     void actionRenderScene();
+    void actionFrameSelection(bool allPanes);
     void actionAddPrimitive(scene::PrimitiveType primitive);
     void actionAddLight(scene::LightType type);
     void actionDuplicateSelected();
@@ -111,6 +112,8 @@ private:
     bool m_showScenePanel = true;
     bool m_showInspectorPanel = true;
     bool m_relativeMouseCaptured = false;
+    bool m_savedNavEnableKeyboard = false;
+    SDL_Window* m_flyCapturedWindow = nullptr;
     std::optional<std::filesystem::path> m_currentFilePath;
     std::filesystem::path m_lastSceneDir;
     std::filesystem::path m_lastExportDir;

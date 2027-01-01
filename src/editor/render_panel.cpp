@@ -1489,6 +1489,9 @@ void RenderPanel::ensureEngineSelected() {
 void RenderPanel::startRender(const scene::Scene& scene) {
     m_open = true;
     m_pendingRaiseFrames = 3;
+    if (m_beforeRenderCb) {
+        m_beforeRenderCb();
+    }
     ensureEngineSelected();
 
     if (!m_engine) {

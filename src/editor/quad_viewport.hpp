@@ -10,11 +10,14 @@
 #include "scene/undo_stack.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <glm/glm.hpp>
 #include <optional>
 #include <string_view>
 #include <vector>
+
+struct SDL_Window;
 
 namespace rs::editor {
 
@@ -57,8 +60,12 @@ public:
     QuadViewport& operator=(const QuadViewport&) = delete;
 
     void resetCameras();
-    void frameSelection(const scene::Scene& scene, const scene::Selection& selection,
-                        bool allPanes);
+
+    /// Frames the active selection (or combined visible scene bounds when empty) in the active
+    /// pane or all 4 panes. Pass `undoStack` to allow framing locked Render Camera panes with
+    /// Undo support; returns true if the scene's Render Camera was mutated.
+    bool frameSelection(scene::Scene& scene, const scene::Selection& selection, bool allPanes,
+                        scene::UndoStack* undoStack = nullptr);
 
     /// Cancels any active viewport preview worker threads cleanly (call before GPU teardown).
     void shutdown();
@@ -75,6 +82,13 @@ public:
 
     /// Stops and disables live viewport preview across all panes (e.g. on Escape).
     void stopAllPreviews() noexcept;
+
+    /// Drops any stale preview texture and cancels in-flight preview passes (call on New/Open).
+    void invalidatePreview() noexcept;
+
+    /// Synchronously cancels and joins any in-flight preview worker before Final Render Output
+    /// launches so CPU/GPU engines never contend.
+    void pausePreviewForFinalRender();
 
     void setTool(GizmoTool tool) noexcept { m_gizmoSettings.tool = tool; }
     [[nodiscard]] GizmoTool tool() const noexcept { return m_gizmoSettings.tool; }
@@ -97,13 +111,21 @@ public:
 
     [[nodiscard]] bool isGizmoActive() const noexcept { return m_gizmo.isActive(); }
     [[nodiscard]] bool isFlyModeActive() const noexcept { return m_flySlot.has_value(); }
+    [[nodiscard]] SDL_Window* flyModeWindow() const noexcept { return m_flyTargetWindow; }
 
     /// Exits FPS Fly Mode cleanly and commits a coalesced Undo entry if the Render Camera moved.
-    void exitFlyMode(scene::Scene& scene, scene::UndoStack& undoStack) noexcept;
+    void exitFlyMode(scene::Scene& scene, scene::UndoStack& undoStack);
+
+    /// Cancels an active gizmo drag and reverts `scene` to its pre-drag snapshot (e.g., Escape).
+    /// Returns true if the scene was reverted.
+    bool cancelActiveDragAndRevert(scene::Scene& scene);
+
+    /// Commits any in-progress gizmo drag, Render Camera drag/pinch/wheel, or Fly Mode undo
+    /// snapshot and clears all active viewport gesture state cleanly.
+    void commitActiveInteractions(scene::Scene& scene, scene::UndoStack& undoStack);
 
     /// Cancels any active gizmo, Fly Mode, or locked-camera drag and discards pending pre-drag
-    /// snapshots. Must be called on document replacement (New/Open), Undo/Redo, or destructive
-    /// selection loss.
+    /// snapshots. Must be called on document replacement (New/Open) or shutdown.
     void cancelActiveInteractions() noexcept;
 
     /// Native multi-touch trackpad pinch-to-zoom hooks (fed from SDL_EVENT_PINCH_*).
@@ -122,6 +144,8 @@ private:
     bool updateFlyMode(scene::Scene& scene);
     [[nodiscard]] bool hasAnyActivePreviewPane() const noexcept;
     [[nodiscard]] bool isPreviewInteracting() const noexcept;
+    void flushWheelUndoIfSettled(const scene::Scene& scene, scene::UndoStack& undoStack,
+                                 bool forceCommit);
     bool drawSinglePane(uint32_t slot, float logicalWidth, float logicalHeight, scene::Scene& scene,
                         scene::Selection& selection, scene::UndoStack& undoStack,
                         gfx::IViewportBackend& backend, uint32_t& outPreviewFrameW,
@@ -133,6 +157,7 @@ private:
                               bool spacePanActive, bool navDragActive);
 
     std::array<ViewportPaneState, 4> m_panes;
+    std::array<float, 4> m_paneAspects{1.0f, 1.0f, 1.0f, 1.0f};
     uint32_t m_activeSlot = 3;
     std::optional<uint32_t> m_maximizedSlot;
 
@@ -152,19 +177,29 @@ private:
 
     // Space + Left-drag universal viewport pan state
     std::optional<uint32_t> m_spacePanSlot;
+    bool m_spacePanStartedThisFrame = false;
 
     // Right / Middle / Alt+Left viewport navigation drag owner pane
     std::optional<uint32_t> m_navDragSlot;
     int m_navDragButton = -1;
+    bool m_navDragStartedThisFrame = false;
 
     // Native trackpad multi-touch pinch-to-zoom state
     bool m_pinchActive = false;
     float m_pendingPinchScale = 1.0f;
     std::optional<scene::Scene> m_pinchUndoSnapshot;
 
+    // Coalesced inertial trackpad / mouse-wheel zoom undo & Draft-mode state
+    std::optional<scene::Scene> m_wheelUndoSnapshot;
+    std::chrono::steady_clock::time_point m_lastWheelZoomTime{};
+
     // Undo coalescing for locked Render Camera navigation
     bool m_renderCamDragging = false;
     std::optional<scene::Scene> m_renderCamDragSnapshot;
+
+    // Host SDL window tracking for multi-monitor undocked Viewports Fly Mode
+    SDL_Window* m_viewportWindow = nullptr;
+    SDL_Window* m_flyTargetWindow = nullptr;
 
     // First-person grounded WASD + trackpad/mouse free-look Fly Mode state
     std::optional<uint32_t> m_flySlot;
@@ -176,6 +211,7 @@ private:
     float m_flyPendingDeltaY = 0.0f;
     bool m_flySkipFirstMotionFrame = false;
     bool m_flyMovedThisFrame = false;
+    glm::vec3 m_flyStartUp{0.0f, 1.0f, 0.0f};
     std::optional<scene::Scene> m_flyUndoSnapshot;
 };
 

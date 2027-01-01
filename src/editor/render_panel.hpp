@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -52,6 +53,10 @@ public:
         }
         return {};
     }
+
+    /// Optional hook invoked right before launching a final render (e.g., to cancel & join Live
+    /// Preview so two ray-tracing engines never contend on CPU/GPU resources).
+    void setBeforeRenderCallback(std::function<void()> cb) { m_beforeRenderCb = std::move(cb); }
 
     /// Freezes a SceneSnapshot and launches an asynchronous CPU render.
     void startRender(const scene::Scene& scene);
@@ -114,6 +119,7 @@ private:
     uint32_t m_configuredSettingsWindowId = 0;
     std::vector<render::RenderEngineInfo> m_engines;
     size_t m_selectedEngineIndex = 0;
+    std::function<void()> m_beforeRenderCb;
 
     // Declare m_framebuffer BEFORE m_engine so reverse member destruction unconditionally joins
     // worker threads before destroying the framebuffer they write to.
