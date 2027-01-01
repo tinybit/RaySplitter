@@ -64,6 +64,7 @@ private:
     // per-tile atomic progress counters.
     alignas(128) std::atomic<bool> m_cancelRequested{false};
     alignas(128) std::atomic<bool> m_running{false};
+    std::atomic<uint32_t> m_startGate{0}; // 0 = waiting for setup, 1 = go, 2 = setup aborted
     std::atomic<uint32_t> m_nextTile{0};
     std::atomic<uint32_t> m_nextSeamTile{0};
     std::atomic<uint32_t> m_phase1Remaining{0};
@@ -81,6 +82,7 @@ private:
     double m_finalElapsedMs = 0.0;
     std::atomic<bool> m_finalizing{false};
     std::string m_errorMessage;
+    const char* m_staticErrorMessage = nullptr; // Allocation-free OOM/fatal worker error literal
 };
 
 } // namespace rs::render::whitted

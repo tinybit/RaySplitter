@@ -13,9 +13,73 @@ namespace rs::render {
 
 namespace {
 
+[[nodiscard]] inline float safeNonNegFinite(float v, float fallback = 0.0f) noexcept {
+    return (std::isfinite(v) && v >= 0.0f) ? v : fallback;
+}
+
+[[nodiscard]] inline float safeClampFinite(float v, float lo, float hi, float fallback) noexcept {
+    return std::isfinite(v) ? std::clamp(v, lo, hi) : fallback;
+}
+
+[[nodiscard]] inline glm::vec3
+safeNonNegVec3(const glm::vec3& v, const glm::vec3& fallback = glm::vec3{0.0f}) noexcept {
+    return glm::vec3{
+        safeNonNegFinite(v.x, fallback.x),
+        safeNonNegFinite(v.y, fallback.y),
+        safeNonNegFinite(v.z, fallback.z),
+    };
+}
+
+[[nodiscard]] inline glm::vec3
+safeFiniteVec3(const glm::vec3& v, const glm::vec3& fallback = glm::vec3{0.0f}) noexcept {
+    return glm::vec3{
+        std::isfinite(v.x) ? v.x : fallback.x,
+        std::isfinite(v.y) ? v.y : fallback.y,
+        std::isfinite(v.z) ? v.z : fallback.z,
+    };
+}
+
+[[nodiscard]] inline double srgbByteToLinear(uint8_t byte) noexcept {
+    const double c = static_cast<double>(byte) / 255.0;
+    return (c <= 0.04045) ? (c / 12.92) : std::pow((c + 0.055) / 1.055, 2.4);
+}
+
+[[nodiscard]] inline double texelLuminanceSafe(const scene::Texture& tex, uint32_t sx,
+                                               uint32_t sy) noexcept {
+    const size_t idx =
+        static_cast<size_t>(sy) * static_cast<size_t>(tex.width) + static_cast<size_t>(sx);
+    double r = 0.0;
+    double g = 0.0;
+    double b = 0.0;
+    if (tex.colorSpace == scene::TextureColorSpace::HdrFloat) {
+        const size_t base = idx * 3u;
+        const float fr = tex.rgbFloat[base + 0u];
+        const float fg = tex.rgbFloat[base + 1u];
+        const float fb = tex.rgbFloat[base + 2u];
+        r = (std::isfinite(fr) && fr > 0.0f) ? static_cast<double>(fr) : 0.0;
+        g = (std::isfinite(fg) && fg > 0.0f) ? static_cast<double>(fg) : 0.0;
+        b = (std::isfinite(fb) && fb > 0.0f) ? static_cast<double>(fb) : 0.0;
+    } else if (tex.colorSpace == scene::TextureColorSpace::Srgb) {
+        const size_t base = idx * 4u;
+        r = srgbByteToLinear(tex.rgba8[base + 0u]);
+        g = srgbByteToLinear(tex.rgba8[base + 1u]);
+        b = srgbByteToLinear(tex.rgba8[base + 2u]);
+    } else {
+        const size_t base = idx * 4u;
+        r = static_cast<double>(tex.rgba8[base + 0u]) / 255.0;
+        g = static_cast<double>(tex.rgba8[base + 1u]) / 255.0;
+        b = static_cast<double>(tex.rgba8[base + 2u]) / 255.0;
+    }
+    // Clamp extreme HDR values before accumulation so totalWeight never overflows double/float.
+    const double lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    return std::isfinite(lum) ? std::clamp(lum, 0.0, 1e12) : 0.0;
+}
+
 /// Builds a normalized 2D piecewise-constant CDF (marginal over rows, conditional per row) over
 /// an equirectangular environment texture weighted by `luminance * sin(theta)` for low-variance
-/// HDRI importance sampling and MIS. Caps resolution at 512x256 so even 8K HDRIs build in < 2 ms.
+/// HDRI importance sampling and MIS. Area-integrates EVERY source texel inside each CDF bin (so
+/// small 8K suns are never skipped), sanitizes NaN texels individually without pole bleed,
+/// accumulates in double precision, and derives `pixelPdf` strictly from exact quantized CDF steps.
 [[nodiscard]] HdriImportanceTable buildHdriImportanceTable(const scene::Texture& tex) {
     HdriImportanceTable table{};
     if (!tex.valid()) {
@@ -38,17 +102,22 @@ namespace {
     table.conditionalCdf.assign(hSz * rowStride, 0.0f);
     table.pixelPdf.assign(wSz * hSz, 0.0f);
 
-    std::vector<float> weights(wSz * hSz, 0.0f);
+    std::vector<double> weights(wSz * hSz, 0.0);
     std::vector<double> rowSums(hSz, 0.0);
     double totalSum = 0.0;
 
-    const float invW = 1.0f / static_cast<float>(cdfW);
-    const float invH = 1.0f / static_cast<float>(cdfH);
+    const double invH = 1.0 / static_cast<double>(cdfH);
 
     for (uint32_t y = 0u; y < cdfH; ++y) {
-        const float v = (static_cast<float>(y) + 0.5f) * invH;
-        const float theta = v * core::kPi;
-        const float sinTheta = std::max(std::sin(theta), 1e-4f);
+        const uint32_t sy0 = static_cast<uint32_t>((static_cast<uint64_t>(y) * tex.height) / cdfH);
+        const uint32_t sy1 = std::max(
+            sy0 + 1u,
+            std::min(tex.height,
+                     static_cast<uint32_t>((static_cast<uint64_t>(y + 1u) * tex.height) / cdfH)));
+
+        const double v = (static_cast<double>(y) + 0.5) * invH;
+        const double theta = v * static_cast<double>(core::kPi);
+        const double sinTheta = std::max(std::sin(theta), 1e-4);
 
         const size_t ySz = static_cast<size_t>(y);
         const size_t pixelRowBase = ySz * wSz;
@@ -56,15 +125,27 @@ namespace {
 
         double rowSum = 0.0;
         for (uint32_t x = 0u; x < cdfW; ++x) {
-            const float u = (static_cast<float>(x) + 0.5f) * invW;
-            const glm::vec4 sample = tex.sampleBilinear(glm::vec2{u, v});
-            const float r = (std::isfinite(sample.r) && sample.r > 0.0f) ? sample.r : 0.0f;
-            const float g = (std::isfinite(sample.g) && sample.g > 0.0f) ? sample.g : 0.0f;
-            const float b = (std::isfinite(sample.b) && sample.b > 0.0f) ? sample.b : 0.0f;
-            const float lum = std::max(0.2126f * r + 0.7152f * g + 0.0722f * b, 1e-5f);
-            const float w = lum * sinTheta;
+            const uint32_t sx0 =
+                static_cast<uint32_t>((static_cast<uint64_t>(x) * tex.width) / cdfW);
+            const uint32_t sx1 = std::max(
+                sx0 + 1u,
+                std::min(tex.width, static_cast<uint32_t>(
+                                        (static_cast<uint64_t>(x + 1u) * tex.width) / cdfW)));
+
+            double cellLumSum = 0.0;
+            uint64_t sampleCount = 0u;
+            for (uint32_t sy = sy0; sy < sy1; ++sy) {
+                for (uint32_t sx = sx0; sx < sx1; ++sx) {
+                    cellLumSum += texelLuminanceSafe(tex, sx, sy);
+                    ++sampleCount;
+                }
+            }
+            const double avgLum =
+                (sampleCount > 0u) ? (cellLumSum / static_cast<double>(sampleCount)) : 0.0;
+            const double lum = std::max(avgLum, 1e-5);
+            const double w = lum * sinTheta;
             weights[pixelRowBase + static_cast<size_t>(x)] = w;
-            rowSum += static_cast<double>(w);
+            rowSum += w;
         }
 
         rowSums[ySz] = rowSum;
@@ -75,7 +156,7 @@ namespace {
         double running = 0.0;
         for (uint32_t x = 0u; x < cdfW; ++x) {
             const size_t xSz = static_cast<size_t>(x);
-            running += static_cast<double>(weights[pixelRowBase + xSz]);
+            running += weights[pixelRowBase + xSz];
             const float prev = table.conditionalCdf[cdfRowBase + xSz];
             const float c = static_cast<float>(running * invRowSum);
             table.conditionalCdf[cdfRowBase + xSz + 1u] = std::clamp(c, prev, 1.0f);
@@ -87,7 +168,8 @@ namespace {
         return HdriImportanceTable{};
     }
 
-    table.totalWeight = static_cast<float>(totalSum);
+    table.totalWeight = static_cast<float>(
+        std::min<double>(totalSum, static_cast<double>(std::numeric_limits<float>::max())));
 
     const double invTotal = 1.0 / totalSum;
     table.marginalCdf[0] = 0.0f;
@@ -101,9 +183,19 @@ namespace {
     }
     table.marginalCdf[hSz] = 1.0f;
 
-    const size_t pixelCount = wSz * hSz;
-    for (size_t i = 0; i < pixelCount; ++i) {
-        table.pixelPdf[i] = static_cast<float>(static_cast<double>(weights[i]) * invTotal);
+    // Derive discrete pixelPdf strictly from the quantized float32 CDF differences so MIS PDF
+    // evaluation agrees 100% with the exact probabilities sampled from marginalCdf/conditionalCdf.
+    for (uint32_t y = 0u; y < cdfH; ++y) {
+        const size_t ySz = static_cast<size_t>(y);
+        const float pRow = std::max(0.0f, table.marginalCdf[ySz + 1u] - table.marginalCdf[ySz]);
+        const size_t pixelRowBase = ySz * wSz;
+        const size_t cdfRowBase = ySz * rowStride;
+        for (uint32_t x = 0u; x < cdfW; ++x) {
+            const size_t xSz = static_cast<size_t>(x);
+            const float pCol = std::max(0.0f, table.conditionalCdf[cdfRowBase + xSz + 1u] -
+                                                  table.conditionalCdf[cdfRowBase + xSz]);
+            table.pixelPdf[pixelRowBase + xSz] = pRow * pCol;
+        }
     }
 
     return table;
@@ -182,6 +274,28 @@ namespace {
 std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::Scene& scene) {
     auto snapshot = std::make_shared<SceneSnapshot>();
     snapshot->camera = scene.renderCamera();
+    snapshot->camera.position =
+        safeFiniteVec3(snapshot->camera.position, glm::vec3{0.0f, 0.0f, 5.0f});
+    snapshot->camera.target = safeFiniteVec3(snapshot->camera.target, glm::vec3{0.0f});
+    snapshot->camera.up = safeFiniteVec3(snapshot->camera.up, glm::vec3{0.0f, 1.0f, 0.0f});
+    snapshot->camera.fovYDeg = safeClampFinite(snapshot->camera.fovYDeg, 1.0f, 179.0f, 45.0f);
+    snapshot->camera.nearPlane = safeClampFinite(snapshot->camera.nearPlane, 1e-4f, 1e5f, 0.05f);
+    snapshot->camera.farPlane = (std::isfinite(snapshot->camera.farPlane) &&
+                                 snapshot->camera.farPlane > snapshot->camera.nearPlane + 1e-3f)
+                                    ? snapshot->camera.farPlane
+                                    : (snapshot->camera.nearPlane + 500.0f);
+    snapshot->camera.orthoHalfHeight =
+        safeClampFinite(snapshot->camera.orthoHalfHeight, core::kMinScale, 1e6f, 5.0f);
+    snapshot->camera.orthoNear =
+        std::isfinite(snapshot->camera.orthoNear) ? snapshot->camera.orthoNear : -500.0f;
+    snapshot->camera.orthoFar =
+        std::isfinite(snapshot->camera.orthoFar) ? snapshot->camera.orthoFar : 500.0f;
+    if (snapshot->camera.orthoNear > snapshot->camera.orthoFar) {
+        std::swap(snapshot->camera.orthoNear, snapshot->camera.orthoFar);
+    }
+    if (snapshot->camera.orthoFar - snapshot->camera.orthoNear < 1e-3f) {
+        snapshot->camera.orthoFar = snapshot->camera.orthoNear + 1000.0f;
+    }
 
     std::unordered_map<uint64_t, int32_t> meshIndexMap;
     std::unordered_map<uint64_t, int32_t> texIndexMap;
@@ -242,10 +356,10 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
         compiled.primitive = obj.primitive;
         compiled.meshIndex = meshIndex;
         compiled.modelMatrix = obj.transform.modelMatrix();
-        compiled.invModelMatrix = glm::inverse(compiled.modelMatrix);
+        compiled.invModelMatrix = obj.transform.invModelMatrix();
         compiled.invLinear = glm::mat3{compiled.invModelMatrix};
         compiled.invTranslation = glm::vec3{compiled.invModelMatrix[3]};
-        compiled.normalMatrix = glm::transpose(glm::inverse(glm::mat3{compiled.modelMatrix}));
+        compiled.normalMatrix = obj.transform.normalMatrix();
         if (obj.primitive == scene::PrimitiveType::Mesh) {
             compiled.worldAabb = computeWorldAabbFromLocal(
                 snapshot->meshes[static_cast<size_t>(meshIndex)]->localBounds,
@@ -255,41 +369,28 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
         }
 
         scene::Material mat = scene.resolveMaterial(obj.materialId);
-        mat.albedo = glm::max(mat.albedo, glm::vec3{0.0f});
-        mat.specular = glm::max(mat.specular, glm::vec3{0.0f});
-        mat.emission = glm::max(mat.emission, glm::vec3{0.0f});
-        mat.emissiveStrength =
-            std::isfinite(mat.emissiveStrength) ? std::max(mat.emissiveStrength, 0.0f) : 1.0f;
-        mat.shininess = std::clamp(mat.shininess, 2.0f, 512.0f);
-        mat.reflectivity = std::clamp(mat.reflectivity, 0.0f, 1.0f);
-        mat.transmission = std::clamp(mat.transmission, 0.0f, 1.0f);
-        mat.metallic = std::clamp(mat.metallic, 0.0f, 1.0f);
-        mat.roughness = std::isfinite(mat.roughness) ? std::clamp(mat.roughness, 0.0f, 1.0f) : 0.5f;
-        mat.ior = std::max(mat.ior, 1.0001f);
-        mat.anisotropy =
-            std::isfinite(mat.anisotropy) ? std::clamp(mat.anisotropy, 0.0f, 1.0f) : 0.0f;
+        mat.albedo = safeNonNegVec3(mat.albedo, glm::vec3{0.78f, 0.78f, 0.80f});
+        mat.specular = safeNonNegVec3(mat.specular, glm::vec3{0.35f});
+        mat.emission = safeNonNegVec3(mat.emission, glm::vec3{0.0f});
+        mat.emissiveStrength = safeNonNegFinite(mat.emissiveStrength, 1.0f);
+        mat.shininess = safeClampFinite(mat.shininess, 2.0f, 512.0f, 32.0f);
+        mat.reflectivity = safeClampFinite(mat.reflectivity, 0.0f, 1.0f, 0.0f);
+        mat.transmission = safeClampFinite(mat.transmission, 0.0f, 1.0f, 0.0f);
+        mat.metallic = safeClampFinite(mat.metallic, 0.0f, 1.0f, 0.0f);
+        mat.roughness = safeClampFinite(mat.roughness, 0.0f, 1.0f, 0.5f);
+        mat.ior = safeClampFinite(mat.ior, 1.0001f, 5.0f, 1.5f);
+        mat.anisotropy = safeClampFinite(mat.anisotropy, 0.0f, 1.0f, 0.0f);
         mat.anisotropyRotationDeg =
             std::isfinite(mat.anisotropyRotationDeg) ? mat.anisotropyRotationDeg : 0.0f;
-        mat.clearcoat = std::isfinite(mat.clearcoat) ? std::clamp(mat.clearcoat, 0.0f, 1.0f) : 0.0f;
-        mat.clearcoatRoughness = std::isfinite(mat.clearcoatRoughness)
-                                     ? std::clamp(mat.clearcoatRoughness, 0.01f, 1.0f)
-                                     : 0.05f;
+        mat.clearcoat = safeClampFinite(mat.clearcoat, 0.0f, 1.0f, 0.0f);
+        mat.clearcoatRoughness = safeClampFinite(mat.clearcoatRoughness, 0.01f, 1.0f, 0.05f);
         mat.volumeAttenuationColor = glm::vec3{
-            std::isfinite(mat.volumeAttenuationColor.r)
-                ? std::clamp(mat.volumeAttenuationColor.r, 1e-4f, 1.0f)
-                : 1.0f,
-            std::isfinite(mat.volumeAttenuationColor.g)
-                ? std::clamp(mat.volumeAttenuationColor.g, 1e-4f, 1.0f)
-                : 1.0f,
-            std::isfinite(mat.volumeAttenuationColor.b)
-                ? std::clamp(mat.volumeAttenuationColor.b, 1e-4f, 1.0f)
-                : 1.0f,
+            safeClampFinite(mat.volumeAttenuationColor.r, 1e-4f, 1.0f, 1.0f),
+            safeClampFinite(mat.volumeAttenuationColor.g, 1e-4f, 1.0f, 1.0f),
+            safeClampFinite(mat.volumeAttenuationColor.b, 1e-4f, 1.0f, 1.0f),
         };
-        mat.volumeAttenuationDistance = std::isfinite(mat.volumeAttenuationDistance)
-                                            ? std::max(mat.volumeAttenuationDistance, 0.0f)
-                                            : 0.0f;
-        mat.normalStrength =
-            std::isfinite(mat.normalStrength) ? std::clamp(mat.normalStrength, 0.0f, 4.0f) : 1.0f;
+        mat.volumeAttenuationDistance = safeNonNegFinite(mat.volumeAttenuationDistance, 0.0f);
+        mat.normalStrength = safeClampFinite(mat.normalStrength, 0.0f, 4.0f, 1.0f);
         const float roundedShininess = std::round(mat.shininess);
         compiled.intShininess = (std::abs(mat.shininess - roundedShininess) < 1e-5f)
                                     ? static_cast<uint16_t>(roundedShininess)
@@ -366,23 +467,21 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
         if (std::isfinite(light.intensity) && light.intensity > 0.0f) {
             CompiledLight cl{};
             cl.type = light.type;
-            cl.position = light.transform.position;
-            cl.emitNormal = light.worldDirection();
+            cl.position = safeFiniteVec3(light.transform.position, glm::vec3{0.0f});
+            cl.emitNormal = safeFiniteVec3(light.worldDirection(), glm::vec3{0.0f, -1.0f, 0.0f});
             cl.dirToLight = (light.type == scene::LightType::Directional)
                                 ? -cl.emitNormal
                                 : glm::vec3{0.0f, 1.0f, 0.0f};
-            cl.axisU = light.worldRight();
-            cl.axisV = light.worldUp();
-            cl.width = std::isfinite(light.width) ? std::max(0.01f, light.width) : 2.0f;
-            cl.height = std::isfinite(light.height) ? std::max(0.01f, light.height) : 2.0f;
+            cl.axisU = safeFiniteVec3(light.worldRight(), glm::vec3{1.0f, 0.0f, 0.0f});
+            cl.axisV = safeFiniteVec3(light.worldUp(), glm::vec3{0.0f, 0.0f, 1.0f});
+            cl.width = safeClampFinite(light.width, 0.01f, 1e5f, 2.0f);
+            cl.height = safeClampFinite(light.height, 0.01f, 1e5f, 2.0f);
             cl.area = cl.width * cl.height;
-            cl.radius = std::isfinite(light.radius) ? std::max(0.0f, light.radius) : 0.0f;
-            const float safeAngDeg = std::isfinite(light.angularRadiusDeg)
-                                         ? std::clamp(light.angularRadiusDeg, 0.0f, 45.0f)
-                                         : 0.0f;
+            cl.radius = safeNonNegFinite(light.radius, 0.0f);
+            const float safeAngDeg = safeClampFinite(light.angularRadiusDeg, 0.0f, 45.0f, 0.0f);
             cl.angularRadiusRad = safeAngDeg * core::kDegToRad;
             cl.doubleSided = light.doubleSided;
-            cl.radiance = glm::max(light.color, glm::vec3{0.0f}) * light.intensity;
+            cl.radiance = safeNonNegVec3(light.color) * safeNonNegFinite(light.intensity, 0.0f);
             if (light.type == scene::LightType::Area) {
                 snapshot->hasAreaLights = true;
             }

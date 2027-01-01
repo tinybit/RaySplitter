@@ -2339,3 +2339,311 @@ TEST_CASE("WhittedMetalEngine matches WhittedCpuEngine on triangle meshes, BLAS,
     CHECK(mae < 2.0);
 }
 #endif
+
+TEST_CASE("Audit Wave 3: SceneSnapshot HDRI CDF/NaN guards, Box-room interior lighting, ortho "
+          "fog, Area light doubleSided, disabled-refraction shadows, and framebuffer preservation",
+          "[render][whitted][audit]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::ProjectionType;
+    using rs::scene::ReconstructionFilter;
+    using rs::scene::Scene;
+    using rs::scene::Texture;
+    using rs::scene::TextureColorSpace;
+
+    std::vector<std::string> engines = {"whitted_cpu"};
+#if defined(RS_HAS_METAL_ENGINE)
+    if (rs::render::whitted_metal::WhittedMetalEngine::isAvailable()) {
+        engines.emplace_back("whitted_metal_gpu");
+    }
+#endif
+
+    auto renderWith = [](const std::string& engineId,
+                         const std::shared_ptr<const SceneSnapshot>& snap, const RenderConfig& cfg,
+                         Framebuffer& fb) {
+        auto res = rs::render::createRenderEngine(engineId);
+        REQUIRE(res.isOk());
+        auto eng = std::move(res).value();
+        REQUIRE(eng->startRender(snap, cfg, fb).isOk());
+        eng->wait();
+        REQUIRE(eng->progress().state == RenderState::Completed);
+    };
+
+    SECTION("C3-010: buildHdriImportanceTable area-integrates tiny 1-texel sun, isolates NaNs, and "
+            "matches exact quantized CDF differences") {
+        Scene scene;
+        Texture hdri;
+        hdri.colorSpace = TextureColorSpace::HdrFloat;
+        hdri.width = 1024u; // Downsampled 2x to 512x256 in CDF
+        hdri.height = 512u;
+        hdri.rgbFloat.assign(static_cast<size_t>(hdri.width) * hdri.height * 3u, 0.01f);
+        // Place a bright 1-texel sun at an off-center sub-texel (201, 255) AND a NaN texel nearby.
+        const size_t sunBase = (255u * size_t{hdri.width} + 201u) * 3u;
+        hdri.rgbFloat[sunBase + 0u] = 5000.0f;
+        hdri.rgbFloat[sunBase + 1u] = 5000.0f;
+        hdri.rgbFloat[sunBase + 2u] = 5000.0f;
+        const size_t nanBase = (255u * size_t{hdri.width} + 200u) * 3u;
+        hdri.rgbFloat[nanBase + 0u] = std::numeric_limits<float>::quiet_NaN();
+
+        const auto texId = scene.addTexture(std::move(hdri));
+        scene.renderSettings().environmentTextureId = texId;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+        REQUIRE(snap->hdriImportance.valid());
+        const auto& tbl = snap->hdriImportance;
+        REQUIRE(tbl.width == 512u);
+        REQUIRE(tbl.height == 256u);
+
+        // Cell (100, 127) covers texels [200..201] x [254..255]: must capture the sun (NOT NaN or
+        // missed) and dominate average pixel PDF!
+        const float sunCellPdf = tbl.pixelPdf[127u * tbl.width + 100u];
+        CHECK(std::isfinite(sunCellPdf));
+        CHECK(sunCellPdf > 0.05f);
+
+        // Exact CDF-vs-PDF parity across the entire table.
+        double pdfSum = 0.0;
+        for (uint32_t y = 0u; y < tbl.height; ++y) {
+            const float pRow = tbl.marginalCdf[y + 1u] - tbl.marginalCdf[y];
+            const size_t cdfRow = static_cast<size_t>(y) * (tbl.width + 1u);
+            for (uint32_t x = 0u; x < tbl.width; ++x) {
+                const float pCol =
+                    tbl.conditionalCdf[cdfRow + x + 1u] - tbl.conditionalCdf[cdfRow + x];
+                const float pdf = tbl.pixelPdf[static_cast<size_t>(y) * tbl.width + x];
+                REQUIRE(pdf == Catch::Approx(pRow * pCol).margin(1e-6f));
+                pdfSum += static_cast<double>(pdf);
+            }
+        }
+        CHECK(pdfSum == Catch::Approx(1.0).margin(1e-3));
+    }
+
+    SECTION("C3-001: Point light inside an enclosing Box room illuminates interior sphere on CPU & "
+            "Metal") {
+        Scene scene;
+        Material matte;
+        matte.albedo = glm::vec3{0.85f, 0.85f, 0.85f};
+        matte.roughness = 0.9f;
+        const auto matId = scene.addMaterial(matte);
+
+        // Large enclosing box room [-10, +10]^3.
+        scene.addObject(PrimitiveType::Box, "Room",
+                        Transform{glm::vec3{0.0f}, glm::vec3{0.0f}, glm::vec3{20.0f}}, matId);
+        // Interior sphere at origin illuminated by interior point light at (0, 2, 2).
+        scene.addObject(PrimitiveType::Sphere, "Target",
+                        Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{2.0f}},
+                        matId);
+        const auto lid = scene.addLight(
+            LightType::Point, "RoomLight",
+            Transform{glm::vec3{0.0f, 2.0f, 2.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+        scene.findLight(lid)->intensity = 8.0f;
+
+        scene.renderCamera().position = glm::vec3{0.0f, 0.0f, 4.0f};
+        scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+        RenderConfig cfg{};
+        cfg.width = 48;
+        cfg.height = 48;
+        cfg.samplesPerPixel = 1;
+        cfg.adaptiveSampling = false;
+        cfg.reconstructionFilter = ReconstructionFilter::Box;
+        cfg.ambientStrength = 0.0f; // Zero ambient -> ONLY direct interior light can illuminate!
+        cfg.enableShadows = true;
+        cfg.useBvh = true;
+
+        for (const std::string& engId : engines) {
+            Framebuffer fb;
+            renderWith(engId, snap, cfg, fb);
+            const auto center = fb.sampleLinearPixel(24, 24);
+            REQUIRE(center.has_value());
+            INFO("Engine: " << engId);
+            CHECK(center->r > 0.25f);
+            CHECK(center->g > 0.25f);
+            CHECK(center->b > 0.25f);
+        }
+    }
+
+    SECTION(
+        "C3-004: Orthographic camera with fog uses distance from camera, not orthoNear = -500") {
+        Scene scene;
+        Material redMat;
+        redMat.albedo = glm::vec3{0.95f, 0.05f, 0.05f};
+        const auto redId = scene.addMaterial(redMat);
+        scene.addObject(PrimitiveType::Sphere, "RedSphere",
+                        Transform{glm::vec3{0.0f}, glm::vec3{0.0f}, glm::vec3{4.0f}}, redId);
+        const auto lid = scene.addLight(
+            LightType::Point, "FrontKey",
+            Transform{glm::vec3{0.0f, 0.0f, 5.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+        scene.findLight(lid)->intensity = 10.0f;
+
+        auto& cam = scene.renderCamera();
+        cam.projection = ProjectionType::Orthographic;
+        cam.position = glm::vec3{0.0f, 0.0f, 5.0f};
+        cam.target = glm::vec3{0.0f, 0.0f, 0.0f};
+        cam.orthoHalfHeight = 3.0f;
+        cam.orthoNear = -500.0f;
+        cam.orthoFar = 500.0f;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+        RenderConfig cfg{};
+        cfg.width = 48;
+        cfg.height = 48;
+        cfg.samplesPerPixel = 1;
+        cfg.adaptiveSampling = false;
+        cfg.reconstructionFilter = ReconstructionFilter::Box;
+        cfg.enableFog = true;
+        cfg.fogDensity = 0.05f;
+        cfg.fogColor = glm::vec3{0.0f, 0.0f, 1.0f}; // Pure blue fog
+
+        for (const std::string& engId : engines) {
+            Framebuffer fb;
+            renderWith(engId, snap, cfg, fb);
+            const auto center = fb.sampleLinearPixel(24, 24);
+            REQUIRE(center.has_value());
+            INFO("Engine: " << engId);
+            // Distance is ~3 units (not 503!), so sphere must stay strongly red rather than solid
+            // blue.
+            CHECK(center->r > center->b);
+        }
+    }
+
+    SECTION("C3-021: One-sided Area light does not illuminate geometry behind its emitting plane") {
+        Scene scene;
+        Material matte;
+        matte.albedo = glm::vec3{1.0f};
+        const auto matId = scene.addMaterial(matte);
+        // Sphere at y = +3, camera at (0, 2, 4), Area light at (0, 0, 3) emitting DOWN (-Y):
+        // Light sits in front of the sphere's +Z face (dot(N, L) > 0), but the sphere sits on
+        // the BACK (+Y) side of the Area light's -Y emission plane!
+        scene.addObject(PrimitiveType::Sphere, "AboveSphere",
+                        Transform{glm::vec3{0.0f, 3.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{2.0f}},
+                        matId);
+        const auto areaId = scene.addLight(
+            LightType::Area, "DownwardSoftbox",
+            Transform{glm::vec3{0.0f, 0.0f, 3.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+        scene.findLight(areaId)->intensity = 25.0f;
+        scene.findLight(areaId)->doubleSided = false;
+
+        scene.renderCamera().position = glm::vec3{0.0f, 2.0f, 4.0f};
+        scene.renderCamera().target = glm::vec3{0.0f, 3.0f, 0.0f};
+
+        RenderConfig cfg{};
+        cfg.width = 32;
+        cfg.height = 32;
+        cfg.samplesPerPixel = 1;
+        cfg.adaptiveSampling = false;
+        cfg.reconstructionFilter = ReconstructionFilter::Box;
+        cfg.ambientStrength = 0.0f;
+
+        const auto snapOneSided = SceneSnapshot::buildFromScene(scene);
+        scene.findLight(areaId)->doubleSided = true;
+        const auto snapDoubleSided = SceneSnapshot::buildFromScene(scene);
+
+        for (const std::string& engId : engines) {
+            Framebuffer fbOne;
+            Framebuffer fbTwo;
+            renderWith(engId, snapOneSided, cfg, fbOne);
+            renderWith(engId, snapDoubleSided, cfg, fbTwo);
+            const auto pOne = fbOne.sampleLinearPixel(16, 16);
+            const auto pTwo = fbTwo.sampleLinearPixel(16, 16);
+            REQUIRE(pOne.has_value());
+            REQUIRE(pTwo.has_value());
+            INFO("Engine: " << engId);
+            CHECK(pOne->r < 1e-3f);
+            CHECK(pTwo->r > 0.1f);
+        }
+    }
+
+    SECTION("C3-022: Transmissive glass casts opaque shadow when enableRefractions == false") {
+        Scene scene;
+        Material floorMat;
+        floorMat.albedo = glm::vec3{1.0f};
+        const auto floorId = scene.addMaterial(floorMat);
+        Material glassMat;
+        glassMat.albedo = glm::vec3{1.0f};
+        glassMat.transmission = 0.98f;
+        glassMat.ior = 1.5f;
+        const auto glassId = scene.addMaterial(glassMat);
+
+        scene.addObject(PrimitiveType::Plane, "Floor",
+                        Transform{glm::vec3{0.0f}, glm::vec3{0.0f}, glm::vec3{10.0f, 1.0f, 10.0f}},
+                        floorId);
+        scene.addObject(PrimitiveType::Sphere, "GlassBlocker",
+                        Transform{glm::vec3{0.0f, 3.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{2.0f}},
+                        glassId);
+        const auto lid = scene.addLight(
+            LightType::Point, "Overhead",
+            Transform{glm::vec3{0.0f, 8.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+        scene.findLight(lid)->intensity = 25.0f;
+
+        scene.renderCamera().position = glm::vec3{0.0f, 1.2f, 3.5f};
+        scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+
+        RenderConfig cfg{};
+        cfg.width = 48;
+        cfg.height = 48;
+        cfg.samplesPerPixel = 1;
+        cfg.adaptiveSampling = false;
+        cfg.reconstructionFilter = ReconstructionFilter::Box;
+        cfg.ambientStrength = 0.0f;
+        cfg.enableShadows = true;
+        cfg.enableRefractions = false;
+
+        for (const std::string& engId : engines) {
+            Framebuffer fb;
+            renderWith(engId, snap, cfg, fb);
+            const auto shadowCenter = fb.sampleLinearPixel(24, 24);
+            REQUIRE(shadowCenter.has_value());
+            INFO("Engine: " << engId);
+            CHECK(shadowCenter->r < 1e-3f);
+        }
+    }
+
+    SECTION("C3-014, C3-015, C3-026, C3-031: NaN sanitization, depth 20, spp==0 parity, and "
+            "failed startRender preserves existing framebuffer") {
+        Scene scene = Scene::createDefaultScene();
+        const float kNan = std::numeric_limits<float>::quiet_NaN();
+        scene.materials().back().shininess = kNan;
+        scene.materials().back().ior = kNan;
+        scene.renderSettings().focusDistance = kNan;
+        scene.renderSettings().ambientStrength = kNan;
+        scene.renderCamera().orthoNear = kNan;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+        RenderConfig cfg = RenderConfig::fromSceneSettings(scene.renderSettings());
+        cfg.width = 32;
+        cfg.height = 32;
+        cfg.samplesPerPixel = 0; // C3-031: clamped to 1 on both CPU and Metal
+        cfg.maxDepth = 20;       // C3-015: > 16 works cleanly on both CPU and Metal
+        cfg.adaptiveSampling = false;
+        cfg.reconstructionFilter = ReconstructionFilter::Box;
+
+        for (const std::string& engId : engines) {
+            Framebuffer fb;
+            renderWith(engId, snap, cfg, fb);
+            const auto goodPixel = fb.sampleLinearPixel(16, 16);
+            REQUIRE(goodPixel.has_value());
+            CHECK(std::isfinite(goodPixel->r));
+            CHECK(std::isfinite(goodPixel->g));
+            CHECK(std::isfinite(goodPixel->b));
+
+            // C3-026: Failing startRender must NOT destroy the completed framebuffer!
+            RenderConfig badCfg = cfg;
+            badCfg.width = 0;
+            auto engRes = rs::render::createRenderEngine(engId);
+            REQUIRE(engRes.isOk());
+            CHECK(engRes.value()->startRender(snap, badCfg, fb).isErr());
+            CHECK(fb.width() == 32u);
+            CHECK(fb.height() == 32u);
+            const auto preserved = fb.sampleLinearPixel(16, 16);
+            REQUIRE(preserved.has_value());
+            CHECK(preserved->r == Catch::Approx(goodPixel->r));
+        }
+    }
+}
