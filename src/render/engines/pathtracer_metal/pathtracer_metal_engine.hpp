@@ -3,6 +3,7 @@
 #include "render/render_engine.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -21,6 +22,8 @@ public:
 
     PathTracerMetalEngine(const PathTracerMetalEngine&) = delete;
     PathTracerMetalEngine& operator=(const PathTracerMetalEngine&) = delete;
+    PathTracerMetalEngine(PathTracerMetalEngine&&) = delete;
+    PathTracerMetalEngine& operator=(PathTracerMetalEngine&&) = delete;
 
     [[nodiscard]] static bool isAvailable() noexcept;
     [[nodiscard]] static std::string deviceName();
@@ -46,15 +49,19 @@ private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 
+    std::mutex m_lifecycleMutex;
+    mutable std::mutex m_stateMutex;
+    std::chrono::steady_clock::time_point m_startTime{};
+    RenderProgress m_progress{};
+
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_cancelRequested{false};
     std::atomic<uint32_t> m_passesCompleted{0};
     std::atomic<uint64_t> m_raysCast{0};
     std::atomic<uint64_t> m_samplesEvaluated{0};
     std::atomic<uint64_t> m_pixelsCompleted{0};
+    std::atomic<const char*> m_staticErrorMessage{nullptr};
 
-    mutable std::mutex m_stateMutex;
-    RenderProgress m_progress{};
     std::thread m_workerThread;
 };
 

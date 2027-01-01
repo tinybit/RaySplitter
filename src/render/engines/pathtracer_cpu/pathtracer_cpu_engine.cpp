@@ -14,6 +14,7 @@
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <new>
 #include <numbers>
 #include <string>
 #include <thread>
@@ -26,21 +27,75 @@ namespace rs::render::pathtracer {
 namespace {
 
 constexpr float kBaseRayBias = 1e-4f;
-constexpr float kZeroNormalSqEps = 1e-12f;
+constexpr float kBiasedRayTMin = 1e-7f;
+constexpr float kZeroNormalSqEps = 1e-30f;
 constexpr uint32_t kMinTileSize = 8u;
 constexpr uint32_t kMaxTileSize = 128u;
+constexpr uint32_t kMaxRenderThreads = 256u;
 constexpr size_t kMinObjectsForBvh = 8u;
 constexpr uint32_t kMaxSamplesPerPixel = 16384u;
-constexpr uint32_t kHardMaxBounces = 64u;
+constexpr uint32_t kHardMaxBounces = 32u;
 constexpr float kMaxSampleRadiance = 1e6f;
 constexpr float kMinFocusDistance = 0.05f;
 constexpr float kMaxAperture = 5.0f;
 constexpr uint32_t kLensSeedOffset = 9973u;
 constexpr size_t kSkyLutSize = 512u;
-constexpr float kMinRoughness = 0.02f;
 constexpr float kMinAlpha = 0.002f;
 constexpr float kSmoothGlassRoughnessCutoff = 0.03f;
 constexpr size_t kDirectLightLoopCutoff = 4u;
+constexpr size_t kInvalidLightIndex = std::numeric_limits<size_t>::max();
+
+[[nodiscard]] inline bool isFiniteVec3(const glm::vec3& v) noexcept {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+[[nodiscard]] inline float maxAbsComponent(const glm::vec3& v) noexcept {
+    return std::max({std::abs(v.x), std::abs(v.y), std::abs(v.z)});
+}
+
+[[nodiscard]] inline glm::vec3
+sanitizeNonNegVec3(const glm::vec3& v, const glm::vec3& fallback = glm::vec3{0.0f}) noexcept {
+    return glm::vec3{
+        (std::isfinite(v.x) && v.x >= 0.0f) ? v.x : fallback.x,
+        (std::isfinite(v.y) && v.y >= 0.0f) ? v.y : fallback.y,
+        (std::isfinite(v.z) && v.z >= 0.0f) ? v.z : fallback.z,
+    };
+}
+
+/// Scale-safe unit vector normalization handling extreme-scale normal matrices (e.g. >1e6-scaled
+/// objects where `dot(v, v)` underflows below 1e-12 or tiny objects where it overflows).
+[[nodiscard]] inline glm::vec3 safeNormalize(const glm::vec3& v,
+                                             const glm::vec3& fallback) noexcept {
+    if (!isFiniteVec3(v)) {
+        return fallback;
+    }
+    const float lenSq = glm::dot(v, v);
+    if (lenSq > kZeroNormalSqEps && std::isfinite(lenSq)) {
+        return v / std::sqrt(lenSq);
+    }
+    const float maxC = maxAbsComponent(v);
+    if (maxC > 0.0f && std::isfinite(maxC)) {
+        const glm::vec3 scaled = v / maxC;
+        const float sLenSq = glm::dot(scaled, scaled);
+        if (sLenSq > 0.0f && std::isfinite(sLenSq)) {
+            return scaled / std::sqrt(sLenSq);
+        }
+    }
+    return fallback;
+}
+
+[[nodiscard]] inline uint64_t addSatU64(uint64_t a, uint64_t b) noexcept {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    return (a > kMax - b) ? kMax : (a + b);
+}
+
+[[nodiscard]] inline uint64_t mulSatU64(uint64_t a, uint64_t b) noexcept {
+    constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+    if (a == 0ULL || b == 0ULL) {
+        return 0ULL;
+    }
+    return (a > kMax / b) ? kMax : (a * b);
+}
 
 struct TileRect {
     uint32_t x0 = 0;
@@ -335,19 +390,18 @@ struct PerPixelSampleState {
                                                 const glm::vec3& camRight,
                                                 const glm::vec3& camUp) noexcept {
     const float cosAngle = std::max(glm::dot(primary.dir, camForward), 1e-4f);
-    const glm::vec3 focalPoint = primary.origin + primary.dir * (focusDist / cosAngle);
+    const glm::vec3 focalOffset = primary.dir * (focusDist / cosAngle);
     const glm::vec3 lensOffset = (disk.x * camRight + disk.y * camUp) * aperture;
     const glm::vec3 dofOrigin = primary.origin + lensOffset;
-    return core::Ray{dofOrigin, glm::normalize(focalPoint - dofOrigin)};
+    return core::Ray{dofOrigin, safeNormalize(focalOffset - lensOffset, primary.dir)};
 }
 
-/// Duff-Burgess-Christensen (2017) Pixar branchless orthonormal basis from a unit normal.
-inline void buildPixarOnb(const glm::vec3& n, glm::vec3& outT, glm::vec3& outB) noexcept {
-    const float sign = std::copysign(1.0f, n.z);
-    const float a = -1.0f / (sign + n.z);
-    const float b = n.x * n.y * a;
-    outT = glm::vec3{1.0f + sign * n.x * n.x * a, sign * b, -sign * n.x};
-    outB = glm::vec3{b, sign + n.y * n.y * a, -n.y};
+/// Seamless fallback tangent eliminating Pixar ONB's `N.z == 0` hemisphere seam while preserving
+/// horizontal `+X` tangents on flat XZ ground planes (`N = (0, ±1, 0)`).
+[[nodiscard]] inline glm::vec3 makeFallbackTangent(const glm::vec3& n) noexcept {
+    const glm::vec3 ref =
+        (std::abs(n.y) < 0.999f) ? glm::vec3{0.0f, 1.0f, 0.0f} : glm::vec3{0.0f, 0.0f, -1.0f};
+    return safeNormalize(glm::cross(ref, n), glm::vec3{1.0f, 0.0f, 0.0f});
 }
 
 [[nodiscard]] inline float rec709Luminance(const glm::vec3& rgb) noexcept {
@@ -355,29 +409,39 @@ inline void buildPixarOnb(const glm::vec3& n, glm::vec3& outT, glm::vec3& outB) 
 }
 
 [[nodiscard]] inline glm::vec3 clampLuminance(const glm::vec3& rgb, float maxLum) noexcept {
-    if (maxLum <= 0.0f) {
-        return rgb;
+    if (!isFiniteVec3(rgb)) {
+        return glm::vec3{0.0f};
     }
-    const float lum = rec709Luminance(rgb);
+    const glm::vec3 nonNeg = glm::max(rgb, glm::vec3{0.0f});
+    if (!std::isfinite(maxLum) || maxLum <= 0.0f) {
+        return nonNeg;
+    }
+    const float lum = rec709Luminance(nonNeg);
+    if (!std::isfinite(lum)) {
+        const float maxC = maxAbsComponent(nonNeg);
+        if (maxC > 0.0f && std::isfinite(maxC)) {
+            const glm::vec3 unit = nonNeg / maxC;
+            const float unitLum = rec709Luminance(unit);
+            return (unitLum > 1e-8f && std::isfinite(unitLum)) ? (unit * (maxLum / unitLum))
+                                                               : glm::vec3{0.0f};
+        }
+        return glm::vec3{0.0f};
+    }
     if (lum > maxLum && lum > 1e-8f) {
-        return rgb * (maxLum / lum);
+        return nonNeg * (maxLum / lum);
     }
-    return rgb;
-}
-
-[[nodiscard]] inline bool isFiniteRgb(const glm::vec3& rgb) noexcept {
-    return std::isfinite(rgb.r) && std::isfinite(rgb.g) && std::isfinite(rgb.b);
+    return nonNeg;
 }
 
 [[nodiscard]] inline glm::vec3 sanitizeRgb(const glm::vec3& rgb) noexcept {
-    if (!isFiniteRgb(rgb)) {
+    if (!isFiniteVec3(rgb)) {
         return glm::vec3{0.0f};
     }
     return glm::clamp(rgb, glm::vec3{0.0f}, glm::vec3{kMaxSampleRadiance});
 }
 
 [[nodiscard]] inline glm::vec3 sanitizeClamp01(const glm::vec3& rgb) noexcept {
-    if (!isFiniteRgb(rgb)) {
+    if (!isFiniteVec3(rgb)) {
         return glm::vec3{0.0f};
     }
     return glm::clamp(rgb, glm::vec3{0.0f}, glm::vec3{1.0f});
@@ -409,17 +473,19 @@ struct SkyLut {
             config.enableFog && std::isfinite(config.fogDensity) && config.fogDensity > 0.0f;
         if (fogOverridesSky) {
             useGradient = false;
-            flatColor = glm::max(config.fogColor, glm::vec3{0.0f});
+            flatColor = sanitizeNonNegVec3(config.fogColor, glm::vec3{0.10f, 0.12f, 0.16f});
             return;
         }
+        const glm::vec3 safeBg =
+            sanitizeNonNegVec3(config.backgroundColor, glm::vec3{0.08f, 0.09f, 0.11f});
         useGradient = config.useSkyGradient;
-        flatColor = glm::max(config.backgroundColor, glm::vec3{0.0f});
+        flatColor = safeBg;
         if (!useGradient) {
             return;
         }
 
-        const glm::vec3 groundColor = flatColor;
-        const glm::vec3 horizonColor = glm::mix(flatColor, glm::vec3{0.32f, 0.38f, 0.48f}, 0.65f);
+        const glm::vec3 groundColor = safeBg;
+        const glm::vec3 horizonColor = glm::mix(safeBg, glm::vec3{0.32f, 0.38f, 0.48f}, 0.65f);
         const glm::vec3 zenithColor{0.06f, 0.13f, 0.28f};
 
         for (size_t i = 0; i <= kSkyLutSize; ++i) {
@@ -444,10 +510,11 @@ struct SkyLut {
         if (!useGradient) {
             return flatColor;
         }
+        const float safeDirY = std::isfinite(dirY) ? std::clamp(dirY, -1.0f, 1.0f) : 0.0f;
         const float u =
-            std::clamp(0.5f * (dirY + 1.0f), 0.0f, 1.0f) * static_cast<float>(kSkyLutSize);
+            std::clamp(0.5f * (safeDirY + 1.0f), 0.0f, 1.0f) * static_cast<float>(kSkyLutSize);
         const size_t idx = std::min(static_cast<size_t>(u), kSkyLutSize - 1u);
-        const float frac = u - static_cast<float>(idx);
+        const float frac = std::clamp(u - static_cast<float>(idx), 0.0f, 1.0f);
         return table[idx] + frac * (table[idx + 1u] - table[idx]);
     }
 };
@@ -459,8 +526,9 @@ struct SkyLut {
                                 ? std::max(0.0f, config.environmentIntensity)
                                 : 1.0f;
     const auto& envTex = *snapshot.textures[static_cast<size_t>(snapshot.environmentTexIndex)];
-    return glm::max(envTex.sampleEnvironment(rayDir, config.environmentRotationDeg) * intensity,
-                    glm::vec3{0.0f});
+    const glm::vec3 sampled =
+        envTex.sampleEnvironment(rayDir, config.environmentRotationDeg) * intensity;
+    return sanitizeNonNegVec3(sampled);
 }
 
 [[nodiscard]] inline glm::vec3 sampleBackground(const SceneSnapshot& snapshot,
@@ -500,6 +568,11 @@ struct SkyLut {
                                                     const RenderConfig& config, float u1, float u2,
                                                     float& outPdf) noexcept {
     const HdriImportanceTable& table = snapshot.hdriImportance;
+    if (!table.valid()) {
+        outPdf = 0.0f;
+        return glm::vec3{0.0f, 1.0f, 0.0f};
+    }
+
     float subY = 0.5f;
     const uint32_t y = sampleCdfIndex(table.marginalCdf.data(), table.height, u1, subY);
 
@@ -523,8 +596,10 @@ struct SkyLut {
 
     const float pDiscrete =
         table.pixelPdf[static_cast<size_t>(y) * static_cast<size_t>(table.width) + x];
-    outPdf = pDiscrete * static_cast<float>(table.width) * static_cast<float>(table.height) /
-             (2.0f * core::kPi * core::kPi * std::max(sinTheta, 1e-4f));
+    const float pdf = pDiscrete * static_cast<float>(table.width) *
+                      static_cast<float>(table.height) /
+                      (2.0f * core::kPi * core::kPi * std::max(sinTheta, 1e-4f));
+    outPdf = (std::isfinite(pdf) && pdf > 0.0f) ? pdf : 0.0f;
     return dir;
 }
 
@@ -537,16 +612,18 @@ struct SkyLut {
         return 0.0f;
     }
 
+    const glm::vec3 d = safeNormalize(worldDir, glm::vec3{0.0f, 1.0f, 0.0f});
     const float rotOffset = std::isfinite(config.environmentRotationDeg)
                                 ? (config.environmentRotationDeg / 360.0f)
                                 : 0.0f;
-    float u = std::atan2(worldDir.z, worldDir.x) * (1.0f / core::kTwoPi) + 0.5f + rotOffset;
+    const float azimuth = (d.x == 0.0f && d.z == 0.0f) ? 0.0f : std::atan2(d.z, d.x);
+    float u = azimuth * (1.0f / core::kTwoPi) + 0.5f + rotOffset;
     u = u - std::floor(u);
     if (u >= 1.0f || u < 0.0f || !std::isfinite(u)) {
         u = 0.0f;
     }
 
-    const float theta = std::acos(std::clamp(worldDir.y, -1.0f, 1.0f));
+    const float theta = std::acos(std::clamp(d.y, -1.0f, 1.0f));
     const float v = std::clamp(theta * (1.0f / core::kPi), 0.0f, 0.999999f);
 
     const uint32_t x =
@@ -556,8 +633,9 @@ struct SkyLut {
     const float sinTheta = std::max(std::sin(theta), 1e-4f);
     const float pDiscrete =
         table.pixelPdf[static_cast<size_t>(y) * static_cast<size_t>(table.width) + x];
-    return pDiscrete * static_cast<float>(table.width) * static_cast<float>(table.height) /
-           (2.0f * core::kPi * core::kPi * sinTheta);
+    const float pdf = pDiscrete * static_cast<float>(table.width) *
+                      static_cast<float>(table.height) / (2.0f * core::kPi * core::kPi * sinTheta);
+    return (std::isfinite(pdf) && pdf > 0.0f) ? pdf : 0.0f;
 }
 
 // ============================================================================
@@ -669,7 +747,10 @@ struct SkyLut {
             while (hitMask != 0u) {
                 const uint32_t lane = static_cast<uint32_t>(std::countr_zero(hitMask));
                 hitMask &= (hitMask - 1u);
-                if (tNear[lane] <= bestT) {
+                const float paddedBest =
+                    std::isinf(bestT) ? bestT
+                                      : (bestT + std::abs(bestT) * core::simd::kSlabExitPadEps);
+                if (tNear[lane] <= paddedBest) {
                     testObject(baseObj + lane, bestT);
                 }
             }
@@ -681,35 +762,36 @@ struct SkyLut {
         return best;
     }
 
-    glm::vec3 worldNormal = bestObject->normalMatrix * bestLocalHit.localShadingNormal;
-    const float normalLenSq = glm::dot(worldNormal, worldNormal);
-    if (normalLenSq > kZeroNormalSqEps) {
-        worldNormal *= core::simd::fastInvSqrt(normalLenSq);
-    } else {
-        worldNormal = -worldRay.dir;
-    }
-    if (glm::dot(worldNormal, worldRay.dir) > 0.0f) {
-        worldNormal = -worldNormal;
-    }
-
     best.hit = true;
     best.t = bestT;
     best.position = worldRay.at(bestT);
-    best.normal = worldNormal;
     best.frontFace = bestLocalHit.frontFace;
     best.object = bestObject;
 
     if (bestLocalHit.isMesh) {
-        glm::vec3 worldGeomNormal = bestObject->normalMatrix * bestLocalHit.localGeometricNormal;
-        const float geomLenSq = glm::dot(worldGeomNormal, worldGeomNormal);
-        if (geomLenSq > kZeroNormalSqEps) {
-            worldGeomNormal *= core::simd::fastInvSqrt(geomLenSq);
-        } else {
-            worldGeomNormal = worldNormal;
-        }
+        glm::vec3 worldGeomNormal = safeNormalize(
+            bestObject->normalMatrix * bestLocalHit.localGeometricNormal, -worldRay.dir);
         if (glm::dot(worldGeomNormal, worldRay.dir) > 0.0f) {
             worldGeomNormal = -worldGeomNormal;
         }
+
+        glm::vec3 worldNormal = safeNormalize(
+            bestObject->normalMatrix * bestLocalHit.localShadingNormal, worldGeomNormal);
+        if (glm::dot(worldNormal, worldGeomNormal) < 0.0f) {
+            worldNormal = worldGeomNormal;
+        }
+
+        // Bend back-facing interpolated shading normals at grazing silhouettes toward the incoming
+        // view vector / geometric normal instead of negating them into the surface (C4-027).
+        const glm::vec3 viewDir = safeNormalize(-worldRay.dir, worldGeomNormal);
+        const float nDotV = glm::dot(worldNormal, viewDir);
+        if (nDotV < 1e-4f) {
+            const glm::vec3 bent =
+                safeNormalize(worldNormal + (1e-3f - nDotV) * viewDir, worldGeomNormal);
+            worldNormal = (glm::dot(bent, worldGeomNormal) > 0.0f) ? bent : worldGeomNormal;
+        }
+
+        best.normal = worldNormal;
         best.geometricNormal = worldGeomNormal;
         best.texCoord = bestLocalHit.texCoord;
         best.hasTexCoord = bestLocalHit.hasTexCoord;
@@ -718,18 +800,23 @@ struct SkyLut {
             const glm::mat3 modelLinear{bestObject->modelMatrix};
             glm::vec3 worldT = modelLinear * glm::vec3{bestLocalHit.localTangent};
             worldT -= worldNormal * glm::dot(worldNormal, worldT);
-            const float tanLenSq = glm::dot(worldT, worldT);
-            if (tanLenSq > kZeroNormalSqEps && std::isfinite(tanLenSq)) {
-                worldT *= core::simd::fastInvSqrt(tanLenSq);
+            const glm::vec3 unitT = safeNormalize(worldT, glm::vec3{0.0f});
+            if (glm::dot(unitT, unitT) > 0.5f) {
                 float handedness = (bestLocalHit.localTangent.w < 0.0f) ? -1.0f : 1.0f;
                 if (glm::determinant(modelLinear) < 0.0f) {
                     handedness = -handedness;
                 }
-                best.tangent = glm::vec4{worldT, handedness};
+                best.tangent = glm::vec4{unitT, handedness};
                 best.hasTangent = true;
             }
         }
     } else {
+        glm::vec3 worldNormal = safeNormalize(
+            bestObject->normalMatrix * bestLocalHit.localShadingNormal, -worldRay.dir);
+        if (glm::dot(worldNormal, worldRay.dir) > 0.0f) {
+            worldNormal = -worldNormal;
+        }
+        best.normal = worldNormal;
         best.geometricNormal = worldNormal;
     }
 
@@ -779,15 +866,20 @@ struct SkyLut {
     return false;
 }
 
-/// Intersects a ray against all rectangular `LightType::Area` emitters closer than `maxT`.
-[[nodiscard]] AreaLightHit intersectAreaLights(const SceneSnapshot& snapshot,
-                                               const std::vector<size_t>& areaLightIndices,
-                                               const core::Ray& ray, float tMin,
-                                               float maxT) noexcept {
+/// Intersects a ray against all rectangular `LightType::Area` emitters closer than `maxT`,
+/// optionally excluding `excludeLightIndex` (used for NEE self-exclusion when testing intervening
+/// softbox occlusion).
+[[nodiscard]] AreaLightHit
+intersectAreaLights(const SceneSnapshot& snapshot, const std::vector<size_t>& areaLightIndices,
+                    const core::Ray& ray, float tMin, float maxT,
+                    size_t excludeLightIndex = kInvalidLightIndex) noexcept {
     AreaLightHit best{};
     best.t = maxT;
 
     for (const size_t idx : areaLightIndices) {
+        if (idx == excludeLightIndex) {
+            continue;
+        }
         const CompiledLight& light = snapshot.compiledLights[idx];
         const float denom = glm::dot(ray.dir, light.emitNormal);
         if (std::abs(denom) < 1e-7f) {
@@ -824,11 +916,6 @@ struct SkyLut {
 // Physically-Based Principled BSDF (Heitz 2018 VNDF Anisotropic GGX, Clearcoat,
 // Smooth & Rough Dielectric Glass, Lambertian Diffuse)
 // ============================================================================
-
-[[nodiscard]] inline float f0Dielectric(float ior) noexcept {
-    const float r = (ior - 1.0f) / (ior + 1.0f);
-    return r * r;
-}
 
 [[nodiscard]] inline glm::vec3 fresnelSchlick(float cosTheta, const glm::vec3& f0) noexcept {
     const float m = std::clamp(1.0f - cosTheta, 0.0f, 1.0f);
@@ -928,21 +1015,22 @@ struct SkyLut {
 
 struct BsdfState {
     glm::vec3 baseColor{0.8f};
-    glm::vec3 f0{0.04f};
-    glm::vec3 diffuseColor{0.0f};
     float metallic = 0.0f;
+    float ior = 1.5f;
     float ax = 0.25f;
     float ay = 0.25f;
     float clearcoat = 0.0f;
     float alphaCoat = 0.0025f;
-    float coatAtten = 1.0f;
+    float coatAttenView = 1.0f;
+    float metalWeight = 0.0f;
+    float opaqueDielWeight = 1.0f;
     float glassWeight = 0.0f;
-    float opaqueWeight = 1.0f;
     float etaI = 1.0f;
     float etaT = 1.5f;
     bool frontFace = true;
     bool isSmoothGlass = false;
     bool isInternalGlass = false;
+    bool enableReflections = true;
 
     // Normalized lobe selection probabilities (sum to 1.0 when valid == true)
     float pCoat = 0.0f;
@@ -957,7 +1045,8 @@ struct BsdfSample {
     glm::vec3 wiLocal{0.0f, 0.0f, 1.0f};
     glm::vec3 weight{0.0f}; // f * |cosThetaI| / pdf
     float pdf = 0.0f;
-    bool isDelta = false; // Delta reflection/refraction OR transmitted ray (skip MIS)
+    float sampledAlpha = 0.0f; // Effective roughness^2 of sampled lobe (for C4-006 regularization)
+    bool isDelta = false;      // Delta reflection/refraction OR transmitted ray (skip MIS)
     bool isTransmission = false;
     bool valid = false;
 };
@@ -965,32 +1054,38 @@ struct BsdfSample {
 [[nodiscard]] BsdfState buildBsdfState(const glm::vec3& baseColor, float metallic,
                                        float rawRoughness, float anisotropy, float clearcoat,
                                        float clearcoatRoughness, float transmission, float ior,
-                                       bool frontFace, const glm::vec3& woLocal) noexcept {
+                                       bool frontFace, bool enableReflections,
+                                       const glm::vec3& woLocal) noexcept {
     BsdfState bsdf{};
-    bsdf.baseColor = glm::clamp(baseColor, glm::vec3{0.0f}, glm::vec3{1.0f});
-    bsdf.metallic = std::clamp(metallic, 0.0f, 1.0f);
+    bsdf.baseColor = sanitizeClamp01(baseColor);
+    bsdf.metallic = std::isfinite(metallic) ? std::clamp(metallic, 0.0f, 1.0f) : 0.0f;
     bsdf.frontFace = frontFace;
+    bsdf.enableReflections = enableReflections;
 
-    const float clampedRawRough = std::clamp(rawRoughness, 0.0f, 1.0f);
-    const float roughness = std::clamp(clampedRawRough, kMinRoughness, 1.0f);
-    const float alpha = roughness * roughness;
-    const float clampedAniso = std::clamp(anisotropy, -1.0f, 1.0f);
+    const float clampedRawRough =
+        std::isfinite(rawRoughness) ? std::clamp(rawRoughness, 0.0f, 1.0f) : 0.5f;
+    const float alpha = std::max(clampedRawRough * clampedRawRough, kMinAlpha);
+    const float clampedAniso =
+        std::isfinite(anisotropy) ? std::clamp(anisotropy, 0.0f, 1.0f) : 0.0f;
     bsdf.ax = std::max(alpha * (1.0f + clampedAniso), kMinAlpha);
     bsdf.ay = std::max(alpha * (1.0f - clampedAniso), kMinAlpha);
 
-    const float safeIor = std::max(ior, 1.0001f);
+    const float safeIor = std::isfinite(ior) ? std::max(ior, 1.0001f) : 1.5f;
+    bsdf.ior = safeIor;
     bsdf.etaI = frontFace ? 1.0f : safeIor;
     bsdf.etaT = frontFace ? safeIor : 1.0f;
     bsdf.isSmoothGlass = (clampedRawRough < kSmoothGlassRoughnessCutoff);
 
-    const float clampedTrans = std::clamp(transmission, 0.0f, 1.0f);
+    const float clampedTrans =
+        std::isfinite(transmission) ? std::clamp(transmission, 0.0f, 1.0f) : 0.0f;
     const float gWeight = (1.0f - bsdf.metallic) * clampedTrans;
 
     // Exiting the interior of a transmissive volume: pure dielectric interface only.
     if (!frontFace && gWeight > 1e-4f) {
+        bsdf.metalWeight = 0.0f;
+        bsdf.opaqueDielWeight = 0.0f;
         bsdf.glassWeight = 1.0f;
-        bsdf.opaqueWeight = 0.0f;
-        bsdf.coatAtten = 1.0f;
+        bsdf.coatAttenView = 1.0f;
         bsdf.pGlass = 1.0f;
         bsdf.isInternalGlass = true;
         bsdf.valid = true;
@@ -999,22 +1094,22 @@ struct BsdfSample {
     }
 
     const float cosO = std::clamp(woLocal.z, 1e-4f, 1.0f);
-    bsdf.clearcoat = std::clamp(clearcoat, 0.0f, 1.0f);
-    const float ccRough = std::clamp(clearcoatRoughness, kMinRoughness, 1.0f);
+    const float safeCoat = std::isfinite(clearcoat) ? std::clamp(clearcoat, 0.0f, 1.0f) : 0.0f;
+    bsdf.clearcoat = enableReflections ? safeCoat : 0.0f;
+    const float ccRough =
+        std::isfinite(clearcoatRoughness) ? std::clamp(clearcoatRoughness, 0.01f, 1.0f) : 0.05f;
     bsdf.alphaCoat = std::max(ccRough * ccRough, kMinAlpha);
 
     const float coatFresnelView = bsdf.clearcoat * fresnelSchlickScalar(cosO, 0.04f);
-    bsdf.coatAtten = std::clamp(1.0f - coatFresnelView, 0.0f, 1.0f);
+    bsdf.coatAttenView = std::clamp(1.0f - coatFresnelView, 0.0f, 1.0f);
 
+    // Exact convex partition: metal + opaque dielectric + transmissive dielectric = 1.0
+    // (never double-applying `metallic` on partially metallic transmissive materials, C4-021).
+    bsdf.metalWeight = bsdf.metallic;
+    bsdf.opaqueDielWeight = (1.0f - bsdf.metallic) * (1.0f - clampedTrans);
     bsdf.glassWeight = gWeight;
-    bsdf.opaqueWeight = std::clamp(1.0f - gWeight, 0.0f, 1.0f);
 
-    const float f0Diel = f0Dielectric(safeIor);
-    bsdf.f0 = glm::mix(glm::vec3{f0Diel}, bsdf.baseColor, bsdf.metallic);
-
-    const glm::vec3 fSpecView = fresnelSchlick(cosO, bsdf.f0);
-    const float fDielView = fresnelSchlickScalar(cosO, f0Diel);
-    bsdf.diffuseColor = bsdf.baseColor * ((1.0f - bsdf.metallic) * (1.0f - fDielView));
+    const float fDielView = fresnelDielectric(cosO, 1.0f, safeIor);
 
     float wCoat = 0.0f;
     if (bsdf.clearcoat > 1e-4f) {
@@ -1023,22 +1118,27 @@ struct BsdfSample {
 
     float wGlass = 0.0f;
     if (bsdf.glassWeight > 1e-4f) {
-        wGlass = bsdf.coatAtten * bsdf.glassWeight;
+        const float glassFactor = enableReflections ? 1.0f : std::max(1.0f - fDielView, 0.05f);
+        wGlass = bsdf.coatAttenView * bsdf.glassWeight * glassFactor;
     }
 
     float wSpec = 0.0f;
-    float wDiff = 0.0f;
-    if (bsdf.opaqueWeight > 1e-4f) {
+    if (enableReflections && (bsdf.metalWeight > 1e-4f || bsdf.opaqueDielWeight > 1e-4f)) {
+        const glm::vec3 fSpecView = bsdf.metalWeight * fresnelSchlick(cosO, bsdf.baseColor) +
+                                    glm::vec3{bsdf.opaqueDielWeight * fDielView};
         const float specMax = std::max({fSpecView.r, fSpecView.g, fSpecView.b});
-        if (specMax > 1e-5f) {
-            wSpec = bsdf.coatAtten * bsdf.opaqueWeight *
-                    std::max(rec709Luminance(fSpecView), 0.02f * specMax);
-        }
-        const float diffMax =
-            std::max({bsdf.diffuseColor.r, bsdf.diffuseColor.g, bsdf.diffuseColor.b});
-        if (bsdf.metallic < 0.999f && diffMax > 1e-5f) {
-            wDiff = bsdf.coatAtten * bsdf.opaqueWeight *
-                    std::max(rec709Luminance(bsdf.diffuseColor), 0.02f * diffMax);
+        wSpec = bsdf.coatAttenView * std::max({rec709Luminance(fSpecView), 0.02f * specMax,
+                                               0.01f * (bsdf.metalWeight + bsdf.opaqueDielWeight)});
+    }
+
+    float wDiff = 0.0f;
+    if (bsdf.opaqueDielWeight > 1e-4f) {
+        const float diffMax = std::max({bsdf.baseColor.r, bsdf.baseColor.g, bsdf.baseColor.b});
+        if (diffMax > 1e-5f) {
+            // Keep a minimum diffuse sampling share at grazing angles so sampling PDF matches
+            // half-vector Fresnel diffuse `(1 - F(H.wo))` without grazing fireflies.
+            wDiff = bsdf.coatAttenView * bsdf.opaqueDielWeight * std::max(1.0f - fDielView, 0.15f) *
+                    std::max(rec709Luminance(bsdf.baseColor), 0.02f * diffMax);
         }
     }
 
@@ -1054,11 +1154,12 @@ struct BsdfSample {
     bsdf.pGlass = wGlass * invSum;
     bsdf.valid = true;
     bsdf.hasNonDeltaLobe = (bsdf.pCoat > 0.0f) || (bsdf.pSpec > 0.0f) || (bsdf.pDiff > 0.0f) ||
-                           (bsdf.pGlass > 0.0f && !bsdf.isSmoothGlass);
+                           (bsdf.pGlass > 0.0f && !bsdf.isSmoothGlass && enableReflections);
     return bsdf;
 }
 
 /// Evaluates the non-delta reflection lobes of the Principled BSDF for `wo.z > 0, wi.z > 0`.
+/// Strictly reciprocal (`evalBsdf(wo, wi) == evalBsdf(wi, wo)`) and energy-conserving (C4-012).
 [[nodiscard]] glm::vec3 evalBsdf(const BsdfState& bsdf, const glm::vec3& wo,
                                  const glm::vec3& wi) noexcept {
     if (!bsdf.valid || !bsdf.hasNonDeltaLobe || wo.z <= 1e-6f || wi.z <= 1e-6f) {
@@ -1067,12 +1168,20 @@ struct BsdfSample {
 
     const glm::vec3 hSum = wo + wi;
     const float hLenSq = glm::dot(hSum, hSum);
-    if (hLenSq <= 1e-12f) {
+    if (hLenSq <= 1e-12f || !std::isfinite(hLenSq)) {
         return glm::vec3{0.0f};
     }
-    const glm::vec3 h = hSum * core::simd::fastInvSqrt(hLenSq);
+    const glm::vec3 h = hSum / std::sqrt(hLenSq);
     const float vDotH = std::clamp(glm::dot(wo, h), 0.0f, 1.0f);
     const float invDenom = 1.0f / std::max(4.0f * wo.z * wi.z, 1e-8f);
+
+    // Symmetric clearcoat attenuation: `1 - coat * max(F_coat(wo.z), F_coat(wi.z))` (C4-012).
+    float coatAtten = 1.0f;
+    if (bsdf.clearcoat > 1e-4f) {
+        const float fCoatO = fresnelSchlickScalar(wo.z, 0.04f);
+        const float fCoatI = fresnelSchlickScalar(wi.z, 0.04f);
+        coatAtten = std::clamp(1.0f - bsdf.clearcoat * std::max(fCoatO, fCoatI), 0.0f, 1.0f);
+    }
 
     glm::vec3 f{0.0f};
 
@@ -1083,22 +1192,37 @@ struct BsdfSample {
         f += glm::vec3{fCoat * dCoat * gCoat * invDenom};
     }
 
-    if (bsdf.pSpec > 0.0f) {
-        const glm::vec3 fSpec = fresnelSchlick(vDotH, bsdf.f0);
+    const float fDielH = fresnelDielectric(vDotH, 1.0f, bsdf.ior);
+    const bool evalRoughGlassRefl =
+        (bsdf.pGlass > 0.0f && !bsdf.isSmoothGlass && bsdf.enableReflections);
+
+    if (bsdf.pSpec > 0.0f || evalRoughGlassRefl) {
         const float dSpec = ggxDAniso(h, bsdf.ax, bsdf.ay);
         const float gSpec = ggxG2Aniso(wo, wi, bsdf.ax, bsdf.ay);
-        f += (bsdf.coatAtten * bsdf.opaqueWeight) * fSpec * (dSpec * gSpec * invDenom);
+        const float dgInv = dSpec * gSpec * invDenom;
+        if (bsdf.pSpec > 0.0f) {
+            const glm::vec3 fSpecWeighted =
+                bsdf.metalWeight * fresnelSchlick(vDotH, bsdf.baseColor) +
+                glm::vec3{bsdf.opaqueDielWeight * fDielH};
+            f += coatAtten * fSpecWeighted * dgInv;
+        }
+        if (evalRoughGlassRefl) {
+            f += glm::vec3{(coatAtten * bsdf.glassWeight) * fDielH * dgInv};
+        }
     }
 
     if (bsdf.pDiff > 0.0f) {
-        f += (bsdf.coatAtten * bsdf.opaqueWeight * (1.0f / core::kPi)) * bsdf.diffuseColor;
-    }
-
-    if (bsdf.pGlass > 0.0f && !bsdf.isSmoothGlass) {
-        const float fGlass = fresnelDielectric(vDotH, bsdf.etaI, bsdf.etaT);
-        const float dGlass = ggxDAniso(h, bsdf.ax, bsdf.ay);
-        const float gGlass = ggxG2Aniso(wo, wi, bsdf.ax, bsdf.ay);
-        f += glm::vec3{(bsdf.coatAtten * bsdf.glassWeight) * fGlass * dGlass * gGlass * invDenom};
+        // Roughness-aware symmetric dielectric Fresnel coupling (C4-012):
+        // - Strictly reciprocal (`evalBsdf(wo, wi) == evalBsdf(wi, wo)`)
+        // - Energy-conserving (`<= 1.0`) even at smooth grazing (`roughness = 0, wo.z = 0.05`)
+        // - Eliminates >75% grazing dark-rim loss on rough dielectrics (`roughness -> 1`).
+        const float avgAlpha = std::clamp(0.5f * (bsdf.ax + bsdf.ay), 0.0f, 1.0f);
+        const float fEffO = fresnelDielectric(glm::mix(wo.z, 0.5f, avgAlpha), 1.0f, bsdf.ior);
+        const float fEffI = fresnelDielectric(glm::mix(wi.z, 0.5f, avgAlpha), 1.0f, bsdf.ior);
+        const float fDiffAtten = std::max({fDielH, fEffO, fEffI});
+        f += (coatAtten * bsdf.opaqueDielWeight * std::max(1.0f - fDiffAtten, 0.0f) *
+              (1.0f / core::kPi)) *
+             bsdf.baseColor;
     }
 
     return f;
@@ -1113,10 +1237,10 @@ struct BsdfSample {
 
     const glm::vec3 hSum = wo + wi;
     const float hLenSq = glm::dot(hSum, hSum);
-    if (hLenSq <= 1e-12f) {
+    if (hLenSq <= 1e-12f || !std::isfinite(hLenSq)) {
         return 0.0f;
     }
-    const glm::vec3 h = hSum * core::simd::fastInvSqrt(hLenSq);
+    const glm::vec3 h = hSum / std::sqrt(hLenSq);
     const float invFourCosO = 1.0f / std::max(4.0f * wo.z, 1e-8f);
 
     float pdf = 0.0f;
@@ -1126,20 +1250,23 @@ struct BsdfSample {
                ggxDAniso(h, bsdf.alphaCoat, bsdf.alphaCoat) * invFourCosO;
     }
 
-    if (bsdf.pSpec > 0.0f) {
-        pdf += bsdf.pSpec * ggxG1Aniso(wo, bsdf.ax, bsdf.ay) * ggxDAniso(h, bsdf.ax, bsdf.ay) *
-               invFourCosO;
+    const bool evalRoughGlassRefl =
+        (bsdf.pGlass > 0.0f && !bsdf.isSmoothGlass && bsdf.enableReflections);
+    if (bsdf.pSpec > 0.0f || evalRoughGlassRefl) {
+        const float vndfPdf =
+            ggxG1Aniso(wo, bsdf.ax, bsdf.ay) * ggxDAniso(h, bsdf.ax, bsdf.ay) * invFourCosO;
+        if (bsdf.pSpec > 0.0f) {
+            pdf += bsdf.pSpec * vndfPdf;
+        }
+        if (evalRoughGlassRefl) {
+            const float vDotH = std::clamp(glm::dot(wo, h), 0.0f, 1.0f);
+            const float fGlass = fresnelDielectric(vDotH, bsdf.etaI, bsdf.etaT);
+            pdf += bsdf.pGlass * fGlass * vndfPdf;
+        }
     }
 
     if (bsdf.pDiff > 0.0f) {
         pdf += bsdf.pDiff * wi.z * (1.0f / core::kPi);
-    }
-
-    if (bsdf.pGlass > 0.0f && !bsdf.isSmoothGlass) {
-        const float vDotH = std::clamp(glm::dot(wo, h), 0.0f, 1.0f);
-        const float fGlass = fresnelDielectric(vDotH, bsdf.etaI, bsdf.etaT);
-        pdf += bsdf.pGlass * fGlass * ggxG1Aniso(wo, bsdf.ax, bsdf.ay) *
-               ggxDAniso(h, bsdf.ax, bsdf.ay) * invFourCosO;
     }
 
     return pdf;
@@ -1172,10 +1299,11 @@ struct BsdfSample {
         const glm::vec3 f = evalBsdf(bsdf, wo, wi);
         out.wiLocal = wi;
         out.pdf = pdf;
+        out.sampledAlpha = bsdf.alphaCoat;
         out.weight = f * (wi.z / pdf);
         out.isDelta = false;
         out.isTransmission = false;
-        out.valid = isFiniteRgb(out.weight);
+        out.valid = isFiniteVec3(out.weight);
         return out;
     }
 
@@ -1193,10 +1321,11 @@ struct BsdfSample {
         const glm::vec3 f = evalBsdf(bsdf, wo, wi);
         out.wiLocal = wi;
         out.pdf = pdf;
+        out.sampledAlpha = 0.5f * (bsdf.ax + bsdf.ay);
         out.weight = f * (wi.z / pdf);
         out.isDelta = false;
         out.isTransmission = false;
-        out.valid = isFiniteRgb(out.weight);
+        out.valid = isFiniteVec3(out.weight);
         return out;
     }
 
@@ -1213,10 +1342,11 @@ struct BsdfSample {
         const glm::vec3 f = evalBsdf(bsdf, wo, wi);
         out.wiLocal = wi;
         out.pdf = pdf;
+        out.sampledAlpha = 1.0f;
         out.weight = f * (wi.z / pdf);
         out.isDelta = false;
         out.isTransmission = false;
-        out.valid = isFiniteRgb(out.weight);
+        out.valid = isFiniteVec3(out.weight);
         return out;
     }
 
@@ -1226,39 +1356,49 @@ struct BsdfSample {
     }
 
     const float eta = bsdf.etaI / bsdf.etaT;
-    const float lobeScale = (bsdf.coatAtten * bsdf.glassWeight) / bsdf.pGlass;
+    const float eta2 = eta * eta; // Radiance transport Jacobian (etaI / etaT)^2 (C4-025)
+    const float lobeScale = (bsdf.coatAttenView * bsdf.glassWeight) / bsdf.pGlass;
     const glm::vec3 transTint = bsdf.frontFace ? bsdf.baseColor : glm::vec3{1.0f};
     const float uFresnel = rng.nextFloat();
 
     if (bsdf.isSmoothGlass) {
         const float cosI = std::clamp(wo.z, 0.0f, 1.0f);
         const float f = fresnelDielectric(cosI, bsdf.etaI, bsdf.etaT);
-        if (uFresnel < f) {
-            out.wiLocal = glm::vec3{-wo.x, -wo.y, wo.z};
-            out.weight = glm::vec3{lobeScale};
+        const float sin2T = eta2 * std::max(0.0f, 1.0f - cosI * cosI);
+
+        if (!bsdf.enableReflections) {
+            if (sin2T >= 1.0f || f >= 1.0f) {
+                return out;
+            }
+            const float cosT = std::sqrt(std::max(0.0f, 1.0f - sin2T));
+            out.wiLocal = glm::vec3{-eta * wo.x, -eta * wo.y, -cosT};
+            out.weight = transTint * (lobeScale * (1.0f - f) * eta2);
             out.pdf = 0.0f;
+            out.sampledAlpha = 0.0f;
             out.isDelta = true;
-            out.isTransmission = false;
-            out.valid = true;
+            out.isTransmission = true;
+            out.valid = isFiniteVec3(out.weight);
             return out;
         }
-        const float sin2T = eta * eta * std::max(0.0f, 1.0f - cosI * cosI);
-        if (sin2T >= 1.0f) {
+
+        if (uFresnel < f || sin2T >= 1.0f) {
             out.wiLocal = glm::vec3{-wo.x, -wo.y, wo.z};
             out.weight = glm::vec3{lobeScale};
             out.pdf = 0.0f;
+            out.sampledAlpha = 0.0f;
             out.isDelta = true;
             out.isTransmission = false;
-            out.valid = true;
+            out.valid = isFiniteVec3(out.weight);
             return out;
         }
         const float cosT = std::sqrt(std::max(0.0f, 1.0f - sin2T));
         out.wiLocal = glm::vec3{-eta * wo.x, -eta * wo.y, -cosT};
-        out.weight = transTint * lobeScale;
+        out.weight = transTint * (lobeScale * eta2);
         out.pdf = 0.0f;
+        out.sampledAlpha = 0.0f;
         out.isDelta = true;
         out.isTransmission = true;
-        out.valid = true;
+        out.valid = isFiniteVec3(out.weight);
         return out;
     }
 
@@ -1266,6 +1406,29 @@ struct BsdfSample {
     const glm::vec3 h = sampleGgxVndfAniso(wo, bsdf.ax, bsdf.ay, u1, u2);
     const float vDotH = std::clamp(glm::dot(wo, h), 0.0f, 1.0f);
     const float f = fresnelDielectric(vDotH, bsdf.etaI, bsdf.etaT);
+    const float sin2T = eta2 * std::max(0.0f, 1.0f - vDotH * vDotH);
+    const float glassAlpha = 0.5f * (bsdf.ax + bsdf.ay);
+
+    if (!bsdf.enableReflections) {
+        if (sin2T >= 1.0f || f >= 1.0f) {
+            return out;
+        }
+        const float cosT = std::sqrt(std::max(0.0f, 1.0f - sin2T));
+        const glm::vec3 wi = safeNormalize((eta * vDotH - cosT) * h - eta * wo, glm::vec3{0.0f});
+        if (wi.z >= -1e-6f || glm::dot(wi, wi) < 0.5f) {
+            return out;
+        }
+        const float g1 = std::max(ggxG1Aniso(wo, bsdf.ax, bsdf.ay), 1e-6f);
+        const float g2 = ggxG2Aniso(wo, wi, bsdf.ax, bsdf.ay);
+        out.wiLocal = wi;
+        out.weight = transTint * (lobeScale * (1.0f - f) * (g2 / g1) * eta2);
+        out.pdf = 0.0f;
+        out.sampledAlpha = glassAlpha;
+        out.isDelta = true;
+        out.isTransmission = true;
+        out.valid = isFiniteVec3(out.weight);
+        return out;
+    }
 
     if (uFresnel < f) {
         const glm::vec3 wi = 2.0f * vDotH * h - wo;
@@ -1278,9 +1441,10 @@ struct BsdfSample {
             out.wiLocal = wi;
             out.weight = glm::vec3{lobeScale * (g2 / g1)};
             out.pdf = 0.0f;
+            out.sampledAlpha = glassAlpha;
             out.isDelta = true; // NEE does not evaluate on internal faces
             out.isTransmission = false;
-            out.valid = isFiniteRgb(out.weight);
+            out.valid = isFiniteVec3(out.weight);
             return out;
         }
         const float pdf = pdfBsdf(bsdf, wo, wi);
@@ -1290,14 +1454,14 @@ struct BsdfSample {
         const glm::vec3 fVal = evalBsdf(bsdf, wo, wi);
         out.wiLocal = wi;
         out.pdf = pdf;
+        out.sampledAlpha = glassAlpha;
         out.weight = fVal * (wi.z / pdf);
         out.isDelta = false;
         out.isTransmission = false;
-        out.valid = isFiniteRgb(out.weight);
+        out.valid = isFiniteVec3(out.weight);
         return out;
     }
 
-    const float sin2T = eta * eta * std::max(0.0f, 1.0f - vDotH * vDotH);
     if (sin2T >= 1.0f) {
         const glm::vec3 wi = 2.0f * vDotH * h - wo;
         if (wi.z <= 1e-6f) {
@@ -1308,31 +1472,28 @@ struct BsdfSample {
         out.wiLocal = wi;
         out.weight = glm::vec3{lobeScale * (g2 / g1)};
         out.pdf = 0.0f;
+        out.sampledAlpha = glassAlpha;
         out.isDelta = true;
         out.isTransmission = false;
-        out.valid = isFiniteRgb(out.weight);
+        out.valid = isFiniteVec3(out.weight);
         return out;
     }
 
     const float cosT = std::sqrt(std::max(0.0f, 1.0f - sin2T));
-    glm::vec3 wi = (eta * vDotH - cosT) * h - eta * wo;
-    const float wiLenSq = glm::dot(wi, wi);
-    if (wiLenSq <= 1e-12f) {
-        return out;
-    }
-    wi *= core::simd::fastInvSqrt(wiLenSq);
-    if (wi.z >= -1e-6f) {
+    const glm::vec3 wi = safeNormalize((eta * vDotH - cosT) * h - eta * wo, glm::vec3{0.0f});
+    if (wi.z >= -1e-6f || glm::dot(wi, wi) < 0.5f) {
         return out;
     }
 
     const float g1 = std::max(ggxG1Aniso(wo, bsdf.ax, bsdf.ay), 1e-6f);
     const float g2 = ggxG2Aniso(wo, wi, bsdf.ax, bsdf.ay);
     out.wiLocal = wi;
-    out.weight = transTint * (lobeScale * (g2 / g1));
+    out.weight = transTint * (lobeScale * (g2 / g1) * eta2);
     out.pdf = 0.0f;
+    out.sampledAlpha = glassAlpha;
     out.isDelta = true; // Transmitted ray: NEE only samples upper hemisphere -> w_mis = 1.0
     out.isTransmission = true;
-    out.valid = isFiniteRgb(out.weight);
+    out.valid = isFiniteVec3(out.weight);
     return out;
 }
 
@@ -1374,7 +1535,7 @@ struct PathRenderContext {
     [[nodiscard]] inline core::Ray makePrimaryRay(float sx, float sy) const noexcept {
         if (isPerspective) {
             return core::Ray{camOrigin,
-                             core::simd::fastNormalize(camTopLeft + sx * camStepU + sy * camStepV)};
+                             safeNormalize(camTopLeft + sx * camStepU + sy * camStepV, camForward)};
         }
         return core::Ray{camTopLeft + sx * camStepU + sy * camStepV, camForward};
     }
@@ -1385,63 +1546,64 @@ struct PathRenderContext {
 [[nodiscard]] glm::vec3 evalDirectLightSample(const PathRenderContext& ctx, const SceneHit& hit,
                                               const BsdfState& bsdf, const glm::vec3& T,
                                               const glm::vec3& B, const glm::vec3& N,
-                                              const glm::vec3& woLocal, const CompiledLight& light,
-                                              float pSelect, float rayBias, Pcg32Rng& rng,
-                                              uint64_t& rayCount) noexcept {
+                                              const glm::vec3& woLocal, size_t lightIndex,
+                                              float pSelect, float rayBias, bool isTerminalBounce,
+                                              Pcg32Rng& rng, uint64_t& rayCount) noexcept {
     const SceneSnapshot& snapshot = *ctx.snapshot;
     const RenderConfig& config = *ctx.config;
+    const CompiledLight& light = snapshot.compiledLights[lightIndex];
+
+    const glm::vec3 lightRadiance = sanitizeNonNegVec3(light.radiance);
+    if (std::max({lightRadiance.r, lightRadiance.g, lightRadiance.b}) <= 1e-9f) {
+        return glm::vec3{0.0f};
+    }
 
     glm::vec3 wiWorld{0.0f};
     float shadowMaxT = std::numeric_limits<float>::infinity();
-    glm::vec3 lightRadiance = light.radiance;
     float geomWeight = 1.0f;
     float areaLightSolidAnglePdf = 0.0f;
     bool isAreaLight = false;
 
     if (light.type == scene::LightType::Point) {
         glm::vec3 targetPos = light.position;
-        if (light.radius > 1e-5f) {
+        if (light.radius > 1e-5f && std::isfinite(light.radius)) {
             const glm::vec3 toCenter = light.position - hit.position;
             const float centerDistSq = glm::dot(toCenter, toCenter);
-            if (centerDistSq <= light.radius * light.radius + 1e-6f) {
-                return glm::vec3{0.0f};
+            if (std::isfinite(centerDistSq) && centerDistSq > light.radius * light.radius) {
+                const glm::vec3 diskN = -toCenter / std::sqrt(centerDistSq);
+                const glm::vec3 dT = makeFallbackTangent(diskN);
+                const glm::vec3 dB = glm::cross(diskN, dT);
+                const glm::vec2 disk =
+                    sampleConcentricDisk(glm::vec2{rng.nextFloat(), rng.nextFloat()}) *
+                    light.radius;
+                targetPos = light.position + dT * disk.x + dB * disk.y;
             }
-            const glm::vec3 wAxis = -toCenter * core::simd::fastInvSqrt(centerDistSq);
-            glm::vec3 uAxis{};
-            glm::vec3 vAxis{};
-            buildPixarOnb(wAxis, uAxis, vAxis);
-            const float z = rng.nextFloat();
-            const float r = std::sqrt(std::max(0.0f, 1.0f - z * z));
-            const float phi = core::kTwoPi * rng.nextFloat();
-            const glm::vec3 hemiDir =
-                uAxis * (r * std::cos(phi)) + vAxis * (r * std::sin(phi)) + wAxis * z;
-            targetPos = light.position + hemiDir * light.radius;
         }
         const glm::vec3 toLight = targetPos - hit.position;
         const float distSq = glm::dot(toLight, toLight);
-        if (distSq < 1e-8f) {
+        if (distSq < 1e-10f || !std::isfinite(distSq)) {
             return glm::vec3{0.0f};
         }
-        const float invDist = core::simd::fastInvSqrt(distSq);
-        const float dist = distSq * invDist;
-        wiWorld = toLight * invDist;
-        shadowMaxT = dist - 2.0f * rayBias;
-        geomWeight = 1.0f / (distSq * pSelect);
+        const float dist = std::sqrt(distSq);
+        wiWorld = toLight / dist;
+        shadowMaxT = std::max(dist - 2.0f * rayBias, 0.0f);
+        const float atten = 1.0f / std::max(distSq, 1e-4f);
+        geomWeight = atten / pSelect;
     } else if (light.type == scene::LightType::Directional) {
-        wiWorld = light.dirToLight;
-        if (light.angularRadiusRad > 1e-5f) {
+        const glm::vec3 baseDir = safeNormalize(light.dirToLight, glm::vec3{0.0f, 1.0f, 0.0f});
+        wiWorld = baseDir;
+        if (light.angularRadiusRad > 1e-5f && std::isfinite(light.angularRadiusRad)) {
             const float clampedHalfAngle =
                 std::clamp(light.angularRadiusRad, 0.0f, 0.49f * core::kPi);
             const float cosMax = std::cos(clampedHalfAngle);
             const float cosAlpha = 1.0f - rng.nextFloat() * (1.0f - cosMax);
             const float sinAlpha = std::sqrt(std::max(0.0f, 1.0f - cosAlpha * cosAlpha));
             const float phi = core::kTwoPi * rng.nextFloat();
-            glm::vec3 uAxis{};
-            glm::vec3 vAxis{};
-            buildPixarOnb(light.dirToLight, uAxis, vAxis);
-            wiWorld = core::simd::fastNormalize(uAxis * (sinAlpha * std::cos(phi)) +
-                                                vAxis * (sinAlpha * std::sin(phi)) +
-                                                light.dirToLight * cosAlpha);
+            const glm::vec3 uAxis = makeFallbackTangent(baseDir);
+            const glm::vec3 vAxis = glm::cross(baseDir, uAxis);
+            wiWorld = safeNormalize(uAxis * (sinAlpha * std::cos(phi)) +
+                                        vAxis * (sinAlpha * std::sin(phi)) + baseDir * cosAlpha,
+                                    baseDir);
         }
         geomWeight = 1.0f / pSelect;
     } else {
@@ -1452,12 +1614,11 @@ struct PathRenderContext {
             light.position + light.axisU * (u * light.width) + light.axisV * (v * light.height);
         const glm::vec3 toLight = samplePos - hit.position;
         const float distSq = glm::dot(toLight, toLight);
-        if (distSq < 1e-8f) {
+        if (distSq < 1e-10f || !std::isfinite(distSq)) {
             return glm::vec3{0.0f};
         }
-        const float invDist = core::simd::fastInvSqrt(distSq);
-        const float dist = distSq * invDist;
-        wiWorld = toLight * invDist;
+        const float dist = std::sqrt(distSq);
+        wiWorld = toLight / dist;
 
         const float cosLightRaw = glm::dot(light.emitNormal, -wiWorld);
         if (!light.doubleSided && cosLightRaw <= 1e-6f) {
@@ -1469,12 +1630,15 @@ struct PathRenderContext {
         }
 
         const float safeArea = std::max(light.area, light.width * light.height);
-        if (safeArea <= 1e-8f) {
+        if (safeArea <= 1e-8f || !std::isfinite(safeArea)) {
             return glm::vec3{0.0f};
         }
 
-        shadowMaxT = dist - 2.0f * rayBias;
+        shadowMaxT = std::max(dist - 2.0f * rayBias, 0.0f);
         areaLightSolidAnglePdf = (distSq / (safeArea * cosLight)) * pSelect;
+        if (areaLightSolidAnglePdf <= 1e-12f || !std::isfinite(areaLightSolidAnglePdf)) {
+            return glm::vec3{0.0f};
+        }
         geomWeight = 1.0f / areaLightSolidAnglePdf;
         isAreaLight = true;
     }
@@ -1493,21 +1657,30 @@ struct PathRenderContext {
         return glm::vec3{0.0f};
     }
 
-    if (config.enableShadows && shadowMaxT > rayBias) {
+    if (config.enableShadows && shadowMaxT > kBiasedRayTMin) {
         const core::Ray shadowRay{hit.position + hit.geometricNormal * rayBias, wiWorld};
-        if (traceShadowOccluded(snapshot, shadowRay, rayBias, shadowMaxT, config.useBvh,
+        if (traceShadowOccluded(snapshot, shadowRay, kBiasedRayTMin, shadowMaxT, config.useBvh,
                                 rayCount)) {
             return glm::vec3{0.0f};
+        }
+        if (!ctx.areaLightIndices->empty()) {
+            const size_t excludeIdx = isAreaLight ? lightIndex : kInvalidLightIndex;
+            const AreaLightHit blocker = intersectAreaLights(
+                snapshot, *ctx.areaLightIndices, shadowRay, kBiasedRayTMin, shadowMaxT, excludeIdx);
+            if (blocker.hit) {
+                return glm::vec3{0.0f};
+            }
         }
     }
 
     float misW = 1.0f;
-    if (isAreaLight) {
+    if (isAreaLight && !isTerminalBounce && config.enableShadows) {
         const float pBsdf = pdfBsdf(bsdf, woLocal, wiLocal);
         misW = misPowerHeuristic(areaLightSolidAnglePdf, pBsdf);
     }
 
-    return f * lightRadiance * (wiLocal.z * geomWeight * misW);
+    const glm::vec3 contrib = f * lightRadiance * (wiLocal.z * geomWeight * misW);
+    return isFiniteVec3(contrib) ? glm::max(contrib, glm::vec3{0.0f}) : glm::vec3{0.0f};
 }
 
 /// Traces a single Monte Carlo path starting from `primaryRay` and returns linear HDR radiance.
@@ -1530,14 +1703,28 @@ struct PathRenderContext {
     bool prevWasDelta = true;
     float prevBsdfPdf = 0.0f;
     // Path-space roughness regularization (Filter Glossy, Kaplanyan & Dachsbacher 2013):
-    // floors indirect GGX roughness after diffuse/rough bounces to eliminate SDS fireflies while
-    // keeping primary camera reflections and crystal-clear glass refractions 100% sharp.
+    // floors indirect GGX roughness strictly after diffuse/rough bounces (`alpha > 0.15f`) to
+    // eliminate SDS fireflies while keeping mirrors, clearcoat, and glass reflections sharp.
     float pathMinRoughness = 0.0f;
-    bool hitPrimaryGeometry = false;
+    bool hitPrimaryFog = false;
     float primaryHitT = 0.0f;
 
+    // Active Beer-Lambert dielectric absorption medium tracked along the path (C4-024).
+    bool inMedium = false;
+    glm::vec3 mediumColor{1.0f};
+    float mediumDist = 0.0f;
+
+    auto applyMediumAbsorption = [&](const glm::vec3& color, float dist, float travelT) noexcept {
+        if (dist > 1e-6f && std::isfinite(dist) && std::isfinite(travelT) && travelT > 0.0f) {
+            const glm::vec3 safeTint = glm::clamp(sanitizeNonNegVec3(color, glm::vec3{1.0f}),
+                                                  glm::vec3{1e-4f}, glm::vec3{1.0f});
+            const glm::vec3 sigmaA = -glm::log(safeTint) / dist;
+            throughput *= glm::exp(-sigmaA * travelT);
+        }
+    };
+
     auto addRadiance = [&](const glm::vec3& contrib, uint32_t bounceIdx) noexcept {
-        if (!isFiniteRgb(contrib)) {
+        if (!isFiniteVec3(contrib)) {
             return;
         }
         const glm::vec3 nonNeg = glm::max(contrib, glm::vec3{0.0f});
@@ -1549,16 +1736,24 @@ struct PathRenderContext {
     };
 
     for (uint32_t bounce = 0u; bounce <= ctx.maxBounces; ++bounce) {
+        const float rayTMin = (bounce == 0u) ? kBaseRayBias : kBiasedRayTMin;
         const SceneHit hit =
-            traceClosest(snapshot, ray, kBaseRayBias, std::numeric_limits<float>::infinity(),
+            traceClosest(snapshot, ray, rayTMin, std::numeric_limits<float>::infinity(),
                          config.useBvh, rayCount);
 
         // Test direct intersection against rectangular Area lights closer than scene geometry.
         if (!areaLights.empty()) {
             const float maxLightT = hit.hit ? hit.t : std::numeric_limits<float>::infinity();
             const AreaLightHit lightHit =
-                intersectAreaLights(snapshot, areaLights, ray, kBaseRayBias, maxLightT);
+                intersectAreaLights(snapshot, areaLights, ray, rayTMin, maxLightT);
             if (lightHit.hit && lightHit.light != nullptr) {
+                if (inMedium) {
+                    applyMediumAbsorption(mediumColor, mediumDist, lightHit.t);
+                }
+                if (bounce == 0u) {
+                    hitPrimaryFog = true;
+                    primaryHitT = lightHit.t;
+                }
                 if (!aovCaptured) {
                     const glm::vec3 facingEmitNormal =
                         (glm::dot(lightHit.light->emitNormal, ray.dir) < 0.0f)
@@ -1570,14 +1765,19 @@ struct PathRenderContext {
                 }
                 float misW = 1.0f;
                 if (bounce > 0u && !prevWasDelta && ctx.neeLightsActive) {
-                    const float safeArea = std::max(lightHit.light->area,
-                                                    lightHit.light->width * lightHit.light->height);
-                    const float pLight =
-                        (lightHit.t * lightHit.t) / std::max(safeArea * lightHit.cosLight, 1e-8f);
-                    const float pNee = pLight * ctx.lightSelectPdf;
-                    misW = misPowerHeuristic(prevBsdfPdf, pNee);
+                    if (!config.enableShadows) {
+                        misW = 0.0f;
+                    } else {
+                        const float safeArea = std::max(
+                            lightHit.light->area, lightHit.light->width * lightHit.light->height);
+                        const float pLight = (lightHit.t * lightHit.t) /
+                                             std::max(safeArea * lightHit.cosLight, 1e-8f);
+                        const float pNee = pLight * ctx.lightSelectPdf;
+                        misW = misPowerHeuristic(prevBsdfPdf, pNee);
+                    }
                 }
-                addRadiance(throughput * lightHit.light->radiance * misW, bounce);
+                const glm::vec3 safeLightRad = sanitizeNonNegVec3(lightHit.light->radiance);
+                addRadiance(throughput * safeLightRad * misW, bounce);
                 break;
             }
         }
@@ -1596,36 +1796,52 @@ struct PathRenderContext {
             }
             float misW = 1.0f;
             if (bounce > 0u && !prevWasDelta && ctx.neeHdriActive) {
-                const float pEnv = evalHdriImportancePdf(snapshot, config, ray.dir);
-                misW = misPowerHeuristic(prevBsdfPdf, pEnv);
+                if (!config.enableShadows) {
+                    misW = 0.0f;
+                } else {
+                    const float pEnv = evalHdriImportancePdf(snapshot, config, ray.dir);
+                    misW = misPowerHeuristic(prevBsdfPdf, pEnv);
+                }
             }
             addRadiance(throughput * envRad * misW, bounce);
             break;
         }
 
-        if (bounce == 0u) {
-            hitPrimaryGeometry = true;
+        const CompiledObject& obj = *hit.object;
+        const scene::Material& mat = obj.material;
+        const float effTransmission =
+            config.enableRefractions
+                ? (std::isfinite(mat.transmission) ? std::clamp(mat.transmission, 0.0f, 1.0f)
+                                                   : 0.0f)
+                : 0.0f;
+        const bool isInternalExit = !hit.frontFace && (effTransmission > 1e-4f);
+
+        // Apply primary-ray fog only on exterior/non-internal hits (C4-003).
+        if (bounce == 0u && !isInternalExit) {
+            hitPrimaryFog = true;
             primaryHitT = hit.t;
         }
 
-        const CompiledObject& obj = *hit.object;
-        const scene::Material& mat = obj.material;
-
-        // Beer-Lambert volume absorption when traveling INSIDE a transmissive object.
-        if (!hit.frontFace && config.enableRefractions && mat.transmission > 1e-4f &&
-            mat.volumeAttenuationDistance > 0.0f && std::isfinite(mat.volumeAttenuationDistance)) {
-            const glm::vec3 safeTint =
-                glm::clamp(mat.volumeAttenuationColor, glm::vec3{1e-4f}, glm::vec3{1.0f});
-            const glm::vec3 sigmaA = -glm::log(safeTint) / mat.volumeAttenuationDistance;
-            throughput *= glm::exp(-sigmaA * hit.t);
+        // Beer-Lambert volume absorption along segments traveling inside a transmissive medium,
+        // including rays that strike an embedded opaque object inside glass (C4-024).
+        if (inMedium) {
+            applyMediumAbsorption(mediumColor, mediumDist, hit.t);
+        } else if (isInternalExit) {
+            applyMediumAbsorption(mat.volumeAttenuationColor, mat.volumeAttenuationDistance, hit.t);
         }
 
         // Evaluate surface textures & shading frame.
-        glm::vec3 baseColor = mat.albedo;
-        glm::vec3 emission =
-            glm::max(mat.emission, glm::vec3{0.0f}) * std::max(mat.emissiveStrength, 0.0f);
-        float rawRoughness = mat.roughness;
-        float metallic = mat.metallic;
+        glm::vec3 baseColor = sanitizeNonNegVec3(mat.albedo);
+        const float safeEmissiveStrength =
+            (std::isfinite(mat.emissiveStrength) && mat.emissiveStrength >= 0.0f)
+                ? mat.emissiveStrength
+                : 0.0f;
+        glm::vec3 emission = sanitizeNonNegVec3(mat.emission) * safeEmissiveStrength;
+        float rawRoughness =
+            std::isfinite(mat.roughness) ? std::clamp(mat.roughness, 0.0f, 1.0f) : 0.5f;
+        float metallic = std::isfinite(mat.metallic) ? std::clamp(mat.metallic, 0.0f, 1.0f) : 0.0f;
+        const float normalStrength =
+            std::isfinite(mat.normalStrength) ? std::clamp(mat.normalStrength, 0.0f, 4.0f) : 1.0f;
         glm::vec3 N = hit.normal;
 
         if (hit.hasTexCoord) {
@@ -1634,75 +1850,81 @@ struct PathRenderContext {
                 const glm::vec4 sampled =
                     snapshot.textures[static_cast<size_t>(obj.albedoTexIndex)]->sampleBilinear(
                         hit.texCoord);
-                baseColor *= glm::max(glm::vec3{sampled}, glm::vec3{0.0f});
+                baseColor *= sanitizeNonNegVec3(glm::vec3{sampled});
             }
             if (obj.emissiveTexIndex >= 0 && static_cast<size_t>(obj.emissiveTexIndex) < texCount) {
                 const glm::vec4 sampled =
                     snapshot.textures[static_cast<size_t>(obj.emissiveTexIndex)]->sampleBilinear(
                         hit.texCoord);
-                emission *= glm::max(glm::vec3{sampled}, glm::vec3{0.0f});
+                emission *= sanitizeNonNegVec3(glm::vec3{sampled});
             }
             if (obj.metallicRoughnessTexIndex >= 0 &&
                 static_cast<size_t>(obj.metallicRoughnessTexIndex) < texCount) {
                 const glm::vec4 mr =
                     snapshot.textures[static_cast<size_t>(obj.metallicRoughnessTexIndex)]
                         ->sampleBilinear(hit.texCoord);
-                rawRoughness *= mr.g;
-                metallic *= mr.b;
+                const float mrG = std::isfinite(mr.g) ? mr.g : 1.0f;
+                const float mrB = std::isfinite(mr.b) ? mr.b : 1.0f;
+                rawRoughness = std::clamp(rawRoughness * mrG, 0.0f, 1.0f);
+                metallic = std::clamp(metallic * mrB, 0.0f, 1.0f);
             }
             if (obj.normalTexIndex >= 0 && hit.hasTangent &&
                 static_cast<size_t>(obj.normalTexIndex) < texCount) {
                 const glm::vec3 nTex = glm::vec3{
                     snapshot.textures[static_cast<size_t>(obj.normalTexIndex)]->sampleBilinear(
                         hit.texCoord)};
-                glm::vec3 tsN = nTex * 2.0f - glm::vec3{1.0f};
-                tsN.x *= mat.normalStrength;
-                tsN.y *= mat.normalStrength;
-                const float tsLenSq = glm::dot(tsN, tsN);
-                if (tsLenSq > kZeroNormalSqEps && std::isfinite(tsLenSq)) {
-                    tsN *= core::simd::fastInvSqrt(tsLenSq);
-                    const glm::vec3 meshT = glm::vec3{hit.tangent};
-                    const glm::vec3 meshB = glm::cross(N, meshT) * hit.tangent.w;
-                    glm::vec3 perturbed = meshT * tsN.x + meshB * tsN.y + N * tsN.z;
-                    const float pLenSq = glm::dot(perturbed, perturbed);
-                    if (pLenSq > kZeroNormalSqEps && std::isfinite(pLenSq)) {
-                        perturbed *= core::simd::fastInvSqrt(pLenSq);
-                        const float dotGeom = glm::dot(perturbed, hit.geometricNormal);
-                        if (dotGeom < 0.05f) {
-                            const glm::vec3 safeRef =
-                                (glm::dot(hit.normal, hit.geometricNormal) >= 0.05f)
-                                    ? hit.normal
-                                    : hit.geometricNormal;
-                            const float refDot = glm::dot(safeRef, hit.geometricNormal);
-                            const float denom = refDot - dotGeom;
-                            const float blendA =
-                                (denom > 1e-5f) ? std::clamp((0.05f - dotGeom) / denom, 0.0f, 1.0f)
-                                                : 1.0f;
-                            perturbed = glm::mix(perturbed, safeRef, blendA);
-                            const float bLenSq = glm::dot(perturbed, perturbed);
-                            perturbed = (bLenSq > kZeroNormalSqEps)
-                                            ? (perturbed * core::simd::fastInvSqrt(bLenSq))
-                                            : safeRef;
+                if (isFiniteVec3(nTex)) {
+                    glm::vec3 tsN = nTex * 2.0f - glm::vec3{1.0f};
+                    tsN.x *= normalStrength;
+                    tsN.y *= normalStrength;
+                    // On back faces, N is negated so `meshB = cross(N, meshT) * w` flips
+                    // automatically while `meshT` keeps its front-face sign; invert tangent X so
+                    // back-face perturbed normals match `-N_front` consistently (C4-036).
+                    if (!hit.frontFace) {
+                        tsN.x = -tsN.x;
+                    }
+                    const glm::vec3 unitTsN = safeNormalize(tsN, glm::vec3{0.0f});
+                    if (glm::dot(unitTsN, unitTsN) > 0.5f) {
+                        const glm::vec3 meshT = glm::vec3{hit.tangent};
+                        const glm::vec3 meshB = glm::cross(N, meshT) * hit.tangent.w;
+                        glm::vec3 perturbed = safeNormalize(
+                            meshT * unitTsN.x + meshB * unitTsN.y + N * unitTsN.z, glm::vec3{0.0f});
+                        if (glm::dot(perturbed, perturbed) > 0.5f) {
+                            const float dotGeom = glm::dot(perturbed, hit.geometricNormal);
+                            if (dotGeom < 0.05f) {
+                                const glm::vec3 safeRef =
+                                    (glm::dot(hit.normal, hit.geometricNormal) >= 0.05f)
+                                        ? hit.normal
+                                        : hit.geometricNormal;
+                                const float refDot = glm::dot(safeRef, hit.geometricNormal);
+                                const float denom = refDot - dotGeom;
+                                const float blendA =
+                                    (denom > 1e-5f)
+                                        ? std::clamp((0.05f - dotGeom) / denom, 0.0f, 1.0f)
+                                        : 1.0f;
+                                perturbed =
+                                    safeNormalize(glm::mix(perturbed, safeRef, blendA), safeRef);
+                            }
+                            const float dotRay = glm::dot(perturbed, ray.dir);
+                            if (dotRay > -1e-4f) {
+                                const glm::vec3 viewRef = (glm::dot(hit.normal, ray.dir) < -1e-4f)
+                                                              ? hit.normal
+                                                              : hit.geometricNormal;
+                                const float refDotRay = glm::dot(viewRef, ray.dir);
+                                const float denom = dotRay - refDotRay;
+                                const float blendA =
+                                    (denom > 1e-5f)
+                                        ? std::clamp((dotRay + 1e-4f) / denom, 0.0f, 1.0f)
+                                        : 1.0f;
+                                perturbed =
+                                    safeNormalize(glm::mix(perturbed, viewRef, blendA), viewRef);
+                            }
+                            N = perturbed;
                         }
-                        const float dotRay = glm::dot(perturbed, ray.dir);
-                        if (dotRay > 0.0f) {
-                            const float refDotRay = glm::dot(hit.normal, ray.dir);
-                            const float denom = dotRay - refDotRay;
-                            const float blendA =
-                                (denom > 1e-5f) ? std::clamp(dotRay / denom, 0.0f, 1.0f) : 1.0f;
-                            perturbed = glm::mix(perturbed, hit.normal, blendA);
-                            const float bLenSq = glm::dot(perturbed, perturbed);
-                            perturbed = (bLenSq > kZeroNormalSqEps)
-                                            ? (perturbed * core::simd::fastInvSqrt(bLenSq))
-                                            : hit.normal;
-                        }
-                        N = perturbed;
                     }
                 }
             }
         }
-
-        const float effTransmission = config.enableRefractions ? mat.transmission : 0.0f;
 
         auto captureHitAov = [&]() noexcept {
             if (!aovCaptured) {
@@ -1724,20 +1946,25 @@ struct PathRenderContext {
             captureHitAov();
         }
 
-        // Build orthonormal shading tangent frame (T, B, N) and rotate by anisotropyRotationDeg.
+        // Build orthonormal shading tangent frame (T, B, N) honoring `hit.tangent.w` handedness
+        // and seamless `makeFallbackTangent(N)` (C4-014), then rotate by `anisotropyRotationDeg`.
         glm::vec3 T{};
         glm::vec3 B{};
         if (hit.hasTangent) {
-            T = glm::vec3{hit.tangent} - N * glm::dot(N, glm::vec3{hit.tangent});
-            const float tLenSq = glm::dot(T, T);
-            if (tLenSq > kZeroNormalSqEps && std::isfinite(tLenSq)) {
-                T *= core::simd::fastInvSqrt(tLenSq);
-                B = glm::cross(N, T) * hit.tangent.w;
+            const glm::vec3 projT =
+                glm::vec3{hit.tangent} - N * glm::dot(N, glm::vec3{hit.tangent});
+            const glm::vec3 unitT = safeNormalize(projT, glm::vec3{0.0f});
+            if (glm::dot(unitT, unitT) > 0.5f) {
+                T = unitT;
+                const float handedness = (hit.tangent.w < 0.0f) ? -1.0f : 1.0f;
+                B = glm::cross(N, T) * handedness;
             } else {
-                buildPixarOnb(N, T, B);
+                T = makeFallbackTangent(N);
+                B = glm::cross(N, T);
             }
         } else {
-            buildPixarOnb(N, T, B);
+            T = makeFallbackTangent(N);
+            B = glm::cross(N, T);
         }
 
         if (std::isfinite(mat.anisotropyRotationDeg) &&
@@ -1753,9 +1980,15 @@ struct PathRenderContext {
 
         const glm::vec3 woWorld = -ray.dir;
         glm::vec3 woLocal{glm::dot(woWorld, T), glm::dot(woWorld, B), glm::dot(woWorld, N)};
-        if (woLocal.z <= 1e-5f) {
-            woLocal.z = 1e-4f;
-            woLocal = core::simd::fastNormalize(woLocal);
+        if (woLocal.z < 1e-4f) {
+            constexpr float kMinWoZ = 1e-4f;
+            const float xyLenSq = woLocal.x * woLocal.x + woLocal.y * woLocal.y;
+            if (xyLenSq > 1e-12f && std::isfinite(xyLenSq)) {
+                const float scale = std::sqrt(1.0f - kMinWoZ * kMinWoZ) / std::sqrt(xyLenSq);
+                woLocal = glm::vec3{woLocal.x * scale, woLocal.y * scale, kMinWoZ};
+            } else {
+                woLocal = glm::vec3{0.0f, 0.0f, 1.0f};
+            }
         }
 
         const float regRoughness =
@@ -1763,9 +1996,9 @@ struct PathRenderContext {
         const float regCoatRoughness = (bounce > 0u)
                                            ? std::max(mat.clearcoatRoughness, pathMinRoughness)
                                            : mat.clearcoatRoughness;
-        const BsdfState bsdf =
-            buildBsdfState(baseColor, metallic, regRoughness, mat.anisotropy, mat.clearcoat,
-                           regCoatRoughness, effTransmission, mat.ior, hit.frontFace, woLocal);
+        const BsdfState bsdf = buildBsdfState(
+            baseColor, metallic, regRoughness, mat.anisotropy, mat.clearcoat, regCoatRoughness,
+            effTransmission, mat.ior, hit.frontFace, config.enableReflections, woLocal);
 
         // Self-emission on exterior/non-internal surfaces (evaluated even if albedo is black).
         if (!bsdf.isInternalGlass && std::max({emission.r, emission.g, emission.b}) > 0.0f) {
@@ -1777,9 +2010,14 @@ struct PathRenderContext {
             break;
         }
 
-        const float rayBias = kBaseRayBias * (1.0f + hit.t * 1e-3f);
+        const float hitMaxCoord = maxAbsComponent(hit.position);
+        const float posScale = std::isfinite(hitMaxCoord) ? std::max(1.0f, hitMaxCoord) : 1.0f;
+        const float rayBias = kBaseRayBias * posScale;
+        const bool isTerminalBounce = (bounce >= ctx.maxBounces);
 
-        // Next-Event Estimation (NEE) + Power-Heuristic MIS for non-delta exterior hits.
+        // Next-Event Estimation (NEE) + Power-Heuristic MIS for non-delta exterior hits
+        // (at terminal vertex `bounce == maxBounces`, MIS weight is 1.0 because no BSDF
+        // continuation ray will be traced, C4-004 / C4-005).
         if (!bsdf.isInternalGlass && config.enableNextEventEstimation && bsdf.hasNonDeltaLobe) {
             glm::vec3 direct{0.0f};
 
@@ -1787,17 +2025,23 @@ struct PathRenderContext {
                 const size_t lightCount = snapshot.compiledLights.size();
                 if (lightCount <= kDirectLightLoopCutoff) {
                     for (size_t i = 0; i < lightCount; ++i) {
-                        direct += evalDirectLightSample(ctx, hit, bsdf, T, B, N, woLocal,
-                                                        snapshot.compiledLights[i], 1.0f, rayBias,
-                                                        rng, rayCount);
+                        const glm::vec3 c =
+                            evalDirectLightSample(ctx, hit, bsdf, T, B, N, woLocal, i, 1.0f,
+                                                  rayBias, isTerminalBounce, rng, rayCount);
+                        if (isFiniteVec3(c)) {
+                            direct += glm::max(c, glm::vec3{0.0f});
+                        }
                     }
                 } else {
                     const size_t picked = std::min(
                         static_cast<size_t>(rng.nextFloat() * static_cast<float>(lightCount)),
                         lightCount - 1u);
-                    direct += evalDirectLightSample(ctx, hit, bsdf, T, B, N, woLocal,
-                                                    snapshot.compiledLights[picked],
-                                                    ctx.lightSelectPdf, rayBias, rng, rayCount);
+                    const glm::vec3 c = evalDirectLightSample(ctx, hit, bsdf, T, B, N, woLocal,
+                                                              picked, ctx.lightSelectPdf, rayBias,
+                                                              isTerminalBounce, rng, rayCount);
+                    if (isFiniteVec3(c)) {
+                        direct += glm::max(c, glm::vec3{0.0f});
+                    }
                 }
             }
 
@@ -1812,20 +2056,34 @@ struct PathRenderContext {
                     if (wiLocal.z > 1e-6f) {
                         const glm::vec3 f = evalBsdf(bsdf, woLocal, wiLocal);
                         if (std::max({f.r, f.g, f.b}) > 1e-8f) {
-                            const bool occluded =
-                                config.enableShadows &&
-                                traceShadowOccluded(
-                                    snapshot,
-                                    core::Ray{hit.position + hit.geometricNormal * rayBias,
-                                              wiWorld},
-                                    rayBias, std::numeric_limits<float>::infinity(), config.useBvh,
-                                    rayCount);
+                            bool occluded = false;
+                            if (config.enableShadows) {
+                                const core::Ray shadowRay{
+                                    hit.position + hit.geometricNormal * rayBias, wiWorld};
+                                occluded =
+                                    traceShadowOccluded(snapshot, shadowRay, kBiasedRayTMin,
+                                                        std::numeric_limits<float>::infinity(),
+                                                        config.useBvh, rayCount);
+                                if (!occluded && !areaLights.empty()) {
+                                    occluded = intersectAreaLights(
+                                                   snapshot, areaLights, shadowRay, kBiasedRayTMin,
+                                                   std::numeric_limits<float>::infinity())
+                                                   .hit;
+                                }
+                            }
                             if (!occluded) {
                                 const glm::vec3 envRad =
                                     sampleEnvironmentRadiance(snapshot, config, wiWorld);
-                                const float pBsdf = pdfBsdf(bsdf, woLocal, wiLocal);
-                                const float wMis = misPowerHeuristic(envPdf, pBsdf);
-                                direct += f * envRad * ((wiLocal.z / envPdf) * wMis);
+                                const float wMis =
+                                    (isTerminalBounce || !config.enableShadows)
+                                        ? 1.0f
+                                        : misPowerHeuristic(envPdf,
+                                                            pdfBsdf(bsdf, woLocal, wiLocal));
+                                const glm::vec3 envContrib =
+                                    f * envRad * ((wiLocal.z / envPdf) * wMis);
+                                if (isFiniteVec3(envContrib)) {
+                                    direct += glm::max(envContrib, glm::vec3{0.0f});
+                                }
                             }
                         }
                     }
@@ -1835,7 +2093,7 @@ struct PathRenderContext {
             addRadiance(throughput * direct, bounce);
         }
 
-        if (bounce >= ctx.maxBounces) {
+        if (isTerminalBounce) {
             captureHitAov();
             break;
         }
@@ -1847,8 +2105,8 @@ struct PathRenderContext {
             break;
         }
 
-        const glm::vec3 wiWorld = core::simd::fastNormalize(
-            T * sample.wiLocal.x + B * sample.wiLocal.y + N * sample.wiLocal.z);
+        const glm::vec3 wiWorld =
+            safeNormalize(T * sample.wiLocal.x + B * sample.wiLocal.y + N * sample.wiLocal.z, N);
         const float dotGeom = glm::dot(wiWorld, hit.geometricNormal);
         if (sample.isTransmission) {
             if (dotGeom >= 0.0f) {
@@ -1863,7 +2121,7 @@ struct PathRenderContext {
         }
 
         throughput *= sample.weight;
-        if (!isFiniteRgb(throughput)) {
+        if (!isFiniteVec3(throughput)) {
             captureHitAov();
             break;
         }
@@ -1883,27 +2141,61 @@ struct PathRenderContext {
             throughput /= pSurvive;
         }
 
+        // Track dielectric absorption medium entry/exit across refractions (C4-024).
+        if (sample.isTransmission) {
+            if (hit.frontFace) {
+                inMedium = true;
+                mediumColor = mat.volumeAttenuationColor;
+                mediumDist = mat.volumeAttenuationDistance;
+            } else {
+                inMedium = false;
+                mediumColor = glm::vec3{1.0f};
+                mediumDist = 0.0f;
+            }
+        } else if (!inMedium && isInternalExit) {
+            // Camera started inside glass and hit internal reflection/TIR: continue tracking
+            // medium.
+            inMedium = true;
+            mediumColor = mat.volumeAttenuationColor;
+            mediumDist = mat.volumeAttenuationDistance;
+        }
+
         const glm::vec3 nextOrigin = sample.isTransmission
                                          ? (hit.position - hit.geometricNormal * rayBias)
                                          : (hit.position + hit.geometricNormal * rayBias);
         ray = core::Ray{nextOrigin, wiWorld};
         prevWasDelta = sample.isDelta;
         prevBsdfPdf = sample.pdf;
-        if (!sample.isDelta) {
+
+        // Only apply roughness regularization after a rough bounce (`alpha > 0.15f`), never after
+        // smooth mirrors, clearcoat, or glass bounces (`alpha <= 0.15f`) (C4-006).
+        if (sample.sampledAlpha > 0.15f) {
+            const float bounceRough = std::sqrt(std::clamp(sample.sampledAlpha, 0.0f, 1.0f));
             pathMinRoughness =
-                std::max(pathMinRoughness, std::clamp(regRoughness * 0.70f, 0.30f, 0.65f));
+                std::max(pathMinRoughness, std::clamp(bounceRough * 0.70f, 0.30f, 0.65f));
         }
     }
 
-    if (hitPrimaryGeometry && config.enableFog && std::isfinite(config.fogDensity) &&
-        config.fogDensity > 0.0f) {
-        float fogDist = primaryHitT;
+    const float safeFogDensity =
+        (std::isfinite(config.fogDensity) && config.fogDensity > 0.0f) ? config.fogDensity : 0.0f;
+    if (hitPrimaryFog && config.enableFog && safeFogDensity > 0.0f) {
+        float fogDist = std::isfinite(primaryHitT) ? std::max(0.0f, primaryHitT) : 0.0f;
         if (snapshot.camera.projection == scene::ProjectionType::Orthographic) {
-            fogDist = std::max(0.0f, primaryHitT + snapshot.camera.orthoNear);
+            const float safeOrthoNear =
+                std::isfinite(snapshot.camera.orthoNear) ? snapshot.camera.orthoNear : -500.0f;
+            if (safeOrthoNear < 0.0f) {
+                const float adjusted = fogDist + safeOrthoNear;
+                fogDist = std::isfinite(adjusted) ? std::max(0.0f, adjusted) : 0.0f;
+            }
         }
+        const float fogArg = safeFogDensity * fogDist;
+        const float expVal =
+            std::isfinite(fogArg) ? core::simd::fastExpNeg(std::max(fogArg, 0.0f)) : 0.0f;
         const float fogFactor =
-            std::clamp(1.0f - core::simd::fastExpNeg(config.fogDensity * fogDist), 0.0f, 1.0f);
-        radiance = glm::mix(radiance, glm::max(config.fogColor, glm::vec3{0.0f}), fogFactor);
+            std::isfinite(expVal) ? std::clamp(1.0f - expVal, 0.0f, 1.0f) : 1.0f;
+        const glm::vec3 safeFogColor =
+            sanitizeNonNegVec3(config.fogColor, glm::vec3{0.10f, 0.12f, 0.16f});
+        radiance = glm::mix(radiance, safeFogColor, fogFactor);
     }
 
     return sanitizeRgb(radiance);
@@ -1943,6 +2235,12 @@ PathTracerCpuEngine::~PathTracerCpuEngine() {
     wait();
 }
 
+void PathTracerCpuEngine::joinCoordinatorLocked() {
+    if (m_coordinatorThread.joinable()) {
+        m_coordinatorThread.join();
+    }
+}
+
 core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot,
                                                     const RenderConfig& config,
                                                     scene::Framebuffer& targetFramebuffer) {
@@ -1962,20 +2260,36 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
 
     const uint64_t pixelCount64 =
         static_cast<uint64_t>(config.width) * static_cast<uint64_t>(config.height);
-    // Estimate Framebuffer (16 B/px) + float3 accumulation buffer (12 B/px) = 28 B/px.
-    // When denoising is enabled, add engine AOV + variance moment accumulators (32 B/px) +
-    // Framebuffer AOV + variance storage (28 B/px) = +60 B/px (88 B/px total).
-    const uint64_t estimatedBytesPerPixel = config.enableDenoise ? 88ULL : 28ULL;
-    if (pixelCount64 * estimatedBytesPerPixel > kMaxRenderMemoryBytes) {
+    // Estimate peak memory (C4-010):
+    // - Without denoise: Framebuffer (16 B/px) + float3 accumulation (12 B/px) = 28 B/px.
+    // - With denoise: engine accumulators are freed via `.swap` before denoising, so peak RAM
+    //   occurs inside `applyEdgePreservingDenoise`: Framebuffer linear/RGBA8/AOV/variance
+    //   (44 B/px) + denoiser snapshot/guide/ping-pong/variance buffers (113 B/px) = 157 B/px.
+    const uint64_t estimatedBytesPerPixel = config.enableDenoise ? 157ULL : 28ULL;
+    const uint32_t clampedTileSize = std::clamp(config.tileSize, kMinTileSize, kMaxTileSize);
+    const uint32_t tilesX = 1u + (config.width - 1u) / clampedTileSize;
+    const uint32_t tilesY = 1u + (config.height - 1u) / clampedTileSize;
+    const uint64_t totalTiles64 = static_cast<uint64_t>(tilesX) * static_cast<uint64_t>(tilesY);
+    const uint64_t tileListBytes = mulSatU64(totalTiles64, sizeof(TileRect));
+    const uint64_t estimatedBytes =
+        addSatU64(mulSatU64(pixelCount64, estimatedBytesPerPixel), tileListBytes);
+    if (estimatedBytes > kMaxRenderMemoryBytes) {
         return core::Result<void>::err(
             "Cannot start render: resolution exceeds 8 GiB memory budget.");
     }
 
-    bool expected = false;
-    if (!m_running.compare_exchange_strong(expected, true, std::memory_order_acq_rel,
-                                           std::memory_order_acquire)) {
+    std::scoped_lock lifecycleLock(m_lifecycleMutex);
+    if (m_running.load(std::memory_order_acquire)) {
         return core::Result<void>::err("Cannot start render: a render is already in progress.");
     }
+
+    // Join any previously finished coordinator thread safely under `m_lifecycleMutex` (C4-042).
+    joinCoordinatorLocked();
+
+    // Clear cancellation flag under lock BEFORE marking running / spawning coordinator so a
+    // concurrent `cancel()` arriving after startup begins can never be clobbered (C4-029).
+    m_cancelRequested.store(false, std::memory_order_release);
+    m_running.store(true, std::memory_order_release);
 
     // Release `m_running` if setup fails before the coordinator thread assumes ownership.
     bool threadLaunched = false;
@@ -1989,21 +2303,10 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
         }
     } rollback{m_running, threadLaunched};
 
-    // Join any previously finished coordinator thread before starting a new render.
-    wait();
-
     try {
         const auto renderBeginTime = std::chrono::steady_clock::now();
 
-        targetFramebuffer.resizeAndClear(config.width, config.height, config.backgroundColor,
-                                         config.exposure, config.acesToneMap);
-        targetFramebuffer.clearAuxBuffers();
-
-        const uint32_t clampedTileSize = std::clamp(config.tileSize, kMinTileSize, kMaxTileSize);
-        const uint32_t tilesX = 1u + (config.width - 1u) / clampedTileSize;
-        const uint32_t tilesY = 1u + (config.height - 1u) / clampedTileSize;
         const uint32_t tilesPerPass = tilesX * tilesY;
-
         std::vector<TileRect> tiles;
         tiles.reserve(static_cast<size_t>(tilesPerPass));
         for (uint32_t ty = 0u; ty < tilesY; ++ty) {
@@ -2050,11 +2353,18 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
             weightBySamples ? static_cast<uint32_t>(weightedUnits64)
                             : static_cast<uint32_t>(batches.size()) * tilesPerPass;
 
+        const glm::vec3 safeBackground =
+            sanitizeNonNegVec3(config.backgroundColor, glm::vec3{0.08f, 0.09f, 0.11f});
+        const float safeExposure =
+            (std::isfinite(config.exposure) && config.exposure > 0.0f) ? config.exposure : 1.0f;
+        targetFramebuffer.resizeAndClear(config.width, config.height, safeBackground, safeExposure,
+                                         config.acesToneMap);
+        targetFramebuffer.clearAuxBuffers();
+
         const auto setupEndTime = std::chrono::steady_clock::now();
         const double setupMs =
             std::chrono::duration<double, std::milli>(setupEndTime - renderBeginTime).count();
 
-        m_cancelRequested.store(false, std::memory_order_release);
         m_tilesCompleted.store(0u, std::memory_order_relaxed);
         m_raysCast.store(0u, std::memory_order_relaxed);
         m_samplesEvaluated.store(0u, std::memory_order_relaxed);
@@ -2065,12 +2375,14 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
             m_progress.state = RenderState::Running;
             m_progress.tilesTotal = totalProgressUnits;
             m_progress.setupTimeMs = setupMs;
+            m_startTime = renderBeginTime;
+            m_staticErrorMessage = nullptr;
         }
 
         scene::Framebuffer* framebufferPtr = &targetFramebuffer;
         m_coordinatorThread = std::thread([this, snap = std::move(snapshot), cfg = config,
                                            framebufferPtr, tileList = std::move(tiles),
-                                           batchList = std::move(batches), clampedSpp,
+                                           batchList = std::move(batches), clampedSpp, safeExposure,
                                            renderBeginTime]() mutable {
             struct CoordinatorExitGuard {
                 PathTracerCpuEngine* self;
@@ -2121,7 +2433,7 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                 ctx.areaLightIndices = &areaLightIndices;
                 ctx.spp = clampedSpp;
                 ctx.maxBounces = std::min(cfg.pathTracerBounces, kHardMaxBounces);
-                ctx.rrDepth = cfg.russianRouletteDepth;
+                ctx.rrDepth = std::clamp(cfg.russianRouletteDepth, 1u, kHardMaxBounces);
                 ctx.fireflyClamp = (std::isfinite(cfg.fireflyClamp) && cfg.fireflyClamp > 0.0f)
                                        ? cfg.fireflyClamp
                                        : 0.0f;
@@ -2188,7 +2500,7 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                 std::vector<glm::vec3> accum(totalPixels, glm::vec3{0.0f});
                 std::vector<glm::vec3> accAlbedo;
                 std::vector<glm::vec3> accNormal;
-                std::vector<glm::vec2> accMoments;
+                std::vector<glm::vec2> accMoments; // Online Welford (meanY, m2Y) (C4-022)
                 if (cfg.enableDenoise) {
                     accAlbedo.assign(totalPixels, glm::vec3{0.0f});
                     accNormal.assign(totalPixels, glm::vec3{0.0f});
@@ -2196,9 +2508,11 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                 }
 
                 const uint32_t tileCount = static_cast<uint32_t>(tileList.size());
-                const uint32_t hwThreads = std::max(1u, std::thread::hardware_concurrency());
-                const uint32_t requestedThreads =
-                    (cfg.threadCount > 0u) ? cfg.threadCount : hwThreads;
+                const uint32_t hwThreads =
+                    std::clamp(std::thread::hardware_concurrency(), 1u, kMaxRenderThreads);
+                const uint32_t requestedThreads = (cfg.threadCount > 0u)
+                                                      ? std::min(cfg.threadCount, kMaxRenderThreads)
+                                                      : hwThreads;
                 const uint32_t numThreads =
                     std::max(1u, std::min<uint32_t>(requestedThreads, tileCount));
 
@@ -2217,7 +2531,10 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                     [[maybe_unused]] std::vector<float> tileVariance;
                     const uint32_t samplesSoFar = batch.sampleEnd;
                     const float invSamplesSoFar = 1.0f / static_cast<float>(samplesSoFar);
-                    const bool singleCenterRay = (ctx.spp == 1u && !ctx.dofActive);
+                    // Align 1-SPP pixel center sampling with Metal even when DoF is active
+                    // (C4-041), while still computing lens shift state when `ctx.dofActive`.
+                    const bool centerSubpixel = (ctx.spp == 1u);
+                    const bool needPixelState = (!centerSubpixel || ctx.dofActive);
 
                     while (!m_cancelRequested.load(std::memory_order_acquire)) {
                         const uint32_t tileIdx = nextTile.fetch_add(1u, std::memory_order_relaxed);
@@ -2258,15 +2575,15 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                                 }
                                 const uint32_t px = tile.x0 + tx;
                                 const PerPixelSampleState pixelState =
-                                    singleCenterRay ? PerPixelSampleState{}
-                                                    : makePerPixelSampleState(
-                                                          px, py, ctx.samplerGrid, ctx.dofActive);
+                                    needPixelState ? makePerPixelSampleState(
+                                                         px, py, ctx.samplerGrid, ctx.dofActive)
+                                                   : PerPixelSampleState{};
 
                                 const size_t fbIdx = accumRow + px;
                                 glm::vec3& accPixel = accum[fbIdx];
                                 for (uint32_t s = batch.sampleStart; s < batch.sampleEnd; ++s) {
                                     const glm::vec2 sub =
-                                        singleCenterRay
+                                        centerSubpixel
                                             ? glm::vec2{0.5f, 0.5f}
                                             : generatePixelSample(cfg.samplePattern, px, py, s,
                                                                   ctx.samplerGrid, pixelState);
@@ -2287,17 +2604,32 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                                         PrimaryAov sampleAov{};
                                         const glm::vec3 sampleRad =
                                             tracePath(ctx, primary, rng, tileRays, &sampleAov);
-                                        accPixel += sampleRad;
-                                        accAlbedo[fbIdx] += sampleAov.albedo;
-                                        accNormal[fbIdx] += sampleAov.normal;
-                                        const float lum = 0.2126f * sampleRad.r +
-                                                          0.7152f * sampleRad.g +
-                                                          0.0722f * sampleRad.b;
+                                        const glm::vec3 finiteRad =
+                                            isFiniteVec3(sampleRad) ? sampleRad : glm::vec3{0.0f};
+                                        accPixel += finiteRad;
+                                        if (isFiniteVec3(sampleAov.albedo)) {
+                                            accAlbedo[fbIdx] += sampleAov.albedo;
+                                        }
+                                        if (isFiniteVec3(sampleAov.normal)) {
+                                            accNormal[fbIdx] += sampleAov.normal;
+                                        }
+                                        // Online Welford update for perceptual luminance variance
+                                        // `(meanY, m2Y)` (C4-022).
+                                        const float lum =
+                                            std::max(0.0f, rec709Luminance(finiteRad));
                                         const float yPerceptual = std::sqrt(lum / (1.0f + lum));
-                                        accMoments[fbIdx].x += yPerceptual;
-                                        accMoments[fbIdx].y += yPerceptual * yPerceptual;
+                                        const float n = static_cast<float>(s + 1u);
+                                        glm::vec2& mom = accMoments[fbIdx];
+                                        const float delta = yPerceptual - mom.x;
+                                        mom.x += delta / n;
+                                        const float delta2 = yPerceptual - mom.x;
+                                        mom.y += delta * delta2;
                                     } else {
-                                        accPixel += tracePath(ctx, primary, rng, tileRays, nullptr);
+                                        const glm::vec3 sampleRad =
+                                            tracePath(ctx, primary, rng, tileRays, nullptr);
+                                        if (isFiniteVec3(sampleRad)) {
+                                            accPixel += sampleRad;
+                                        }
                                     }
                                     ++tileSamples;
                                 }
@@ -2309,14 +2641,16 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                                     const float nLenSq = glm::dot(avgN, avgN);
                                     tileNormal[tileRow + tx] =
                                         (nLenSq > 1e-6f && std::isfinite(nLenSq))
-                                            ? (avgN * core::simd::fastInvSqrt(nLenSq))
+                                            ? (avgN / std::sqrt(nLenSq))
                                             : glm::vec3{0.0f};
                                     if (samplesSoFar >= 2u) {
-                                        const float meanY = accMoments[fbIdx].x * invSamplesSoFar;
-                                        const float meanY2 = accMoments[fbIdx].y * invSamplesSoFar;
-                                        const float sampleVar =
-                                            std::max(0.0f, meanY2 - meanY * meanY);
-                                        tileVariance[tileRow + tx] = sampleVar * invSamplesSoFar;
+                                        const double nD = static_cast<double>(samplesSoFar);
+                                        const double meanVar = static_cast<double>(std::max(
+                                                                   0.0f, accMoments[fbIdx].y)) /
+                                                               (nD * (nD - 1.0));
+                                        tileVariance[tileRow + tx] =
+                                            std::isfinite(meanVar) ? static_cast<float>(meanVar)
+                                                                   : 0.0f;
                                     } else {
                                         tileVariance[tileRow + tx] = -1.0f;
                                     }
@@ -2330,20 +2664,21 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                             }
                         }
 
-                        m_raysCast.fetch_add(tileRays, std::memory_order_release);
-                        m_samplesEvaluated.fetch_add(tileSamples, std::memory_order_release);
-                        if (tilePixels > 0u) {
-                            m_pixelsCompleted.fetch_add(tilePixels, std::memory_order_release);
-                        }
+                        // Do not commit partial counters for cancelled/aborted tiles (C4-041).
                         if (aborted) {
                             break;
                         }
 
                         framebufferPtr->writeTile(tile.x0, tile.y0, tile.width, tile.height,
-                                                  tileLinear, cfg.exposure, cfg.acesToneMap);
+                                                  tileLinear, safeExposure, cfg.acesToneMap);
                         if constexpr (kWriteAux) {
                             framebufferPtr->writeAuxTile(tile.x0, tile.y0, tile.width, tile.height,
                                                          tileAlbedo, tileNormal, tileVariance);
+                        }
+                        m_raysCast.fetch_add(tileRays, std::memory_order_release);
+                        m_samplesEvaluated.fetch_add(tileSamples, std::memory_order_release);
+                        if (tilePixels > 0u) {
+                            m_pixelsCompleted.fetch_add(tilePixels, std::memory_order_release);
                         }
                         m_tilesCompleted.fetch_add(batch.progressWeight, std::memory_order_release);
                     }
@@ -2385,18 +2720,27 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                     bool stopWorkers = false;
                     PassBatch currentBatch{};
                     std::string workerError;
+                    const char* workerStaticError = nullptr;
 
                     const uint32_t helperCount = numThreads - 1u;
                     std::vector<std::thread> helpers;
                     helpers.reserve(helperCount);
 
                     struct WorkerJoinGuard {
+                        std::atomic<bool>& cancelFlag;
                         std::mutex& mtx;
                         std::condition_variable& startCv;
                         uint32_t& gen;
                         bool& stop;
                         std::vector<std::thread>& threads;
+                        bool completedNormally = false;
                         ~WorkerJoinGuard() noexcept {
+                            // If unwinding due to a coordinator exception, cancel running workers
+                            // BEFORE joining so shutdown never blocks waiting on active tiles
+                            // (C4-032).
+                            if (!completedNormally) {
+                                cancelFlag.store(true, std::memory_order_release);
+                            }
                             {
                                 std::scoped_lock lock(mtx);
                                 stop = true;
@@ -2409,7 +2753,8 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                                 }
                             }
                         }
-                    } joinGuard{passMutex, cvStart, generation, stopWorkers, helpers};
+                    } joinGuard{m_cancelRequested, passMutex, cvStart, generation,
+                                stopWorkers,       helpers,   false};
 
                     for (uint32_t w = 0u; w < helperCount; ++w) {
                         helpers.emplace_back([&]() {
@@ -2429,22 +2774,32 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                                 }
                                 try {
                                     runPassTiles(batch);
+                                } catch (const std::bad_alloc&) {
+                                    // Allocation-free OOM reporting (C4-042).
+                                    m_cancelRequested.store(true, std::memory_order_release);
+                                    std::scoped_lock lock(passMutex);
+                                    if (workerStaticError == nullptr && workerError.empty()) {
+                                        workerStaticError =
+                                            "Path tracer worker failed: out of memory.";
+                                    }
                                 } catch (const std::exception& ex) {
-                                    {
-                                        std::scoped_lock lock(passMutex);
-                                        if (workerError.empty()) {
+                                    m_cancelRequested.store(true, std::memory_order_release);
+                                    std::scoped_lock lock(passMutex);
+                                    if (workerStaticError == nullptr && workerError.empty()) {
+                                        try {
                                             workerError = ex.what();
+                                        } catch (...) {
+                                            workerStaticError =
+                                                "Path tracer worker failed: out of memory.";
                                         }
                                     }
-                                    m_cancelRequested.store(true, std::memory_order_release);
                                 } catch (...) {
-                                    {
-                                        std::scoped_lock lock(passMutex);
-                                        if (workerError.empty()) {
-                                            workerError = "Unknown worker error";
-                                        }
-                                    }
                                     m_cancelRequested.store(true, std::memory_order_release);
+                                    std::scoped_lock lock(passMutex);
+                                    if (workerStaticError == nullptr && workerError.empty()) {
+                                        workerStaticError =
+                                            "Path tracer worker failed with unknown exception.";
+                                    }
                                 }
                                 {
                                     std::scoped_lock lock(passMutex);
@@ -2477,11 +2832,23 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                             cvDone.wait(lock, [&]() { return activeWorkers == 0u; });
                         }
 
-                        if (!workerError.empty()) {
+                        if (workerStaticError != nullptr || !workerError.empty()) {
                             std::scoped_lock lock(m_stateMutex);
                             m_progress.state = RenderState::Failed;
-                            m_progress.errorMessage =
-                                std::string{"Path tracer worker failed: "} + workerError;
+                            if (workerStaticError != nullptr) {
+                                m_progress.errorMessage.clear();
+                                m_staticErrorMessage = workerStaticError;
+                            } else {
+                                try {
+                                    m_progress.errorMessage =
+                                        std::string{"Path tracer worker failed: "} + workerError;
+                                    m_staticErrorMessage = nullptr;
+                                } catch (...) {
+                                    m_progress.errorMessage.clear();
+                                    m_staticErrorMessage =
+                                        "Path tracer worker failed: out of memory.";
+                                }
+                            }
                             break;
                         }
 
@@ -2492,15 +2859,21 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                         std::scoped_lock lock(m_stateMutex);
                         m_progress.elapsedMs = elapsed;
                     }
+
+                    joinGuard.completedNormally = true;
                 }
 
-                // Release path accumulation buffers before denoising so peak RAM stays minimal.
-                accum = {};
-                accAlbedo = {};
-                accNormal = {};
-                accMoments = {};
+                // Release path accumulation & auxiliary buffers back to the OS BEFORE denoising
+                // using `.swap(...)` (note: `vec = {}` retains capacity on libc++) (C4-010).
+                std::vector<glm::vec3>{}.swap(accum);
+                std::vector<glm::vec3>{}.swap(accAlbedo);
+                std::vector<glm::vec3>{}.swap(accNormal);
+                std::vector<glm::vec2>{}.swap(accMoments);
+                std::vector<TileRect>{}.swap(tileList);
+                std::vector<uint32_t>{}.swap(ctx.samplerGrid.progressiveCells);
 
-                // Optional edge-preserving À-Trous / bilateral denoise pass on completion.
+                // Optional edge-preserving À-Trous / bilateral denoise pass on completion
+                // (immediately cancellable via `&m_cancelRequested`, C4-029).
                 if (!m_cancelRequested.load(std::memory_order_acquire) && cfg.enableDenoise) {
                     bool failed = false;
                     {
@@ -2512,31 +2885,81 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                     }
                     if (!failed) {
                         framebufferPtr->applyEdgePreservingDenoise(
-                            cfg.exposure, cfg.acesToneMap, cfg.denoisePasses, cfg.denoiseStrength);
+                            safeExposure, cfg.acesToneMap, cfg.denoisePasses, cfg.denoiseStrength,
+                            &m_cancelRequested);
                         std::scoped_lock lock(m_stateMutex);
                         m_progress.finalizing = false;
                     }
                 }
+            } catch (const std::bad_alloc&) {
+                // Allocation-free OOM error reporting (C4-042).
+                m_cancelRequested.store(true, std::memory_order_release);
+                std::scoped_lock lock(m_stateMutex);
+                m_progress.state = RenderState::Failed;
+                m_progress.errorMessage.clear();
+                m_staticErrorMessage = "Path tracer failed: out of memory.";
             } catch (const std::exception& ex) {
+                m_cancelRequested.store(true, std::memory_order_release);
                 std::scoped_lock lock(m_stateMutex);
                 m_progress.state = RenderState::Failed;
-                m_progress.errorMessage = std::string{"Path tracer failed: "} + ex.what();
+                try {
+                    m_progress.errorMessage = std::string{"Path tracer failed: "} + ex.what();
+                    m_staticErrorMessage = nullptr;
+                } catch (...) {
+                    m_progress.errorMessage.clear();
+                    m_staticErrorMessage = "Path tracer failed: out of memory.";
+                }
             } catch (...) {
+                m_cancelRequested.store(true, std::memory_order_release);
                 std::scoped_lock lock(m_stateMutex);
                 m_progress.state = RenderState::Failed;
-                m_progress.errorMessage = "Path tracer failed with unknown exception.";
+                m_progress.errorMessage.clear();
+                m_staticErrorMessage = "Path tracer failed with unknown exception.";
             }
         });
 
         threadLaunched = true;
-    } catch (const std::exception& ex) {
-        std::string errMsg = std::string{"Failed to start path tracer render: "} + ex.what();
+    } catch (const std::bad_alloc&) {
         {
             std::scoped_lock lock(m_stateMutex);
             m_progress.state = RenderState::Failed;
-            m_progress.errorMessage = errMsg;
+            m_progress.errorMessage.clear();
+            m_staticErrorMessage = "Failed to start path tracer render: out of memory.";
+        }
+        return core::Result<void>::err("Failed to start path tracer render: out of memory.");
+    } catch (const std::exception& ex) {
+        std::string errMsg;
+        try {
+            errMsg = std::string{"Failed to start path tracer render: "} + ex.what();
+        } catch (...) {
+            {
+                std::scoped_lock lock(m_stateMutex);
+                m_progress.state = RenderState::Failed;
+                m_progress.errorMessage.clear();
+                m_staticErrorMessage = "Failed to start path tracer render: out of memory.";
+            }
+            return core::Result<void>::err("Failed to start path tracer render: out of memory.");
+        }
+        {
+            std::scoped_lock lock(m_stateMutex);
+            m_progress.state = RenderState::Failed;
+            m_staticErrorMessage = nullptr;
+            try {
+                m_progress.errorMessage = errMsg;
+            } catch (...) {
+                m_progress.errorMessage.clear();
+                m_staticErrorMessage = "Failed to start path tracer render: out of memory.";
+            }
         }
         return core::Result<void>::err(std::move(errMsg));
+    } catch (...) {
+        {
+            std::scoped_lock lock(m_stateMutex);
+            m_progress.state = RenderState::Failed;
+            m_progress.errorMessage.clear();
+            m_staticErrorMessage = "Failed to start path tracer render: unknown error.";
+        }
+        return core::Result<void>::err("Failed to start path tracer render: unknown error.");
     }
 
     return core::Result<void>::ok();
@@ -2547,15 +2970,23 @@ void PathTracerCpuEngine::cancel() noexcept {
 }
 
 void PathTracerCpuEngine::wait() {
-    if (m_coordinatorThread.joinable()) {
-        m_coordinatorThread.join();
-    }
+    std::scoped_lock lifecycleLock(m_lifecycleMutex);
+    joinCoordinatorLocked();
 }
 
 RenderProgress PathTracerCpuEngine::progress() const {
     RenderProgress out;
-    std::scoped_lock lock(m_stateMutex);
-    out = m_progress;
+    {
+        std::scoped_lock lock(m_stateMutex);
+        out = m_progress;
+        if (m_staticErrorMessage != nullptr && out.errorMessage.empty()) {
+            out.errorMessage = m_staticErrorMessage;
+        }
+        if (out.state == RenderState::Running) {
+            const auto now = std::chrono::steady_clock::now();
+            out.elapsedMs = std::chrono::duration<double, std::milli>(now - m_startTime).count();
+        }
+    }
     out.tilesCompleted = m_tilesCompleted.load(std::memory_order_acquire);
     out.raysCast = m_raysCast.load(std::memory_order_acquire);
     out.samplesEvaluated = m_samplesEvaluated.load(std::memory_order_acquire);

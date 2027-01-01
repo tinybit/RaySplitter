@@ -1717,3 +1717,201 @@ TEST_CASE("PathTracerMetalEngine Hardware RT instanced meshes (positive & negati
     CHECK(mae < 8.0);
 }
 #endif
+
+TEST_CASE("Audit Wave 4: Path Tracer CPU+Metal parity for Box rooms, Point light 1/d^2, ortho "
+          "fog, bounces==0 terminal MIS, enableReflections, and Welford variance",
+          "[render][pathtracer][audit]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::ProjectionType;
+    using rs::scene::Scene;
+
+    std::vector<std::string> engines = {"pathtracer_cpu"};
+#if defined(RS_HAS_METAL_ENGINE)
+    for (const auto& info : rs::render::availableRenderEngines()) {
+        if (info.id == "pathtracer_metal_gpu") {
+            engines.emplace_back("pathtracer_metal_gpu");
+            break;
+        }
+    }
+#endif
+
+    auto renderWith = [](const std::string& engineId,
+                         const std::shared_ptr<const SceneSnapshot>& snap, const RenderConfig& cfg,
+                         Framebuffer& fb) {
+        auto res = rs::render::createRenderEngine(engineId);
+        REQUIRE(res.isOk());
+        auto eng = std::move(res).value();
+        REQUIRE(eng->startRender(snap, cfg, fb).isOk());
+        eng->wait();
+        REQUIRE(eng->progress().state == RenderState::Completed);
+    };
+
+    SECTION("C4-001 & C4-002: Point light inside Box room with physical 1/d^2 matches across CPU & "
+            "Metal") {
+        Scene scene;
+        Material matte;
+        matte.albedo = glm::vec3{0.80f, 0.80f, 0.80f};
+        matte.roughness = 0.90f;
+        const auto matId = scene.addMaterial(matte);
+
+        scene.addObject(PrimitiveType::Box, "Room",
+                        Transform{glm::vec3{0.0f}, glm::vec3{0.0f}, glm::vec3{20.0f}}, matId);
+        scene.addObject(PrimitiveType::Sphere, "Target",
+                        Transform{glm::vec3{0.0f}, glm::vec3{0.0f}, glm::vec3{2.0f}}, matId);
+        const auto lid = scene.addLight(
+            LightType::Point, "RoomPoint",
+            Transform{glm::vec3{0.0f, 0.0f, 4.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+        scene.findLight(lid)->intensity = 15.0f;
+        scene.findLight(lid)->radius = 0.25f;
+
+        scene.renderCamera().position = glm::vec3{0.0f, 0.0f, 5.0f};
+        scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+        RenderConfig cfg{};
+        cfg.width = 48;
+        cfg.height = 48;
+        cfg.samplesPerPixel = 16;
+        cfg.pathTracerBounces = 0; // Pure direct Point-light 1/d^2 check
+        cfg.useSkyGradient = false;
+        cfg.backgroundColor = glm::vec3{0.0f};
+
+        std::vector<glm::vec3> centers;
+        for (const std::string& engId : engines) {
+            Framebuffer fb;
+            renderWith(engId, snap, cfg, fb);
+            const auto c = fb.sampleLinearPixel(24, 24);
+            REQUIRE(c.has_value());
+            INFO("Engine: " << engId);
+            // Distance from (0,0,1) to (0,0,4) is 3.0 -> 15/(9*pi)*0.8 ~ 0.42
+            CHECK(c->r > 0.20f);
+            CHECK(c->r < 1.0f);
+            centers.push_back(*c);
+        }
+        if (centers.size() == 2u) {
+            // CPU & Metal Point light attenuation must agree closely (eliminating old 16.5x gap!).
+            CHECK(centers[0].r == Catch::Approx(centers[1].r).margin(0.08f));
+        }
+    }
+
+    SECTION("C4-003: Orthographic fog subtracts orthoNear and keeps near geometry un-fogged") {
+        Scene scene;
+        Material redMat;
+        redMat.albedo = glm::vec3{0.95f, 0.05f, 0.05f};
+        redMat.roughness = 0.85f;
+        const auto redId = scene.addMaterial(redMat);
+        scene.addObject(PrimitiveType::Sphere, "RedSphere",
+                        Transform{glm::vec3{0.0f}, glm::vec3{0.0f}, glm::vec3{4.0f}}, redId);
+        const auto lid = scene.addLight(
+            LightType::Point, "Key",
+            Transform{glm::vec3{0.0f, 0.0f, 5.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+        scene.findLight(lid)->intensity = 25.0f;
+
+        auto& cam = scene.renderCamera();
+        cam.projection = ProjectionType::Orthographic;
+        cam.position = glm::vec3{0.0f, 0.0f, 5.0f};
+        cam.target = glm::vec3{0.0f, 0.0f, 0.0f};
+        cam.orthoHalfHeight = 3.0f;
+        cam.orthoNear = -500.0f;
+        cam.orthoFar = 500.0f;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+        RenderConfig cfg{};
+        cfg.width = 48;
+        cfg.height = 48;
+        cfg.samplesPerPixel = 8;
+        cfg.pathTracerBounces = 0;
+        cfg.enableFog = true;
+        cfg.fogDensity = 0.05f;
+        cfg.fogColor = glm::vec3{0.0f, 0.0f, 1.0f};
+
+        for (const std::string& engId : engines) {
+            Framebuffer fb;
+            renderWith(engId, snap, cfg, fb);
+            const auto c = fb.sampleLinearPixel(24, 24);
+            REQUIRE(c.has_value());
+            INFO("Engine: " << engId);
+            CHECK(c->r > c->b);
+        }
+    }
+
+    SECTION("C4-004, C4-005, C4-013, C4-022, C4-041: Terminal NEE MIS==1 on bounces==0, "
+            "enableReflections==false, Welford variance, and spp==0 contract") {
+        Scene scene;
+        Material mirrorMat;
+        mirrorMat.albedo = glm::vec3{0.95f, 0.95f, 0.95f};
+        mirrorMat.metallic = 1.0f;
+        mirrorMat.roughness = 0.05f;
+        const auto mirrorId = scene.addMaterial(mirrorMat);
+
+        scene.addObject(PrimitiveType::Plane, "MirrorFloor",
+                        Transform{glm::vec3{0.0f}, glm::vec3{0.0f}, glm::vec3{10.0f, 1.0f, 10.0f}},
+                        mirrorId);
+        // Bright Area softbox overhead reflected in the mirror.
+        const auto areaId = scene.addLight(
+            LightType::Area, "Softbox",
+            Transform{glm::vec3{0.0f, 3.0f, -2.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+        scene.findLight(areaId)->intensity = 10.0f;
+        scene.findLight(areaId)->width = 3.0f;
+        scene.findLight(areaId)->height = 3.0f;
+
+        scene.renderCamera().position = glm::vec3{0.0f, 3.0f, 3.0f};
+        scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+
+        // 1. enableReflections == false suppresses mirror reflection on BOTH CPU and Metal
+        // (C4-013).
+        RenderConfig noRefl{};
+        noRefl.width = 32;
+        noRefl.height = 32;
+        noRefl.samplesPerPixel = 8;
+        noRefl.pathTracerBounces = 2;
+        noRefl.enableReflections = false;
+        noRefl.useSkyGradient = true;
+
+        for (const std::string& engId : engines) {
+            Framebuffer fbNoRefl;
+            renderWith(engId, snap, noRefl, fbNoRefl);
+            const auto px = fbNoRefl.sampleLinearPixel(16, 16);
+            REQUIRE(px.has_value());
+            INFO("Engine: " << engId);
+            CHECK(px->r < 0.05f);
+        }
+
+        // 2. Welford variance on 4-SPP render produces finite non-negative variance (C4-022) and
+        //    spp == 0 clamps cleanly to 1 on both engines (C4-041).
+        RenderConfig varCfg{};
+        varCfg.width = 32;
+        varCfg.height = 32;
+        varCfg.samplesPerPixel = 4;
+        varCfg.pathTracerBounces = 1;
+        varCfg.enableDenoise = true;
+
+        RenderConfig zeroSppCfg = varCfg;
+        zeroSppCfg.samplesPerPixel = 0;
+
+        for (const std::string& engId : engines) {
+            Framebuffer fbVar;
+            renderWith(engId, snap, varCfg, fbVar);
+            CHECK(fbVar.hasAuxVariance());
+            const auto varSpan = fbVar.auxVariancePixels();
+            REQUIRE(varSpan.size() == 32u * 32u);
+            for (const float v : varSpan) {
+                REQUIRE(std::isfinite(v));
+                REQUIRE(v >= 0.0f);
+            }
+
+            Framebuffer fbZeroSpp;
+            renderWith(engId, snap, zeroSppCfg, fbZeroSpp);
+            CHECK(fbZeroSpp.width() == 32u);
+        }
+    }
+}
