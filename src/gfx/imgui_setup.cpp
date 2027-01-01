@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <imgui.h>
+#include <string>
 
 namespace rs::gfx {
 
@@ -128,6 +130,22 @@ void initStudioImGuiContext(SDL_Window* window) {
     ImGui::CreateContext();
 
     ImGuiIO& io = ImGui::GetIO();
+    // Store ImGui dock layout in the OS app-preferences directory rather than cwd so macOS Finder
+    // .app launches (cwd == "/") persist layouts and CLI launches never drop imgui.ini in cwd
+    // (C7-028).
+    static std::string s_iniPath;
+    if (char* prefDir = SDL_GetPrefPath(nullptr, "RaySplitter")) {
+        const std::filesystem::path p =
+            std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(prefDir))) /
+            "imgui.ini";
+        SDL_free(prefDir);
+        const std::u8string u8 = p.u8string();
+        s_iniPath.assign(reinterpret_cast<const char*>(u8.data()), u8.size());
+        io.IniFilename = s_iniPath.c_str();
+    } else {
+        io.IniFilename = nullptr;
+    }
+
     io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     io.ConfigFlags |= ImGuiConfigFlags_ViewportsEnable;
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;

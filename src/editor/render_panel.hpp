@@ -19,11 +19,12 @@
 #include <string_view>
 #include <vector>
 
+struct SDL_Window;
+
 namespace rs::editor {
 
-/// Interactive live progressive Render Output panel backed by any rs::render::IRenderEngine.
-/// Streams completed tiles to IViewportBackend::updateImageTexture at 60Hz, supports zoom/pan,
-/// pixel RGB inspection, cancellation, and atomic PNG export.
+/// Detached Render Output window with asynchronous multi-threaded ray tracing,
+/// live tile-by-tile streaming texture updates, zoom/pan inspection, and PNG export.
 class RenderPanel {
 public:
     RenderPanel();
@@ -43,9 +44,14 @@ public:
     [[nodiscard]] bool isOpen() const noexcept { return m_open; }
     [[nodiscard]] bool isSettingsWindowOpen() const noexcept { return m_settingsWindowOpen; }
     [[nodiscard]] bool hasOpenWindow() const noexcept { return m_open || m_settingsWindowOpen; }
+    [[nodiscard]] bool isOutputOrSettingsFocused() const noexcept { return m_anyPanelFocused; }
+    [[nodiscard]] SDL_Window* renderWindowHandle() const noexcept { return m_renderWindow; }
     [[nodiscard]] bool isRendering() const noexcept;
     [[nodiscard]] bool hasImage() const noexcept {
         return m_framebuffer.width() > 0 && m_framebuffer.height() > 0;
+    }
+    [[nodiscard]] bool hasExportableImage() const noexcept {
+        return !isRendering() && hasImage() && m_hasValidRenderImage;
     }
     [[nodiscard]] std::string_view selectedEngineId() const noexcept {
         if (m_selectedEngineIndex < m_engines.size()) {
@@ -58,15 +64,21 @@ public:
     /// Preview so two ray-tracing engines never contend on CPU/GPU resources).
     void setBeforeRenderCallback(std::function<void()> cb) { m_beforeRenderCb = std::move(cb); }
 
-    /// Freezes a SceneSnapshot and launches an asynchronous CPU render.
+    /// Freezes a SceneSnapshot and launches an asynchronous CPU/GPU render (exception-safe).
     void startRender(const scene::Scene& scene);
     void cancelRender() noexcept;
 
     /// Cancels any active render and joins worker threads cleanly (called before app shutdown).
     void shutdown();
 
-    /// Discards any pending coalesced Render Options undo snapshot (called on New/Open/Undo/Redo).
+    /// Commits any pending coalesced Render Options undo snapshot into `undoStack`.
+    void commitPendingEdit(const scene::Scene& currentScene, scene::UndoStack& undoStack);
+
+    /// Discards any pending coalesced Render Options undo snapshot (called on New/Open/OpenModel).
     void resetPendingEdit() noexcept;
+
+    /// Cancels any active render and clears prior scene's rendered image (called on New/Open).
+    void clearImageForNewScene();
 
     /// Updates the detected physical pixel resolution of the host display (for the Native preset).
     void setNativeDisplaySize(uint32_t pixelWidth, uint32_t pixelHeight) noexcept {
@@ -75,6 +87,11 @@ public:
             m_nativeDisplayHeight = pixelHeight;
         }
     }
+
+    /// Copies the current completed render framebuffer into an 8-bit RGBA snapshot for async PNG
+    /// export at dialog invocation time (C7-017).
+    [[nodiscard]] bool captureRgba8Snapshot(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,
+                                            uint32_t& outHeight) const;
 
     /// Exports the current rendered framebuffer to PNG on disk.
     [[nodiscard]] core::Result<void> savePngToDisk(const std::filesystem::path& path) const;
@@ -117,6 +134,8 @@ private:
     float m_settingsSidebarWidth = 320.0f;
     uint32_t m_configuredWindowId = 0;
     uint32_t m_configuredSettingsWindowId = 0;
+    bool m_anyPanelFocused = false;
+    SDL_Window* m_renderWindow = nullptr;
     std::vector<render::RenderEngineInfo> m_engines;
     size_t m_selectedEngineIndex = 0;
     std::function<void()> m_beforeRenderCb;
@@ -130,11 +149,15 @@ private:
     uint32_t m_textureWidth = 0;
     uint32_t m_textureHeight = 0;
     uint64_t m_uploadedRevision = 0;
+    uint64_t m_failedUploadRevision = 0;
     gfx::ViewportTexture m_displayTexture{};
+    bool m_hasValidRenderImage = false;
+    bool m_startFailed = false;
 
-    // Coalesced undo state for continuous Render Options widget drags
+    // Coalesced undo state for continuous Render Options widget drags (tagged by widget ID)
     std::optional<scene::Scene> m_pendingUndoSnapshot;
     std::string m_pendingUndoLabel;
+    uint32_t m_pendingEditWidgetId = 0;
 
     // Viewer zoom/pan state
     bool m_fitToWindow = true;

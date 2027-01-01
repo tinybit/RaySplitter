@@ -581,6 +581,9 @@ target_link_libraries(raysplitter PRIVATE
     rs_gfx_factory
     rs_render_whitted
 )
+if(WIN32)
+    target_link_libraries(raysplitter PRIVATE shell32)
+endif()
 rs_apply_warnings(raysplitter)
 
 # ------------------------------------------------------------------------------

@@ -1,15 +1,21 @@
 #include "editor/platform/native_menu.hpp"
 
+#include "io/io_utils.hpp"
+
 #import <Cocoa/Cocoa.h>
 
 #include <queue>
 #include <string>
 
-@interface RsMenuTarget : NSObject {
+@interface RsMenuTarget : NSObject <NSMenuItemValidation> {
     std::queue<rs::editor::MenuEvent>* m_queue;
+    BOOL m_modalDialogOpen;
+    BOOL m_gizmoActive;
 }
 - (instancetype)initWithQueue:(std::queue<rs::editor::MenuEvent>*)queue;
 - (void)detachQueue;
+- (void)setModalDialogOpen:(BOOL)open;
+- (void)setGizmoActive:(BOOL)active;
 - (void)onMenuItem:(id)sender;
 - (void)onRecentFileItem:(id)sender;
 @end
@@ -20,6 +26,8 @@
     self = [super init];
     if (self != nil) {
         m_queue = queue;
+        m_modalDialogOpen = NO;
+        m_gizmoActive = NO;
     }
     return self;
 }
@@ -28,16 +36,71 @@
     m_queue = nullptr;
 }
 
+- (void)setModalDialogOpen:(BOOL)open {
+    m_modalDialogOpen = open;
+}
+
+- (void)setGizmoActive:(BOOL)active {
+    m_gizmoActive = active;
+}
+
+- (BOOL)isNativeSheetOrModalActive {
+    if (m_modalDialogOpen || NSApp == nil) {
+        return m_modalDialogOpen;
+    }
+    if (NSApp.modalWindow != nil) {
+        return YES;
+    }
+    NSWindow* keyWin = NSApp.keyWindow;
+    if (keyWin != nil) {
+        if ([keyWin isKindOfClass:[NSSavePanel class]] || keyWin.attachedSheet != nil) {
+            return YES;
+        }
+    }
+    for (NSWindow* win in NSApp.windows) {
+        if (win.visible && ([win isKindOfClass:[NSSavePanel class]] || win.attachedSheet != nil)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (BOOL)validateMenuItem:(NSMenuItem*)menuItem {
+    if (m_queue == nullptr) {
+        return NO;
+    }
+    const auto cmd = static_cast<rs::editor::MenuCommand>(menuItem.tag);
+    // While an NSSavePanel/NSOpenPanel sheet or app modal is open, block all 3D scene commands
+    // (C7-006) so Cmd+Z / Cmd+N / Cmd+S never mutate the scene behind the sheet; standard First
+    // Responder Cut/Copy/Paste/SelectAll items have target==nil and continue working in panels.
+    if ([self isNativeSheetOrModalActive]) {
+        return (cmd == rs::editor::MenuCommand::FileQuit) ? YES : NO;
+    }
+    if (m_gizmoActive &&
+        (cmd == rs::editor::MenuCommand::EditDuplicate ||
+         cmd == rs::editor::MenuCommand::EditDelete ||
+         cmd == rs::editor::MenuCommand::ViewToggleMaximize)) {
+        return NO;
+    }
+    return menuItem.enabled;
+}
+
 - (void)onMenuItem:(id)sender {
     if (m_queue == nullptr || ![sender isKindOfClass:[NSMenuItem class]]) {
         return;
     }
     NSMenuItem* item = static_cast<NSMenuItem*>(sender);
+    if (![self validateMenuItem:item]) {
+        return;
+    }
     m_queue->push(rs::editor::MenuEvent{static_cast<rs::editor::MenuCommand>(item.tag), {}});
 }
 
 - (void)onRecentFileItem:(id)sender {
     if (m_queue == nullptr || ![sender isKindOfClass:[NSMenuItem class]]) {
+        return;
+    }
+    if ([self isNativeSheetOrModalActive]) {
         return;
     }
     NSMenuItem* item = static_cast<NSMenuItem*>(sender);
@@ -57,6 +120,22 @@
 namespace rs::editor {
 
 namespace {
+
+/// Converts UTF-8 C++ strings to non-nil NSString safely (C7-001). Never returns nil so assigning
+/// `NSMenuItem.title` can never raise `NSInvalidArgumentException` (`SIGABRT`) on truncated/invalid
+/// UTF-8 undo labels or non-UTF-8 filenames.
+[[nodiscard]] NSString* nsStringFromUtf8Safe(const std::string& utf8, NSString* fallback) {
+    NSString* ns = [NSString stringWithUTF8String:utf8.c_str()];
+    if (ns != nil) {
+        return ns;
+    }
+    const std::string sanitized = io::sanitizeUtf8(utf8);
+    ns = [NSString stringWithUTF8String:sanitized.c_str()];
+    if (ns != nil) {
+        return ns;
+    }
+    return (fallback != nil) ? fallback : @"";
+}
 
 NSMenuItem* makeCommandItem(NSString* title, RsMenuTarget* target, MenuCommand cmd,
                             NSString* keyEquivalent = @"",
@@ -183,6 +262,25 @@ bool NativeMenuBar::init() {
 
         [editMenu addItem:m_impl->undoItem];
         [editMenu addItem:m_impl->redoItem];
+        [editMenu addItem:[NSMenuItem separatorItem]];
+        // Standard First-Responder text editing items (target = nil) so Cmd+X/C/V/A work inside
+        // native NSSavePanel / NSOpenPanel text fields without hijacking ImGui widgets (C7-006).
+        NSMenuItem* cutItem = [editMenu addItemWithTitle:@"Cut"
+                                                  action:@selector(cut:)
+                                           keyEquivalent:@"x"];
+        cutItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+        NSMenuItem* copyItem = [editMenu addItemWithTitle:@"Copy"
+                                                   action:@selector(copy:)
+                                            keyEquivalent:@"c"];
+        copyItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+        NSMenuItem* pasteItem = [editMenu addItemWithTitle:@"Paste"
+                                                    action:@selector(paste:)
+                                             keyEquivalent:@"v"];
+        pasteItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+        NSMenuItem* selectAllItem = [editMenu addItemWithTitle:@"Select All"
+                                                        action:@selector(selectAll:)
+                                                 keyEquivalent:@"a"];
+        selectAllItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
         [editMenu addItem:[NSMenuItem separatorItem]];
         [editMenu addItem:m_impl->duplicateItem];
         [editMenu addItem:m_impl->deleteItem];
@@ -318,37 +416,76 @@ void NativeMenuBar::syncState(const NativeMenuState& state) {
     const bool first = !m_impl->stateSyncedOnce;
 
     @autoreleasepool {
-        if (first || state.canUndo != prev.canUndo || state.undoLabel != prev.undoLabel) {
+        [m_impl->target setModalDialogOpen:(state.modalDialogOpen ? YES : NO)];
+        [m_impl->target setGizmoActive:(state.gizmoActive ? YES : NO)];
+
+        if (first || state.canUndo != prev.canUndo || state.undoLabel != prev.undoLabel ||
+            state.textInputActive != prev.textInputActive ||
+            state.modalDialogOpen != prev.modalDialogOpen) {
             const std::string title =
                 (state.canUndo && !state.undoLabel.empty()) ? ("Undo " + state.undoLabel) : "Undo";
-            m_impl->undoItem.title = [NSString stringWithUTF8String:title.c_str()];
-            m_impl->undoItem.enabled = state.canUndo ? YES : NO;
+            m_impl->undoItem.title = nsStringFromUtf8Safe(title, @"Undo");
+            // Keep Undo clickable from the menu bar, but detach Cmd+Z keyEquivalent while typing
+            // inside an ImGui text field or native file sheet so text-field Undo works (C7-006,
+            // C7-029).
+            m_impl->undoItem.keyEquivalent =
+                (state.textInputActive || state.modalDialogOpen) ? @"" : @"z";
+            m_impl->undoItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
+            m_impl->undoItem.enabled = (state.canUndo && !state.modalDialogOpen) ? YES : NO;
         }
 
-        if (first || state.canRedo != prev.canRedo || state.redoLabel != prev.redoLabel) {
+        if (first || state.canRedo != prev.canRedo || state.redoLabel != prev.redoLabel ||
+            state.textInputActive != prev.textInputActive ||
+            state.modalDialogOpen != prev.modalDialogOpen) {
             const std::string title =
                 (state.canRedo && !state.redoLabel.empty()) ? ("Redo " + state.redoLabel) : "Redo";
-            m_impl->redoItem.title = [NSString stringWithUTF8String:title.c_str()];
-            m_impl->redoItem.enabled = state.canRedo ? YES : NO;
+            m_impl->redoItem.title = nsStringFromUtf8Safe(title, @"Redo");
+            m_impl->redoItem.keyEquivalent =
+                (state.textInputActive || state.modalDialogOpen) ? @"" : @"z";
+            m_impl->redoItem.keyEquivalentModifierMask =
+                NSEventModifierFlagCommand | NSEventModifierFlagShift;
+            m_impl->redoItem.enabled = (state.canRedo && !state.modalDialogOpen) ? YES : NO;
         }
 
-        if (first || state.canDuplicateOrDelete != prev.canDuplicateOrDelete) {
-            const BOOL enabled = state.canDuplicateOrDelete ? YES : NO;
+        if (first || state.canDuplicateOrDelete != prev.canDuplicateOrDelete ||
+            state.textInputActive != prev.textInputActive ||
+            state.modalDialogOpen != prev.modalDialogOpen ||
+            state.gizmoActive != prev.gizmoActive) {
+            const BOOL enabled =
+                (state.canDuplicateOrDelete && !state.modalDialogOpen && !state.gizmoActive) ? YES
+                                                                                             : NO;
+            m_impl->duplicateItem.keyEquivalent =
+                (state.textInputActive || state.modalDialogOpen || state.gizmoActive) ? @"" : @"d";
+            m_impl->duplicateItem.keyEquivalentModifierMask = NSEventModifierFlagCommand;
             m_impl->duplicateItem.enabled = enabled;
             m_impl->deleteItem.enabled = enabled;
         }
 
-        if (first || state.isMaximized != prev.isMaximized) {
+        if (first || state.isMaximized != prev.isMaximized ||
+            state.flyModeActive != prev.flyModeActive ||
+            state.modalDialogOpen != prev.modalDialogOpen ||
+            state.gizmoActive != prev.gizmoActive) {
             m_impl->maximizeItem.title =
                 state.isMaximized ? @"Restore Quad View" : @"Maximize Active Viewport";
+            // Detach Option+W while Fly Mode is active so Option+W slow-walks forward instead of
+            // exiting Fly Mode and toggling Maximize (C7-006).
+            m_impl->maximizeItem.keyEquivalent =
+                (state.flyModeActive || state.modalDialogOpen || state.gizmoActive) ? @"" : @"w";
+            m_impl->maximizeItem.keyEquivalentModifierMask = NSEventModifierFlagOption;
+            m_impl->maximizeItem.enabled = (!state.modalDialogOpen && !state.gizmoActive) ? YES : NO;
         }
 
-        if (first || state.isRendering != prev.isRendering) {
-            m_impl->cancelRenderItem.enabled = state.isRendering ? YES : NO;
+        if (first || state.isRendering != prev.isRendering ||
+            state.modalDialogOpen != prev.modalDialogOpen) {
+            m_impl->cancelRenderItem.enabled =
+                (state.isRendering && !state.modalDialogOpen) ? YES : NO;
         }
 
-        if (first || state.hasRenderImage != prev.hasRenderImage) {
-            m_impl->savePngItem.enabled = state.hasRenderImage ? YES : NO;
+        if (first || state.hasRenderImage != prev.hasRenderImage ||
+            state.isRendering != prev.isRendering ||
+            state.modalDialogOpen != prev.modalDialogOpen) {
+            m_impl->savePngItem.enabled =
+                (state.hasRenderImage && !state.isRendering && !state.modalDialogOpen) ? YES : NO;
         }
 
         if (first || state.recentFiles != prev.recentFiles) {
@@ -361,9 +498,9 @@ void NativeMenuBar::syncState(const NativeMenuState& state) {
                 [m_impl->openRecentMenu addItem:emptyItem];
             } else {
                 for (const auto& recent : state.recentFiles) {
-                    NSString* title = [NSString stringWithUTF8String:recent.label.c_str()];
+                    NSString* title = nsStringFromUtf8Safe(recent.label, nil);
                     NSString* fullPath = [NSString stringWithUTF8String:recent.path.c_str()];
-                    if (title == nil || fullPath == nil) {
+                    if (title == nil || [title length] == 0 || fullPath == nil) {
                         continue;
                     }
                     NSMenuItem* item =

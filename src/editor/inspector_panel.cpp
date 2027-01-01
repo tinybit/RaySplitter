@@ -1,6 +1,7 @@
 #include "editor/inspector_panel.hpp"
 
 #include "core/math.hpp"
+#include "io/io_utils.hpp"
 #include "scene/light.hpp"
 #include "scene/material.hpp"
 #include "scene/primitive.hpp"
@@ -9,14 +10,19 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <glm/gtc/type_ptr.hpp>
 #include <imgui.h>
+#include <imgui_internal.h>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -24,25 +30,248 @@ namespace rs::editor {
 
 namespace {
 
+inline constexpr float kMaxFiniteSceneCoord = 1.0e12f;
+
 struct MultiScaleSession {
     bool active = false;
     float factor = 1.0f;
     glm::vec3 pivot{0.0f};
+    std::unordered_map<uint64_t, core::Transform> initialTransforms;
+
+    void reset() noexcept {
+        active = false;
+        factor = 1.0f;
+        pivot = glm::vec3{0.0f};
+        initialTransforms.clear();
+    }
 };
 
 MultiScaleSession g_multiScaleSession{};
+bool g_colorPickerPopupOpenThisFrame = false;
+
+[[nodiscard]] float currentUiScale() noexcept {
+    return std::max(ImGui::GetFontSize() / 15.0f, 1.0f);
+}
+
+[[nodiscard]] float sanitizeFiniteFloat(float value, float fallback) noexcept {
+    if (!std::isfinite(value) || std::abs(value) > kMaxFiniteSceneCoord) {
+        return fallback;
+    }
+    return value;
+}
+
+[[nodiscard]] float sanitizeClampedFloat(float value, float fallback, float lo, float hi) noexcept {
+    const float safeFallback =
+        (std::isfinite(fallback) && std::abs(fallback) <= kMaxFiniteSceneCoord)
+            ? std::clamp(fallback, lo, hi)
+            : lo;
+    const float finite = sanitizeFiniteFloat(value, safeFallback);
+    return std::clamp(finite, lo, hi);
+}
+
+void sanitizeFiniteVec3(glm::vec3& v, const glm::vec3& fallback) noexcept {
+    v.x = sanitizeFiniteFloat(v.x, fallback.x);
+    v.y = sanitizeFiniteFloat(v.y, fallback.y);
+    v.z = sanitizeFiniteFloat(v.z, fallback.z);
+}
+
+void sanitizeColorVec3(glm::vec3& v, const glm::vec3& fallback, float maxChannel) noexcept {
+    v.x = sanitizeClampedFloat(v.x, fallback.x, 0.0f, maxChannel);
+    v.y = sanitizeClampedFloat(v.y, fallback.y, 0.0f, maxChannel);
+    v.z = sanitizeClampedFloat(v.z, fallback.z, 0.0f, maxChannel);
+}
+
+[[nodiscard]] std::string trimWhitespace(std::string_view sv) {
+    size_t start = 0;
+    while (start < sv.size() && std::isspace(static_cast<unsigned char>(sv[start])) != 0) {
+        ++start;
+    }
+    size_t end = sv.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(sv[end - 1u])) != 0) {
+        --end;
+    }
+    return std::string(sv.substr(start, end - start));
+}
+
+[[nodiscard]] int inputTextStringResizeCallback(ImGuiInputTextCallbackData* data) {
+    if (data->EventFlag == ImGuiInputTextFlags_CallbackResize) {
+        auto* str = static_cast<std::string*>(data->UserData);
+        const size_t newLen = (data->BufTextLen > 0) ? static_cast<size_t>(data->BufTextLen) : 0u;
+        str->resize(newLen);
+        data->Buf = str->data();
+    }
+    return 0;
+}
+
+[[nodiscard]] bool inputTextString(const char* label, std::string& text,
+                                   ImGuiInputTextFlags flags = ImGuiInputTextFlags_None) {
+    const ImGuiInputTextFlags effectiveFlags = flags | ImGuiInputTextFlags_CallbackResize;
+    if (text.capacity() == 0u) {
+        text.reserve(32u);
+    }
+    return ImGui::InputText(label, text.data(), text.capacity() + 1u, effectiveFlags,
+                            inputTextStringResizeCallback, &text);
+}
+
+/// Escapes consecutive `#` sequences (`##` / `###`) so user-authored names can never truncate
+/// visible text or override `ImGui::PushID()` stacks inside `ImGui::Selectable`.
+[[nodiscard]] std::string makeSafeImGuiDisplayLabel(std::string_view text,
+                                                    std::string_view fallback) {
+    if (text.empty()) {
+        return std::string(fallback);
+    }
+    std::string out;
+    out.reserve(text.size() + 8u);
+    for (size_t i = 0; i < text.size(); ++i) {
+        const char c = text[i];
+        out.push_back(c);
+        if (c == '#' && (i + 1u) < text.size() && text[i + 1u] == '#') {
+            out.push_back(' ');
+        }
+    }
+    return out;
+}
+
+template <typename PreEditNameFn, typename TrackFn>
+bool drawSanitizedNameField(const char* label, std::string& nameField,
+                            const char* fallbackNonEmptyName,
+                            const std::optional<scene::Scene>& activeEditSnapshot,
+                            uint32_t activeEditWidgetId, PreEditNameFn&& getPreEditName,
+                            TrackFn&& trackUndo) {
+    std::string editBuf = nameField;
+    const std::string prev = nameField;
+    const bool inputEdited = inputTextString(label, editBuf);
+    const bool deactivatedAfterEdit = ImGui::IsItemDeactivatedAfterEdit();
+    const bool deactivated = ImGui::IsItemDeactivated();
+    const uint32_t widgetId = static_cast<uint32_t>(ImGui::GetItemID());
+
+    auto resolveRestoreName = [&]() -> std::string {
+        if (activeEditSnapshot.has_value() && activeEditWidgetId == widgetId) {
+            const std::string preEdit = io::sanitizeUtf8(getPreEditName(*activeEditSnapshot));
+            if (!trimWhitespace(preEdit).empty()) {
+                return preEdit;
+            }
+        }
+        const std::string sanitizedPrev = io::sanitizeUtf8(prev);
+        if (!trimWhitespace(sanitizedPrev).empty()) {
+            return sanitizedPrev;
+        }
+        return std::string(fallbackNonEmptyName);
+    };
+
+    bool fieldEdited = false;
+    if (inputEdited) {
+        const std::string sanitized = io::sanitizeUtf8(editBuf);
+        const std::string trimmed = trimWhitespace(sanitized);
+        if (trimmed.empty()) {
+            const std::string restored = resolveRestoreName();
+            if (nameField != restored) {
+                nameField = restored;
+                fieldEdited = true;
+            }
+        } else if (nameField != sanitized) {
+            nameField = sanitized;
+            fieldEdited = true;
+        }
+    }
+
+    const bool ownsActiveSnapshot =
+        !activeEditSnapshot.has_value() || activeEditWidgetId == widgetId;
+    if ((deactivatedAfterEdit || deactivated) && ownsActiveSnapshot) {
+        const std::string sanitized = io::sanitizeUtf8(editBuf);
+        const std::string trimmed = trimWhitespace(sanitized);
+        if (trimmed.empty()) {
+            const std::string restored = resolveRestoreName();
+            if (nameField != restored) {
+                nameField = restored;
+                fieldEdited = true;
+            }
+        } else if (nameField != trimmed) {
+            nameField = trimmed;
+            fieldEdited = true;
+        }
+    }
+
+    trackUndo(nameField, prev, fieldEdited);
+    return fieldEdited;
+}
+
+template <typename TrackFn>
+bool editColorField(const char* label, glm::vec3& colorField, ImGuiColorEditFlags flags,
+                    float maxChannel, const std::optional<scene::Scene>& activeEditSnapshot,
+                    bool& activeEditIsColorPicker, TrackFn&& trackUndo) {
+    const glm::vec3 prev = colorField;
+    bool edited = ImGui::ColorEdit3(label, glm::value_ptr(colorField), flags);
+    const bool colorActivated = ImGui::IsItemActivated();
+    const bool colorDeactivatedAfterEdit = ImGui::IsItemDeactivatedAfterEdit();
+    const bool colorDeactivated = ImGui::IsItemDeactivated();
+
+    if (edited) {
+        sanitizeColorVec3(colorField, prev, maxChannel);
+        if (colorField == prev) {
+            edited = false;
+        }
+    }
+
+    trackUndo(colorField, prev, edited);
+
+    if ((colorActivated || edited) && activeEditSnapshot.has_value() &&
+        !colorDeactivatedAfterEdit && !colorDeactivated) {
+        activeEditIsColorPicker = true;
+    }
+
+    ImGui::PushID(label);
+    if (ImGui::IsPopupOpen("picker")) {
+        g_colorPickerPopupOpenThisFrame = true;
+    }
+    ImGui::PopID();
+
+    return edited;
+}
+
+[[nodiscard]] core::Aabb
+computeObjectWorldBoundsWithMesh(const scene::SceneObject& obj,
+                                 const scene::TriangleMesh* mesh) noexcept {
+    const glm::mat4 model = obj.transform.modelMatrix();
+    core::Aabb localBox{};
+    if (obj.primitive == scene::PrimitiveType::Mesh) {
+        if (mesh != nullptr && !mesh->empty() && mesh->localBounds.valid()) {
+            localBox = mesh->localBounds;
+        } else {
+            return core::Aabb{};
+        }
+    } else if (obj.primitive == scene::PrimitiveType::Plane) {
+        localBox.min = glm::vec3{-0.5f, -1e-4f, -0.5f};
+        localBox.max = glm::vec3{0.5f, 1e-4f, 0.5f};
+    } else {
+        localBox.min = glm::vec3{-0.5f};
+        localBox.max = glm::vec3{0.5f};
+    }
+
+    core::Aabb worldBox{};
+    for (int ix = 0; ix < 2; ++ix) {
+        const float x = (ix == 0) ? localBox.min.x : localBox.max.x;
+        for (int iy = 0; iy < 2; ++iy) {
+            const float y = (iy == 0) ? localBox.min.y : localBox.max.y;
+            for (int iz = 0; iz < 2; ++iz) {
+                const float z = (iz == 0) ? localBox.min.z : localBox.max.z;
+                worldBox.expand(glm::vec3{model * glm::vec4{x, y, z, 1.0f}});
+            }
+        }
+    }
+    return worldBox;
+}
 
 [[nodiscard]] std::string utf8FilenameFromPath(std::string_view utf8Path) {
     if (utf8Path.empty()) {
         return {};
     }
-    const std::filesystem::path p(
-        std::u8string_view(reinterpret_cast<const char8_t*>(utf8Path.data()), utf8Path.size()));
-    const std::u8string u8 = p.filename().u8string();
-    if (u8.empty()) {
+    const std::filesystem::path p = io::utf8ToPathSafe(utf8Path);
+    const std::string name = io::pathToUtf8Safe(p.filename());
+    if (name.empty()) {
         return std::string(utf8Path);
     }
-    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+    return name;
 }
 
 [[nodiscard]] std::string formatUnsignedWithCommas(uint64_t value) {
@@ -60,20 +289,21 @@ MultiScaleSession g_multiScaleSession{};
 }
 
 [[nodiscard]] std::string generateNextGroupName(const scene::Scene& scene) {
-    auto groupExists = [&](const std::string& candidate) {
-        for (const auto& obj : scene.objects()) {
-            if (obj.groupName == candidate) {
-                return true;
-            }
+    std::unordered_set<std::string_view> existingGroups;
+    existingGroups.reserve(scene.objects().size());
+    for (const auto& obj : scene.objects()) {
+        if (!obj.groupName.empty()) {
+            existingGroups.insert(obj.groupName);
         }
-        return false;
-    };
+    }
 
     uint32_t idx = 1u;
-    while (groupExists("Group " + std::to_string(idx))) {
+    std::string candidate = "Group 1";
+    while (existingGroups.find(candidate) != existingGroups.end()) {
         ++idx;
+        candidate = "Group " + std::to_string(idx);
     }
-    return "Group " + std::to_string(idx);
+    return candidate;
 }
 
 [[nodiscard]] const char* textureColorSpaceName(scene::TextureColorSpace colorSpace) noexcept {
@@ -102,11 +332,29 @@ template <typename FlushFn>
 bool drawMultiObjectInspector(scene::Scene& scene, const scene::Selection& selection,
                               scene::UndoStack& undoStack,
                               std::optional<scene::Scene>& activeEditSnapshot,
-                              std::string& activeEditLabel, FlushFn&& flushPendingEdit) {
+                              std::string& activeEditLabel, uint32_t& activeEditWidgetId,
+                              bool& activeEditIsColorPicker, FlushFn&& flushPendingEdit) {
     bool mutated = false;
 
     if (g_multiScaleSession.active && !activeEditSnapshot.has_value()) {
-        g_multiScaleSession = {};
+        g_multiScaleSession.reset();
+    }
+
+    // Build O(1) lookup tables once so multi-object inspection and scaling run in O(N) (C7-022).
+    std::unordered_map<uint64_t, scene::SceneObject*> objectMap;
+    objectMap.reserve(scene.objects().size());
+    for (auto& obj : scene.objects()) {
+        objectMap.emplace(obj.id.value, &obj);
+    }
+
+    std::unordered_map<uint64_t, const scene::TriangleMesh*> meshMap;
+    if (!scene.meshes().empty()) {
+        meshMap.reserve(scene.meshes().size());
+        for (const auto& mesh : scene.meshes()) {
+            if (mesh) {
+                meshMap.emplace(mesh->id.value, mesh.get());
+            }
+        }
     }
 
     const std::vector<core::ObjectId> selectedIds = selection.selectedObjectIds();
@@ -120,24 +368,31 @@ bool drawMultiObjectInspector(scene::Scene& scene, const scene::Selection& selec
     size_t groupedCount = 0;
 
     for (const core::ObjectId oid : selectedIds) {
-        if (auto* obj = scene.findObject(oid)) {
-            selectedObjs.push_back(obj);
-            const core::Aabb wb = scene::computeObjectWorldBounds(scene, *obj);
-            if (wb.valid()) {
-                combinedBounds.expand(wb);
+        const auto objIt = objectMap.find(oid.value);
+        if (objIt == objectMap.end()) {
+            continue;
+        }
+        scene::SceneObject* obj = objIt->second;
+        selectedObjs.push_back(obj);
+
+        const scene::TriangleMesh* meshPtr = nullptr;
+        if (obj->primitive == scene::PrimitiveType::Mesh) {
+            ++meshObjectCount;
+            if (const auto meshIt = meshMap.find(obj->meshId.value); meshIt != meshMap.end()) {
+                meshPtr = meshIt->second;
+                totalTriangles += meshPtr->triangleCount();
             }
-            if (obj->visible) {
-                ++visibleCount;
-            }
-            if (!obj->groupName.empty()) {
-                ++groupedCount;
-            }
-            if (obj->primitive == scene::PrimitiveType::Mesh) {
-                ++meshObjectCount;
-                if (const auto mesh = scene.findMesh(obj->meshId)) {
-                    totalTriangles += mesh->triangleCount();
-                }
-            }
+        }
+
+        const core::Aabb wb = computeObjectWorldBoundsWithMesh(*obj, meshPtr);
+        if (wb.valid()) {
+            combinedBounds.expand(wb);
+        }
+        if (obj->visible) {
+            ++visibleCount;
+        }
+        if (!obj->groupName.empty()) {
+            ++groupedCount;
         }
     }
 
@@ -166,47 +421,82 @@ bool drawMultiObjectInspector(scene::Scene& scene, const scene::Selection& selec
         {
             glm::vec3 center = combinedBounds.valid() ? combinedBounds.center() : glm::vec3{0.0f};
             const glm::vec3 prevCenter = center;
-            const bool edited = ImGui::DragFloat3("Center Position", glm::value_ptr(center), 0.05f,
-                                                  0.0f, 0.0f, "%.3f");
+            const bool rawEdited = ImGui::DragFloat3("Center Position", glm::value_ptr(center),
+                                                     0.05f, 0.0f, 0.0f, "%.3f");
             const bool activated = ImGui::IsItemActivated();
             const bool deactivatedAfterEdit = ImGui::IsItemDeactivatedAfterEdit();
             const bool deactivated = ImGui::IsItemDeactivated();
+            uint32_t widgetId = static_cast<uint32_t>(ImGui::GetItemID());
+            if (widgetId == 0u && (activated || rawEdited || deactivatedAfterEdit || deactivated)) {
+                widgetId = static_cast<uint32_t>(ImGui::GetID("Center Position"));
+                if (widgetId == 0u) {
+                    widgetId = 1u;
+                }
+            }
+
+            if (rawEdited) {
+                sanitizeFiniteVec3(center, prevCenter);
+            }
+            const glm::vec3 delta = rawEdited ? (center - prevCenter) : glm::vec3{0.0f};
+            const bool hasValidDelta = rawEdited && std::isfinite(delta.x) &&
+                                       std::isfinite(delta.y) && std::isfinite(delta.z) &&
+                                       (glm::dot(delta, delta) > 0.0f);
 
             const std::string moveLabel = "Move " + countSuffix;
             if (activated) {
-                flushPendingEdit();
-                activeEditSnapshot = scene;
+                if (activeEditSnapshot.has_value() && activeEditWidgetId != widgetId) {
+                    flushPendingEdit();
+                }
+                if (!activeEditSnapshot.has_value()) {
+                    activeEditSnapshot = scene;
+                }
                 activeEditLabel = moveLabel;
-            } else if (edited && !activeEditSnapshot.has_value()) {
-                activeEditSnapshot = scene;
-                activeEditLabel = moveLabel;
+                activeEditWidgetId = widgetId;
+                activeEditIsColorPicker = false;
+            } else if (hasValidDelta) {
+                if (!activeEditSnapshot.has_value()) {
+                    activeEditSnapshot = scene;
+                    activeEditLabel = moveLabel;
+                    activeEditWidgetId = widgetId;
+                    activeEditIsColorPicker = false;
+                } else if (activeEditWidgetId != widgetId && !deactivatedAfterEdit &&
+                           !deactivated) {
+                    flushPendingEdit();
+                    activeEditSnapshot = scene;
+                    activeEditLabel = moveLabel;
+                    activeEditWidgetId = widgetId;
+                    activeEditIsColorPicker = false;
+                }
             }
 
-            if (edited) {
-                const glm::vec3 delta = center - prevCenter;
-                if (glm::dot(delta, delta) > 0.0f) {
-                    for (scene::SceneObject* obj : selectedObjs) {
-                        obj->transform.position += delta;
-                    }
-                    if (combinedBounds.valid()) {
-                        combinedBounds.min += delta;
-                        combinedBounds.max += delta;
-                    }
-                    mutated = true;
+            if (hasValidDelta) {
+                for (scene::SceneObject* obj : selectedObjs) {
+                    const glm::vec3 prevPos = obj->transform.position;
+                    obj->transform.position = prevPos + delta;
+                    sanitizeFiniteVec3(obj->transform.position, prevPos);
                 }
+                if (combinedBounds.valid()) {
+                    combinedBounds.min += delta;
+                    combinedBounds.max += delta;
+                }
+                mutated = true;
             }
 
             if (deactivatedAfterEdit) {
-                if (activeEditSnapshot.has_value()) {
-                    if (*activeEditSnapshot != scene) {
-                        undoStack.pushUndoState(std::move(*activeEditSnapshot), activeEditLabel);
-                    }
-                    activeEditSnapshot.reset();
-                    activeEditLabel.clear();
+                if (activeEditSnapshot.has_value() && activeEditWidgetId == widgetId) {
+                    flushPendingEdit();
                 }
             } else if (deactivated) {
-                activeEditSnapshot.reset();
-                activeEditLabel.clear();
+                if (activeEditSnapshot.has_value() && activeEditWidgetId == widgetId) {
+                    if (*activeEditSnapshot == scene) {
+                        activeEditSnapshot.reset();
+                        activeEditLabel.clear();
+                        activeEditWidgetId = 0;
+                        activeEditIsColorPicker = false;
+                    } else {
+                        flushPendingEdit();
+                    }
+                }
             }
         }
 
@@ -214,72 +504,110 @@ bool drawMultiObjectInspector(scene::Scene& scene, const scene::Selection& selec
         {
             const glm::vec3 currentPivot =
                 combinedBounds.valid() ? combinedBounds.center() : glm::vec3{0.0f};
-            float scaleFactor = g_multiScaleSession.active ? g_multiScaleSession.factor : 1.0f;
+            const float prevFactor = g_multiScaleSession.active ? g_multiScaleSession.factor : 1.0f;
+            float scaleFactor = prevFactor;
 
-            const bool edited =
-                ImGui::DragFloat("Scale Selected", &scaleFactor, 0.01f, 0.05f, 20.0f, "%.2fx");
+            const bool rawEdited = ImGui::DragFloat("Scale Selected", &scaleFactor, 0.01f, 0.05f,
+                                                    20.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
             const bool activated = ImGui::IsItemActivated();
             const bool deactivatedAfterEdit = ImGui::IsItemDeactivatedAfterEdit();
             const bool deactivated = ImGui::IsItemDeactivated();
+            uint32_t widgetId = static_cast<uint32_t>(ImGui::GetItemID());
+            if (widgetId == 0u && (activated || rawEdited || deactivatedAfterEdit || deactivated)) {
+                widgetId = static_cast<uint32_t>(ImGui::GetID("Scale Selected"));
+                if (widgetId == 0u) {
+                    widgetId = 1u;
+                }
+            }
+
+            const float clampedFactor =
+                rawEdited ? sanitizeClampedFloat(scaleFactor, prevFactor, 0.05f, 20.0f)
+                          : prevFactor;
+            const bool edited = rawEdited && (clampedFactor != prevFactor);
+
+            auto beginMultiScaleSession = [&]() {
+                g_multiScaleSession.active = true;
+                g_multiScaleSession.factor = 1.0f;
+                g_multiScaleSession.pivot = currentPivot;
+                g_multiScaleSession.initialTransforms.clear();
+                g_multiScaleSession.initialTransforms.reserve(selectedObjs.size());
+                for (const scene::SceneObject* obj : selectedObjs) {
+                    g_multiScaleSession.initialTransforms.emplace(obj->id.value, obj->transform);
+                }
+            };
 
             const std::string scaleLabel = "Scale " + countSuffix;
             if (activated) {
-                flushPendingEdit();
-                activeEditSnapshot = scene;
+                if (activeEditSnapshot.has_value() && activeEditWidgetId != widgetId) {
+                    flushPendingEdit();
+                }
+                if (!activeEditSnapshot.has_value()) {
+                    activeEditSnapshot = scene;
+                }
                 activeEditLabel = scaleLabel;
-                g_multiScaleSession.active = true;
-                g_multiScaleSession.factor = 1.0f;
-                g_multiScaleSession.pivot = currentPivot;
-            } else if (edited && !activeEditSnapshot.has_value()) {
-                activeEditSnapshot = scene;
-                activeEditLabel = scaleLabel;
-                g_multiScaleSession.active = true;
-                g_multiScaleSession.factor = 1.0f;
-                g_multiScaleSession.pivot = currentPivot;
+                activeEditWidgetId = widgetId;
+                activeEditIsColorPicker = false;
+                if (!g_multiScaleSession.active) {
+                    beginMultiScaleSession();
+                }
+            } else if (edited) {
+                if (!activeEditSnapshot.has_value()) {
+                    activeEditSnapshot = scene;
+                    activeEditLabel = scaleLabel;
+                    activeEditWidgetId = widgetId;
+                    activeEditIsColorPicker = false;
+                } else if (activeEditWidgetId != widgetId && !deactivatedAfterEdit &&
+                           !deactivated) {
+                    flushPendingEdit();
+                    activeEditSnapshot = scene;
+                    activeEditLabel = scaleLabel;
+                    activeEditWidgetId = widgetId;
+                    activeEditIsColorPicker = false;
+                }
+                if (!g_multiScaleSession.active && activeEditWidgetId == widgetId) {
+                    beginMultiScaleSession();
+                }
             }
 
-            if (edited && activeEditSnapshot.has_value()) {
-                const float clampedFactor = std::clamp(scaleFactor, 0.05f, 20.0f);
+            if (edited && activeEditSnapshot.has_value() && activeEditWidgetId == widgetId &&
+                g_multiScaleSession.active) {
                 g_multiScaleSession.factor = clampedFactor;
-                for (const core::ObjectId oid : selectedIds) {
-                    const scene::SceneObject* origObj = activeEditSnapshot->findObject(oid);
-                    scene::SceneObject* dstObj = scene.findObject(oid);
-                    if (origObj == nullptr || dstObj == nullptr) {
+                for (scene::SceneObject* dstObj : selectedObjs) {
+                    const auto it = g_multiScaleSession.initialTransforms.find(dstObj->id.value);
+                    if (it == g_multiScaleSession.initialTransforms.end()) {
                         continue;
                     }
-                    dstObj->transform.position =
+                    const core::Transform& origTransform = it->second;
+                    glm::vec3 newPos =
                         g_multiScaleSession.pivot +
-                        (origObj->transform.position - g_multiScaleSession.pivot) * clampedFactor;
-                    dstObj->transform.scale = origObj->transform.scale * clampedFactor;
+                        (origTransform.position - g_multiScaleSession.pivot) * clampedFactor;
+                    sanitizeFiniteVec3(newPos, dstObj->transform.position);
+                    dstObj->transform.position = newPos;
+
+                    glm::vec3 newScale = origTransform.scale * clampedFactor;
+                    sanitizeFiniteVec3(newScale, dstObj->transform.scale);
+                    dstObj->transform.scale = newScale;
                     dstObj->transform.scale = dstObj->transform.safeScale();
                 }
                 mutated = true;
             }
 
             if (deactivatedAfterEdit) {
-                if (activeEditSnapshot.has_value()) {
-                    if (*activeEditSnapshot != scene) {
-                        undoStack.pushUndoState(std::move(*activeEditSnapshot), activeEditLabel);
-                    }
-                    activeEditSnapshot.reset();
-                    activeEditLabel.clear();
+                if (activeEditSnapshot.has_value() && activeEditWidgetId == widgetId) {
+                    flushPendingEdit();
                 }
-                g_multiScaleSession = {};
             } else if (deactivated) {
-                if (g_multiScaleSession.active && activeEditSnapshot.has_value() &&
-                    *activeEditSnapshot != scene) {
-                    for (const core::ObjectId oid : selectedIds) {
-                        const scene::SceneObject* origObj = activeEditSnapshot->findObject(oid);
-                        scene::SceneObject* dstObj = scene.findObject(oid);
-                        if (origObj != nullptr && dstObj != nullptr) {
-                            dstObj->transform = origObj->transform;
-                        }
+                if (activeEditSnapshot.has_value() && activeEditWidgetId == widgetId) {
+                    if (*activeEditSnapshot == scene) {
+                        activeEditSnapshot.reset();
+                        activeEditLabel.clear();
+                        activeEditWidgetId = 0;
+                        activeEditIsColorPicker = false;
+                        g_multiScaleSession.reset();
+                    } else {
+                        flushPendingEdit();
                     }
-                    mutated = true;
                 }
-                activeEditSnapshot.reset();
-                activeEditLabel.clear();
-                g_multiScaleSession = {};
             }
 
             // Quick uniform scale buttons
@@ -289,8 +617,13 @@ bool drawMultiObjectInspector(scene::Scene& scene, const scene::Selection& selec
                 const glm::vec3 pivot =
                     combinedBounds.valid() ? combinedBounds.center() : glm::vec3{0.0f};
                 for (scene::SceneObject* obj : selectedObjs) {
-                    obj->transform.position = pivot + (obj->transform.position - pivot) * mult;
-                    obj->transform.scale = obj->transform.scale * mult;
+                    glm::vec3 newPos = pivot + (obj->transform.position - pivot) * mult;
+                    sanitizeFiniteVec3(newPos, obj->transform.position);
+                    obj->transform.position = newPos;
+
+                    glm::vec3 newScale = obj->transform.scale * mult;
+                    sanitizeFiniteVec3(newScale, obj->transform.scale);
+                    obj->transform.scale = newScale;
                     obj->transform.scale = obj->transform.safeScale();
                 }
                 mutated = true;
@@ -402,16 +735,20 @@ bool drawMultiObjectInspector(scene::Scene& scene, const scene::Selection& selec
 
         const scene::Material* sharedMat = allSameMat ? scene.findMaterial(sharedMatId) : nullptr;
         const char* previewName =
-            !allSameMat ? "<Mixed Materials>"
-                        : (sharedMat != nullptr ? sharedMat->name.c_str() : "<Default Material>");
+            !allSameMat
+                ? "<Mixed Materials>"
+                : (sharedMat != nullptr
+                       ? (sharedMat->name.empty() ? "<Unnamed Material>" : sharedMat->name.c_str())
+                       : "<Default Material>");
 
         if (ImGui::BeginCombo("Shared Material", previewName)) {
             for (const auto& mat : scene.materials()) {
                 const bool isSelected = allSameMat && (mat.id == sharedMatId);
-                char itemLabel[192]{};
-                std::snprintf(itemLabel, sizeof(itemLabel), "%s##multi_mat_%llu", mat.name.c_str(),
-                              static_cast<unsigned long long>(mat.id.value));
-                if (ImGui::Selectable(itemLabel, isSelected)) {
+                ImGui::PushID(static_cast<int>(mat.id.value & 0xFFFFFFFFu));
+                ImGui::PushID(static_cast<int>(mat.id.value >> 32u));
+                const std::string itemLabel =
+                    makeSafeImGuiDisplayLabel(mat.name, "<Unnamed Material>");
+                if (ImGui::Selectable(itemLabel.c_str(), isSelected)) {
                     bool anyDiff = false;
                     for (const scene::SceneObject* obj : selectedObjs) {
                         if (obj->materialId != mat.id) {
@@ -431,6 +768,8 @@ bool drawMultiObjectInspector(scene::Scene& scene, const scene::Selection& selec
                 if (isSelected) {
                     ImGui::SetItemDefaultFocus();
                 }
+                ImGui::PopID();
+                ImGui::PopID();
             }
             ImGui::EndCombo();
         }
@@ -441,13 +780,21 @@ bool drawMultiObjectInspector(scene::Scene& scene, const scene::Selection& selec
 
 } // namespace
 
+void InspectorPanel::commitPendingEdit(const scene::Scene& currentScene,
+                                       scene::UndoStack& undoStack) {
+    flushPendingEdit(currentScene, undoStack);
+    g_multiScaleSession.reset();
+}
+
 void InspectorPanel::resetPendingEdit(bool clearLastEntity) noexcept {
     m_activeEditSnapshot.reset();
     m_activeEditLabel.clear();
-    g_multiScaleSession = {};
-    m_lastDrawnSelection = {};
+    m_activeEditWidgetId = 0;
+    m_activeEditIsColorPicker = false;
+    g_multiScaleSession.reset();
+    m_lastDrawnSelection.clear();
     if (clearLastEntity) {
-        m_lastEntitySelection = {};
+        m_lastEntitySelection.clear();
     }
 }
 
@@ -460,7 +807,9 @@ void InspectorPanel::flushPendingEdit(const scene::Scene& currentScene,
         m_activeEditSnapshot.reset();
         m_activeEditLabel.clear();
     }
-    g_multiScaleSession = {};
+    m_activeEditWidgetId = 0;
+    m_activeEditIsColorPicker = false;
+    g_multiScaleSession.reset();
 }
 
 glm::vec3 InspectorPanel::resolveCameraFocusTarget(const scene::Scene& scene) const noexcept {
@@ -513,8 +862,10 @@ bool InspectorPanel::draw(scene::Scene& scene, scene::Selection& selection,
     if (outTextureBrowse != nullptr) {
         outTextureBrowse->reset();
     }
+    g_colorPickerPopupOpenThisFrame = false;
 
     if (!ImGui::Begin("Inspector")) {
+        flushPendingEdit(scene, undoStack);
         ImGui::End();
         return false;
     }
@@ -538,20 +889,43 @@ bool InspectorPanel::draw(scene::Scene& scene, scene::Selection& selection,
     switch (selection.kind) {
     case scene::SelectionKind::Object:
         if (selection.isMultiObject()) {
+            ImGui::PushID(static_cast<int>(selection.kind));
+            ImGui::PushID("MultiObject");
             mutated |= drawMultiObjectInspector(
                 scene, selection, undoStack, m_activeEditSnapshot, m_activeEditLabel,
+                m_activeEditWidgetId, m_activeEditIsColorPicker,
                 [this, &scene, &undoStack]() { flushPendingEdit(scene, undoStack); });
+            ImGui::PopID();
+            ImGui::PopID();
         } else if (auto* obj = scene.findObject(core::ObjectId{selection.id})) {
+            ImGui::PushID(static_cast<int>(selection.kind));
+            ImGui::PushID(static_cast<int>(selection.id & 0xFFFFFFFFu));
+            ImGui::PushID(static_cast<int>(selection.id >> 32u));
             mutated |= drawObjectInspector(scene, *obj, undoStack, outTextureBrowse);
+            ImGui::PopID();
+            ImGui::PopID();
+            ImGui::PopID();
         }
         break;
     case scene::SelectionKind::Light:
         if (auto* light = scene.findLight(core::LightId{selection.id})) {
+            ImGui::PushID(static_cast<int>(selection.kind));
+            ImGui::PushID(static_cast<int>(selection.id & 0xFFFFFFFFu));
+            ImGui::PushID(static_cast<int>(selection.id >> 32u));
             mutated |= drawLightInspector(scene, *light, undoStack);
+            ImGui::PopID();
+            ImGui::PopID();
+            ImGui::PopID();
         }
         break;
     case scene::SelectionKind::RenderCamera:
+        ImGui::PushID(static_cast<int>(selection.kind));
+        ImGui::PushID(static_cast<int>(selection.id & 0xFFFFFFFFu));
+        ImGui::PushID(static_cast<int>(selection.id >> 32u));
         mutated |= drawCameraInspector(scene, undoStack);
+        ImGui::PopID();
+        ImGui::PopID();
+        ImGui::PopID();
         break;
     case scene::SelectionKind::None:
         ImGui::TextDisabled("Nothing selected");
@@ -560,6 +934,12 @@ bool InspectorPanel::draw(scene::Scene& scene, scene::Selection& selection,
             "Select an object, light, or Render Camera in any viewport or the Scene panel "
             "to inspect and edit its properties.");
         break;
+    }
+
+    if (m_activeEditSnapshot.has_value() && m_activeEditIsColorPicker &&
+        !g_colorPickerPopupOpenThisFrame && !ImGui::IsPopupOpen("picker") &&
+        static_cast<uint32_t>(ImGui::GetActiveID()) != m_activeEditWidgetId) {
+        flushPendingEdit(scene, undoStack);
     }
 
     ImGui::End();
@@ -572,31 +952,46 @@ bool InspectorPanel::drawTransformEditor(core::Transform& transform, scene::Scen
 
     {
         const glm::vec3 prev = transform.position;
-        const bool edited = ImGui::DragFloat3("Position", glm::value_ptr(transform.position), 0.05f,
-                                              0.0f, 0.0f, "%.3f");
+        bool edited = ImGui::DragFloat3("Position", glm::value_ptr(transform.position), 0.05f, 0.0f,
+                                        0.0f, "%.3f");
         if (edited) {
-            mutated = true;
+            sanitizeFiniteVec3(transform.position, prev);
+            if (transform.position != prev) {
+                mutated = true;
+            } else {
+                edited = false;
+            }
         }
         trackLazyFieldUndo(scene, transform.position, prev, edited, undoStack, undoLabel);
     }
 
     {
         const glm::vec3 prev = transform.rotationDeg;
-        const bool edited = ImGui::DragFloat3(
-            "Rotation (deg)", glm::value_ptr(transform.rotationDeg), 0.5f, 0.0f, 0.0f, "%.2f");
+        bool edited = ImGui::DragFloat3("Rotation (deg)", glm::value_ptr(transform.rotationDeg),
+                                        0.5f, 0.0f, 0.0f, "%.2f");
         if (edited) {
-            mutated = true;
+            sanitizeFiniteVec3(transform.rotationDeg, prev);
+            if (transform.rotationDeg != prev) {
+                mutated = true;
+            } else {
+                edited = false;
+            }
         }
         trackLazyFieldUndo(scene, transform.rotationDeg, prev, edited, undoStack, undoLabel);
     }
 
     {
         const glm::vec3 prev = transform.scale;
-        const bool edited =
+        bool edited =
             ImGui::DragFloat3("Scale", glm::value_ptr(transform.scale), 0.02f, 0.0f, 0.0f, "%.3f");
         if (edited) {
+            sanitizeFiniteVec3(transform.scale, prev);
             transform.scale = transform.safeScale();
-            mutated = true;
+            if (transform.scale != prev) {
+                mutated = true;
+            } else {
+                edited = false;
+            }
         }
         trackLazyFieldUndo(scene, transform.scale, prev, edited, undoStack, undoLabel);
     }
@@ -608,6 +1003,7 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
                                          scene::UndoStack& undoStack,
                                          std::optional<TextureBrowseRequest>* outTextureBrowse) {
     bool mutated = false;
+    const float uiScale = currentUiScale();
 
     ImGui::Text("Object  #%llu", static_cast<unsigned long long>(obj.id.value));
     if (!obj.groupName.empty()) {
@@ -617,21 +1013,23 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
 
     // Name
     {
-        char nameBuf[128]{};
-        std::snprintf(nameBuf, sizeof(nameBuf), "%s", obj.name.c_str());
-        const std::string prev = obj.name;
-        const bool edited = ImGui::InputText("Name", nameBuf, sizeof(nameBuf));
-        if (edited) {
-            obj.name = nameBuf;
-            mutated = true;
-        }
-        trackLazyFieldUndo(scene, obj.name, prev, edited, undoStack, "Rename Object");
+        const core::ObjectId targetId = obj.id;
+        mutated |= drawSanitizedNameField(
+            "Name", obj.name, "Object", m_activeEditSnapshot, m_activeEditWidgetId,
+            [targetId](const scene::Scene& snap) -> std::string {
+                const auto* orig = snap.findObject(targetId);
+                return (orig != nullptr) ? orig->name : std::string{};
+            },
+            [&](std::string& field, const std::string& prev, bool edited) {
+                trackLazyFieldUndo(scene, field, prev, edited, undoStack, "Rename Object");
+            });
     }
 
     // Visibility
     {
         bool visible = obj.visible;
         if (ImGui::Checkbox("Visible", &visible)) {
+            flushPendingEdit(scene, undoStack);
             undoStack.pushUndoState(scene, visible ? "Show Object" : "Hide Object");
             obj.visible = visible;
             mutated = true;
@@ -654,7 +1052,7 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
             } else if (ImGui::BeginTable("##MeshAssetStats", 2,
                                          ImGuiTableFlags_SizingStretchProp |
                                              ImGuiTableFlags_NoBordersInBody)) {
-                ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, 76.0f);
+                ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, 76.0f * uiScale);
                 ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
 
                 auto statRow = [](const char* key, const char* value,
@@ -719,6 +1117,7 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
                 const bool isSelected = (prim == obj.primitive);
                 if (ImGui::Selectable(scene::primitiveTypeName(prim).data(), isSelected)) {
                     if (prim != obj.primitive) {
+                        flushPendingEdit(scene, undoStack);
                         undoStack.pushUndoState(scene, "Change Primitive");
                         obj.primitive = prim;
                         mutated = true;
@@ -736,6 +1135,7 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
     if (ImGui::CollapsingHeader("Transform", ImGuiTreeNodeFlags_DefaultOpen)) {
         mutated |= drawTransformEditor(obj.transform, scene, undoStack, "Transform Object");
         if (ImGui::Button("Reset Transform")) {
+            flushPendingEdit(scene, undoStack);
             undoStack.pushUndoState(scene, "Reset Transform");
             obj.transform = core::Transform{};
             mutated = true;
@@ -746,16 +1146,20 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
     if (ImGui::CollapsingHeader("Material", ImGuiTreeNodeFlags_DefaultOpen)) {
         const scene::Material* currentMat = scene.findMaterial(obj.materialId);
         const char* previewName =
-            (currentMat != nullptr) ? currentMat->name.c_str() : "<Default Material>";
+            (currentMat != nullptr)
+                ? (currentMat->name.empty() ? "<Unnamed Material>" : currentMat->name.c_str())
+                : "<Default Material>";
 
         if (ImGui::BeginCombo("Assigned", previewName)) {
             for (const auto& mat : scene.materials()) {
                 const bool isSelected = (mat.id == obj.materialId);
-                char itemLabel[192]{};
-                std::snprintf(itemLabel, sizeof(itemLabel), "%s##mat_%llu", mat.name.c_str(),
-                              static_cast<unsigned long long>(mat.id.value));
-                if (ImGui::Selectable(itemLabel, isSelected)) {
+                ImGui::PushID(static_cast<int>(mat.id.value & 0xFFFFFFFFu));
+                ImGui::PushID(static_cast<int>(mat.id.value >> 32u));
+                const std::string itemLabel =
+                    makeSafeImGuiDisplayLabel(mat.name, "<Unnamed Material>");
+                if (ImGui::Selectable(itemLabel.c_str(), isSelected)) {
                     if (mat.id != obj.materialId) {
+                        flushPendingEdit(scene, undoStack);
                         undoStack.pushUndoState(scene, "Assign Material");
                         obj.materialId = mat.id;
                         mutated = true;
@@ -764,11 +1168,14 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
                 if (isSelected) {
                     ImGui::SetItemDefaultFocus();
                 }
+                ImGui::PopID();
+                ImGui::PopID();
             }
             ImGui::EndCombo();
         }
 
         if (ImGui::Button("+ New Material")) {
+            flushPendingEdit(scene, undoStack);
             undoStack.pushUndoState(scene, "Create Material");
             scene::Material newMat{};
             newMat.name = "Material " + std::to_string(scene.materials().size() + 1);
@@ -780,54 +1187,67 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
         if (scene::Material* mat = scene.findMaterial(obj.materialId)) {
             ImGui::Separator();
             ImGui::PushID("MaterialProps");
+            ImGui::PushID(static_cast<int>(mat->id.value & 0xFFFFFFFFu));
+            ImGui::PushID(static_cast<int>(mat->id.value >> 32u));
 
             {
-                char matNameBuf[128]{};
-                std::snprintf(matNameBuf, sizeof(matNameBuf), "%s", mat->name.c_str());
-                const std::string prev = mat->name;
-                const bool edited = ImGui::InputText("Name", matNameBuf, sizeof(matNameBuf));
-                if (edited) {
-                    mat->name = matNameBuf;
-                    mutated = true;
-                }
-                trackLazyFieldUndo(scene, mat->name, prev, edited, undoStack, "Rename Material");
+                const core::MaterialId targetMatId = mat->id;
+                mutated |= drawSanitizedNameField(
+                    "Name", mat->name, "Material", m_activeEditSnapshot, m_activeEditWidgetId,
+                    [targetMatId](const scene::Scene& snap) -> std::string {
+                        const auto* orig = snap.findMaterial(targetMatId);
+                        return (orig != nullptr) ? orig->name : std::string{};
+                    },
+                    [&](std::string& field, const std::string& prev, bool edited) {
+                        trackLazyFieldUndo(scene, field, prev, edited, undoStack,
+                                           "Rename Material");
+                    });
             }
 
             {
-                const glm::vec3 prev = mat->albedo;
-                const bool edited = ImGui::ColorEdit3("Albedo", glm::value_ptr(mat->albedo));
-                if (edited) {
-                    mutated = true;
-                }
-                trackLazyFieldUndo(scene, mat->albedo, prev, edited, undoStack, "Edit Material");
+                mutated |= editColorField(
+                    "Albedo", mat->albedo, ImGuiColorEditFlags_None, 1.0f, m_activeEditSnapshot,
+                    m_activeEditIsColorPicker,
+                    [&](glm::vec3& field, const glm::vec3& prev, bool edited) {
+                        trackLazyFieldUndo(scene, field, prev, edited, undoStack, "Edit Material");
+                    });
             }
 
             {
-                const glm::vec3 prev = mat->specular;
-                const bool edited = ImGui::ColorEdit3("Specular", glm::value_ptr(mat->specular));
-                if (edited) {
-                    mutated = true;
-                }
-                trackLazyFieldUndo(scene, mat->specular, prev, edited, undoStack, "Edit Material");
+                mutated |= editColorField(
+                    "Specular", mat->specular, ImGuiColorEditFlags_None, 1.0f, m_activeEditSnapshot,
+                    m_activeEditIsColorPicker,
+                    [&](glm::vec3& field, const glm::vec3& prev, bool edited) {
+                        trackLazyFieldUndo(scene, field, prev, edited, undoStack, "Edit Material");
+                    });
             }
 
             {
                 const float prev = mat->shininess;
-                const bool edited =
-                    ImGui::DragFloat("Shininess", &mat->shininess, 1.0f, 1.0f, 512.0f, "%.1f");
+                bool edited = ImGui::DragFloat("Shininess", &mat->shininess, 1.0f, 1.0f, 512.0f,
+                                               "%.1f", ImGuiSliderFlags_AlwaysClamp);
                 if (edited) {
-                    mat->shininess = std::clamp(mat->shininess, 1.0f, 512.0f);
-                    mutated = true;
+                    mat->shininess = sanitizeClampedFloat(mat->shininess, prev, 1.0f, 512.0f);
+                    if (mat->shininess != prev) {
+                        mutated = true;
+                    } else {
+                        edited = false;
+                    }
                 }
                 trackLazyFieldUndo(scene, mat->shininess, prev, edited, undoStack, "Edit Material");
             }
 
             {
                 const float prev = mat->reflectivity;
-                const bool edited =
-                    ImGui::SliderFloat("Reflectivity", &mat->reflectivity, 0.0f, 1.0f, "%.2f");
+                bool edited = ImGui::SliderFloat("Reflectivity", &mat->reflectivity, 0.0f, 1.0f,
+                                                 "%.2f", ImGuiSliderFlags_AlwaysClamp);
                 if (edited) {
-                    mutated = true;
+                    mat->reflectivity = sanitizeClampedFloat(mat->reflectivity, prev, 0.0f, 1.0f);
+                    if (mat->reflectivity != prev) {
+                        mutated = true;
+                    } else {
+                        edited = false;
+                    }
                 }
                 trackLazyFieldUndo(scene, mat->reflectivity, prev, edited, undoStack,
                                    "Edit Material");
@@ -835,10 +1255,15 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
 
             {
                 const float prev = mat->transmission;
-                const bool edited =
-                    ImGui::SliderFloat("Transmission", &mat->transmission, 0.0f, 1.0f, "%.2f");
+                bool edited = ImGui::SliderFloat("Transmission", &mat->transmission, 0.0f, 1.0f,
+                                                 "%.2f", ImGuiSliderFlags_AlwaysClamp);
                 if (edited) {
-                    mutated = true;
+                    mat->transmission = sanitizeClampedFloat(mat->transmission, prev, 0.0f, 1.0f);
+                    if (mat->transmission != prev) {
+                        mutated = true;
+                    } else {
+                        edited = false;
+                    }
                 }
                 trackLazyFieldUndo(scene, mat->transmission, prev, edited, undoStack,
                                    "Edit Material");
@@ -846,32 +1271,40 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
 
             {
                 const float prev = mat->ior;
-                const bool edited = ImGui::DragFloat("IOR", &mat->ior, 0.01f, 1.0f, 3.0f, "%.3f");
+                bool edited = ImGui::DragFloat("IOR", &mat->ior, 0.01f, 1.0f, 3.0f, "%.3f",
+                                               ImGuiSliderFlags_AlwaysClamp);
                 if (edited) {
-                    mat->ior = std::clamp(mat->ior, 1.0f, 3.0f);
-                    mutated = true;
+                    mat->ior = sanitizeClampedFloat(mat->ior, prev, 1.0f, 3.0f);
+                    if (mat->ior != prev) {
+                        mutated = true;
+                    } else {
+                        edited = false;
+                    }
                 }
                 trackLazyFieldUndo(scene, mat->ior, prev, edited, undoStack, "Edit Material");
             }
 
             {
-                const glm::vec3 prev = mat->emission;
-                const bool edited =
-                    ImGui::ColorEdit3("Emission", glm::value_ptr(mat->emission),
-                                      ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR);
-                if (edited) {
-                    mutated = true;
-                }
-                trackLazyFieldUndo(scene, mat->emission, prev, edited, undoStack, "Edit Material");
+                mutated |= editColorField(
+                    "Emission", mat->emission, ImGuiColorEditFlags_Float | ImGuiColorEditFlags_HDR,
+                    1000.0f, m_activeEditSnapshot, m_activeEditIsColorPicker,
+                    [&](glm::vec3& field, const glm::vec3& prev, bool edited) {
+                        trackLazyFieldUndo(scene, field, prev, edited, undoStack, "Edit Material");
+                    });
             }
 
             {
                 const float prev = mat->emissiveStrength;
-                const bool edited = ImGui::DragFloat("Emissive Strength", &mat->emissiveStrength,
-                                                     0.05f, 0.0f, 100.0f, "%.2f");
+                bool edited = ImGui::DragFloat("Emissive Strength", &mat->emissiveStrength, 0.05f,
+                                               0.0f, 100.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
                 if (edited) {
-                    mat->emissiveStrength = std::clamp(mat->emissiveStrength, 0.0f, 100.0f);
-                    mutated = true;
+                    mat->emissiveStrength =
+                        sanitizeClampedFloat(mat->emissiveStrength, prev, 0.0f, 100.0f);
+                    if (mat->emissiveStrength != prev) {
+                        mutated = true;
+                    } else {
+                        edited = false;
+                    }
                 }
                 trackLazyFieldUndo(scene, mat->emissiveStrength, prev, edited, undoStack,
                                    "Edit Emissive Strength");
@@ -882,20 +1315,30 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
 
             {
                 const float prev = mat->metallic;
-                const bool edited =
-                    ImGui::SliderFloat("Metallic", &mat->metallic, 0.0f, 1.0f, "%.2f");
+                bool edited = ImGui::SliderFloat("Metallic", &mat->metallic, 0.0f, 1.0f, "%.2f",
+                                                 ImGuiSliderFlags_AlwaysClamp);
                 if (edited) {
-                    mutated = true;
+                    mat->metallic = sanitizeClampedFloat(mat->metallic, prev, 0.0f, 1.0f);
+                    if (mat->metallic != prev) {
+                        mutated = true;
+                    } else {
+                        edited = false;
+                    }
                 }
                 trackLazyFieldUndo(scene, mat->metallic, prev, edited, undoStack, "Edit Material");
             }
 
             {
                 const float prev = mat->roughness;
-                const bool edited =
-                    ImGui::SliderFloat("Roughness", &mat->roughness, 0.0f, 1.0f, "%.2f");
+                bool edited = ImGui::SliderFloat("Roughness", &mat->roughness, 0.0f, 1.0f, "%.2f",
+                                                 ImGuiSliderFlags_AlwaysClamp);
                 if (edited) {
-                    mutated = true;
+                    mat->roughness = sanitizeClampedFloat(mat->roughness, prev, 0.0f, 1.0f);
+                    if (mat->roughness != prev) {
+                        mutated = true;
+                    } else {
+                        edited = false;
+                    }
                 }
                 trackLazyFieldUndo(scene, mat->roughness, prev, edited, undoStack, "Edit Material");
             }
@@ -905,11 +1348,15 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
                                   ImGuiTreeNodeFlags_SpanAvailWidth)) {
                 {
                     const float prev = mat->anisotropy;
-                    const bool edited =
-                        ImGui::SliderFloat("Anisotropy", &mat->anisotropy, 0.0f, 1.0f, "%.2f");
+                    bool edited = ImGui::SliderFloat("Anisotropy", &mat->anisotropy, 0.0f, 1.0f,
+                                                     "%.2f", ImGuiSliderFlags_AlwaysClamp);
                     if (edited) {
-                        mat->anisotropy = std::clamp(mat->anisotropy, 0.0f, 1.0f);
-                        mutated = true;
+                        mat->anisotropy = sanitizeClampedFloat(mat->anisotropy, prev, 0.0f, 1.0f);
+                        if (mat->anisotropy != prev) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
                     }
                     trackLazyFieldUndo(scene, mat->anisotropy, prev, edited, undoStack,
                                        "Edit Material Anisotropy");
@@ -920,12 +1367,17 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
 
                 {
                     const float prev = mat->anisotropyRotationDeg;
-                    const bool edited = ImGui::SliderFloat(
-                        "Anisotropy Angle", &mat->anisotropyRotationDeg, 0.0f, 360.0f, "%.1f deg");
+                    bool edited =
+                        ImGui::SliderFloat("Anisotropy Angle", &mat->anisotropyRotationDeg, 0.0f,
+                                           360.0f, "%.1f deg", ImGuiSliderFlags_AlwaysClamp);
                     if (edited) {
                         mat->anisotropyRotationDeg =
-                            std::clamp(mat->anisotropyRotationDeg, 0.0f, 360.0f);
-                        mutated = true;
+                            sanitizeClampedFloat(mat->anisotropyRotationDeg, prev, 0.0f, 360.0f);
+                        if (mat->anisotropyRotationDeg != prev) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
                     }
                     trackLazyFieldUndo(scene, mat->anisotropyRotationDeg, prev, edited, undoStack,
                                        "Edit Material Anisotropy Angle");
@@ -936,11 +1388,15 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
 
                 {
                     const float prev = mat->clearcoat;
-                    const bool edited =
-                        ImGui::SliderFloat("Clearcoat", &mat->clearcoat, 0.0f, 1.0f, "%.2f");
+                    bool edited = ImGui::SliderFloat("Clearcoat", &mat->clearcoat, 0.0f, 1.0f,
+                                                     "%.2f", ImGuiSliderFlags_AlwaysClamp);
                     if (edited) {
-                        mat->clearcoat = std::clamp(mat->clearcoat, 0.0f, 1.0f);
-                        mutated = true;
+                        mat->clearcoat = sanitizeClampedFloat(mat->clearcoat, prev, 0.0f, 1.0f);
+                        if (mat->clearcoat != prev) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
                     }
                     trackLazyFieldUndo(scene, mat->clearcoat, prev, edited, undoStack,
                                        "Edit Material Clearcoat");
@@ -952,25 +1408,30 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
 
                 {
                     const float prev = mat->clearcoatRoughness;
-                    const bool edited = ImGui::SliderFloat(
-                        "Clearcoat Roughness", &mat->clearcoatRoughness, 0.01f, 1.0f, "%.2f");
+                    bool edited =
+                        ImGui::SliderFloat("Clearcoat Roughness", &mat->clearcoatRoughness, 0.01f,
+                                           1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
                     if (edited) {
-                        mat->clearcoatRoughness = std::clamp(mat->clearcoatRoughness, 0.01f, 1.0f);
-                        mutated = true;
+                        mat->clearcoatRoughness =
+                            sanitizeClampedFloat(mat->clearcoatRoughness, prev, 0.01f, 1.0f);
+                        if (mat->clearcoatRoughness != prev) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
                     }
                     trackLazyFieldUndo(scene, mat->clearcoatRoughness, prev, edited, undoStack,
                                        "Edit Clearcoat Roughness");
                 }
 
                 {
-                    const glm::vec3 prev = mat->volumeAttenuationColor;
-                    const bool edited = ImGui::ColorEdit3(
-                        "Glass Volume Color", glm::value_ptr(mat->volumeAttenuationColor));
-                    if (edited) {
-                        mutated = true;
-                    }
-                    trackLazyFieldUndo(scene, mat->volumeAttenuationColor, prev, edited, undoStack,
-                                       "Edit Glass Volume Color");
+                    mutated |= editColorField(
+                        "Glass Volume Color", mat->volumeAttenuationColor, ImGuiColorEditFlags_None,
+                        1.0f, m_activeEditSnapshot, m_activeEditIsColorPicker,
+                        [&](glm::vec3& field, const glm::vec3& prev, bool edited) {
+                            trackLazyFieldUndo(scene, field, prev, edited, undoStack,
+                                               "Edit Glass Volume Color");
+                        });
                     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
                         ImGui::SetTooltip(
                             "Beer-Lambert internal tint color for transmissive glass");
@@ -979,13 +1440,17 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
 
                 {
                     const float prev = mat->volumeAttenuationDistance;
-                    const bool edited =
-                        ImGui::DragFloat("Absorption Distance", &mat->volumeAttenuationDistance,
-                                         0.05f, 0.0f, 50.0f, "%.2f m");
+                    bool edited = ImGui::DragFloat("Absorption Distance",
+                                                   &mat->volumeAttenuationDistance, 0.05f, 0.0f,
+                                                   50.0f, "%.2f m", ImGuiSliderFlags_AlwaysClamp);
                     if (edited) {
                         mat->volumeAttenuationDistance =
-                            std::clamp(mat->volumeAttenuationDistance, 0.0f, 50.0f);
-                        mutated = true;
+                            sanitizeClampedFloat(mat->volumeAttenuationDistance, prev, 0.0f, 50.0f);
+                        if (mat->volumeAttenuationDistance != prev) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
                     }
                     trackLazyFieldUndo(scene, mat->volumeAttenuationDistance, prev, edited,
                                        undoStack, "Edit Absorption Distance");
@@ -1023,7 +1488,7 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
                         ImGui::TextUnformatted(label);
 
                         const float btnX = rowRightX - buttonsW;
-                        if (btnX > rowStartX + labelWidth + 6.0f) {
+                        if (btnX > rowStartX + labelWidth + 6.0f * uiScale) {
                             ImGui::SameLine(btnX);
                         } else {
                             ImGui::SameLine();
@@ -1032,6 +1497,7 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
                         const bool canBrowse = (outTextureBrowse != nullptr);
                         ImGui::BeginDisabled(!canBrowse);
                         if (ImGui::SmallButton("Browse...")) {
+                            flushPendingEdit(scene, undoStack);
                             if (outTextureBrowse != nullptr) {
                                 *outTextureBrowse = TextureBrowseRequest{mat->id, browseAction};
                             }
@@ -1089,11 +1555,17 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
                                 FileDialogAction::OpenTextureNormal, "Clear Normal Map");
                 if (mat->normalTextureId.valid()) {
                     const float prevStrength = mat->normalStrength;
-                    const bool edited = ImGui::DragFloat("Normal Strength", &mat->normalStrength,
-                                                         0.02f, 0.0f, 2.5f, "%.2f");
+                    bool edited =
+                        ImGui::DragFloat("Normal Strength", &mat->normalStrength, 0.02f, 0.0f, 2.5f,
+                                         "%.2f", ImGuiSliderFlags_AlwaysClamp);
                     if (edited) {
-                        mat->normalStrength = std::clamp(mat->normalStrength, 0.0f, 2.5f);
-                        mutated = true;
+                        mat->normalStrength =
+                            sanitizeClampedFloat(mat->normalStrength, prevStrength, 0.0f, 2.5f);
+                        if (mat->normalStrength != prevStrength) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
                     }
                     trackLazyFieldUndo(scene, mat->normalStrength, prevStrength, edited, undoStack,
                                        "Edit Normal Strength");
@@ -1112,6 +1584,8 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
             }
 
             ImGui::PopID();
+            ImGui::PopID();
+            ImGui::PopID();
         } else {
             ImGui::TextDisabled("Assign or create a material to edit surface properties.");
         }
@@ -1128,20 +1602,22 @@ bool InspectorPanel::drawLightInspector(scene::Scene& scene, scene::Light& light
     ImGui::Separator();
 
     {
-        char nameBuf[128]{};
-        std::snprintf(nameBuf, sizeof(nameBuf), "%s", light.name.c_str());
-        const std::string prev = light.name;
-        const bool edited = ImGui::InputText("Name", nameBuf, sizeof(nameBuf));
-        if (edited) {
-            light.name = nameBuf;
-            mutated = true;
-        }
-        trackLazyFieldUndo(scene, light.name, prev, edited, undoStack, "Rename Light");
+        const core::LightId targetLightId = light.id;
+        mutated |= drawSanitizedNameField(
+            "Name", light.name, "Light", m_activeEditSnapshot, m_activeEditWidgetId,
+            [targetLightId](const scene::Scene& snap) -> std::string {
+                const auto* orig = snap.findLight(targetLightId);
+                return (orig != nullptr) ? orig->name : std::string{};
+            },
+            [&](std::string& field, const std::string& prev, bool edited) {
+                trackLazyFieldUndo(scene, field, prev, edited, undoStack, "Rename Light");
+            });
     }
 
     {
         bool enabled = light.enabled;
         if (ImGui::Checkbox("Enabled", &enabled)) {
+            flushPendingEdit(scene, undoStack);
             undoStack.pushUndoState(scene, enabled ? "Enable Light" : "Disable Light");
             light.enabled = enabled;
             mutated = true;
@@ -1186,21 +1662,25 @@ bool InspectorPanel::drawLightInspector(scene::Scene& scene, scene::Light& light
     ImGui::Spacing();
     if (ImGui::CollapsingHeader("Emission", ImGuiTreeNodeFlags_DefaultOpen)) {
         {
-            const glm::vec3 prev = light.color;
-            const bool edited = ImGui::ColorEdit3("Color", glm::value_ptr(light.color));
-            if (edited) {
-                mutated = true;
-            }
-            trackLazyFieldUndo(scene, light.color, prev, edited, undoStack, "Edit Light Color");
+            mutated |= editColorField("Color", light.color, ImGuiColorEditFlags_None, 1.0f,
+                                      m_activeEditSnapshot, m_activeEditIsColorPicker,
+                                      [&](glm::vec3& field, const glm::vec3& prev, bool edited) {
+                                          trackLazyFieldUndo(scene, field, prev, edited, undoStack,
+                                                             "Edit Light Color");
+                                      });
         }
 
         {
             const float prev = light.intensity;
-            const bool edited =
-                ImGui::DragFloat("Intensity", &light.intensity, 0.05f, 0.0f, 100.0f, "%.2f");
+            bool edited = ImGui::DragFloat("Intensity", &light.intensity, 0.05f, 0.0f, 100.0f,
+                                           "%.2f", ImGuiSliderFlags_AlwaysClamp);
             if (edited) {
-                light.intensity = std::max(0.0f, light.intensity);
-                mutated = true;
+                light.intensity = sanitizeClampedFloat(light.intensity, prev, 0.0f, 100.0f);
+                if (light.intensity != prev) {
+                    mutated = true;
+                } else {
+                    edited = false;
+                }
             }
             trackLazyFieldUndo(scene, light.intensity, prev, edited, undoStack,
                                "Edit Light Intensity");
@@ -1209,11 +1689,15 @@ bool InspectorPanel::drawLightInspector(scene::Scene& scene, scene::Light& light
         switch (light.type) {
         case scene::LightType::Point: {
             const float prev = light.radius;
-            const bool edited =
-                ImGui::DragFloat("Emitter Radius (m)", &light.radius, 0.01f, 0.0f, 5.0f, "%.3f");
+            bool edited = ImGui::DragFloat("Emitter Radius (m)", &light.radius, 0.01f, 0.0f, 5.0f,
+                                           "%.3f", ImGuiSliderFlags_AlwaysClamp);
             if (edited) {
-                light.radius = std::clamp(light.radius, 0.0f, 5.0f);
-                mutated = true;
+                light.radius = sanitizeClampedFloat(light.radius, prev, 0.0f, 5.0f);
+                if (light.radius != prev) {
+                    mutated = true;
+                } else {
+                    edited = false;
+                }
             }
             trackLazyFieldUndo(scene, light.radius, prev, edited, undoStack,
                                "Edit Light Emitter Radius");
@@ -1225,11 +1709,16 @@ bool InspectorPanel::drawLightInspector(scene::Scene& scene, scene::Light& light
         }
         case scene::LightType::Directional: {
             const float prev = light.angularRadiusDeg;
-            const bool edited = ImGui::DragFloat("Sun Angle (deg)", &light.angularRadiusDeg, 0.02f,
-                                                 0.0f, 15.0f, "%.2f");
+            bool edited = ImGui::DragFloat("Sun Angle (deg)", &light.angularRadiusDeg, 0.02f, 0.0f,
+                                           15.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
             if (edited) {
-                light.angularRadiusDeg = std::clamp(light.angularRadiusDeg, 0.0f, 15.0f);
-                mutated = true;
+                light.angularRadiusDeg =
+                    sanitizeClampedFloat(light.angularRadiusDeg, prev, 0.0f, 15.0f);
+                if (light.angularRadiusDeg != prev) {
+                    mutated = true;
+                } else {
+                    edited = false;
+                }
             }
             trackLazyFieldUndo(scene, light.angularRadiusDeg, prev, edited, undoStack,
                                "Edit Light Sun Angle");
@@ -1242,22 +1731,30 @@ bool InspectorPanel::drawLightInspector(scene::Scene& scene, scene::Light& light
         case scene::LightType::Area: {
             {
                 const float prev = light.width;
-                const bool edited =
-                    ImGui::DragFloat("Width (m)", &light.width, 0.05f, 0.05f, 50.0f, "%.2f");
+                bool edited = ImGui::DragFloat("Width (m)", &light.width, 0.05f, 0.05f, 50.0f,
+                                               "%.2f", ImGuiSliderFlags_AlwaysClamp);
                 if (edited) {
-                    light.width = std::clamp(light.width, 0.05f, 50.0f);
-                    mutated = true;
+                    light.width = sanitizeClampedFloat(light.width, prev, 0.05f, 50.0f);
+                    if (light.width != prev) {
+                        mutated = true;
+                    } else {
+                        edited = false;
+                    }
                 }
                 trackLazyFieldUndo(scene, light.width, prev, edited, undoStack,
                                    "Edit Area Light Width");
             }
             {
                 const float prev = light.height;
-                const bool edited =
-                    ImGui::DragFloat("Height (m)", &light.height, 0.05f, 0.05f, 50.0f, "%.2f");
+                bool edited = ImGui::DragFloat("Height (m)", &light.height, 0.05f, 0.05f, 50.0f,
+                                               "%.2f", ImGuiSliderFlags_AlwaysClamp);
                 if (edited) {
-                    light.height = std::clamp(light.height, 0.05f, 50.0f);
-                    mutated = true;
+                    light.height = sanitizeClampedFloat(light.height, prev, 0.05f, 50.0f);
+                    if (light.height != prev) {
+                        mutated = true;
+                    } else {
+                        edited = false;
+                    }
                 }
                 trackLazyFieldUndo(scene, light.height, prev, edited, undoStack,
                                    "Edit Area Light Height");
@@ -1288,85 +1785,209 @@ bool InspectorPanel::drawCameraInspector(scene::Scene& scene, scene::UndoStack& 
     bool mutated = false;
     scene::Camera& cam = scene.renderCamera();
 
-    const std::string& headerName =
-        scene.renderCameraName().empty() ? std::string("Render Camera") : scene.renderCameraName();
-    ImGui::TextUnformatted(headerName.c_str());
+    const char* headerName =
+        scene.renderCameraName().empty() ? "Render Camera" : scene.renderCameraName().c_str();
+    ImGui::TextUnformatted(headerName);
     ImGui::Separator();
 
     {
-        std::string prevName = scene.renderCameraName();
-        char nameBuf[128]{};
-        std::snprintf(nameBuf, sizeof(nameBuf), "%s", prevName.c_str());
-        const bool edited = ImGui::InputText("Name", nameBuf, sizeof(nameBuf));
-        if (edited) {
-            scene.renderCameraName() = nameBuf;
-            mutated = true;
-        }
-        trackLazyFieldUndo(scene, scene.renderCameraName(), prevName, edited, undoStack,
-                           "Rename Camera");
+        mutated |= drawSanitizedNameField(
+            "Name", scene.renderCameraName(), "Render Camera", m_activeEditSnapshot,
+            m_activeEditWidgetId,
+            [](const scene::Scene& snap) -> std::string { return snap.renderCameraName(); },
+            [&](std::string& field, const std::string& prev, bool edited) {
+                trackLazyFieldUndo(scene, field, prev, edited, undoStack, "Rename Camera");
+            });
     }
 
     {
         const glm::vec3 prev = cam.position;
-        const bool edited =
+        bool edited =
             ImGui::DragFloat3("Position", glm::value_ptr(cam.position), 0.05f, 0.0f, 0.0f, "%.3f");
         if (edited) {
-            mutated = true;
+            sanitizeFiniteVec3(cam.position, prev);
+            if (cam.position != prev) {
+                mutated = true;
+            } else {
+                edited = false;
+            }
         }
         trackLazyFieldUndo(scene, cam.position, prev, edited, undoStack, "Move Render Camera");
     }
 
     {
         const glm::vec3 prev = cam.target;
-        const bool edited =
+        bool edited =
             ImGui::DragFloat3("Target", glm::value_ptr(cam.target), 0.05f, 0.0f, 0.0f, "%.3f");
         if (edited) {
-            mutated = true;
+            sanitizeFiniteVec3(cam.target, prev);
+            if (cam.target != prev) {
+                mutated = true;
+            } else {
+                edited = false;
+            }
         }
         trackLazyFieldUndo(scene, cam.target, prev, edited, undoStack, "Aim Render Camera");
     }
 
     {
-        const float prev = cam.fovYDeg;
-        const bool edited = ImGui::SliderFloat("FOV Y (deg)", &cam.fovYDeg, 15.0f, 120.0f, "%.1f");
-        if (edited) {
-            cam.fovYDeg = std::clamp(cam.fovYDeg, 15.0f, 120.0f);
-            mutated = true;
+        const char* currentProj = (cam.projection == scene::ProjectionType::Orthographic)
+                                      ? "Orthographic"
+                                      : "Perspective";
+        if (ImGui::BeginCombo("Projection", currentProj)) {
+            const bool isPersp = (cam.projection == scene::ProjectionType::Perspective);
+            if (ImGui::Selectable("Perspective", isPersp)) {
+                if (!isPersp) {
+                    flushPendingEdit(scene, undoStack);
+                    undoStack.pushUndoState(scene, "Change Camera Projection");
+                    cam.projection = scene::ProjectionType::Perspective;
+                    mutated = true;
+                }
+            }
+            if (isPersp) {
+                ImGui::SetItemDefaultFocus();
+            }
+
+            const bool isOrtho = (cam.projection == scene::ProjectionType::Orthographic);
+            if (ImGui::Selectable("Orthographic", isOrtho)) {
+                if (!isOrtho) {
+                    flushPendingEdit(scene, undoStack);
+                    undoStack.pushUndoState(scene, "Change Camera Projection");
+                    cam.projection = scene::ProjectionType::Orthographic;
+                    mutated = true;
+                }
+            }
+            if (isOrtho) {
+                ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
         }
-        trackLazyFieldUndo(scene, cam.fovYDeg, prev, edited, undoStack, "Edit Camera FOV");
     }
 
-    {
-        const float prev = cam.nearPlane;
-        const bool edited =
-            ImGui::DragFloat("Near Plane", &cam.nearPlane, 0.01f, 0.001f, 100.0f, "%.3f");
-        if (edited) {
-            cam.nearPlane =
-                std::clamp(cam.nearPlane, 0.001f, std::max(0.01f, cam.farPlane - 0.01f));
-            mutated = true;
+    if (cam.projection == scene::ProjectionType::Orthographic) {
+        {
+            const float prev = cam.orthoHalfHeight;
+            bool edited = ImGui::DragFloat("Ortho Half-Height", &cam.orthoHalfHeight, 0.05f, 0.01f,
+                                           5000.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+            if (edited) {
+                cam.orthoHalfHeight =
+                    sanitizeClampedFloat(cam.orthoHalfHeight, prev, 0.01f, 5000.0f);
+                if (cam.orthoHalfHeight != prev) {
+                    mutated = true;
+                } else {
+                    edited = false;
+                }
+            }
+            trackLazyFieldUndo(scene, cam.orthoHalfHeight, prev, edited, undoStack,
+                               "Edit Camera Ortho Half-Height");
         }
-        trackLazyFieldUndo(scene, cam.nearPlane, prev, edited, undoStack, "Edit Camera Near Plane");
-    }
 
-    {
-        const float prev = cam.farPlane;
-        const bool edited =
-            ImGui::DragFloat("Far Plane", &cam.farPlane, 1.0f, 1.0f, 10000.0f, "%.1f");
-        if (edited) {
-            cam.farPlane = std::clamp(cam.farPlane, cam.nearPlane + 0.1f, 10000.0f);
-            mutated = true;
+        {
+            const float prev = cam.orthoNear;
+            const float safeOrthoFar =
+                sanitizeClampedFloat(cam.orthoFar, 500.0f, -9999.9f, 10000.0f);
+            const float maxOrthoNear = std::clamp(safeOrthoFar - 0.1f, -10000.0f, 9999.0f);
+            bool edited = ImGui::DragFloat("Ortho Near", &cam.orthoNear, 1.0f, -10000.0f,
+                                           maxOrthoNear, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            if (edited) {
+                cam.orthoNear = sanitizeClampedFloat(cam.orthoNear, prev, -10000.0f, maxOrthoNear);
+                if (cam.orthoNear != prev) {
+                    mutated = true;
+                } else {
+                    edited = false;
+                }
+            }
+            trackLazyFieldUndo(scene, cam.orthoNear, prev, edited, undoStack,
+                               "Edit Camera Ortho Near");
         }
-        trackLazyFieldUndo(scene, cam.farPlane, prev, edited, undoStack, "Edit Camera Far Plane");
+
+        {
+            const float prev = cam.orthoFar;
+            const float safeOrthoNear =
+                sanitizeClampedFloat(cam.orthoNear, -500.0f, -10000.0f, 9999.0f);
+            const float minOrthoFar = safeOrthoNear + 0.1f;
+            bool edited = ImGui::DragFloat("Ortho Far", &cam.orthoFar, 1.0f, minOrthoFar, 10000.0f,
+                                           "%.2f", ImGuiSliderFlags_AlwaysClamp);
+            if (edited) {
+                if (cam.orthoNear != safeOrthoNear) {
+                    cam.orthoNear = safeOrthoNear;
+                }
+                cam.orthoFar = sanitizeClampedFloat(cam.orthoFar, prev, minOrthoFar, 10000.0f);
+                if (cam.orthoFar != prev) {
+                    mutated = true;
+                } else {
+                    edited = false;
+                }
+            }
+            trackLazyFieldUndo(scene, cam.orthoFar, prev, edited, undoStack,
+                               "Edit Camera Ortho Far");
+        }
+    } else {
+        {
+            const float prev = cam.fovYDeg;
+            bool edited = ImGui::SliderFloat("FOV Y (deg)", &cam.fovYDeg, 15.0f, 120.0f, "%.1f",
+                                             ImGuiSliderFlags_AlwaysClamp);
+            if (edited) {
+                cam.fovYDeg = sanitizeClampedFloat(cam.fovYDeg, prev, 15.0f, 120.0f);
+                if (cam.fovYDeg != prev) {
+                    mutated = true;
+                } else {
+                    edited = false;
+                }
+            }
+            trackLazyFieldUndo(scene, cam.fovYDeg, prev, edited, undoStack, "Edit Camera FOV");
+        }
+
+        {
+            const float prev = cam.nearPlane;
+            const float safeFar = sanitizeClampedFloat(cam.farPlane, 500.0f, 0.101f, 10000.0f);
+            const float maxNear = std::clamp(safeFar - 0.1f, 0.001f, 9999.0f);
+            bool edited = ImGui::DragFloat("Near Plane", &cam.nearPlane, 0.01f, 0.001f, maxNear,
+                                           "%.3f", ImGuiSliderFlags_AlwaysClamp);
+            if (edited) {
+                cam.nearPlane = sanitizeClampedFloat(cam.nearPlane, prev, 0.001f, maxNear);
+                if (cam.nearPlane != prev) {
+                    mutated = true;
+                } else {
+                    edited = false;
+                }
+            }
+            trackLazyFieldUndo(scene, cam.nearPlane, prev, edited, undoStack,
+                               "Edit Camera Near Plane");
+        }
+
+        {
+            const float prev = cam.farPlane;
+            const float safeNear = sanitizeClampedFloat(cam.nearPlane, 0.05f, 0.001f, 9999.0f);
+            const float minFar = safeNear + 0.1f; // Guaranteed <= 9999.1f < 10000.0f (C7-007)
+            bool edited = ImGui::DragFloat("Far Plane", &cam.farPlane, 1.0f, minFar, 10000.0f,
+                                           "%.1f", ImGuiSliderFlags_AlwaysClamp);
+            if (edited) {
+                if (cam.nearPlane != safeNear) {
+                    cam.nearPlane = safeNear;
+                }
+                cam.farPlane = sanitizeClampedFloat(cam.farPlane, prev, minFar, 10000.0f);
+                if (cam.farPlane != prev) {
+                    mutated = true;
+                } else {
+                    edited = false;
+                }
+            }
+            trackLazyFieldUndo(scene, cam.farPlane, prev, edited, undoStack,
+                               "Edit Camera Far Plane");
+        }
     }
 
     ImGui::Spacing();
     if (ImGui::Button("Look at Origin")) {
+        flushPendingEdit(scene, undoStack);
         undoStack.pushUndoState(scene, "Camera Look at Origin");
         cam.target = glm::vec3{0.0f};
         mutated = true;
     }
     ImGui::SameLine();
     if (ImGui::Button("Look at Selected")) {
+        flushPendingEdit(scene, undoStack);
         undoStack.pushUndoState(scene, "Camera Look at Selected");
         cam.target = resolveCameraFocusTarget(scene);
         mutated = true;
@@ -1383,9 +2004,17 @@ void InspectorPanel::trackLazyFieldUndo(scene::Scene& scene, T& field, const T& 
                                         bool editedThisFrame, scene::UndoStack& undoStack,
                                         const char* label) {
     const char* safeLabel = (label != nullptr) ? label : "Edit";
+    uint32_t widgetId = static_cast<uint32_t>(ImGui::GetItemID());
     const bool activated = ImGui::IsItemActivated();
     const bool deactivatedAfterEdit = ImGui::IsItemDeactivatedAfterEdit();
     const bool deactivated = ImGui::IsItemDeactivated();
+
+    if (widgetId == 0u && (activated || editedThisFrame || deactivatedAfterEdit || deactivated)) {
+        widgetId = static_cast<uint32_t>(ImGui::GetID(safeLabel));
+        if (widgetId == 0u) {
+            widgetId = 1u;
+        }
+    }
 
     auto capturePreEditScene = [&]() -> scene::Scene {
         if (!editedThisFrame) {
@@ -1399,34 +2028,49 @@ void InspectorPanel::trackLazyFieldUndo(scene::Scene& scene, T& field, const T& 
     };
 
     if (activated) {
-        if (m_activeEditSnapshot.has_value()) {
-            const scene::Scene preScene = capturePreEditScene();
-            if (*m_activeEditSnapshot != preScene) {
-                undoStack.pushUndoState(std::move(*m_activeEditSnapshot), m_activeEditLabel);
-            }
+        const scene::Scene preScene = capturePreEditScene();
+        if (m_activeEditSnapshot.has_value() && m_activeEditWidgetId != widgetId) {
+            flushPendingEdit(preScene, undoStack);
+        }
+        if (!m_activeEditSnapshot.has_value()) {
             m_activeEditSnapshot = preScene;
-        } else {
-            m_activeEditSnapshot = capturePreEditScene();
         }
         m_activeEditLabel = safeLabel;
-    } else if (editedThisFrame && !m_activeEditSnapshot.has_value()) {
-        m_activeEditSnapshot = capturePreEditScene();
-        m_activeEditLabel = safeLabel;
+        m_activeEditWidgetId = widgetId;
+        m_activeEditIsColorPicker = false;
+    } else if (editedThisFrame) {
+        if (!m_activeEditSnapshot.has_value()) {
+            m_activeEditSnapshot = capturePreEditScene();
+            m_activeEditLabel = safeLabel;
+            m_activeEditWidgetId = widgetId;
+            m_activeEditIsColorPicker = false;
+        } else if (m_activeEditWidgetId != widgetId && !deactivatedAfterEdit && !deactivated) {
+            const scene::Scene preScene = capturePreEditScene();
+            flushPendingEdit(preScene, undoStack);
+            m_activeEditSnapshot = preScene;
+            m_activeEditLabel = safeLabel;
+            m_activeEditWidgetId = widgetId;
+            m_activeEditIsColorPicker = false;
+        }
     }
 
     if (deactivatedAfterEdit) {
-        if (m_activeEditSnapshot.has_value()) {
-            if (*m_activeEditSnapshot != scene) {
-                undoStack.pushUndoState(std::move(*m_activeEditSnapshot), m_activeEditLabel);
-            }
-            m_activeEditSnapshot.reset();
-            m_activeEditLabel.clear();
-        } else if (editedThisFrame) {
+        if (m_activeEditSnapshot.has_value() && m_activeEditWidgetId == widgetId) {
+            flushPendingEdit(scene, undoStack);
+        } else if (!m_activeEditSnapshot.has_value() && editedThisFrame) {
             undoStack.pushUndoState(capturePreEditScene(), safeLabel);
         }
     } else if (deactivated) {
-        m_activeEditSnapshot.reset();
-        m_activeEditLabel.clear();
+        if (m_activeEditSnapshot.has_value() && m_activeEditWidgetId == widgetId) {
+            if (*m_activeEditSnapshot == scene) {
+                m_activeEditSnapshot.reset();
+                m_activeEditLabel.clear();
+                m_activeEditWidgetId = 0;
+                m_activeEditIsColorPicker = false;
+            } else {
+                flushPendingEdit(scene, undoStack);
+            }
+        }
     }
 }
 

@@ -62,6 +62,10 @@ struct NativeMenuState {
     bool isMaximized = false;
     bool isRendering = false;
     bool hasRenderImage = false;
+    bool textInputActive = false;
+    bool modalDialogOpen = false;
+    bool flyModeActive = false;
+    bool gizmoActive = false;
     std::vector<RecentFileMenuItem> recentFiles;
 };
 

@@ -12,9 +12,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <glm/gtc/type_ptr.hpp>
 #include <imgui.h>
+#include <new>
 #include <optional>
 #include <SDL3/SDL.h>
 #include <string>
@@ -44,6 +46,7 @@ constexpr float kPropertyLabelWidth = 108.0f;
 constexpr int kMinRenderDim = 16;
 constexpr int kMaxRenderDim = 16384;
 constexpr int64_t kLiveUploadIntervalMs = 65;
+constexpr float kMaxFiniteAbsValue = 1.0e12f;
 
 struct ResolutionPreset {
     const char* label;
@@ -63,6 +66,138 @@ constexpr std::array<ResolutionPreset, 10> kResolutionPresets = {{
     {"VGA (640x480)", 640u, 480u},
     {"320x240", 320u, 240u},
 }};
+
+[[nodiscard]] float currentUiScale() noexcept {
+    return std::max(ImGui::GetFontSize() / 15.0f, 1.0f);
+}
+
+[[nodiscard]] bool isSafeFinite(float value) noexcept {
+    return std::isfinite(value) && std::abs(value) <= kMaxFiniteAbsValue;
+}
+
+[[nodiscard]] float sanitizeClampedFloat(float value, float minVal, float maxVal,
+                                         float fallback) noexcept {
+    if (!isSafeFinite(value)) {
+        const float safeFallback = isSafeFinite(fallback) ? fallback : minVal;
+        return std::clamp(safeFallback, minVal, maxVal);
+    }
+    return std::clamp(value, minVal, maxVal);
+}
+
+[[nodiscard]] glm::vec3 sanitizeColorRgb(const glm::vec3& color,
+                                         const glm::vec3& fallback) noexcept {
+    return glm::vec3{
+        sanitizeClampedFloat(color.r, 0.0f, 1.0f, fallback.r),
+        sanitizeClampedFloat(color.g, 0.0f, 1.0f, fallback.g),
+        sanitizeClampedFloat(color.b, 0.0f, 1.0f, fallback.b),
+    };
+}
+
+[[nodiscard]] uint32_t roundClampDim(double value) noexcept {
+    if (!std::isfinite(value)) {
+        return static_cast<uint32_t>(kMinRenderDim);
+    }
+    const double clamped =
+        std::clamp(value, static_cast<double>(kMinRenderDim), static_cast<double>(kMaxRenderDim));
+    return static_cast<uint32_t>(std::llround(clamped));
+}
+
+[[nodiscard]] std::pair<uint32_t, uint32_t> solveLockedResolutionFromWidth(int requestedWidth,
+                                                                           double aspect) noexcept {
+    const double safeAspect = (std::isfinite(aspect) && aspect > 0.0) ? aspect : (16.0 / 9.0);
+    uint32_t newW = static_cast<uint32_t>(std::clamp(requestedWidth, kMinRenderDim, kMaxRenderDim));
+    const double computedH = static_cast<double>(newW) / safeAspect;
+    if (!std::isfinite(computedH) || computedH > static_cast<double>(kMaxRenderDim)) {
+        const uint32_t newH = static_cast<uint32_t>(kMaxRenderDim);
+        newW = roundClampDim(static_cast<double>(newH) * safeAspect);
+        return {newW, newH};
+    }
+    if (computedH < static_cast<double>(kMinRenderDim)) {
+        const uint32_t newH = static_cast<uint32_t>(kMinRenderDim);
+        newW = roundClampDim(static_cast<double>(newH) * safeAspect);
+        return {newW, newH};
+    }
+    return {newW, roundClampDim(computedH)};
+}
+
+[[nodiscard]] std::pair<uint32_t, uint32_t>
+solveLockedResolutionFromHeight(int requestedHeight, double aspect) noexcept {
+    const double safeAspect = (std::isfinite(aspect) && aspect > 0.0) ? aspect : (16.0 / 9.0);
+    uint32_t newH =
+        static_cast<uint32_t>(std::clamp(requestedHeight, kMinRenderDim, kMaxRenderDim));
+    const double computedW = static_cast<double>(newH) * safeAspect;
+    if (!std::isfinite(computedW) || computedW > static_cast<double>(kMaxRenderDim)) {
+        const uint32_t newW = static_cast<uint32_t>(kMaxRenderDim);
+        newH = roundClampDim(static_cast<double>(newW) / safeAspect);
+        return {newW, newH};
+    }
+    if (computedW < static_cast<double>(kMinRenderDim)) {
+        const uint32_t newW = static_cast<uint32_t>(kMinRenderDim);
+        newH = roundClampDim(static_cast<double>(newW) / safeAspect);
+        return {newW, newH};
+    }
+    return {roundClampDim(computedW), newH};
+}
+
+void restoreAndRaiseDetachedWindow(const ImGuiViewport* vp, SDL_Window* sdlWin,
+                                   bool multiViewport) noexcept {
+    if (!multiViewport || vp == nullptr || vp == ImGui::GetMainViewport() || sdlWin == nullptr) {
+        return;
+    }
+    if ((SDL_GetWindowFlags(sdlWin) & SDL_WINDOW_MINIMIZED) != 0) {
+        SDL_RestoreWindow(sdlWin);
+    }
+    SDL_RaiseWindow(sdlWin);
+}
+
+[[nodiscard]] float sanitizeNonNegative(float value) noexcept {
+    if (!std::isfinite(value) || value <= 0.0f) {
+        return 0.0f;
+    }
+    return value;
+}
+
+[[nodiscard]] glm::vec3 sanitizeLinearRgb(const glm::vec3& rgb) noexcept {
+    return glm::vec3{
+        sanitizeNonNegative(rgb.r),
+        sanitizeNonNegative(rgb.g),
+        sanitizeNonNegative(rgb.b),
+    };
+}
+
+/// Narkowicz (2015) ACES filmic tone-mapping approximation matching Framebuffer::copyRgba8().
+[[nodiscard]] glm::vec3 acesFilmic(const glm::vec3& x) noexcept {
+    constexpr float kA = 2.51f;
+    constexpr float kB = 0.03f;
+    constexpr float kC = 2.43f;
+    constexpr float kD = 0.59f;
+    constexpr float kE = 0.14f;
+
+    const glm::vec3 safe = glm::min(x, glm::vec3{1e6f});
+    const glm::vec3 numerator = safe * (kA * safe + kB);
+    const glm::vec3 denominator = safe * (kC * safe + kD) + kE;
+    return glm::clamp(numerator / denominator, glm::vec3{0.0f}, glm::vec3{1.0f});
+}
+
+/// IEC 61966-2-1 linear-to-sRGB8 transfer matching Framebuffer::copyRgba8().
+[[nodiscard]] uint8_t linearToSrgb8(float linear) noexcept {
+    if (std::isnan(linear) || linear <= 0.0f) {
+        return 0u;
+    }
+    if (linear >= 1.0f) {
+        return 255u;
+    }
+    const double x = static_cast<double>(linear);
+    const double srgb = (x <= 0.0031308) ? (12.92 * x) : (1.055 * std::pow(x, 1.0 / 2.4) - 0.055);
+    return static_cast<uint8_t>(std::llround(std::clamp(srgb * 255.0, 0.0, 255.0)));
+}
+
+[[nodiscard]] float sanitizeExposure(float exposure) noexcept {
+    if (!std::isfinite(exposure) || exposure <= 0.0f) {
+        return 1.0f;
+    }
+    return exposure;
+}
 
 [[nodiscard]] const char* samplePatternName(scene::SamplePattern pattern) noexcept {
     switch (pattern) {
@@ -117,13 +252,15 @@ bool drawAccentToggleButton(const char* label, bool active) {
     return clicked;
 }
 
-bool beginPropertyTable(const char* id, float labelWidth = kPropertyLabelWidth) {
+bool beginPropertyTable(const char* id, float labelWidth = -1.0f) {
     constexpr ImGuiTableFlags kFlags =
         ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoBordersInBody;
     if (!ImGui::BeginTable(id, 2, kFlags)) {
         return false;
     }
-    ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, labelWidth);
+    const float resolvedLabelWidth =
+        (labelWidth > 0.0f) ? labelWidth : std::round(kPropertyLabelWidth * currentUiScale());
+    ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, resolvedLabelWidth);
     ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthStretch);
     return true;
 }
@@ -178,16 +315,21 @@ void drawTelemetryBar(const render::RenderProgress& prog, uint32_t textureWidth,
                       bool hasFrozenConfig, bool isPathTracer, const HoveredPixelInfo& hoveredPixel,
                       const std::string& errorText, const std::string& exportMessage,
                       bool exportMessageIsError) {
+    const char* unitLabel = isPathTracer ? "passes" : "tiles";
     char progressText[128]{};
     const float fraction = std::clamp(prog.fraction(), 0.0f, 1.0f);
     switch (prog.state) {
     case render::RenderState::Running:
         if (prog.finalizing) {
-            std::snprintf(progressText, sizeof(progressText), "Finalizing seams...");
+            if (isPathTracer && hasFrozenConfig && frozenConfig.enableDenoise) {
+                std::snprintf(progressText, sizeof(progressText), "Denoising...");
+            } else {
+                std::snprintf(progressText, sizeof(progressText), "Finalizing...");
+            }
         } else {
-            std::snprintf(progressText, sizeof(progressText), "Rendering: %.0f%% (%u/%u tiles)",
+            std::snprintf(progressText, sizeof(progressText), "Rendering: %.0f%% (%u/%u %s)",
                           fraction * 100.0f, static_cast<unsigned>(prog.tilesCompleted),
-                          static_cast<unsigned>(prog.tilesTotal));
+                          static_cast<unsigned>(prog.tilesTotal), unitLabel);
         }
         break;
     case render::RenderState::Completed:
@@ -195,9 +337,9 @@ void drawTelemetryBar(const render::RenderProgress& prog, uint32_t textureWidth,
                       prog.elapsedMs / 1000.0);
         break;
     case render::RenderState::Cancelled:
-        std::snprintf(progressText, sizeof(progressText), "Cancelled (%.0f%%, %u/%u tiles)",
+        std::snprintf(progressText, sizeof(progressText), "Cancelled (%.0f%%, %u/%u %s)",
                       fraction * 100.0f, static_cast<unsigned>(prog.tilesCompleted),
-                      static_cast<unsigned>(prog.tilesTotal));
+                      static_cast<unsigned>(prog.tilesTotal), unitLabel);
         break;
     case render::RenderState::Failed:
         std::snprintf(progressText, sizeof(progressText), "Failed");
@@ -229,9 +371,12 @@ void drawTelemetryBar(const render::RenderProgress& prog, uint32_t textureWidth,
     if (hasFrozenConfig) {
         if (isPathTracer) {
             const float avg = (prog.pixelsCompleted > 0u) ? prog.avgSamplesPerPixel() : 0.0f;
+            const bool isDenoised = frozenConfig.enableDenoise &&
+                                    prog.state == render::RenderState::Completed &&
+                                    !prog.finalizing;
             std::snprintf(sppBuf, sizeof(sppBuf), "%.0f / %u spp (Progressive%s)", avg,
                           static_cast<unsigned>(frozenConfig.samplesPerPixel),
-                          frozenConfig.enableDenoise ? ", Denoised" : "");
+                          isDenoised ? ", Denoised" : "");
         } else if (frozenConfig.samplesPerPixel <= 1u && !frozenConfig.enableDof) {
             std::snprintf(sppBuf, sizeof(sppBuf), "1 spp (No AA)");
         } else if (frozenConfig.adaptiveSampling) {
@@ -270,9 +415,14 @@ void drawTelemetryBar(const render::RenderProgress& prog, uint32_t textureWidth,
 
 } // namespace
 
+void RenderPanel::commitPendingEdit(const scene::Scene& currentScene, scene::UndoStack& undoStack) {
+    flushPendingUndo(currentScene, undoStack);
+}
+
 void RenderPanel::resetPendingEdit() noexcept {
     m_pendingUndoSnapshot.reset();
     m_pendingUndoLabel.clear();
+    m_pendingEditWidgetId = 0;
 }
 
 void RenderPanel::flushPendingUndo(const scene::Scene& currentScene, scene::UndoStack& undoStack) {
@@ -281,6 +431,8 @@ void RenderPanel::flushPendingUndo(const scene::Scene& currentScene, scene::Undo
             undoStack.pushUndoState(std::move(*m_pendingUndoSnapshot), m_pendingUndoLabel);
         }
         resetPendingEdit();
+    } else {
+        m_pendingEditWidgetId = 0;
     }
 }
 
@@ -289,6 +441,7 @@ void RenderPanel::trackLazyOptionUndo(scene::Scene& scene, bool editedThisFrame,
                                       scene::UndoStack& undoStack, const char* label,
                                       RestorePrevFn&& restorePrevFn) {
     const char* safeLabel = (label != nullptr) ? label : "Edit Render Settings";
+    const uint32_t widgetId = static_cast<uint32_t>(ImGui::GetItemID());
     const bool activated = ImGui::IsItemActivated();
     const bool deactivatedAfterEdit = ImGui::IsItemDeactivatedAfterEdit();
     const bool deactivated = ImGui::IsItemDeactivated();
@@ -304,32 +457,47 @@ void RenderPanel::trackLazyOptionUndo(scene::Scene& scene, bool editedThisFrame,
     };
 
     if (activated) {
+        const scene::Scene preScene = capturePreEditScene();
         if (m_pendingUndoSnapshot.has_value()) {
+            if (*m_pendingUndoSnapshot != preScene) {
+                undoStack.pushUndoState(std::move(*m_pendingUndoSnapshot), m_pendingUndoLabel);
+            }
+        }
+        m_pendingUndoSnapshot = preScene;
+        m_pendingUndoLabel = safeLabel;
+        m_pendingEditWidgetId = widgetId;
+    } else if (editedThisFrame) {
+        if (!m_pendingUndoSnapshot.has_value()) {
+            m_pendingUndoSnapshot = capturePreEditScene();
+            m_pendingUndoLabel = safeLabel;
+            m_pendingEditWidgetId = widgetId;
+        } else if (m_pendingEditWidgetId != 0u && m_pendingEditWidgetId != widgetId) {
             const scene::Scene preScene = capturePreEditScene();
             if (*m_pendingUndoSnapshot != preScene) {
                 undoStack.pushUndoState(std::move(*m_pendingUndoSnapshot), m_pendingUndoLabel);
             }
             m_pendingUndoSnapshot = preScene;
-        } else {
-            m_pendingUndoSnapshot = capturePreEditScene();
+            m_pendingUndoLabel = safeLabel;
+            m_pendingEditWidgetId = widgetId;
         }
-        m_pendingUndoLabel = safeLabel;
-    } else if (editedThisFrame && !m_pendingUndoSnapshot.has_value()) {
-        m_pendingUndoSnapshot = capturePreEditScene();
-        m_pendingUndoLabel = safeLabel;
     }
 
+    const bool ownsPending = m_pendingUndoSnapshot.has_value() &&
+                             (m_pendingEditWidgetId == 0u || m_pendingEditWidgetId == widgetId);
+
     if (deactivatedAfterEdit) {
-        if (m_pendingUndoSnapshot.has_value()) {
+        if (ownsPending) {
             if (*m_pendingUndoSnapshot != scene) {
                 undoStack.pushUndoState(std::move(*m_pendingUndoSnapshot), m_pendingUndoLabel);
             }
             resetPendingEdit();
-        } else if (editedThisFrame) {
+        } else if (editedThisFrame && !m_pendingUndoSnapshot.has_value()) {
             undoStack.pushUndoState(capturePreEditScene(), safeLabel);
         }
     } else if (deactivated) {
-        resetPendingEdit();
+        if (ownsPending) {
+            resetPendingEdit();
+        }
     }
 }
 
@@ -370,6 +538,9 @@ void RenderPanel::drawEngineCombo(bool rendering) {
             if (ImGui::Selectable(m_engines[i].displayName.c_str(), selected)) {
                 if (i != m_selectedEngineIndex) {
                     m_selectedEngineIndex = i;
+                    m_lastError.clear();
+                    m_startFailed = false;
+                    m_hasRenderConfig = false;
                     ensureEngineSelected();
                 }
             }
@@ -395,11 +566,12 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                                             bool showHeaderTitle, bool* outRequestOpenHdri) {
     bool mutated = false;
     scene::RenderSettings& rs = scene.renderSettings();
+    const float uiScale = currentUiScale();
     ImGui::PushID(includeEngineSelector ? "RenderSettingsWindow" : "RenderSettingsSidebar");
 
     auto applyResolution = [&](uint32_t newW, uint32_t newH, const char* undoLabel) {
+        flushPendingUndo(scene, undoStack);
         if (rs.width != newW || rs.height != newH) {
-            flushPendingUndo(scene, undoStack);
             undoStack.pushUndoState(scene, undoLabel);
             rs.width = newW;
             rs.height = newH;
@@ -420,13 +592,35 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                                               static_cast<double>(kMinRenderDim) / curH);
             effectiveFactor = std::max(factor, std::min(1.0, minFactor));
         }
-        const uint32_t newW = static_cast<uint32_t>(std::clamp(std::lround(curW * effectiveFactor),
-                                                               static_cast<long>(kMinRenderDim),
-                                                               static_cast<long>(kMaxRenderDim)));
-        const uint32_t newH = static_cast<uint32_t>(std::clamp(std::lround(curH * effectiveFactor),
-                                                               static_cast<long>(kMinRenderDim),
-                                                               static_cast<long>(kMaxRenderDim)));
+        const uint32_t newW = roundClampDim(curW * effectiveFactor);
+        const uint32_t newH = roundClampDim(curH * effectiveFactor);
         applyResolution(newW, newH, undoLabel);
+    };
+
+    auto drawSamplePatternCombo = [&]() {
+        constexpr std::array<scene::SamplePattern, 4> kPatterns = {
+            scene::SamplePattern::R2QuasiRandom,
+            scene::SamplePattern::Stratified,
+            scene::SamplePattern::UniformGrid,
+            scene::SamplePattern::Random,
+        };
+        if (ImGui::BeginCombo("##SamplePattern", samplePatternName(rs.samplePattern))) {
+            for (const auto pattern : kPatterns) {
+                const bool selected = (pattern == rs.samplePattern);
+                if (ImGui::Selectable(samplePatternName(pattern), selected)) {
+                    flushPendingUndo(scene, undoStack);
+                    if (pattern != rs.samplePattern) {
+                        undoStack.pushUndoState(scene, "Change Sample Pattern");
+                        rs.samplePattern = pattern;
+                        mutated = true;
+                    }
+                }
+                if (selected) {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
     };
 
     if (showHeaderTitle) {
@@ -437,8 +631,26 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
     if (includeEngineSelector) {
         if (ImGui::CollapsingHeader("Engine", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::SetNextItemWidth(-FLT_MIN);
+            const std::string_view prevEngineId = selectedEngineId();
             drawEngineCombo(isRendering());
+            if (selectedEngineId() != prevEngineId) {
+                flushPendingUndo(scene, undoStack);
+            }
             ImGui::Spacing();
+        }
+    }
+
+    const std::string_view activeEngineId = selectedEngineId();
+    const bool isPathTracer = activeEngineId.starts_with("pathtracer_");
+    const bool isWhittedMetal = (activeEngineId == "whitted_metal_gpu");
+
+    // Maintain minAdaptiveSamples invariant cleanly whenever adaptive sampling is active
+    // (including when switching from Path Tracer back to Whitted with spp == 1).
+    if (!isPathTracer && rs.adaptiveSampling) {
+        const uint32_t clampedMin =
+            std::clamp(rs.minAdaptiveSamples, 2u, std::max(2u, rs.samplesPerPixel));
+        if (rs.minAdaptiveSamples != clampedMin) {
+            rs.minAdaptiveSamples = clampedMin;
         }
     }
 
@@ -534,7 +746,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
         std::snprintf(mpBuf, sizeof(mpBuf), "%.2f MP", megapixels);
         const float mpWidth = ImGui::CalcTextSize(mpBuf).x;
         const float rightX = ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - mpWidth;
-        if (rightX > ImGui::GetCursorPosX() + 6.0f) {
+        if (rightX > ImGui::GetCursorPosX() + std::round(6.0f * uiScale)) {
             ImGui::SameLine(rightX);
             ImGui::AlignTextToFramePadding();
             ImGui::TextDisabled("%s", mpBuf);
@@ -545,31 +757,42 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             {
                 const uint32_t prevW = rs.width;
                 const uint32_t prevH = rs.height;
-                int width = static_cast<int>(rs.width);
+                int width = std::clamp(static_cast<int>(rs.width), kMinRenderDim, kMaxRenderDim);
                 const bool edited =
-                    ImGui::DragInt("##Width", &width, 8.0f, kMinRenderDim, kMaxRenderDim);
+                    ImGui::DragInt("##Width", &width, 8.0f, kMinRenderDim, kMaxRenderDim, "%d",
+                                   ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
                 if (edited) {
+                    const uint32_t widgetId = static_cast<uint32_t>(ImGui::GetItemID());
                     const bool justActivated = ImGui::IsItemActivated();
-                    const uint32_t refW = (!justActivated && m_pendingUndoSnapshot.has_value())
-                                              ? m_pendingUndoSnapshot->renderSettings().width
-                                              : prevW;
-                    const uint32_t refH = (!justActivated && m_pendingUndoSnapshot.has_value())
-                                              ? m_pendingUndoSnapshot->renderSettings().height
-                                              : prevH;
+                    const bool samePendingWidget = !justActivated &&
+                                                   m_pendingUndoSnapshot.has_value() &&
+                                                   m_pendingEditWidgetId == widgetId;
+                    const uint32_t refW =
+                        samePendingWidget ? m_pendingUndoSnapshot->renderSettings().width : prevW;
+                    const uint32_t refH =
+                        samePendingWidget ? m_pendingUndoSnapshot->renderSettings().height : prevH;
                     const double aspect =
                         (refW > 0u && refH > 0u)
                             ? (static_cast<double>(refW) / static_cast<double>(refH))
                             : (16.0 / 9.0);
-                    rs.width =
+                    uint32_t newW =
                         static_cast<uint32_t>(std::clamp(width, kMinRenderDim, kMaxRenderDim));
+                    uint32_t newH = rs.height;
                     if (m_lockAspect) {
-                        rs.height = static_cast<uint32_t>(std::clamp(
-                            std::lround(static_cast<double>(rs.width) / aspect),
-                            static_cast<long>(kMinRenderDim), static_cast<long>(kMaxRenderDim)));
+                        const auto [solvedW, solvedH] =
+                            solveLockedResolutionFromWidth(width, aspect);
+                        newW = solvedW;
+                        newH = solvedH;
                     }
-                    mutated = true;
+                    if (newW != rs.width || newH != rs.height) {
+                        rs.width = newW;
+                        rs.height = newH;
+                        changed = true;
+                        mutated = true;
+                    }
                 }
-                trackLazyOptionUndo(scene, edited, undoStack, "Edit Render Width",
+                trackLazyOptionUndo(scene, changed, undoStack, "Edit Render Width",
                                     [prevW, prevH](scene::Scene& snap) {
                                         snap.renderSettings().width = prevW;
                                         snap.renderSettings().height = prevH;
@@ -580,31 +803,42 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             {
                 const uint32_t prevW = rs.width;
                 const uint32_t prevH = rs.height;
-                int height = static_cast<int>(rs.height);
+                int height = std::clamp(static_cast<int>(rs.height), kMinRenderDim, kMaxRenderDim);
                 const bool edited =
-                    ImGui::DragInt("##Height", &height, 8.0f, kMinRenderDim, kMaxRenderDim);
+                    ImGui::DragInt("##Height", &height, 8.0f, kMinRenderDim, kMaxRenderDim, "%d",
+                                   ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
                 if (edited) {
+                    const uint32_t widgetId = static_cast<uint32_t>(ImGui::GetItemID());
                     const bool justActivated = ImGui::IsItemActivated();
-                    const uint32_t refW = (!justActivated && m_pendingUndoSnapshot.has_value())
-                                              ? m_pendingUndoSnapshot->renderSettings().width
-                                              : prevW;
-                    const uint32_t refH = (!justActivated && m_pendingUndoSnapshot.has_value())
-                                              ? m_pendingUndoSnapshot->renderSettings().height
-                                              : prevH;
+                    const bool samePendingWidget = !justActivated &&
+                                                   m_pendingUndoSnapshot.has_value() &&
+                                                   m_pendingEditWidgetId == widgetId;
+                    const uint32_t refW =
+                        samePendingWidget ? m_pendingUndoSnapshot->renderSettings().width : prevW;
+                    const uint32_t refH =
+                        samePendingWidget ? m_pendingUndoSnapshot->renderSettings().height : prevH;
                     const double aspect =
                         (refW > 0u && refH > 0u)
                             ? (static_cast<double>(refW) / static_cast<double>(refH))
                             : (16.0 / 9.0);
-                    rs.height =
+                    uint32_t newW = rs.width;
+                    uint32_t newH =
                         static_cast<uint32_t>(std::clamp(height, kMinRenderDim, kMaxRenderDim));
                     if (m_lockAspect) {
-                        rs.width = static_cast<uint32_t>(std::clamp(
-                            std::lround(static_cast<double>(rs.height) * aspect),
-                            static_cast<long>(kMinRenderDim), static_cast<long>(kMaxRenderDim)));
+                        const auto [solvedW, solvedH] =
+                            solveLockedResolutionFromHeight(height, aspect);
+                        newW = solvedW;
+                        newH = solvedH;
                     }
-                    mutated = true;
+                    if (newW != rs.width || newH != rs.height) {
+                        rs.width = newW;
+                        rs.height = newH;
+                        changed = true;
+                        mutated = true;
+                    }
                 }
-                trackLazyOptionUndo(scene, edited, undoStack, "Edit Render Height",
+                trackLazyOptionUndo(scene, changed, undoStack, "Edit Render Height",
                                     [prevW, prevH](scene::Scene& snap) {
                                         snap.renderSettings().width = prevW;
                                         snap.renderSettings().height = prevH;
@@ -612,7 +846,9 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             }
 
             propertyRow("Lock Aspect");
-            ImGui::Checkbox("##LockAspect", &m_lockAspect);
+            if (ImGui::Checkbox("##LockAspect", &m_lockAspect)) {
+                flushPendingUndo(scene, undoStack);
+            }
             ImGui::SameLine();
             ImGui::AlignTextToFramePadding();
             ImGui::TextDisabled("%.3f", static_cast<double>(rs.aspectRatio()));
@@ -622,8 +858,8 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
         ImGui::Spacing();
     }
 
-    // --- 2. Sampling & Anti-Aliasing ---
-    if (ImGui::CollapsingHeader("Sampling & Anti-Aliasing")) {
+    // --- 2. Sampling & Anti-Aliasing (Whitted CPU / Metal GPU) ---
+    if (!isPathTracer && ImGui::CollapsingHeader("Sampling & Anti-Aliasing")) {
         if (beginPropertyTable("##SamplingProps")) {
             enum class AaMode { Off, Fixed, Adaptive };
             const AaMode currentMode =
@@ -650,29 +886,31 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                                                           AaMode::Adaptive};
                 for (const AaMode mode : kModes) {
                     const bool selected = (mode == currentMode);
-                    if (ImGui::Selectable(aaModeLabel(mode), selected) && mode != currentMode) {
+                    if (ImGui::Selectable(aaModeLabel(mode), selected)) {
                         flushPendingUndo(scene, undoStack);
-                        undoStack.pushUndoState(scene, "Change Anti-Aliasing Mode");
-                        if (mode == AaMode::Off) {
-                            rs.samplesPerPixel = 1u;
-                            rs.adaptiveSampling = false;
-                            rs.showSampleHeatmap = false;
-                        } else if (mode == AaMode::Fixed) {
-                            if (rs.samplesPerPixel <= 1u) {
-                                rs.samplesPerPixel = 16u;
+                        if (mode != currentMode) {
+                            undoStack.pushUndoState(scene, "Change Anti-Aliasing Mode");
+                            if (mode == AaMode::Off) {
+                                rs.samplesPerPixel = 1u;
+                                rs.adaptiveSampling = false;
+                                rs.enableDof = false;
+                                rs.showSampleHeatmap = false;
+                            } else if (mode == AaMode::Fixed) {
+                                if (rs.samplesPerPixel <= 1u) {
+                                    rs.samplesPerPixel = 16u;
+                                }
+                                rs.adaptiveSampling = false;
+                                rs.showSampleHeatmap = false;
+                            } else {
+                                if (rs.samplesPerPixel < 2u) {
+                                    rs.samplesPerPixel = 16u;
+                                }
+                                rs.adaptiveSampling = true;
+                                rs.minAdaptiveSamples = std::clamp(
+                                    rs.minAdaptiveSamples, 2u, std::max(2u, rs.samplesPerPixel));
                             }
-                            rs.adaptiveSampling = false;
-                            rs.showSampleHeatmap = false;
-                        } else {
-                            if (rs.samplesPerPixel < 2u) {
-                                rs.samplesPerPixel = 16u;
-                            }
-                            rs.adaptiveSampling = true;
-                            if (rs.minAdaptiveSamples > rs.samplesPerPixel) {
-                                rs.minAdaptiveSamples = rs.samplesPerPixel;
-                            }
+                            mutated = true;
                         }
-                        mutated = true;
                     }
                     if (selected) {
                         ImGui::SetItemDefaultFocus();
@@ -682,27 +920,44 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             }
 
             if (currentMode != AaMode::Off) {
-                propertyRow(rs.adaptiveSampling ? "Max Samples" : "Samples / px",
-                            rs.adaptiveSampling
-                                ? "Upper bound on samples/px for noisy edges; smooth regions stop "
-                                  "early at Min SPP"
-                                : "Fixed number of samples traced for EVERY pixel in the image");
+                const int maxAllowedSpp = isWhittedMetal ? 256 : 1024;
+                propertyRow(
+                    rs.adaptiveSampling ? "Max Samples" : "Samples / px",
+                    rs.adaptiveSampling
+                        ? (isWhittedMetal ? "Upper bound on samples/px for noisy edges (Metal GPU "
+                                            "Whitted supports up to 256 spp)"
+                                          : "Upper bound on samples/px for noisy edges; smooth "
+                                            "regions stop early at Min SPP")
+                        : (isWhittedMetal ? "Fixed number of samples traced for every pixel (Metal "
+                                            "GPU Whitted supports up to 256 spp)"
+                                          : "Fixed number of samples traced for EVERY pixel in the "
+                                            "image"));
                 {
                     const uint32_t prevSpp = rs.samplesPerPixel;
                     const uint32_t prevMinSpp = rs.minAdaptiveSamples;
-                    int spp = static_cast<int>(rs.samplesPerPixel);
                     const int minAllowedSpp = rs.adaptiveSampling ? 2 : 1;
-                    const bool edited = ImGui::DragInt("##Spp", &spp, 1.0f, minAllowedSpp, 1024);
+                    int spp = std::clamp(static_cast<int>(rs.samplesPerPixel), minAllowedSpp,
+                                         maxAllowedSpp);
+                    const bool edited =
+                        ImGui::DragInt("##Spp", &spp, 1.0f, minAllowedSpp, maxAllowedSpp, "%d",
+                                       ImGuiSliderFlags_AlwaysClamp);
+                    bool changed = false;
                     if (edited) {
-                        rs.samplesPerPixel =
-                            static_cast<uint32_t>(std::clamp(spp, minAllowedSpp, 1024));
-                        if (rs.samplesPerPixel >= 2u &&
-                            rs.minAdaptiveSamples > rs.samplesPerPixel) {
-                            rs.minAdaptiveSamples = rs.samplesPerPixel;
+                        const uint32_t clampedSpp =
+                            static_cast<uint32_t>(std::clamp(spp, minAllowedSpp, maxAllowedSpp));
+                        const uint32_t nextMinSpp =
+                            rs.adaptiveSampling
+                                ? std::clamp(rs.minAdaptiveSamples, 2u, std::max(2u, clampedSpp))
+                                : rs.minAdaptiveSamples;
+                        if (clampedSpp != rs.samplesPerPixel ||
+                            nextMinSpp != rs.minAdaptiveSamples) {
+                            rs.samplesPerPixel = clampedSpp;
+                            rs.minAdaptiveSamples = nextMinSpp;
+                            changed = true;
+                            mutated = true;
                         }
-                        mutated = true;
                     }
-                    trackLazyOptionUndo(scene, edited, undoStack, "Edit Samples Per Pixel",
+                    trackLazyOptionUndo(scene, changed, undoStack, "Edit Samples Per Pixel",
                                         [prevSpp, prevMinSpp](scene::Scene& snap) {
                                             snap.renderSettings().samplesPerPixel = prevSpp;
                                             snap.renderSettings().minAdaptiveSamples = prevMinSpp;
@@ -710,31 +965,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                 }
 
                 propertyRow("Pattern");
-                {
-                    constexpr std::array<scene::SamplePattern, 4> kPatterns = {
-                        scene::SamplePattern::R2QuasiRandom,
-                        scene::SamplePattern::Stratified,
-                        scene::SamplePattern::UniformGrid,
-                        scene::SamplePattern::Random,
-                    };
-                    if (ImGui::BeginCombo("##SamplePattern", samplePatternName(rs.samplePattern))) {
-                        for (const auto pattern : kPatterns) {
-                            const bool selected = (pattern == rs.samplePattern);
-                            if (ImGui::Selectable(samplePatternName(pattern), selected)) {
-                                if (pattern != rs.samplePattern) {
-                                    flushPendingUndo(scene, undoStack);
-                                    undoStack.pushUndoState(scene, "Change Sample Pattern");
-                                    rs.samplePattern = pattern;
-                                    mutated = true;
-                                }
-                            }
-                            if (selected) {
-                                ImGui::SetItemDefaultFocus();
-                            }
-                        }
-                        ImGui::EndCombo();
-                    }
-                }
+                drawSamplePatternCombo();
 
                 propertyRow("Filter");
                 {
@@ -750,8 +981,8 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                         for (const auto filter : kFilters) {
                             const bool selected = (filter == rs.reconstructionFilter);
                             if (ImGui::Selectable(reconstructionFilterName(filter), selected)) {
+                                flushPendingUndo(scene, undoStack);
                                 if (filter != rs.reconstructionFilter) {
-                                    flushPendingUndo(scene, undoStack);
                                     undoStack.pushUndoState(scene, "Change Reconstruction Filter");
                                     rs.reconstructionFilter = filter;
                                     if (filter == scene::ReconstructionFilter::Mitchell &&
@@ -776,13 +1007,21 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                 ImGui::BeginDisabled(rs.reconstructionFilter == scene::ReconstructionFilter::Box);
                 {
                     const float prevRadius = rs.filterRadius;
-                    const bool edited = ImGui::DragFloat("##FilterRadius", &rs.filterRadius, 0.05f,
-                                                         minFilterR, 3.0f, "%.2f");
+                    float radius = sanitizeClampedFloat(rs.filterRadius, minFilterR, 3.0f, 1.5f);
+                    const bool edited =
+                        ImGui::DragFloat("##FilterRadius", &radius, 0.05f, minFilterR, 3.0f, "%.2f",
+                                         ImGuiSliderFlags_AlwaysClamp);
+                    bool changed = false;
                     if (edited) {
-                        rs.filterRadius = std::clamp(rs.filterRadius, minFilterR, 3.0f);
-                        mutated = true;
+                        const float sanitized =
+                            sanitizeClampedFloat(radius, minFilterR, 3.0f, prevRadius);
+                        if (sanitized != rs.filterRadius) {
+                            rs.filterRadius = sanitized;
+                            changed = true;
+                            mutated = true;
+                        }
                     }
-                    trackLazyOptionUndo(scene, edited, undoStack, "Edit Filter Radius",
+                    trackLazyOptionUndo(scene, changed, undoStack, "Edit Filter Radius",
                                         [prevRadius](scene::Scene& snap) {
                                             snap.renderSettings().filterRadius = prevRadius;
                                         });
@@ -797,13 +1036,19 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                         const uint32_t prevMinSpp = rs.minAdaptiveSamples;
                         int minSpp =
                             std::clamp(static_cast<int>(rs.minAdaptiveSamples), 2, maxMinSpp);
-                        const bool edited = ImGui::DragInt("##MinSpp", &minSpp, 1.0f, 2, maxMinSpp);
+                        const bool edited = ImGui::DragInt("##MinSpp", &minSpp, 1.0f, 2, maxMinSpp,
+                                                           "%d", ImGuiSliderFlags_AlwaysClamp);
+                        bool changed = false;
                         if (edited) {
-                            rs.minAdaptiveSamples =
+                            const uint32_t clamped =
                                 static_cast<uint32_t>(std::clamp(minSpp, 2, maxMinSpp));
-                            mutated = true;
+                            if (clamped != rs.minAdaptiveSamples) {
+                                rs.minAdaptiveSamples = clamped;
+                                changed = true;
+                                mutated = true;
+                            }
                         }
-                        trackLazyOptionUndo(scene, edited, undoStack, "Edit Adaptive Min SPP",
+                        trackLazyOptionUndo(scene, changed, undoStack, "Edit Adaptive Min SPP",
                                             [prevMinSpp](scene::Scene& snap) {
                                                 snap.renderSettings().minAdaptiveSamples =
                                                     prevMinSpp;
@@ -814,14 +1059,23 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                     propertyRow("Noise Thresh.");
                     {
                         const float prevThresh = rs.adaptiveThreshold;
-                        const bool edited = ImGui::DragFloat("##NoiseThresh", &rs.adaptiveThreshold,
-                                                             0.0005f, 0.001f, 0.2f, "%.4f");
+                        float thresh =
+                            sanitizeClampedFloat(rs.adaptiveThreshold, 0.001f, 0.2f, 0.015f);
+                        const bool edited =
+                            ImGui::DragFloat("##NoiseThresh", &thresh, 0.0005f, 0.001f, 0.2f,
+                                             "%.4f", ImGuiSliderFlags_AlwaysClamp);
+                        bool changed = false;
                         if (edited) {
-                            rs.adaptiveThreshold = std::clamp(rs.adaptiveThreshold, 0.001f, 0.2f);
-                            mutated = true;
+                            const float sanitized =
+                                sanitizeClampedFloat(thresh, 0.001f, 0.2f, prevThresh);
+                            if (sanitized != rs.adaptiveThreshold) {
+                                rs.adaptiveThreshold = sanitized;
+                                changed = true;
+                                mutated = true;
+                            }
                         }
                         trackLazyOptionUndo(
-                            scene, edited, undoStack, "Edit Adaptive Noise Threshold",
+                            scene, changed, undoStack, "Edit Adaptive Noise Threshold",
                             [prevThresh](scene::Scene& snap) {
                                 snap.renderSettings().adaptiveThreshold = prevThresh;
                             });
@@ -849,26 +1103,10 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
     }
 
     // --- 3. Path Tracer (Monte Carlo GI) ---
-    const std::string_view activeEngineId = selectedEngineId();
-    const bool isPathTracer = activeEngineId.starts_with("pathtracer_");
-    {
-        ImGuiStorage* storage = ImGui::GetStateStorage();
-        const ImGuiID lastPtKey = ImGui::GetID("##LastWasPathTracer");
-        const int prevPtState = storage->GetInt(lastPtKey, -1);
-        const int curPtState = isPathTracer ? 1 : 0;
-        if (prevPtState != curPtState) {
-            ImGui::SetNextItemOpen(isPathTracer, ImGuiCond_Always);
-            storage->SetInt(lastPtKey, curPtState);
-        }
-    }
-    const ImGuiTreeNodeFlags ptFlags =
-        isPathTracer ? ImGuiTreeNodeFlags_DefaultOpen : ImGuiTreeNodeFlags_None;
-    if (ImGui::CollapsingHeader("Path Tracer (Monte Carlo GI)", ptFlags)) {
-        if (!isPathTracer) {
-            ImGui::TextDisabled("Select a Path Tracer engine to use Monte Carlo GI.");
-        }
-
-        const float ptLabelW = std::min(156.0f, ImGui::GetContentRegionAvail().x * 0.56f);
+    if (isPathTracer &&
+        ImGui::CollapsingHeader("Path Tracer (Monte Carlo GI)", ImGuiTreeNodeFlags_DefaultOpen)) {
+        const float ptLabelW =
+            std::min(std::round(156.0f * uiScale), ImGui::GetContentRegionAvail().x * 0.56f);
         if (beginPropertyTable("##PathTracerProps", ptLabelW)) {
             propertyRow("Samples / px",
                         "Monte Carlo path samples per pixel (higher = cleaner GI & reflections; "
@@ -876,16 +1114,22 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             {
                 const uint32_t prevSpp = rs.samplesPerPixel;
                 const uint32_t prevMinSpp = rs.minAdaptiveSamples;
-                int spp = static_cast<int>(rs.samplesPerPixel);
-                const bool edited = ImGui::DragInt("##PtSpp", &spp, 2.0f, 1, 4096);
+                int spp = std::clamp(static_cast<int>(rs.samplesPerPixel), 1, 4096);
+                const bool edited = ImGui::DragInt("##PtSpp", &spp, 2.0f, 1, 4096, "%d",
+                                                   ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
                 if (edited) {
-                    rs.samplesPerPixel = static_cast<uint32_t>(std::clamp(spp, 1, 4096));
-                    if (rs.minAdaptiveSamples > rs.samplesPerPixel) {
-                        rs.minAdaptiveSamples = rs.samplesPerPixel;
+                    const uint32_t clampedSpp = static_cast<uint32_t>(std::clamp(spp, 1, 4096));
+                    const uint32_t nextMinSpp =
+                        std::clamp(rs.minAdaptiveSamples, 2u, std::max(2u, clampedSpp));
+                    if (clampedSpp != rs.samplesPerPixel || nextMinSpp != rs.minAdaptiveSamples) {
+                        rs.samplesPerPixel = clampedSpp;
+                        rs.minAdaptiveSamples = nextMinSpp;
+                        changed = true;
+                        mutated = true;
                     }
-                    mutated = true;
                 }
-                trackLazyOptionUndo(scene, edited, undoStack, "Edit Path Tracer Samples",
+                trackLazyOptionUndo(scene, changed, undoStack, "Edit Path Tracer Samples",
                                     [prevSpp, prevMinSpp](scene::Scene& snap) {
                                         snap.renderSettings().samplesPerPixel = prevSpp;
                                         snap.renderSettings().minAdaptiveSamples = prevMinSpp;
@@ -895,8 +1139,10 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             propertyRow("Quality Presets", "Quick sample counts for Monte Carlo Path Tracing");
             {
                 constexpr std::array<uint32_t, 5> kPtPresets = {16u, 64u, 128u, 256u, 512u};
-                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3.0f, 2.0f));
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5.0f, 2.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
+                                    ImVec2(std::round(3.0f * uiScale), std::round(2.0f * uiScale)));
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                                    ImVec2(std::round(5.0f * uiScale), std::round(2.0f * uiScale)));
                 for (size_t pi = 0; pi < kPtPresets.size(); ++pi) {
                     if (pi > 0u) {
                         ImGui::SameLine();
@@ -911,13 +1157,12 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                                   static_cast<unsigned>(presetSpp),
                                   static_cast<unsigned>(presetSpp));
                     if (ImGui::Button(pLabel)) {
+                        flushPendingUndo(scene, undoStack);
                         if (rs.samplesPerPixel != presetSpp) {
-                            flushPendingUndo(scene, undoStack);
                             undoStack.pushUndoState(scene, "Set Path Tracer Samples");
                             rs.samplesPerPixel = presetSpp;
-                            if (rs.minAdaptiveSamples > rs.samplesPerPixel) {
-                                rs.minAdaptiveSamples = rs.samplesPerPixel;
-                            }
+                            rs.minAdaptiveSamples = std::clamp(rs.minAdaptiveSamples, 2u,
+                                                               std::max(2u, rs.samplesPerPixel));
                             mutated = true;
                         }
                     }
@@ -927,6 +1172,9 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                 }
                 ImGui::PopStyleVar(2);
             }
+
+            propertyRow("Sample Pattern");
+            drawSamplePatternCombo();
 
             propertyRow("Denoise",
                         "3x3 firefly despeckler + multi-scale edge-preserving A-Trous bilateral "
@@ -948,14 +1196,21 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                             "2.0x = smoother)");
                 {
                     const float prevStrength = rs.denoiseStrength;
-                    float strength = std::clamp(rs.denoiseStrength, 0.25f, 2.5f);
+                    float strength = sanitizeClampedFloat(rs.denoiseStrength, 0.25f, 2.5f, 1.0f);
                     const bool edited =
-                        ImGui::SliderFloat("##PtDenoiseStrength", &strength, 0.25f, 2.5f, "%.2fx");
+                        ImGui::SliderFloat("##PtDenoiseStrength", &strength, 0.25f, 2.5f, "%.2fx",
+                                           ImGuiSliderFlags_AlwaysClamp);
+                    bool changed = false;
                     if (edited) {
-                        rs.denoiseStrength = std::clamp(strength, 0.25f, 2.5f);
-                        mutated = true;
+                        const float sanitized =
+                            sanitizeClampedFloat(strength, 0.25f, 2.5f, prevStrength);
+                        if (sanitized != rs.denoiseStrength) {
+                            rs.denoiseStrength = sanitized;
+                            changed = true;
+                            mutated = true;
+                        }
                     }
-                    trackLazyOptionUndo(scene, edited, undoStack, "Edit Denoise Strength",
+                    trackLazyOptionUndo(scene, changed, undoStack, "Edit Denoise Strength",
                                         [prevStrength](scene::Scene& snap) {
                                             snap.renderSettings().denoiseStrength = prevStrength;
                                         });
@@ -966,12 +1221,18 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                 {
                     const uint32_t prevPasses = rs.denoisePasses;
                     int passes = std::clamp(static_cast<int>(rs.denoisePasses), 1, 5);
-                    const bool edited = ImGui::SliderInt("##PtDenoisePasses", &passes, 1, 5);
+                    const bool edited = ImGui::SliderInt("##PtDenoisePasses", &passes, 1, 5, "%d",
+                                                         ImGuiSliderFlags_AlwaysClamp);
+                    bool changed = false;
                     if (edited) {
-                        rs.denoisePasses = static_cast<uint32_t>(std::clamp(passes, 1, 5));
-                        mutated = true;
+                        const uint32_t clamped = static_cast<uint32_t>(std::clamp(passes, 1, 5));
+                        if (clamped != rs.denoisePasses) {
+                            rs.denoisePasses = clamped;
+                            changed = true;
+                            mutated = true;
+                        }
                     }
-                    trackLazyOptionUndo(scene, edited, undoStack, "Edit Denoise Passes",
+                    trackLazyOptionUndo(scene, changed, undoStack, "Edit Denoise Passes",
                                         [prevPasses](scene::Scene& snap) {
                                             snap.renderSettings().denoisePasses = prevPasses;
                                         });
@@ -983,12 +1244,18 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             {
                 const uint32_t prevBounces = rs.pathTracerBounces;
                 int bounces = std::clamp(static_cast<int>(rs.pathTracerBounces), 1, 32);
-                const bool edited = ImGui::SliderInt("##PtBounces", &bounces, 1, 32);
+                const bool edited = ImGui::SliderInt("##PtBounces", &bounces, 1, 32, "%d",
+                                                     ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
                 if (edited) {
-                    rs.pathTracerBounces = static_cast<uint32_t>(std::clamp(bounces, 1, 32));
-                    mutated = true;
+                    const uint32_t clamped = static_cast<uint32_t>(std::clamp(bounces, 1, 32));
+                    if (clamped != rs.pathTracerBounces) {
+                        rs.pathTracerBounces = clamped;
+                        changed = true;
+                        mutated = true;
+                    }
                 }
-                trackLazyOptionUndo(scene, edited, undoStack, "Edit GI Max Bounces",
+                trackLazyOptionUndo(scene, changed, undoStack, "Edit GI Max Bounces",
                                     [prevBounces](scene::Scene& snap) {
                                         snap.renderSettings().pathTracerBounces = prevBounces;
                                     });
@@ -999,12 +1266,18 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             {
                 const uint32_t prevRr = rs.russianRouletteDepth;
                 int rrDepth = std::clamp(static_cast<int>(rs.russianRouletteDepth), 1, 16);
-                const bool edited = ImGui::SliderInt("##PtRrDepth", &rrDepth, 1, 16);
+                const bool edited = ImGui::SliderInt("##PtRrDepth", &rrDepth, 1, 16, "%d",
+                                                     ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
                 if (edited) {
-                    rs.russianRouletteDepth = static_cast<uint32_t>(std::clamp(rrDepth, 1, 16));
-                    mutated = true;
+                    const uint32_t clamped = static_cast<uint32_t>(std::clamp(rrDepth, 1, 16));
+                    if (clamped != rs.russianRouletteDepth) {
+                        rs.russianRouletteDepth = clamped;
+                        changed = true;
+                        mutated = true;
+                    }
                 }
-                trackLazyOptionUndo(scene, edited, undoStack, "Edit Russian Roulette Depth",
+                trackLazyOptionUndo(scene, changed, undoStack, "Edit Russian Roulette Depth",
                                     [prevRr](scene::Scene& snap) {
                                         snap.renderSettings().russianRouletteDepth = prevRr;
                                     });
@@ -1015,14 +1288,20 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                 "Indirect-bounce radiance clamp to suppress bright fireflies (0 = Unclamped)");
             {
                 const float prevClamp = rs.fireflyClamp;
-                const char* fmt = (rs.fireflyClamp <= 0.0f) ? "0 = Unclamped" : "%.1f";
-                const bool edited = ImGui::DragFloat("##PtFireflyClamp", &rs.fireflyClamp, 0.25f,
-                                                     0.0f, 100.0f, fmt);
+                float clampVal = sanitizeClampedFloat(rs.fireflyClamp, 0.0f, 100.0f, 4.0f);
+                const char* fmt = (clampVal <= 0.0f) ? "0 = Unclamped" : "%.1f";
+                const bool edited = ImGui::DragFloat("##PtFireflyClamp", &clampVal, 0.25f, 0.0f,
+                                                     100.0f, fmt, ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
                 if (edited) {
-                    rs.fireflyClamp = std::clamp(rs.fireflyClamp, 0.0f, 100.0f);
-                    mutated = true;
+                    const float sanitized = sanitizeClampedFloat(clampVal, 0.0f, 100.0f, prevClamp);
+                    if (sanitized != rs.fireflyClamp) {
+                        rs.fireflyClamp = sanitized;
+                        changed = true;
+                        mutated = true;
+                    }
                 }
-                trackLazyOptionUndo(scene, edited, undoStack, "Edit Firefly Clamp",
+                trackLazyOptionUndo(scene, changed, undoStack, "Edit Firefly Clamp",
                                     [prevClamp](scene::Scene& snap) {
                                         snap.renderSettings().fireflyClamp = prevClamp;
                                     });
@@ -1083,27 +1362,42 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                 propertyRow("Aperture");
                 {
                     const float prevAp = rs.aperture;
+                    float aperture = sanitizeClampedFloat(rs.aperture, 0.0f, 2.0f, 0.08f);
                     const bool edited =
-                        ImGui::DragFloat("##Aperture", &rs.aperture, 0.005f, 0.0f, 2.0f, "%.3f");
+                        ImGui::DragFloat("##Aperture", &aperture, 0.005f, 0.0f, 2.0f, "%.3f",
+                                         ImGuiSliderFlags_AlwaysClamp);
+                    bool changed = false;
                     if (edited) {
-                        rs.aperture = std::clamp(rs.aperture, 0.0f, 2.0f);
-                        mutated = true;
+                        const float sanitized = sanitizeClampedFloat(aperture, 0.0f, 2.0f, prevAp);
+                        if (sanitized != rs.aperture) {
+                            rs.aperture = sanitized;
+                            changed = true;
+                            mutated = true;
+                        }
                     }
                     trackLazyOptionUndo(
-                        scene, edited, undoStack, "Edit DoF Aperture",
+                        scene, changed, undoStack, "Edit DoF Aperture",
                         [prevAp](scene::Scene& snap) { snap.renderSettings().aperture = prevAp; });
                 }
 
                 propertyRow("Focus Dist");
                 {
                     const float prevFocus = rs.focusDistance;
-                    const bool edited = ImGui::DragFloat("##FocusDist", &rs.focusDistance, 0.05f,
-                                                         0.1f, 200.0f, "%.2f");
+                    float focusDist = sanitizeClampedFloat(rs.focusDistance, 0.1f, 200.0f, 7.5f);
+                    const bool edited =
+                        ImGui::DragFloat("##FocusDist", &focusDist, 0.05f, 0.1f, 200.0f, "%.2f",
+                                         ImGuiSliderFlags_AlwaysClamp);
+                    bool changed = false;
                     if (edited) {
-                        rs.focusDistance = std::clamp(rs.focusDistance, 0.1f, 200.0f);
-                        mutated = true;
+                        const float sanitized =
+                            sanitizeClampedFloat(focusDist, 0.1f, 200.0f, prevFocus);
+                        if (sanitized != rs.focusDistance) {
+                            rs.focusDistance = sanitized;
+                            changed = true;
+                            mutated = true;
+                        }
                     }
-                    trackLazyOptionUndo(scene, edited, undoStack, "Edit DoF Focus Distance",
+                    trackLazyOptionUndo(scene, changed, undoStack, "Edit DoF Focus Distance",
                                         [prevFocus](scene::Scene& snap) {
                                             snap.renderSettings().focusDistance = prevFocus;
                                         });
@@ -1115,12 +1409,17 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
 
         if (rs.enableDof) {
             if (ImGui::Button("Focus on Selected", ImVec2(-FLT_MIN, 0.0f))) {
-                const float dist = glm::length(resolveFocusTarget(scene, selection) -
-                                               scene.renderCamera().position);
+                flushPendingUndo(scene, undoStack);
+                const scene::Camera& cam = scene.renderCamera();
+                const glm::vec3 targetPt = resolveFocusTarget(scene, selection);
+                const glm::vec3 delta = targetPt - cam.position;
+                const float axialDist = glm::dot(delta, cam.forward());
+                const float dist = (std::isfinite(axialDist) && axialDist > 0.05f)
+                                       ? axialDist
+                                       : std::max(0.05f, glm::length(delta));
                 if (std::isfinite(dist)) {
                     const float clampedDist = std::clamp(dist, 0.1f, 200.0f);
                     if (clampedDist != rs.focusDistance) {
-                        flushPendingUndo(scene, undoStack);
                         undoStack.pushUndoState(scene, "Focus DoF on Selected");
                         rs.focusDistance = clampedDist;
                         mutated = true;
@@ -1137,19 +1436,33 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
     // --- 5. Environment & Lighting ---
     if (ImGui::CollapsingHeader("Environment & Lighting###Ray Tracing & Lighting")) {
         if (beginPropertyTable("##RayProps")) {
-            propertyRow("Max Depth");
-            {
-                const uint32_t prevDepth = rs.maxDepth;
-                int maxDepth = static_cast<int>(rs.maxDepth);
-                const bool edited = ImGui::DragInt("##MaxDepth", &maxDepth, 0.25f, 0, 32);
-                if (edited) {
-                    rs.maxDepth = static_cast<uint32_t>(std::clamp(maxDepth, 0, 32));
-                    mutated = true;
+            if (!isPathTracer) {
+                const int maxAllowedDepth = isWhittedMetal ? 12 : 32;
+                propertyRow("Max Depth", isWhittedMetal
+                                             ? "Maximum reflection/refraction bounce depth (Metal "
+                                               "GPU Whitted supports up to 12)"
+                                             : "Maximum reflection/refraction bounce depth");
+                {
+                    const uint32_t prevDepth = rs.maxDepth;
+                    int maxDepth = std::clamp(static_cast<int>(rs.maxDepth), 0, maxAllowedDepth);
+                    const bool edited =
+                        ImGui::DragInt("##MaxDepth", &maxDepth, 0.25f, 0, maxAllowedDepth, "%d",
+                                       ImGuiSliderFlags_AlwaysClamp);
+                    bool changed = false;
+                    if (edited) {
+                        const uint32_t clamped =
+                            static_cast<uint32_t>(std::clamp(maxDepth, 0, maxAllowedDepth));
+                        if (clamped != rs.maxDepth) {
+                            rs.maxDepth = clamped;
+                            changed = true;
+                            mutated = true;
+                        }
+                    }
+                    trackLazyOptionUndo(scene, changed, undoStack, "Edit Max Ray Depth",
+                                        [prevDepth](scene::Scene& snap) {
+                                            snap.renderSettings().maxDepth = prevDepth;
+                                        });
                 }
-                trackLazyOptionUndo(scene, edited, undoStack, "Edit Max Ray Depth",
-                                    [prevDepth](scene::Scene& snap) {
-                                        snap.renderSettings().maxDepth = prevDepth;
-                                    });
             }
 
             propertyRow("Shadows");
@@ -1190,13 +1503,19 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             propertyRow("Ambient");
             {
                 const float prevAmb = rs.ambientStrength;
-                const bool edited =
-                    ImGui::SliderFloat("##Ambient", &rs.ambientStrength, 0.0f, 1.0f, "%.2f");
+                float ambient = sanitizeClampedFloat(rs.ambientStrength, 0.0f, 1.0f, 0.12f);
+                const bool edited = ImGui::SliderFloat("##Ambient", &ambient, 0.0f, 1.0f, "%.2f",
+                                                       ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
                 if (edited) {
-                    rs.ambientStrength = std::clamp(rs.ambientStrength, 0.0f, 1.0f);
-                    mutated = true;
+                    const float sanitized = sanitizeClampedFloat(ambient, 0.0f, 1.0f, prevAmb);
+                    if (sanitized != rs.ambientStrength) {
+                        rs.ambientStrength = sanitized;
+                        changed = true;
+                        mutated = true;
+                    }
                 }
-                trackLazyOptionUndo(scene, edited, undoStack, "Edit Ambient Strength",
+                trackLazyOptionUndo(scene, changed, undoStack, "Edit Ambient Strength",
                                     [prevAmb](scene::Scene& snap) {
                                         snap.renderSettings().ambientStrength = prevAmb;
                                     });
@@ -1235,6 +1554,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                 const bool canBrowseHdri = (outRequestOpenHdri != nullptr);
                 ImGui::BeginDisabled(!canBrowseHdri);
                 if (ImGui::Button("Browse...##BrowseHdri")) {
+                    flushPendingUndo(scene, undoStack);
                     if (outRequestOpenHdri != nullptr) {
                         *outRequestOpenHdri = true;
                     }
@@ -1245,9 +1565,11 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                 ImGui::BeginDisabled(!rs.environmentTextureId.valid());
                 if (ImGui::Button("Clear##ClearHdri")) {
                     flushPendingUndo(scene, undoStack);
-                    undoStack.pushUndoState(scene, "Clear Environment Map");
-                    rs.environmentTextureId = core::TextureId{};
-                    mutated = true;
+                    if (rs.environmentTextureId.valid()) {
+                        undoStack.pushUndoState(scene, "Clear Environment Map");
+                        rs.environmentTextureId = core::TextureId{};
+                        mutated = true;
+                    }
                 }
                 ImGui::EndDisabled();
             }
@@ -1256,13 +1578,22 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                 propertyRow("Env Intensity", "Brightness multiplier for the environment map");
                 {
                     const float prevIntensity = rs.environmentIntensity;
-                    const bool edited = ImGui::DragFloat("##EnvIntensity", &rs.environmentIntensity,
-                                                         0.02f, 0.05f, 10.0f, "%.2f");
+                    float intensity =
+                        sanitizeClampedFloat(rs.environmentIntensity, 0.05f, 10.0f, 1.0f);
+                    const bool edited =
+                        ImGui::DragFloat("##EnvIntensity", &intensity, 0.02f, 0.05f, 10.0f, "%.2f",
+                                         ImGuiSliderFlags_AlwaysClamp);
+                    bool changed = false;
                     if (edited) {
-                        rs.environmentIntensity = std::clamp(rs.environmentIntensity, 0.05f, 10.0f);
-                        mutated = true;
+                        const float sanitized =
+                            sanitizeClampedFloat(intensity, 0.05f, 10.0f, prevIntensity);
+                        if (sanitized != rs.environmentIntensity) {
+                            rs.environmentIntensity = sanitized;
+                            changed = true;
+                            mutated = true;
+                        }
                     }
-                    trackLazyOptionUndo(scene, edited, undoStack, "Edit Environment Intensity",
+                    trackLazyOptionUndo(scene, changed, undoStack, "Edit Environment Intensity",
                                         [prevIntensity](scene::Scene& snap) {
                                             snap.renderSettings().environmentIntensity =
                                                 prevIntensity;
@@ -1273,14 +1604,21 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                             "Horizontal yaw rotation of the environment map in degrees");
                 {
                     const float prevRot = rs.environmentRotationDeg;
-                    const bool edited = ImGui::SliderFloat(
-                        "##EnvRotation", &rs.environmentRotationDeg, -180.0f, 180.0f, "%.1f deg");
+                    float rot =
+                        sanitizeClampedFloat(rs.environmentRotationDeg, -180.0f, 180.0f, 0.0f);
+                    const bool edited =
+                        ImGui::SliderFloat("##EnvRotation", &rot, -180.0f, 180.0f, "%.1f deg",
+                                           ImGuiSliderFlags_AlwaysClamp);
+                    bool changed = false;
                     if (edited) {
-                        rs.environmentRotationDeg =
-                            std::clamp(rs.environmentRotationDeg, -180.0f, 180.0f);
-                        mutated = true;
+                        const float sanitized = sanitizeClampedFloat(rot, -180.0f, 180.0f, prevRot);
+                        if (sanitized != rs.environmentRotationDeg) {
+                            rs.environmentRotationDeg = sanitized;
+                            changed = true;
+                            mutated = true;
+                        }
                     }
-                    trackLazyOptionUndo(scene, edited, undoStack, "Edit Environment Rotation",
+                    trackLazyOptionUndo(scene, changed, undoStack, "Edit Environment Rotation",
                                         [prevRot](scene::Scene& snap) {
                                             snap.renderSettings().environmentRotationDeg = prevRot;
                                         });
@@ -1302,12 +1640,18 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             propertyRow("Background");
             {
                 const glm::vec3 prevBg = rs.backgroundColor;
-                const bool edited =
-                    ImGui::ColorEdit3("##Background", glm::value_ptr(rs.backgroundColor));
+                glm::vec3 bg = sanitizeColorRgb(rs.backgroundColor, glm::vec3{0.08f, 0.09f, 0.11f});
+                const bool edited = ImGui::ColorEdit3("##Background", glm::value_ptr(bg));
+                bool changed = false;
                 if (edited) {
-                    mutated = true;
+                    const glm::vec3 sanitized = sanitizeColorRgb(bg, prevBg);
+                    if (sanitized != rs.backgroundColor) {
+                        rs.backgroundColor = sanitized;
+                        changed = true;
+                        mutated = true;
+                    }
                 }
-                trackLazyOptionUndo(scene, edited, undoStack, "Edit Background Color",
+                trackLazyOptionUndo(scene, changed, undoStack, "Edit Background Color",
                                     [prevBg](scene::Scene& snap) {
                                         snap.renderSettings().backgroundColor = prevBg;
                                     });
@@ -1337,13 +1681,19 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             propertyRow("Fog Density");
             {
                 const float prevDensity = rs.fogDensity;
-                const bool edited =
-                    ImGui::DragFloat("##FogDensity", &rs.fogDensity, 0.005f, 0.0f, 2.0f, "%.3f");
+                float density = sanitizeClampedFloat(rs.fogDensity, 0.0f, 2.0f, 0.04f);
+                const bool edited = ImGui::DragFloat("##FogDensity", &density, 0.005f, 0.0f, 2.0f,
+                                                     "%.3f", ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
                 if (edited) {
-                    rs.fogDensity = std::clamp(rs.fogDensity, 0.0f, 5.0f);
-                    mutated = true;
+                    const float sanitized = sanitizeClampedFloat(density, 0.0f, 2.0f, prevDensity);
+                    if (sanitized != rs.fogDensity) {
+                        rs.fogDensity = sanitized;
+                        changed = true;
+                        mutated = true;
+                    }
                 }
-                trackLazyOptionUndo(scene, edited, undoStack, "Edit Fog Density",
+                trackLazyOptionUndo(scene, changed, undoStack, "Edit Fog Density",
                                     [prevDensity](scene::Scene& snap) {
                                         snap.renderSettings().fogDensity = prevDensity;
                                     });
@@ -1352,11 +1702,18 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             propertyRow("Fog Color");
             {
                 const glm::vec3 prevFogColor = rs.fogColor;
-                const bool edited = ImGui::ColorEdit3("##FogColor", glm::value_ptr(rs.fogColor));
+                glm::vec3 fogColor = sanitizeColorRgb(rs.fogColor, glm::vec3{0.10f, 0.12f, 0.16f});
+                const bool edited = ImGui::ColorEdit3("##FogColor", glm::value_ptr(fogColor));
+                bool changed = false;
                 if (edited) {
-                    mutated = true;
+                    const glm::vec3 sanitized = sanitizeColorRgb(fogColor, prevFogColor);
+                    if (sanitized != rs.fogColor) {
+                        rs.fogColor = sanitized;
+                        changed = true;
+                        mutated = true;
+                    }
                 }
-                trackLazyOptionUndo(scene, edited, undoStack, "Edit Fog Color",
+                trackLazyOptionUndo(scene, changed, undoStack, "Edit Fog Color",
                                     [prevFogColor](scene::Scene& snap) {
                                         snap.renderSettings().fogColor = prevFogColor;
                                     });
@@ -1374,14 +1731,20 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             propertyRow("Exposure");
             {
                 const float prevExp = rs.exposure;
-                const bool edited =
-                    ImGui::DragFloat("##Exposure", &rs.exposure, 0.02f, 0.05f, 10.0f, "%.2f");
+                float exposure = sanitizeClampedFloat(rs.exposure, 0.05f, 10.0f, 1.0f);
+                const bool edited = ImGui::DragFloat("##Exposure", &exposure, 0.02f, 0.05f, 10.0f,
+                                                     "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
                 if (edited) {
-                    rs.exposure = std::clamp(rs.exposure, 0.05f, 10.0f);
-                    mutated = true;
+                    const float sanitized = sanitizeClampedFloat(exposure, 0.05f, 10.0f, prevExp);
+                    if (sanitized != rs.exposure) {
+                        rs.exposure = sanitized;
+                        changed = true;
+                        mutated = true;
+                    }
                 }
                 trackLazyOptionUndo(
-                    scene, edited, undoStack, "Edit Exposure",
+                    scene, changed, undoStack, "Edit Exposure",
                     [prevExp](scene::Scene& snap) { snap.renderSettings().exposure = prevExp; });
             }
 
@@ -1409,14 +1772,20 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                 ImGui::EndDisabled();
             } else {
                 const uint32_t prevThreads = rs.threadCount;
-                int threads = static_cast<int>(rs.threadCount);
+                int threads = std::clamp(static_cast<int>(rs.threadCount), 0, 256);
                 const char* fmt = (threads == 0) ? "0 (Auto)" : "%d";
-                const bool edited = ImGui::DragInt("##Threads", &threads, 0.25f, 0, 256, fmt);
+                const bool edited = ImGui::DragInt("##Threads", &threads, 0.25f, 0, 256, fmt,
+                                                   ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
                 if (edited) {
-                    rs.threadCount = static_cast<uint32_t>(std::clamp(threads, 0, 256));
-                    mutated = true;
+                    const uint32_t clamped = static_cast<uint32_t>(std::clamp(threads, 0, 256));
+                    if (clamped != rs.threadCount) {
+                        rs.threadCount = clamped;
+                        changed = true;
+                        mutated = true;
+                    }
                 }
-                trackLazyOptionUndo(scene, edited, undoStack, "Edit Thread Count",
+                trackLazyOptionUndo(scene, changed, undoStack, "Edit Thread Count",
                                     [prevThreads](scene::Scene& snap) {
                                         snap.renderSettings().threadCount = prevThreads;
                                     });
@@ -1498,6 +1867,9 @@ void RenderPanel::startRender(const scene::Scene& scene) {
         if (m_lastError.empty()) {
             m_lastError = "No render engine available";
         }
+        m_startFailed = true;
+        m_hasValidRenderImage = false;
+        m_hasRenderConfig = false;
         core::logError("Render", m_lastError);
         return;
     }
@@ -1508,22 +1880,48 @@ void RenderPanel::startRender(const scene::Scene& scene) {
     }
     m_engine->wait();
 
-    auto snapshot = render::SceneSnapshot::buildFromScene(scene);
-    const render::RenderConfig config =
-        render::RenderConfig::fromSceneSettings(scene.renderSettings());
-
+    // Clear prior render state BEFORE invoking the engine so async Metal starts never flash
+    // stale prior framebuffers or suffer a 65 ms first-frame upload throttle.
+    m_startFailed = false;
     m_lastError.clear();
     m_exportMessage.clear();
     m_exportMessageIsError = false;
+    m_displayTexture = {};
+    m_textureWidth = 0;
+    m_textureHeight = 0;
     m_uploadedRevision = 0;
+    m_failedUploadRevision = 0;
     m_lastTextureUploadTime = {};
-    m_lastRenderConfig = config;
-    m_hasRenderConfig = true;
+    m_stagingRgba8.clear();
+    m_hasValidRenderImage = false;
+    m_hasRenderConfig = false;
+    m_framebuffer.resize(0u, 0u);
 
-    const auto startResult = m_engine->startRender(std::move(snapshot), config, m_framebuffer);
-    if (startResult.isErr()) {
-        m_lastError = startResult.error();
+    try {
+        auto snapshot = render::SceneSnapshot::buildFromScene(scene);
+        const render::RenderConfig config =
+            render::RenderConfig::fromSceneSettings(scene.renderSettings());
+
+        const auto startResult = m_engine->startRender(std::move(snapshot), config, m_framebuffer);
+        if (startResult.isErr()) {
+            m_startFailed = true;
+            m_lastError = startResult.error();
+            core::logError("Render", m_lastError);
+            return;
+        }
+
+        m_lastRenderConfig = config;
+        m_hasRenderConfig = true;
+    } catch (const std::exception& ex) {
+        m_lastError = ex.what();
+        m_startFailed = true;
         core::logError("Render", m_lastError);
+        return;
+    } catch (...) {
+        m_lastError = "Unexpected error starting render";
+        m_startFailed = true;
+        core::logError("Render", m_lastError);
+        return;
     }
 }
 
@@ -1531,6 +1929,28 @@ void RenderPanel::cancelRender() noexcept {
     if (m_engine) {
         m_engine->cancel();
     }
+}
+
+void RenderPanel::clearImageForNewScene() {
+    if (m_engine) {
+        m_engine->cancel();
+        m_engine->wait();
+    }
+    m_framebuffer.resize(0u, 0u);
+    m_displayTexture = {};
+    m_stagingRgba8.clear();
+    m_stagingRgba8.shrink_to_fit();
+    m_textureWidth = 0;
+    m_textureHeight = 0;
+    m_uploadedRevision = 0;
+    m_failedUploadRevision = 0;
+    m_lastTextureUploadTime = {};
+    m_hasValidRenderImage = false;
+    m_startFailed = false;
+    m_lastError.clear();
+    m_exportMessage.clear();
+    m_exportMessageIsError = false;
+    m_hasRenderConfig = false;
 }
 
 void RenderPanel::shutdown() {
@@ -1541,10 +1961,40 @@ void RenderPanel::shutdown() {
         m_engine.reset();
     }
     m_displayTexture = {};
+    m_stagingRgba8.clear();
+    m_textureWidth = 0;
+    m_textureHeight = 0;
     m_uploadedRevision = 0;
+    m_failedUploadRevision = 0;
+    m_hasValidRenderImage = false;
+    m_startFailed = false;
+    m_hasRenderConfig = false;
     m_configuredWindowId = 0;
     m_configuredSettingsWindowId = 0;
+    m_pendingRaiseFrames = 0;
+    m_pendingSettingsRaiseFrames = 0;
+    m_anyPanelFocused = false;
+    m_renderWindow = nullptr;
     m_lastTextureUploadTime = {};
+}
+
+bool RenderPanel::captureRgba8Snapshot(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,
+                                       uint32_t& outHeight) const {
+    if (!hasExportableImage()) {
+        outRgba8.clear();
+        outWidth = 0;
+        outHeight = 0;
+        return false;
+    }
+    try {
+        return m_framebuffer.copyRgba8(outRgba8, outWidth, outHeight);
+    } catch (const std::bad_alloc&) {
+        outRgba8.clear();
+        outWidth = 0;
+        outHeight = 0;
+        core::logError("Render", "Out of memory snapshotting render framebuffer for PNG export");
+        return false;
+    }
 }
 
 core::Result<void> RenderPanel::savePngToDisk(const std::filesystem::path& path) const {
@@ -1560,11 +2010,15 @@ void RenderPanel::syncTextureIfNeeded(gfx::IViewportBackend& backend) {
     // Check running state before revision so once rendering finishes, the final revision is
     // guaranteed visible and uploaded immediately on the exact completion frame.
     const bool rendering = isRendering();
-    // Capture revision before copyRgba8 so any concurrent tile write forces a re-sync next frame
-    // rather than being skipped.
-    const uint64_t rev = m_framebuffer.revision();
+    // Capture revision before copyDirtyRgba8 so any concurrent tile write forces a re-sync next
+    // frame rather than being skipped.
+    const uint64_t currentRev = m_framebuffer.revision();
+    if (m_failedUploadRevision != 0 && currentRev == m_failedUploadRevision) {
+        return;
+    }
+
     const bool needsUpload =
-        (rev != m_uploadedRevision) || (!m_displayTexture.valid() && hasImage());
+        (currentRev != m_uploadedRevision) || (!m_displayTexture.valid() && hasImage());
     if (!needsUpload) {
         return;
     }
@@ -1588,19 +2042,40 @@ void RenderPanel::syncTextureIfNeeded(gfx::IViewportBackend& backend) {
     scene::DirtyRect dirty{};
     try {
         if (m_framebuffer.copyDirtyRgba8(m_stagingRgba8, w, h, dirty)) {
+            gfx::ViewportTexture uploaded = m_displayTexture;
+            bool attemptedUpload = false;
             if (!m_displayTexture.valid() || m_textureWidth != w || m_textureHeight != h) {
-                m_displayTexture = backend.updateImageTexture(0, w, h, m_stagingRgba8);
+                uploaded = backend.updateImageTexture(0, w, h, m_stagingRgba8);
+                attemptedUpload = true;
             } else if (dirty.valid()) {
-                m_displayTexture = backend.updateImageTextureRegion(
+                uploaded = backend.updateImageTextureRegion(
                     0, w, h, dirty.x0, dirty.y0, dirty.width, dirty.height, m_stagingRgba8);
+                attemptedUpload = true;
             }
-            m_uploadedRevision = rev;
+
+            if (attemptedUpload && !uploaded.valid()) {
+                m_displayTexture = {};
+                m_textureWidth = 0;
+                m_textureHeight = 0;
+                m_uploadedRevision = currentRev;
+                m_failedUploadRevision = currentRev;
+                m_lastTextureUploadTime = {};
+                m_lastError =
+                    "Failed to upload render image texture to GPU (try a lower resolution)";
+                core::logError("Render", m_lastError);
+                return;
+            }
+
+            m_displayTexture = uploaded;
+            m_uploadedRevision = currentRev;
+            m_failedUploadRevision = 0;
             m_textureWidth = w;
             m_textureHeight = h;
             m_lastTextureUploadTime = std::chrono::steady_clock::now();
         } else {
             m_displayTexture = {};
-            m_uploadedRevision = rev;
+            m_uploadedRevision = currentRev;
+            m_failedUploadRevision = 0;
             m_textureWidth = 0;
             m_textureHeight = 0;
             m_lastTextureUploadTime = {};
@@ -1609,25 +2084,68 @@ void RenderPanel::syncTextureIfNeeded(gfx::IViewportBackend& backend) {
         m_stagingRgba8.clear();
         m_stagingRgba8.shrink_to_fit();
         m_displayTexture = {};
-        m_uploadedRevision = rev;
+        m_textureWidth = 0;
+        m_textureHeight = 0;
+        m_uploadedRevision = currentRev;
+        m_failedUploadRevision = currentRev;
+        m_lastTextureUploadTime = {};
         m_lastError = "Out of memory allocating UI preview buffer (try a lower resolution)";
+        core::logError("Render", m_lastError);
+    } catch (const std::exception& ex) {
+        m_stagingRgba8.clear();
+        m_stagingRgba8.shrink_to_fit();
+        m_displayTexture = {};
+        m_textureWidth = 0;
+        m_textureHeight = 0;
+        m_uploadedRevision = currentRev;
+        m_failedUploadRevision = currentRev;
+        m_lastTextureUploadTime = {};
+        m_lastError = std::string("Failed to upload UI preview buffer: ") + ex.what();
+        core::logError("Render", m_lastError);
+    } catch (...) {
+        m_stagingRgba8.clear();
+        m_stagingRgba8.shrink_to_fit();
+        m_displayTexture = {};
+        m_textureWidth = 0;
+        m_textureHeight = 0;
+        m_uploadedRevision = currentRev;
+        m_failedUploadRevision = currentRev;
+        m_lastTextureUploadTime = {};
+        m_lastError = "Unexpected error uploading UI preview buffer";
         core::logError("Render", m_lastError);
     }
 }
 
 std::string RenderPanel::statusSummary() const {
+    if (m_startFailed && !m_lastError.empty()) {
+        return "Render failed: " + m_lastError;
+    }
+    if (m_startFailed) {
+        return "Render failed";
+    }
     if (!m_engine) {
+        return m_lastError.empty() ? "Render: Idle" : ("Render failed: " + m_lastError);
+    }
+    if (!isRendering() && !m_hasRenderConfig) {
         return m_lastError.empty() ? "Render: Idle" : ("Render failed: " + m_lastError);
     }
 
     const render::RenderProgress prog = m_engine->progress();
+    const bool isPathTracer = selectedEngineId().starts_with("pathtracer_");
+    const char* unitLabel = isPathTracer ? "passes" : "tiles";
     char buf[128]{};
     switch (prog.state) {
     case render::RenderState::Running: {
+        if (prog.finalizing) {
+            if (isPathTracer && m_hasRenderConfig && m_lastRenderConfig.enableDenoise) {
+                return "Denoising...";
+            }
+            return "Finalizing...";
+        }
         const float pct = std::clamp(prog.fraction(), 0.0f, 1.0f) * 100.0f;
-        std::snprintf(buf, sizeof(buf), "Rendering: %.0f%% (%u/%u tiles, %.1fs)", pct,
+        std::snprintf(buf, sizeof(buf), "Rendering: %.0f%% (%u/%u %s, %.1fs)", pct,
                       static_cast<unsigned>(prog.tilesCompleted),
-                      static_cast<unsigned>(prog.tilesTotal), prog.elapsedMs / 1000.0);
+                      static_cast<unsigned>(prog.tilesTotal), unitLabel, prog.elapsedMs / 1000.0);
         return buf;
     }
     case render::RenderState::Completed:
@@ -1649,14 +2167,16 @@ bool RenderPanel::drawSettingsWindow(scene::Scene& scene, const scene::Selection
                                      bool* outRequestOpenHdri) {
     if (!m_settingsWindowOpen) {
         m_configuredSettingsWindowId = 0;
+        m_pendingSettingsRaiseFrames = 0;
         return false;
     }
 
+    const float uiScale = currentUiScale();
     const bool multiViewport = (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0;
     ImGuiWindowFlags windowFlags = ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoScrollbar |
                                    ImGuiWindowFlags_NoScrollWithMouse;
-    constexpr float kInitW = 360.0f;
-    constexpr float kInitH = 560.0f;
+    const float initW = std::round(360.0f * uiScale);
+    const float initH = std::round(560.0f * uiScale);
     if (multiViewport) {
         ImGuiWindowClass settingsWindowClass{};
         settingsWindowClass.ViewportFlagsOverrideSet = ImGuiViewportFlags_NoAutoMerge;
@@ -1666,8 +2186,8 @@ bool RenderPanel::drawSettingsWindow(scene::Scene& scene, const scene::Selection
         windowFlags |= ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse;
 
         const ImGuiViewport* mainVp = ImGui::GetMainViewport();
-        ImGui::SetNextWindowPos(ImVec2(mainVp->Pos.x + (mainVp->Size.x - kInitW) * 0.5f,
-                                       mainVp->Pos.y + (mainVp->Size.y - kInitH) * 0.5f),
+        ImGui::SetNextWindowPos(ImVec2(mainVp->Pos.x + (mainVp->Size.x - initW) * 0.5f,
+                                       mainVp->Pos.y + (mainVp->Size.y - initH) * 0.5f),
                                 ImGuiCond_FirstUseEver);
     }
 
@@ -1675,48 +2195,53 @@ bool RenderPanel::drawSettingsWindow(scene::Scene& scene, const scene::Selection
         ImGui::SetNextWindowFocus();
     }
 
-    ImGui::SetNextWindowSize(ImVec2(kInitW, kInitH), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Render Settings", &m_settingsWindowOpen, windowFlags)) {
+    ImGui::SetNextWindowSize(ImVec2(initW, initH), ImGuiCond_FirstUseEver);
+    const bool windowVisible = ImGui::Begin("Render Settings", &m_settingsWindowOpen, windowFlags);
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
+        m_anyPanelFocused = true;
+    }
+
+    const ImGuiViewport* vp = ImGui::GetWindowViewport();
+    SDL_Window* settingsSdlWin = nullptr;
+    if (multiViewport && vp != nullptr && vp != ImGui::GetMainViewport() &&
+        vp->PlatformHandle != nullptr) {
+        const auto windowId =
+            static_cast<SDL_WindowID>(reinterpret_cast<intptr_t>(vp->PlatformHandle));
+        if (windowId != 0) {
+            settingsSdlWin = SDL_GetWindowFromID(windowId);
+            if (settingsSdlWin != nullptr && windowId != m_configuredSettingsWindowId) {
+                SDL_SetWindowMinimumSize(settingsSdlWin, kMinSettingsWindowWidth,
+                                         kMinSettingsWindowHeight);
+                m_configuredSettingsWindowId = windowId;
+            }
+        }
+    }
+    if (m_pendingSettingsRaiseFrames > 0) {
+        restoreAndRaiseDetachedWindow(vp, settingsSdlWin, multiViewport);
+        --m_pendingSettingsRaiseFrames;
+    }
+
+    if (!windowVisible) {
         ImGui::End();
         if (!m_settingsWindowOpen) {
             m_configuredSettingsWindowId = 0;
             m_pendingSettingsRaiseFrames = 0;
-            flushPendingUndo(scene, undoStack);
         }
+        flushPendingUndo(scene, undoStack);
         return false;
-    }
-
-    if (multiViewport) {
-        const ImGuiViewport* vp = ImGui::GetWindowViewport();
-        if (vp != nullptr && vp != ImGui::GetMainViewport() && vp->PlatformHandle != nullptr) {
-            const auto windowId =
-                static_cast<SDL_WindowID>(reinterpret_cast<intptr_t>(vp->PlatformHandle));
-            if (windowId != 0) {
-                if (SDL_Window* sdlWin = SDL_GetWindowFromID(windowId)) {
-                    if (windowId != m_configuredSettingsWindowId) {
-                        SDL_SetWindowMinimumSize(sdlWin, kMinSettingsWindowWidth,
-                                                 kMinSettingsWindowHeight);
-                        m_configuredSettingsWindowId = windowId;
-                    }
-                    if (m_pendingSettingsRaiseFrames > 0) {
-                        SDL_RaiseWindow(sdlWin);
-                        --m_pendingSettingsRaiseFrames;
-                    }
-                }
-            }
-        }
-    } else if (m_pendingSettingsRaiseFrames > 0) {
-        m_pendingSettingsRaiseFrames = 0;
     }
 
     bool mutated = false;
     const ImGuiStyle& style = ImGui::GetStyle();
-    constexpr float kRenderButtonHeight = 34.0f;
-    const float footerHeight = style.ItemSpacing.y * 2.0f + kRenderButtonHeight + 2.0f;
-    const float bodyHeight = std::max(100.0f, ImGui::GetContentRegionAvail().y - footerHeight);
+    const float renderButtonHeight = std::round(34.0f * uiScale);
+    const float footerHeight =
+        style.ItemSpacing.y * 2.0f + renderButtonHeight + std::round(2.0f * uiScale);
+    const float bodyHeight =
+        std::max(std::round(100.0f * uiScale), ImGui::GetContentRegionAvail().y - footerHeight);
 
     ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.10f, 0.11f, 0.13f, 1.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(std::round(10.0f * uiScale), std::round(8.0f * uiScale)));
     const bool bodyVisible =
         ImGui::BeginChild("##RenderSettingsDialogBody", ImVec2(0.0f, bodyHeight),
                           ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
@@ -1735,10 +2260,11 @@ bool RenderPanel::drawSettingsWindow(scene::Scene& scene, const scene::Selection
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.50f, 0.86f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.58f, 0.94f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.14f, 0.42f, 0.76f, 1.0f));
-    if (ImGui::Button("Render", ImVec2(-FLT_MIN, kRenderButtonHeight))) {
+    if (ImGui::Button("Render", ImVec2(-FLT_MIN, renderButtonHeight))) {
         flushPendingUndo(scene, undoStack);
         m_settingsWindowOpen = false;
         m_configuredSettingsWindowId = 0;
+        m_pendingSettingsRaiseFrames = 0;
         startRender(scene);
         syncTextureIfNeeded(backend);
     }
@@ -1748,6 +2274,7 @@ bool RenderPanel::drawSettingsWindow(scene::Scene& scene, const scene::Selection
     ImGui::End();
     if (!m_settingsWindowOpen) {
         m_configuredSettingsWindowId = 0;
+        m_pendingSettingsRaiseFrames = 0;
         flushPendingUndo(scene, undoStack);
     }
     return mutated;
@@ -1760,7 +2287,22 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
     if (outRequestOpenHdri != nullptr) {
         *outRequestOpenHdri = false;
     }
+    m_anyPanelFocused = false;
     bool mutated = false;
+
+    auto refreshValidRenderImage = [&]() {
+        if (!hasImage() || m_startFailed) {
+            m_hasValidRenderImage = false;
+            return;
+        }
+        if (!m_hasValidRenderImage && m_engine && (isRendering() || m_hasRenderConfig)) {
+            const render::RenderProgress curProg = m_engine->progress();
+            if (curProg.state == render::RenderState::Completed || curProg.tilesCompleted > 0u) {
+                m_hasValidRenderImage = true;
+            }
+        }
+    };
+    refreshValidRenderImage();
 
     // Draw the standalone Render Settings pre-flight window first so clicking Render opens and
     // starts Render Output on the exact same frame without a blank blink.
@@ -1768,11 +2310,15 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
 
     if (!m_open) {
         m_configuredWindowId = 0;
+        m_pendingRaiseFrames = 0;
+        m_renderWindow = nullptr;
         if (!m_settingsWindowOpen) {
             flushPendingUndo(scene, undoStack);
         }
         return mutated;
     }
+
+    const float uiScale = currentUiScale();
 
     // Force Render Output to always live in its own real native OS window (never trapped inside
     // the main editor viewport), with a genuine OS title bar (native traffic lights / resize /
@@ -1789,7 +2335,8 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         windowFlags |= ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse;
 
         const ImGuiViewport* mainVp = ImGui::GetMainViewport();
-        ImGui::SetNextWindowPos(ImVec2(mainVp->Pos.x + 70.0f, mainVp->Pos.y + 55.0f),
+        ImGui::SetNextWindowPos(ImVec2(mainVp->Pos.x + std::round(70.0f * uiScale),
+                                       mainVp->Pos.y + std::round(55.0f * uiScale)),
                                 ImGuiCond_FirstUseEver);
     }
 
@@ -1797,83 +2344,109 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         ImGui::SetNextWindowFocus();
     }
 
-    ImGui::SetNextWindowSize(ImVec2(1180.0f, 740.0f), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Render Output", &m_open, windowFlags)) {
+    ImGui::SetNextWindowSize(ImVec2(std::round(1180.0f * uiScale), std::round(740.0f * uiScale)),
+                             ImGuiCond_FirstUseEver);
+    const bool windowVisible = ImGui::Begin("Render Output", &m_open, windowFlags);
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
+        m_anyPanelFocused = true;
+    }
+
+    // Capture the hosting SDL_Window* for per-window HiDPI density and native PNG dialog parenting,
+    // enforce OS-level minimum size, and restore/raise across multi-viewport transition frames.
+    const ImGuiViewport* vp = ImGui::GetWindowViewport();
+    const SDL_WindowID windowId =
+        (vp != nullptr && vp->PlatformHandle != nullptr)
+            ? static_cast<SDL_WindowID>(reinterpret_cast<intptr_t>(vp->PlatformHandle))
+            : 0;
+    m_renderWindow = (m_open && windowId != 0) ? SDL_GetWindowFromID(windowId) : nullptr;
+
+    const bool isDetachedViewport = multiViewport && vp != nullptr &&
+                                    vp != ImGui::GetMainViewport() && m_renderWindow != nullptr;
+    if (isDetachedViewport && windowId != m_configuredWindowId) {
+        SDL_SetWindowMinimumSize(m_renderWindow, kMinRenderWindowWidth, kMinRenderWindowHeight);
+        m_configuredWindowId = windowId;
+    }
+    if (m_pendingRaiseFrames > 0) {
+        restoreAndRaiseDetachedWindow(vp, m_renderWindow, multiViewport);
+        --m_pendingRaiseFrames;
+    }
+
+    if (!windowVisible) {
         ImGui::End();
         if (!m_open) {
             m_configuredWindowId = 0;
             m_pendingRaiseFrames = 0;
-            if (!m_settingsWindowOpen) {
-                flushPendingUndo(scene, undoStack);
-            }
+            m_renderWindow = nullptr;
         }
+        flushPendingUndo(scene, undoStack);
         return mutated;
     }
 
-    // Enforce a clean OS-level minimum window size on the detached Render Output window and
-    // raise it explicitly across the multi-viewport transition frames so closing Render Settings
-    // on macOS AppKit never bounces focus back to the main window behind Render Output.
-    if (multiViewport) {
-        const ImGuiViewport* vp = ImGui::GetWindowViewport();
-        if (vp != nullptr && vp != ImGui::GetMainViewport() && vp->PlatformHandle != nullptr) {
-            const auto windowId =
-                static_cast<SDL_WindowID>(reinterpret_cast<intptr_t>(vp->PlatformHandle));
-            if (windowId != 0) {
-                if (SDL_Window* sdlWin = SDL_GetWindowFromID(windowId)) {
-                    if (windowId != m_configuredWindowId) {
-                        SDL_SetWindowMinimumSize(sdlWin, kMinRenderWindowWidth,
-                                                 kMinRenderWindowHeight);
-                        m_configuredWindowId = windowId;
-                    }
-                    if (m_pendingRaiseFrames > 0) {
-                        SDL_RaiseWindow(sdlWin);
-                        --m_pendingRaiseFrames;
-                    }
-                }
-            }
-        }
-    } else if (m_pendingRaiseFrames > 0) {
-        m_pendingRaiseFrames = 0;
-    }
-
     syncTextureIfNeeded(backend);
+    refreshValidRenderImage();
 
-    const bool rendering = isRendering();
-    const render::RenderProgress prog = m_engine ? m_engine->progress() : render::RenderProgress{};
+    auto sampleDisplayProgress = [&](bool isRunningNow) -> render::RenderProgress {
+        render::RenderProgress out{};
+        if (m_startFailed) {
+            out.state = render::RenderState::Failed;
+            out.errorMessage = m_lastError;
+        } else if (m_engine && (isRunningNow || m_hasRenderConfig)) {
+            out = m_engine->progress();
+        }
+        return out;
+    };
+
+    bool rendering = isRendering();
+    render::RenderProgress prog = sampleDisplayProgress(rendering);
 
     // --- Top Control Toolbar ---
-    float engineComboWidth = 185.0f;
+    float engineComboWidth = std::round(185.0f * uiScale);
     for (const auto& info : m_engines) {
-        const float w =
-            ImGui::CalcTextSize(info.displayName.c_str()).x + ImGui::GetFrameHeight() + 24.0f;
+        const float w = ImGui::CalcTextSize(info.displayName.c_str()).x + ImGui::GetFrameHeight() +
+                        std::round(24.0f * uiScale);
         engineComboWidth = std::max(engineComboWidth, w);
     }
     ImGui::SetNextItemWidth(engineComboWidth);
+    const std::string_view prevEngineId = selectedEngineId();
     drawEngineCombo(rendering);
+    if (selectedEngineId() != prevEngineId) {
+        flushPendingUndo(scene, undoStack);
+        rendering = isRendering();
+        prog = sampleDisplayProgress(rendering);
+    }
 
+    const float actionBtnW = std::round(88.0f * uiScale);
     ImGui::SameLine();
     if (rendering) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.72f, 0.16f, 0.18f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.84f, 0.22f, 0.24f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.60f, 0.12f, 0.14f, 1.0f));
-        if (ImGui::Button("Cancel", ImVec2(88.0f, 0.0f))) {
+        if (ImGui::Button("Cancel", ImVec2(actionBtnW, 0.0f))) {
             cancelRender();
+            rendering = isRendering();
+            prog = sampleDisplayProgress(rendering);
         }
         ImGui::PopStyleColor(3);
     } else {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.50f, 0.86f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.58f, 0.94f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.14f, 0.42f, 0.76f, 1.0f));
-        if (ImGui::Button("Render", ImVec2(88.0f, 0.0f))) {
+        if (ImGui::Button("Render", ImVec2(actionBtnW, 0.0f))) {
+            flushPendingUndo(scene, undoStack);
             startRender(scene);
             syncTextureIfNeeded(backend);
+            refreshValidRenderImage();
+            rendering = isRendering();
+            prog = sampleDisplayProgress(rendering);
         }
         ImGui::PopStyleColor(3);
     }
 
     ImGui::SameLine();
-    ImGui::BeginDisabled(!hasImage());
-    const bool isPartialCancelled = (prog.state == render::RenderState::Cancelled);
+    const bool canExport = hasExportableImage();
+    ImGui::BeginDisabled(!canExport);
+    const bool isPartialCancelled =
+        canExport && !m_startFailed && (prog.state == render::RenderState::Cancelled);
     if (isPartialCancelled) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.44f, 0.12f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.78f, 0.52f, 0.16f, 1.0f));
@@ -1887,6 +2460,9 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Render was cancelled — exports the partial image rendered so far");
         }
+    } else if (!canExport && rendering &&
+               ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+        ImGui::SetTooltip("Wait for render to finish or cancel before exporting PNG");
     }
     ImGui::EndDisabled();
 
@@ -1925,7 +2501,7 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
     const float settingsBtnW =
         ImGui::CalcTextSize(settingsBtnLabel).x + style.FramePadding.x * 2.0f;
     const float settingsBtnX = ImGui::GetWindowContentRegionMax().x - settingsBtnW;
-    if (settingsBtnX > ImGui::GetCursorPosX() + 12.0f) {
+    if (settingsBtnX > ImGui::GetCursorPosX() + std::round(12.0f * uiScale)) {
         ImGui::SameLine(settingsBtnX);
     } else {
         ImGui::SameLine();
@@ -1947,15 +2523,19 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
     const float bodyW = std::max(1.0f, bodyAvail.x);
     const float bodyH = std::max(1.0f, bodyAvail.y);
 
+    const float splitterW = std::round(kSplitterWidth * uiScale);
+    const float minSidebarW = std::round(kMinSidebarWidth * uiScale);
+    const float maxSidebarW = std::round(kMaxSidebarWidth * uiScale);
+    const float minViewerW = std::round(kMinViewerWidth * uiScale);
+
     const bool showSidebar =
-        m_showSettingsSidebar && (bodyW > kMinViewerWidth + kMinSidebarWidth + kSplitterWidth);
+        m_showSettingsSidebar && (bodyW > minViewerW + minSidebarW + splitterW);
     float sidebarW = 0.0f;
     float viewerW = bodyW;
     if (showSidebar) {
-        const float maxAllowedSidebar =
-            std::min(kMaxSidebarWidth, bodyW - kMinViewerWidth - kSplitterWidth);
-        sidebarW = std::clamp(m_settingsSidebarWidth, kMinSidebarWidth, maxAllowedSidebar);
-        viewerW = std::max(1.0f, bodyW - sidebarW - kSplitterWidth);
+        const float maxAllowedSidebar = std::min(maxSidebarW, bodyW - minViewerW - splitterW);
+        sidebarW = std::clamp(m_settingsSidebarWidth, minSidebarW, maxAllowedSidebar);
+        viewerW = std::max(1.0f, bodyW - sidebarW - splitterW);
     }
 
     // Left Column: Rendered Image Canvas + Telemetry Footer
@@ -1970,12 +2550,13 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         const std::string& errorText = !m_lastError.empty() ? m_lastError : prog.errorMessage;
         const float progressBarH = ImGui::GetFrameHeight();
         const float textLineH = ImGui::GetTextLineHeightWithSpacing();
-        float footerHeight = style.ItemSpacing.y * 2.0f + progressBarH + textLineH * 2.0f + 4.0f;
-        if (!errorText.empty()) {
+        float footerHeight = style.ItemSpacing.y * 2.0f + progressBarH + textLineH * 2.0f +
+                             std::round(4.0f * uiScale);
+        if (!errorText.empty() || !m_exportMessage.empty()) {
             footerHeight += textLineH;
         }
         const float canvasHeight =
-            std::max(120.0f, ImGui::GetContentRegionAvail().y - footerHeight);
+            std::max(std::round(120.0f * uiScale), ImGui::GetContentRegionAvail().y - footerHeight);
 
         HoveredPixelInfo hoveredPixel{};
 
@@ -2007,12 +2588,21 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
                 ImGui::TextDisabled("%s", hint);
             } else {
                 const ImGuiIO& io = ImGui::GetIO();
-                const float fbScale =
+                float fbScale =
                     (io.DisplayFramebufferScale.x > 0.0f) ? io.DisplayFramebufferScale.x : 1.0f;
+                if (m_renderWindow != nullptr) {
+                    const float pixelDensity = SDL_GetWindowPixelDensity(m_renderWindow);
+                    if (std::isfinite(pixelDensity) && pixelDensity > 0.0f) {
+                        fbScale = pixelDensity;
+                    }
+                }
+
                 const float imgW = static_cast<float>(m_textureWidth);
                 const float imgH = static_cast<float>(m_textureHeight);
-                const float padW = std::max(1.0f, canvasW - kCanvasPaddingPx);
-                const float padH = std::max(1.0f, canvasH - kCanvasPaddingPx);
+                const float canvasPadding = std::round(kCanvasPaddingPx * uiScale);
+                const float minVisibleMargin = std::round(kMinVisibleImageMarginPx * uiScale);
+                const float padW = std::max(1.0f, canvasW - canvasPadding);
+                const float padH = std::max(1.0f, canvasH - canvasPadding);
                 // Uniform aspect-ratio-locked scale expressed in TRUE physical pixel zoom
                 // (1.0 = 1 rendered pixel per 1 physical Retina/HiDPI display pixel).
                 const float fitScale =
@@ -2072,9 +2662,9 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
 
                 if (!m_fitToWindow) {
                     const float maxPanX =
-                        std::max(0.0f, (drawW + canvasW) * 0.5f - kMinVisibleImageMarginPx);
+                        std::max(0.0f, (drawW + canvasW) * 0.5f - minVisibleMargin);
                     const float maxPanY =
-                        std::max(0.0f, (drawH + canvasH) * 0.5f - kMinVisibleImageMarginPx);
+                        std::max(0.0f, (drawH + canvasH) * 0.5f - minVisibleMargin);
                     m_panOffset.x = std::clamp(m_panOffset.x, -maxPanX, maxPanX);
                     m_panOffset.y = std::clamp(m_panOffset.y, -maxPanY, maxPanY);
                 }
@@ -2111,15 +2701,17 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
                             hoveredPixel.y = py;
                             hoveredPixel.linear = *lin;
 
-                            const size_t idx =
-                                (static_cast<size_t>(py) * static_cast<size_t>(m_textureWidth) +
-                                 static_cast<size_t>(px)) *
-                                4u;
-                            if (idx + 2u < m_stagingRgba8.size()) {
-                                hoveredPixel.r = m_stagingRgba8[idx + 0u];
-                                hoveredPixel.g = m_stagingRgba8[idx + 1u];
-                                hoveredPixel.b = m_stagingRgba8[idx + 2u];
+                            // Compute 8-bit sRGB directly from the same linear HDR sample using
+                            // the render's exposure, ACES tone map, and IEC sRGB transfer curve.
+                            const float safeExposure =
+                                sanitizeExposure(m_lastRenderConfig.exposure);
+                            glm::vec3 mapped = sanitizeLinearRgb(*lin) * safeExposure;
+                            if (m_lastRenderConfig.acesToneMap) {
+                                mapped = acesFilmic(mapped);
                             }
+                            hoveredPixel.r = linearToSrgb8(mapped.r);
+                            hoveredPixel.g = linearToSrgb8(mapped.g);
+                            hoveredPixel.b = linearToSrgb8(mapped.b);
 
                             if (scale >= kPixelHighlightMinScale) {
                                 const ImVec2 pMin(imageMin.x + static_cast<float>(px) * scale,
@@ -2148,24 +2740,23 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         ImGui::SameLine(0.0f, 0.0f);
 
         const ImVec2 splitMin = ImGui::GetCursorScreenPos();
-        ImGui::InvisibleButton("##RenderSidebarSplitter", ImVec2(kSplitterWidth, bodyH));
+        ImGui::InvisibleButton("##RenderSidebarSplitter", ImVec2(splitterW, bodyH));
         const bool splitHovered = ImGui::IsItemHovered();
         const bool splitActive = ImGui::IsItemActive();
         if (splitHovered || splitActive) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
         }
         if (splitActive && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
-            const float maxAllowedSidebar =
-                std::min(kMaxSidebarWidth, bodyW - kMinViewerWidth - kSplitterWidth);
+            const float maxAllowedSidebar = std::min(maxSidebarW, bodyW - minViewerW - splitterW);
             m_settingsSidebarWidth =
-                std::clamp(m_settingsSidebarWidth - ImGui::GetIO().MouseDelta.x, kMinSidebarWidth,
+                std::clamp(m_settingsSidebarWidth - ImGui::GetIO().MouseDelta.x, minSidebarW,
                            maxAllowedSidebar);
         }
 
         const ImU32 splitCol = splitActive    ? IM_COL32(242, 163, 61, 220)
                                : splitHovered ? IM_COL32(92, 148, 220, 190)
                                               : IM_COL32(56, 64, 76, 160);
-        const float lineX = std::floor(splitMin.x + kSplitterWidth * 0.5f);
+        const float lineX = std::floor(splitMin.x + splitterW * 0.5f);
         ImGui::GetWindowDrawList()->AddLine(ImVec2(lineX, splitMin.y),
                                             ImVec2(lineX, splitMin.y + bodyH), splitCol,
                                             (splitHovered || splitActive) ? 2.0f : 1.0f);
@@ -2173,7 +2764,8 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         ImGui::SameLine(0.0f, 0.0f);
 
         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.10f, 0.11f, 0.13f, 1.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f, 8.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                            ImVec2(std::round(10.0f * uiScale), std::round(8.0f * uiScale)));
         const bool sidebarVisible =
             ImGui::BeginChild("##RenderSettingsSidebarChild", ImVec2(sidebarW, bodyH),
                               ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
@@ -2192,6 +2784,8 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
     ImGui::End();
     if (!m_open) {
         m_configuredWindowId = 0;
+        m_pendingRaiseFrames = 0;
+        m_renderWindow = nullptr;
         if (!m_settingsWindowOpen) {
             flushPendingUndo(scene, undoStack);
         }

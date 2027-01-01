@@ -22,6 +22,9 @@ public:
     bool draw(scene::Scene& scene, scene::Selection& selection, scene::UndoStack& undoStack,
               bool* outRequestImportModel = nullptr);
 
+    /// Resets any active inline rename and Shift-click anchor (call on New / Open / OpenModel).
+    void resetState() noexcept;
+
 private:
     enum class RenameTargetKind {
         None,
@@ -37,11 +40,13 @@ private:
 
     std::optional<core::ObjectId> m_lastClickedObjectId;
 
-    // Inline double-click / F2 rename state
+    // Inline double-click / F2 rename state (dynamically sized to prevent UTF-8 truncation)
     RenameTargetKind m_renameKind = RenameTargetKind::None;
     uint64_t m_renameId = 0;
     std::string m_renameGroupKey;
-    char m_renameBuf[128]{};
+    std::string m_renameOriginalName;
+    std::string m_renameText;
+    std::string m_expandGroupKey;
     bool m_renameFocusPending = false;
 };
 
