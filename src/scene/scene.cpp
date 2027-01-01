@@ -202,7 +202,7 @@ Scene Scene::createDefaultScene() {
                                                });
     if (Light* keyLight = scene.findLight(keyId)) {
         keyLight->color = glm::vec3{1.0f, 0.97f, 0.92f};
-        keyLight->intensity = 3.5f;
+        keyLight->intensity = 55.0f;
         keyLight->radius = 0.75f; // Pleasant studio soft-shadow penumbra in Path Tracer
     }
 

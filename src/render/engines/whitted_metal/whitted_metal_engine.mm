@@ -809,7 +809,7 @@ core::Result<void> WhittedMetalEngine::startRender(std::shared_ptr<const SceneSn
                             dst.emitNormalAndPad[0] = src.emitNormal.x;
                             dst.emitNormalAndPad[1] = src.emitNormal.y;
                             dst.emitNormalAndPad[2] = src.emitNormal.z;
-                            dst.emitNormalAndPad[3] = 0.0f;
+                            dst.emitNormalAndPad[3] = std::max(src.area, src.width * src.height);
                             break;
                         }
                         dst.radiance[0] = src.radiance.r;

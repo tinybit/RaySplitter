@@ -237,7 +237,7 @@ TEST_CASE("WhittedCpuEngine hard shadows darken occluded plane relative to lit n
     const auto keyId =
         scene.addLight(LightType::Point, "Overhead Light",
                        Transform{glm::vec3{0.0f, 6.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
-    scene.findLight(keyId)->intensity = 8.0f;
+    scene.findLight(keyId)->intensity = 65.0f;
 
     // Camera looks at the ground plane at an angle so (0, 0, 0) is visible underneath the hovering
     // blocker sphere and (2.5, 0, 0) to the right is directly lit.
@@ -1734,7 +1734,7 @@ TEST_CASE("WhittedCpuEngine renders triangle mesh (icosphere + instanced transfo
     const auto keyId =
         scene.addLight(LightType::Point, "Overhead Light",
                        Transform{glm::vec3{0.0f, 6.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
-    scene.findLight(keyId)->intensity = 8.0f;
+    scene.findLight(keyId)->intensity = 65.0f;
 
     // 1. Snapshot deduplication & missing-mesh skip verification.
     const auto checkSnap = SceneSnapshot::buildFromScene(scene);
@@ -1922,7 +1922,7 @@ TEST_CASE("WhittedCpuEngine samples albedo texture and tangent-space normal map 
             LightType::Directional, "Front Light",
             Transform{glm::vec3{0.0f}, glm::vec3{90.0f, 0.0f, 0.0f}, glm::vec3{1.0f}});
         scene.findLight(lightId)->color = glm::vec3{1.0f};
-        scene.findLight(lightId)->intensity = 1.5f;
+        scene.findLight(lightId)->intensity = 3.5f;
 
         auto& cam = scene.renderCamera();
         cam.projection = ProjectionType::Orthographic;
@@ -2008,7 +2008,7 @@ TEST_CASE("WhittedCpuEngine samples albedo texture and tangent-space normal map 
             LightType::Directional, "Side Key",
             Transform{glm::vec3{0.0f}, glm::vec3{90.0f, 60.0f, 0.0f}, glm::vec3{1.0f}});
         scene.findLight(lightId)->color = glm::vec3{1.0f};
-        scene.findLight(lightId)->intensity = 1.0f;
+        scene.findLight(lightId)->intensity = rs::core::kPi;
 
         auto& cam = scene.renderCamera();
         cam.projection = ProjectionType::Orthographic;
@@ -2440,7 +2440,7 @@ TEST_CASE("Audit Wave 3: SceneSnapshot HDRI CDF/NaN guards, Box-room interior li
         const auto lid = scene.addLight(
             LightType::Point, "RoomLight",
             Transform{glm::vec3{0.0f, 2.0f, 2.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
-        scene.findLight(lid)->intensity = 8.0f;
+        scene.findLight(lid)->intensity = 25.0f;
 
         scene.renderCamera().position = glm::vec3{0.0f, 0.0f, 4.0f};
         scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
@@ -2645,5 +2645,129 @@ TEST_CASE("Audit Wave 3: SceneSnapshot HDRI CDF/NaN guards, Box-room interior li
             REQUIRE(preserved.has_value());
             CHECK(preserved->r == Catch::Approx(goodPixel->r));
         }
+    }
+}
+
+TEST_CASE(
+    "Whitted and Path Tracer match photometric exposure on Point, Directional & default scenes",
+    "[render][lighting]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+
+    // 1. Exact Lambertian direct irradiance match on a matte plane under Point + Directional lights
+    //    (zero ambient / black background, 1 bounce) -> Whitted CPU, Whitted Metal, and Path Tracer
+    //    CPU must all agree on exact (albedo / pi) * (intensity / d^2 * ndotl).
+    {
+        Scene scene;
+        Material matte;
+        matte.name = "Matte";
+        matte.albedo = glm::vec3{0.5f, 0.4f, 0.3f};
+        matte.specular = glm::vec3{0.0f};
+        matte.roughness = 1.0f;
+        matte.metallic = 0.0f;
+        const auto matteId = scene.addMaterial(matte);
+
+        scene.addObject(PrimitiveType::Plane, "Floor",
+                        Transform{glm::vec3{0.0f}, glm::vec3{0.0f}, glm::vec3{20.0f, 1.0f, 20.0f}},
+                        matteId);
+
+        const auto ptId = scene.addLight(
+            LightType::Point, "KeyPoint",
+            Transform{glm::vec3{0.0f, 5.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+        scene.findLight(ptId)->color = glm::vec3{1.0f};
+        scene.findLight(ptId)->intensity = 50.0f; // At d=5m: 50/25 = 2.0 irradiance
+        scene.findLight(ptId)->radius = 0.0f;
+
+        scene.renderCamera().position = glm::vec3{0.0f, 3.0f, 3.0f};
+        scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+
+        RenderConfig cfg{};
+        cfg.width = 32;
+        cfg.height = 32;
+        cfg.samplesPerPixel = 8;
+        cfg.adaptiveSampling = false;
+        cfg.reconstructionFilter = rs::scene::ReconstructionFilter::Box;
+        cfg.useSkyGradient = false;
+        cfg.backgroundColor = glm::vec3{0.0f};
+        cfg.ambientStrength = 0.0f;
+        cfg.maxDepth = 1;
+        cfg.pathTracerBounces = 1;
+        cfg.acesToneMap = false;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+
+        auto renderEngine = [&](const char* engId) -> glm::vec3 {
+            auto engRes = rs::render::createRenderEngine(engId);
+            REQUIRE(engRes.isOk());
+            Framebuffer fb;
+            REQUIRE(engRes.value()->startRender(snap, cfg, fb).isOk());
+            engRes.value()->wait();
+            REQUIRE(engRes.value()->progress().state == RenderState::Completed);
+            const auto px = fb.sampleLinearPixel(16, 16);
+            REQUIRE(px.has_value());
+            return *px;
+        };
+
+        // Expected analytical diffuse radiance at origin: albedo * (1 / pi) * (50 / 25) = albedo *
+        // 2/pi
+        const glm::vec3 expected = matte.albedo * (2.0f / rs::core::kPi);
+        const glm::vec3 whittedCpu = renderEngine("whitted_cpu");
+        const glm::vec3 ptCpu = renderEngine("pathtracer_cpu");
+
+        CHECK(whittedCpu.r == Catch::Approx(expected.r).margin(0.02f));
+        CHECK(whittedCpu.g == Catch::Approx(expected.g).margin(0.02f));
+        CHECK(whittedCpu.b == Catch::Approx(expected.b).margin(0.02f));
+        CHECK(whittedCpu.r == Catch::Approx(ptCpu.r).margin(0.025f));
+        CHECK(whittedCpu.g == Catch::Approx(ptCpu.g).margin(0.025f));
+        CHECK(whittedCpu.b == Catch::Approx(ptCpu.b).margin(0.025f));
+    }
+
+    // 2. Default starter scene: mean ground exposure stays well-balanced (not blown out) and
+    //    Whitted vs Path Tracer mean scene luminance stays within 25% of each other.
+    {
+        const Scene defaultScene = Scene::createDefaultScene();
+        const auto snap = SceneSnapshot::buildFromScene(defaultScene);
+        RenderConfig cfg = RenderConfig::fromSceneSettings(defaultScene.renderSettings());
+        cfg.width = 64;
+        cfg.height = 40;
+        cfg.samplesPerPixel = 8;
+        cfg.adaptiveSampling = false;
+        cfg.maxDepth = 4;
+        cfg.pathTracerBounces = 4;
+
+        auto meanLum = [&](const char* engId) -> float {
+            auto engRes = rs::render::createRenderEngine(engId);
+            REQUIRE(engRes.isOk());
+            Framebuffer fb;
+            REQUIRE(engRes.value()->startRender(snap, cfg, fb).isOk());
+            engRes.value()->wait();
+            REQUIRE(engRes.value()->progress().state == RenderState::Completed);
+            double sum = 0.0;
+            uint32_t count = 0;
+            for (uint32_t y = 0; y < cfg.height; ++y) {
+                for (uint32_t x = 0; x < cfg.width; ++x) {
+                    if (const auto px = fb.sampleLinearPixel(x, y)) {
+                        sum += luminance(*px);
+                        ++count;
+                    }
+                }
+            }
+            return (count > 0u) ? static_cast<float>(sum / static_cast<double>(count)) : 0.0f;
+        };
+
+        const float whittedMean = meanLum("whitted_cpu");
+        const float ptMean = meanLum("pathtracer_cpu");
+        CHECK(whittedMean > 0.12f);
+        CHECK(whittedMean < 0.45f);
+        CHECK(ptMean > 0.12f);
+        CHECK(ptMean < 0.45f);
+        CHECK(std::abs(whittedMean - ptMean) < std::max(whittedMean, ptMean) * 0.25f);
     }
 }

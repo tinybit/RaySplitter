@@ -2191,6 +2191,7 @@ static inline float3 shadeRayIterative(const device GpuObject* objects,
                 float r2 = effRoughness * effRoughness;
                 float r4 = r2 * r2;
                 shininess = clamp(2.0f / max(r4, 0.004f) - 2.0f, 4.0f, 512.0f);
+                roughness = effRoughness;
                 metallic = effMetallic;
                 reflectivity = max(reflectivity, effMetallic * (1.0f - effRoughness) * 0.85f);
             }
@@ -2255,8 +2256,10 @@ static inline float3 shadeRayIterative(const device GpuObject* objects,
         }
         float3 segWeight = item.weight * fogFactor;
 
-        // Direct ambient + diffuse + specular (attenuated ONCE by (1 - effectiveTransmission) via
-        // directScale below, avoiding (1 - T)^2 double attenuation — C3-016).
+        // Direct ambient + diffuse + specular (physically normalized to match Path Tracer CPU/Metal
+        // photometric units: 1/d^2 Point/Area falloff, albedo/pi*(1-metallic) diffuse, and Schlick
+        // Fresnel energy-conserving Blinn-Phong specular).
+        float diffuseScale = (1.0f - metallic) * (1.0f - effectiveTransmission);
         float3 direct = float3(0.0f);
         if (!isInternalDielectricExit) {
             float ambStrength = max(params.ambientStrength, 0.0f);
@@ -2266,9 +2269,15 @@ static inline float3 shadeRayIterative(const device GpuObject* objects,
                                                          params.environmentTexIndex,
                                                          params.environmentIntensity, textures,
                                                          params.textureCount);
-                direct = albedo * envAmbient * ambStrength;
+                direct = albedo * envAmbient * (ambStrength * diffuseScale);
+            } else if (params.useSkyGradient != 0u &&
+                       !(params.enableFog != 0u && params.fogDensity > 0.0f)) {
+                float3 skyDir = float3(0.0f, clamp(N.y * 0.5f, -1.0f, 1.0f), 0.0f);
+                float3 skyHemisphere = evaluateSky(skyDir, params, textures);
+                constexpr float kDefaultAmbientScale = 1.0f / 0.12f;
+                direct = albedo * skyHemisphere * (ambStrength * kDefaultAmbientScale * diffuseScale);
             } else {
-                direct = albedo * ambStrength;
+                direct = albedo * (ambStrength * diffuseScale);
             }
 
             for (uint li = 0u; li < params.lightCount; ++li) {
@@ -2289,9 +2298,8 @@ static inline float3 shadeRayIterative(const device GpuObject* objects,
                     }
                     float dist = sqrt(distSq);
                     L = toLight / dist;
-                    atten = 1.0f / (1.0f + 0.09f * dist + 0.032f * distSq);
                     if (light.posOrDir.w > 1.5f) {
-                        // Area light: respect emitNormal and doubleSided (C3-021).
+                        // Area light: physical (area * cosLight) / d^2 matching Path Tracer.
                         float cosLightRaw = dot(light.emitNormalAndPad.xyz, -L);
                         bool doubleSided = (light.radiance.w > 0.5f);
                         if (!doubleSided && cosLightRaw <= 1e-6f) {
@@ -2301,7 +2309,11 @@ static inline float3 shadeRayIterative(const device GpuObject* objects,
                         if (cosLight <= 1e-6f) {
                             continue;
                         }
-                        atten *= cosLight;
+                        float safeArea = max(light.emitNormalAndPad.w, 1e-6f);
+                        atten = (safeArea * cosLight) / max(distSq, 1e-4f);
+                    } else {
+                        // Point light: physical inverse-square 1 / d^2 matching Path Tracer.
+                        atten = 1.0f / max(distSq, 1e-4f);
                     }
                     shadowMaxT = dist - rayBias;
                 }
@@ -2322,8 +2334,8 @@ static inline float3 shadeRayIterative(const device GpuObject* objects,
                     }
                 }
 
-                float3 radiance = light.radiance.rgb * (atten * shadow);
-                float3 diffuse = albedo * ndotl * (1.0f - 0.5f * metallic);
+                float3 irradiance = light.radiance.rgb * (atten * ndotl) * shadow;
+                float3 diffuse = albedo * (kInvPi * diffuseScale);
 
                 float3 specular = float3(0.0f);
                 float3 halfVec = L + V;
@@ -2332,36 +2344,52 @@ static inline float3 shadeRayIterative(const device GpuObject* objects,
                     float3 H = safeNormalize(halfVec, N);
                     float ndoth = max(dot(N, H), 0.0f);
                     if (ndoth > 0.0f) {
-                        specular = specularColor * pow(ndoth, shininess);
+                        float specPow = pow(ndoth, shininess);
+                        float vDotH = clamp(dot(V, H), 0.0f, 1.0f);
+                        float omv = 1.0f - vDotH;
+                        float omv2 = omv * omv;
+                        float omv5 = omv2 * omv2 * omv;
+                        float3 f0 = mix(0.04f * specularColor, albedo, metallic);
+                        float3 fresnel = f0 + (float3(1.0f) - f0) * omv5;
+                        float specNorm = (shininess + 8.0f) * (kInvPi * 0.125f);
+                        specular = fresnel * (specNorm * specPow);
                     }
                 }
 
-                direct += (diffuse + specular) * radiance;
+                direct += (diffuse + specular) * irradiance;
             }
         }
 
         // Direct + emission contribution algebraically matching recursive Whitted mix order:
         // 1) color = direct
-        // 2) if (isDielectric) color = isInternal ? glassColor : mix(color, glassColor, effTrans)
+        // 2) if (isDielectric) color = isInternal ? glassColor : color + glassColor * effTrans
         // 3) if (enableRefl && !isInternal && mirrorWeight > 1e-4)
-        //    color = mix(color, refl, mirrorWeight)
+        //    color = color * (1 - mirrorWeight) + refl * (mirrorWeight * mirrorTint)
         // 4) if (!isInternal) color += emission
+        float cosV = clamp(dot(V, N), 0.0f, 1.0f);
+        float omv = 1.0f - cosV;
+        float omv2 = omv * omv;
+        float omv5 = omv2 * omv2 * omv;
+        float dielectricBase =
+            reflectivity * clamp(0.14f + 0.86f * reflectivity * reflectivity, 0.0f, 1.0f);
+        float dielectricReflectivity = dielectricBase + (reflectivity - dielectricBase) * omv5;
+        float metalReflectivity = max(reflectivity, metallic * (1.0f - 0.5f * roughness));
+        float effectiveReflectivity = mix(dielectricReflectivity, metalReflectivity, metallic);
         float mirrorWeight =
             (!isInternalDielectricExit && params.enableReflections != 0u &&
              item.depth < params.maxDepth)
-                ? (reflectivity * (1.0f - effectiveTransmission))
+                ? (effectiveReflectivity * (1.0f - effectiveTransmission))
                 : 0.0f;
         bool hasMirror = (mirrorWeight > 1e-4f);
         float mirrorScale = hasMirror ? (1.0f - mirrorWeight) : 1.0f;
+        float3 mirrorTint = mix(float3(1.0f), albedo, metallic);
 
-        float directScale =
-            isInternalDielectricExit ? 0.0f
-                                     : (isDielectric ? (1.0f - effectiveTransmission) : 1.0f);
+        float directScale = isInternalDielectricExit ? 0.0f : 1.0f;
         float3 surfEmission = isInternalDielectricExit ? float3(0.0f) : emission;
         accumColor += segWeight * (direct * (directScale * mirrorScale) + surfEmission);
 
         if (item.depth < params.maxDepth) {
-            float reflWeightTotal = hasMirror ? mirrorWeight : 0.0f;
+            float3 reflWeightColor = hasMirror ? (mirrorWeight * mirrorTint) : float3(0.0f);
 
             if (isDielectric) {
                 float eta = hit.frontFace ? (1.0f / ior) : ior;
@@ -2373,7 +2401,7 @@ static inline float3 shadeRayIterative(const device GpuObject* objects,
                 if (sin2T > 1.0f) {
                     // Total Internal Reflection
                     if (params.enableReflections != 0u) {
-                        reflWeightTotal += glassMixWeight;
+                        reflWeightColor += float3(glassMixWeight);
                     }
                 } else {
                     float cosT = sqrt(max(0.0f, 1.0f - sin2T));
@@ -2408,15 +2436,16 @@ static inline float3 shadeRayIterative(const device GpuObject* objects,
                     }
 
                     if (params.enableReflections != 0u) {
-                        reflWeightTotal += glassMixWeight * fresnel;
+                        reflWeightColor += float3(glassMixWeight * fresnel);
                     }
                 }
             }
 
             // Align reflection throughput pruning with actual combined composition weight (C3-017).
-            if (params.enableReflections != 0u && reflWeightTotal > 1e-6f &&
+            float reflWeightMax = max(reflWeightColor.r, max(reflWeightColor.g, reflWeightColor.b));
+            if (params.enableReflections != 0u && reflWeightMax > 1e-6f &&
                 stackTop < 36) {
-                float nextThroughput = item.throughput * reflWeightTotal;
+                float nextThroughput = item.throughput * reflWeightMax;
                 if (nextThroughput >= kMinThroughput) {
                     // Normalize reflected ray & prevent normal-mapped reflections from crossing
                     // below the geometric surface hemisphere (C3-024, C3-032).
@@ -2431,7 +2460,7 @@ static inline float3 shadeRayIterative(const device GpuObject* objects,
                     }
                     float3 reflOrigin =
                         offsetOriginForDir(hit.position, geomN, rayBias, reflectDir, true);
-                    stack[stackTop++] = {reflOrigin, reflectDir, segWeight * reflWeightTotal,
+                    stack[stackTop++] = {reflOrigin, reflectDir, segWeight * reflWeightColor,
                                          item.depth + 1u, nextThroughput};
                 }
             }
