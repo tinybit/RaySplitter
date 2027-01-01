@@ -177,10 +177,21 @@ Texture Texture::makeCheckerboard(uint32_t width, uint32_t height, uint32_t cell
         return tex;
     }
 
+    // Guard width * height * 4 against integer overflow before allocating.
+    const size_t w = static_cast<size_t>(width);
+    const size_t h = static_cast<size_t>(height);
+    if (w > std::numeric_limits<size_t>::max() / h) {
+        return tex;
+    }
+    const size_t pixelCount = w * h;
+    if (pixelCount > std::numeric_limits<size_t>::max() / 4u) {
+        return tex;
+    }
+
     const uint32_t step = std::max(1u, cellSize);
     tex.width = width;
     tex.height = height;
-    tex.rgba8.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
+    tex.rgba8.resize(pixelCount * 4u);
 
     constexpr std::array<uint8_t, 4> kLight{232u, 232u, 232u, 255u};
     constexpr std::array<uint8_t, 4> kDark{42u, 44u, 48u, 255u};

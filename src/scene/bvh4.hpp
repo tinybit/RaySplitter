@@ -23,6 +23,10 @@ namespace rs::scene {
 /// - `(child[i] & kLeafFlag) != 0`: leaf slot; `child[i] & ~kLeafFlag` is the offset into
 ///   `primitiveIndices()`, and `leafCount[i]` is the number of primitives (1..N).
 /// - `(child[i] & kLeafFlag) == 0`: index of an internal `Bvh4Node` in `nodes()`.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 struct alignas(64) Bvh4Node {
     static constexpr uint32_t kEmptySlot = 0xFFFFFFFFu;
     static constexpr uint32_t kLeafFlag = 0x80000000u;
@@ -38,6 +42,9 @@ struct alignas(64) Bvh4Node {
     uint32_t validMask;
     uint32_t reserved;
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 static_assert(sizeof(Bvh4Node) == 128, "Bvh4Node must stay 128 bytes (2 cache lines)");
 
 struct Bvh4Stats {
@@ -81,7 +88,9 @@ public:
             uint32_t nodeIdx = 0;
             float tNear = 0.0f;
         };
-        std::array<StackEntry, 96> stack{};
+        // Worst-case BVH4 pushes up to 3 deferred children per depth level (3 * 60 = 180 < 192).
+        constexpr size_t kTraversalStackCapacity = 192;
+        std::array<StackEntry, kTraversalStackCapacity> stack{};
         size_t stackTop = 0;
 
         uint32_t nodeIdx = 0;
@@ -93,10 +102,13 @@ public:
                 node.maxY, node.minZ, node.maxZ, node.validMask, tMin, bestT, tNear);
 
             if (hitMask != 0u) {
+                const auto paddedBest = [&]() noexcept {
+                    return bestT + std::abs(bestT) * core::simd::kSlabExitPadEps;
+                };
                 // Fast path 1: single hit lane (most common deep in the BVH4) — zero sort overhead.
                 if ((hitMask & (hitMask - 1u)) == 0u) {
                     const uint32_t lane = static_cast<uint32_t>(std::countr_zero(hitMask));
-                    if (tNear[lane] <= bestT) {
+                    if (tNear[lane] <= paddedBest()) {
                         const uint32_t childRef = node.child[lane];
                         if ((childRef & Bvh4Node::kLeafFlag) != 0u) {
                             const uint32_t begin = childRef & ~Bvh4Node::kLeafFlag;
@@ -147,7 +159,7 @@ public:
                     float hitT[4]{};
                     uint32_t internalCount = 0;
                     for (uint32_t i = 0u; i < laneCount; ++i) {
-                        if (laneT[i] > bestT) {
+                        if (laneT[i] > paddedBest()) {
                             break;
                         }
                         const uint32_t lane = lanes[i];
@@ -166,12 +178,13 @@ public:
                     }
 
                     if (internalCount > 0u) {
+                        const float maxAcceptT = paddedBest();
                         for (uint32_t i = internalCount; i > 1u; --i) {
-                            if (hitT[i - 1u] <= bestT && stackTop < stack.size()) {
+                            if (hitT[i - 1u] <= maxAcceptT && stackTop < stack.size()) {
                                 stack[stackTop++] = StackEntry{hitNodes[i - 1u], hitT[i - 1u]};
                             }
                         }
-                        if (hitT[0] <= bestT) {
+                        if (hitT[0] <= maxAcceptT) {
                             nodeIdx = hitNodes[0];
                             continue;
                         }
@@ -182,7 +195,8 @@ public:
             bool popped = false;
             while (stackTop > 0u) {
                 const StackEntry entry = stack[--stackTop];
-                if (entry.tNear <= bestT) {
+                const float paddedBest = bestT + std::abs(bestT) * core::simd::kSlabExitPadEps;
+                if (entry.tNear <= paddedBest) {
                     nodeIdx = entry.nodeIdx;
                     popped = true;
                     break;
@@ -205,7 +219,8 @@ public:
         }
 
         const Bvh::RaySlabData slab = Bvh::makeRaySlabData(ray);
-        std::array<uint32_t, 96> stack{};
+        constexpr size_t kTraversalStackCapacity = 192;
+        std::array<uint32_t, kTraversalStackCapacity> stack{};
         size_t stackTop = 0;
 
         uint32_t nodeIdx = 0;
@@ -266,7 +281,9 @@ public:
             uint32_t nodeIdx = 0;
             float tNear = 0.0f;
         };
-        std::array<StackEntry, 96> stack{};
+        // Worst-case BVH4 pushes up to 3 deferred children per depth level (3 * 60 = 180 < 192).
+        constexpr size_t kTraversalStackCapacity = 192;
+        std::array<StackEntry, kTraversalStackCapacity> stack{};
         size_t stackTop = 0;
 
         uint32_t nodeIdx = 0;
@@ -278,9 +295,12 @@ public:
                 node.maxY, node.minZ, node.maxZ, node.validMask, tMin, bestT, tNear);
 
             if (hitMask != 0u) {
+                const auto paddedBest = [&]() noexcept {
+                    return bestT + std::abs(bestT) * core::simd::kSlabExitPadEps;
+                };
                 if ((hitMask & (hitMask - 1u)) == 0u) {
                     const uint32_t lane = static_cast<uint32_t>(std::countr_zero(hitMask));
-                    if (tNear[lane] <= bestT) {
+                    if (tNear[lane] <= paddedBest()) {
                         const uint32_t childRef = node.child[lane];
                         if ((childRef & Bvh4Node::kLeafFlag) != 0u) {
                             const uint32_t begin = childRef & ~Bvh4Node::kLeafFlag;
@@ -327,7 +347,7 @@ public:
                     float hitT[4]{};
                     uint32_t internalCount = 0;
                     for (uint32_t i = 0u; i < laneCount; ++i) {
-                        if (laneT[i] > bestT) {
+                        if (laneT[i] > paddedBest()) {
                             break;
                         }
                         const uint32_t lane = lanes[i];
@@ -344,12 +364,13 @@ public:
                     }
 
                     if (internalCount > 0u) {
+                        const float maxAcceptT = paddedBest();
                         for (uint32_t i = internalCount; i > 1u; --i) {
-                            if (hitT[i - 1u] <= bestT && stackTop < stack.size()) {
+                            if (hitT[i - 1u] <= maxAcceptT && stackTop < stack.size()) {
                                 stack[stackTop++] = StackEntry{hitNodes[i - 1u], hitT[i - 1u]};
                             }
                         }
-                        if (hitT[0] <= bestT) {
+                        if (hitT[0] <= maxAcceptT) {
                             nodeIdx = hitNodes[0];
                             continue;
                         }
@@ -360,7 +381,8 @@ public:
             bool popped = false;
             while (stackTop > 0u) {
                 const StackEntry entry = stack[--stackTop];
-                if (entry.tNear <= bestT) {
+                const float paddedBest = bestT + std::abs(bestT) * core::simd::kSlabExitPadEps;
+                if (entry.tNear <= paddedBest) {
                     nodeIdx = entry.nodeIdx;
                     popped = true;
                     break;
@@ -382,7 +404,8 @@ public:
         }
 
         const Bvh::RaySlabData slab = Bvh::makeRaySlabData(ray);
-        std::array<uint32_t, 96> stack{};
+        constexpr size_t kTraversalStackCapacity = 192;
+        std::array<uint32_t, kTraversalStackCapacity> stack{};
         size_t stackTop = 0;
 
         uint32_t nodeIdx = 0;

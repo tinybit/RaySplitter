@@ -18,6 +18,10 @@ namespace rs::scene {
 ///   `firstOrRightChild`.
 /// - Leaf node (`primitiveCount > 0`): primitive indices live contiguously in
 ///   `primitiveIndices[firstOrRightChild .. firstOrRightChild + primitiveCount)`.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 struct alignas(32) BvhNode {
     glm::vec3 boundsMin{0.0f};
     uint32_t firstOrRightChild = 0;
@@ -26,6 +30,9 @@ struct alignas(32) BvhNode {
 
     [[nodiscard]] bool isLeaf() const noexcept { return primitiveCount > 0u; }
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 static_assert(sizeof(BvhNode) == 32, "BvhNode must remain 32 bytes for cache-line packing");
 
 struct BvhBuildOptions {
@@ -61,17 +68,31 @@ public:
         uint8_t zeroAxisMask = 0;
     };
 
+    static constexpr float kSlabExitPadEps = 4.8e-7f;
+
     [[nodiscard]] static inline RaySlabData makeRaySlabData(const core::Ray& ray) noexcept {
         constexpr float kParallelEps = 1e-15f;
         RaySlabData data{};
         data.origin = ray.origin;
         for (int axis = 0; axis < 3; ++axis) {
+            const float o = ray.origin[axis];
             const float d = ray.dir[axis];
+            if (!std::isfinite(o) || !std::isfinite(d)) {
+                data.invDir = glm::vec3{0.0f};
+                data.zeroAxisMask = 0x80u; // Invalid non-finite ray sentinel
+                return data;
+            }
             if (std::abs(d) < kParallelEps) {
                 data.invDir[axis] = 0.0f;
                 data.zeroAxisMask |= static_cast<uint8_t>(1u << axis);
             } else {
-                data.invDir[axis] = 1.0f / d;
+                const float inv = 1.0f / d;
+                if (!std::isfinite(inv)) {
+                    data.invDir[axis] = 0.0f;
+                    data.zeroAxisMask |= static_cast<uint8_t>(1u << axis);
+                } else {
+                    data.invDir[axis] = inv;
+                }
             }
         }
         return data;
@@ -83,8 +104,15 @@ public:
     [[nodiscard]] static inline bool intersectAabb(const RaySlabData& slab, const glm::vec3& bMin,
                                                    const glm::vec3& bMax, float tMin, float tMax,
                                                    float& outTNear) noexcept {
-        // PBRT v4 watertightness factor for float32 slab arithmetic: 1 + 2*gamma(3).
-        constexpr float kRobustExitPad = 1.00000024f;
+        if ((slab.zeroAxisMask & 0x80u) != 0u || !std::isfinite(slab.origin.x) ||
+            !std::isfinite(slab.origin.y) || !std::isfinite(slab.origin.z) ||
+            !std::isfinite(slab.invDir.x) || !std::isfinite(slab.invDir.y) ||
+            !std::isfinite(slab.invDir.z) || !std::isfinite(tMin) || std::isnan(tMax) ||
+            tMin > tMax) {
+            return false;
+        }
+
+        constexpr float kMaxFinite = std::numeric_limits<float>::max();
 
         if (slab.zeroAxisMask == 0u) {
             const float tx0 = (bMin.x - slab.origin.x) * slab.invDir.x;
@@ -98,7 +126,8 @@ public:
                 std::max({tMin, std::min(tx0, tx1), std::min(ty0, ty1), std::min(tz0, tz1)});
             const float tExit =
                 std::min({tMax, std::max(tx0, tx1), std::max(ty0, ty1), std::max(tz0, tz1)});
-            if (tEnter <= tExit * kRobustExitPad) {
+            const float paddedExit = tExit + std::abs(tExit) * kSlabExitPadEps;
+            if (tEnter <= paddedExit && tEnter <= kMaxFinite) {
                 outTNear = tEnter;
                 return true;
             }
@@ -118,12 +147,17 @@ public:
             const float t1 = (bMax[axis] - slab.origin[axis]) * slab.invDir[axis];
             tEnter = std::max(tEnter, std::min(t0, t1));
             tExit = std::min(tExit, std::max(t0, t1));
-            if (tEnter > tExit * kRobustExitPad) {
+            const float paddedExit = tExit + std::abs(tExit) * kSlabExitPadEps;
+            if (!(tEnter <= paddedExit) || tEnter > kMaxFinite) {
                 return false;
             }
         }
-        outTNear = tEnter;
-        return tEnter <= tExit * kRobustExitPad;
+        const float finalPaddedExit = tExit + std::abs(tExit) * kSlabExitPadEps;
+        if (tEnter <= finalPaddedExit && tEnter <= kMaxFinite) {
+            outTNear = tEnter;
+            return true;
+        }
+        return false;
     }
 
     Bvh() = default;
@@ -211,7 +245,8 @@ public:
             bool popped = false;
             while (stackTop > 0) {
                 const StackEntry entry = stack[--stackTop];
-                if (entry.tNear <= bestT) {
+                const float paddedBest = bestT + std::abs(bestT) * kSlabExitPadEps;
+                if (entry.tNear <= paddedBest) {
                     nodeIdx = entry.nodeIdx;
                     popped = true;
                     break;

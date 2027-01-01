@@ -7,6 +7,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <system_error>
 #include <utility>
 
 namespace rs::scene {
@@ -47,14 +48,15 @@ namespace {
 
 /// Fast, exact IEC 61966-2-1 linear-to-sRGB8 transfer using a sqrt-indexed 4096-entry L1 LUT.
 [[nodiscard]] uint8_t linearToSrgb8(float linear) noexcept {
-    if (!std::isfinite(linear) || linear <= 0.0f) {
+    if (std::isnan(linear) || linear <= 0.0f) {
         return 0;
     }
+    // Positive infinity (e.g. non-ACES positive exposure overflow) saturates cleanly to white.
     if (linear >= 1.0f) {
         return 255;
     }
     if (linear <= 0.0031308f) {
-        return static_cast<uint8_t>(std::lround(12.92f * linear * 255.0f));
+        return static_cast<uint8_t>(std::lround(12.92 * static_cast<double>(linear) * 255.0));
     }
 
     constexpr size_t kLutSize = 4096;
@@ -112,6 +114,9 @@ void Framebuffer::markDirtyRegion(uint32_t x0, uint32_t y0, uint32_t x1, uint32_
     if (x0 >= x1 || y0 >= y1) {
         return;
     }
+    if (x1 > 0xFFFFu || y1 > 0xFFFFu) {
+        m_dirtyOverflow.store(true, std::memory_order_release);
+    }
     const uint16_t nx0 = static_cast<uint16_t>(std::min<uint32_t>(x0, 0xFFFFu));
     const uint16_t ny0 = static_cast<uint16_t>(std::min<uint32_t>(y0, 0xFFFFu));
     const uint16_t nx1 = static_cast<uint16_t>(std::min<uint32_t>(x1, 0xFFFFu));
@@ -140,16 +145,22 @@ void Framebuffer::markDirtyRegion(uint32_t x0, uint32_t y0, uint32_t x1, uint32_
 }
 
 void Framebuffer::markAllDirtyLocked() noexcept {
-    if (m_width == 0u || m_height == 0u) {
+    const uint32_t curW = m_width.load(std::memory_order_relaxed);
+    const uint32_t curH = m_height.load(std::memory_order_relaxed);
+    if (curW == 0u || curH == 0u) {
         resetDirtyAtomic();
         return;
     }
-    const uint16_t w = static_cast<uint16_t>(std::min<uint32_t>(m_width, 0xFFFFu));
-    const uint16_t h = static_cast<uint16_t>(std::min<uint32_t>(m_height, 0xFFFFu));
+    if (curW > 0xFFFFu || curH > 0xFFFFu) {
+        m_dirtyOverflow.store(true, std::memory_order_release);
+    }
+    const uint16_t w = static_cast<uint16_t>(std::min<uint32_t>(curW, 0xFFFFu));
+    const uint16_t h = static_cast<uint16_t>(std::min<uint32_t>(curH, 0xFFFFu));
     m_dirtyBox.store(packDirtyBox(0u, 0u, w, h), std::memory_order_release);
 }
 
 void Framebuffer::resetDirtyAtomic() noexcept {
+    m_dirtyOverflow.store(false, std::memory_order_release);
     m_dirtyBox.store(kEmptyDirtyBox, std::memory_order_release);
 }
 
@@ -159,6 +170,7 @@ void Framebuffer::resize(uint32_t width, uint32_t height) {
 
 void Framebuffer::clear(const glm::vec3& linearColor, float exposure, bool acesToneMap) {
     auto guard = m_gate.lockExclusive();
+    ++m_resizeGeneration;
     std::fill(m_linearRgb.begin(), m_linearRgb.end(), linearColor);
 
     uint8_t bgPixel[4]{0, 0, 0, 255};
@@ -189,7 +201,9 @@ void Framebuffer::resizeAndClear(uint32_t width, uint32_t height, const glm::vec
 
     {
         auto guard = m_gate.lockExclusive();
-        if (width == m_width && height == m_height) {
+        if (width == m_width.load(std::memory_order_relaxed) &&
+            height == m_height.load(std::memory_order_relaxed)) {
+            ++m_resizeGeneration;
             std::fill(m_linearRgb.begin(), m_linearRgb.end(), linearColor);
             const size_t pixelCount = m_linearRgb.size();
             uint8_t* dst = m_rgba8.data();
@@ -222,8 +236,9 @@ void Framebuffer::resizeAndClear(uint32_t width, uint32_t height, const glm::vec
     }
 
     auto guard = m_gate.lockExclusive();
-    m_width = width;
-    m_height = height;
+    ++m_resizeGeneration;
+    m_width.store(width, std::memory_order_release);
+    m_height.store(height, std::memory_order_release);
     m_linearRgb = std::move(newLinear);
     m_rgba8 = std::move(newRgba8);
     m_auxAlbedo.clear();
@@ -240,11 +255,12 @@ void Framebuffer::resizeAndClear(uint32_t width, uint32_t height, const glm::vec
 
 void Framebuffer::setPixelLinear(uint32_t x, uint32_t y, const glm::vec3& linearRgb) {
     auto guard = m_gate.lockExclusive();
-    if (x >= m_width || y >= m_height) {
+    const uint32_t curW = m_width.load(std::memory_order_relaxed);
+    const uint32_t curH = m_height.load(std::memory_order_relaxed);
+    if (x >= curW || y >= curH) {
         return;
     }
-    const size_t idx =
-        static_cast<size_t>(y) * static_cast<size_t>(m_width) + static_cast<size_t>(x);
+    const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(curW) + static_cast<size_t>(x);
     m_linearRgb[idx] = linearRgb;
 
     const size_t base = idx * 4;
@@ -253,6 +269,7 @@ void Framebuffer::setPixelLinear(uint32_t x, uint32_t y, const glm::vec3& linear
     m_rgba8[base + 2] = linearToSrgb8(linearRgb.b);
     m_rgba8[base + 3] = 255;
     markDirtyRegion(x, y, x + 1u, y + 1u);
+    bumpRevision();
 }
 
 void Framebuffer::writeTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uint32_t tileHeight,
@@ -271,14 +288,16 @@ void Framebuffer::writeTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uint32
         encodePixelToRgba8(&encodedRgba[i * 4u], linearTile[i], safeExposure, acesToneMap);
     }
 
-    // Lock-free thread-local striped shared gate + full SIMD memcpy per row.
+    // Lock-free thread-local striped shared gate + full SIMD memmove per row.
     auto guard = m_gate.lockShared();
-    if (m_width == 0 || m_height == 0 || x0 >= m_width || y0 >= m_height) {
+    const uint32_t curW = m_width.load(std::memory_order_relaxed);
+    const uint32_t curH = m_height.load(std::memory_order_relaxed);
+    if (curW == 0 || curH == 0 || x0 >= curW || y0 >= curH) {
         return;
     }
 
-    const uint32_t copyWidth = std::min(tileWidth, m_width - x0);
-    const uint32_t copyHeight = std::min(tileHeight, m_height - y0);
+    const uint32_t copyWidth = std::min(tileWidth, curW - x0);
+    const uint32_t copyHeight = std::min(tileHeight, curH - y0);
 
     bool wroteAny = false;
     for (uint32_t ty = 0; ty < copyHeight; ++ty) {
@@ -289,10 +308,10 @@ void Framebuffer::writeTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uint32
         const size_t maxCols =
             std::min(static_cast<size_t>(copyWidth), encodeCount - tileRowOffset);
         const size_t fbRowOffset =
-            static_cast<size_t>(y0 + ty) * static_cast<size_t>(m_width) + static_cast<size_t>(x0);
-        std::memcpy(&m_linearRgb[fbRowOffset], &linearTile[tileRowOffset],
-                    maxCols * sizeof(glm::vec3));
-        std::memcpy(&m_rgba8[fbRowOffset * 4u], &encodedRgba[tileRowOffset * 4u], maxCols * 4u);
+            static_cast<size_t>(y0 + ty) * static_cast<size_t>(curW) + static_cast<size_t>(x0);
+        std::memmove(&m_linearRgb[fbRowOffset], &linearTile[tileRowOffset],
+                     maxCols * sizeof(glm::vec3));
+        std::memmove(&m_rgba8[fbRowOffset * 4u], &encodedRgba[tileRowOffset * 4u], maxCols * 4u);
         wroteAny = true;
     }
 
@@ -323,12 +342,14 @@ void Framebuffer::writeMaskedTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, 
     }
 
     auto guard = m_gate.lockShared();
-    if (m_width == 0 || m_height == 0 || x0 >= m_width || y0 >= m_height) {
+    const uint32_t curW = m_width.load(std::memory_order_relaxed);
+    const uint32_t curH = m_height.load(std::memory_order_relaxed);
+    if (curW == 0 || curH == 0 || x0 >= curW || y0 >= curH) {
         return;
     }
 
-    const uint32_t copyWidth = std::min(tileWidth, m_width - x0);
-    const uint32_t copyHeight = std::min(tileHeight, m_height - y0);
+    const uint32_t copyWidth = std::min(tileWidth, curW - x0);
+    const uint32_t copyHeight = std::min(tileHeight, curH - y0);
 
     bool wroteAny = false;
     for (uint32_t ty = 0; ty < copyHeight; ++ty) {
@@ -338,11 +359,8 @@ void Framebuffer::writeMaskedTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, 
         }
         const size_t maxCols =
             std::min(static_cast<size_t>(copyWidth), encodeCount - tileRowOffset);
-        if (std::memchr(&writeMask[tileRowOffset], 1, maxCols) == nullptr) {
-            continue;
-        }
         const size_t fbRowOffset =
-            static_cast<size_t>(y0 + ty) * static_cast<size_t>(m_width) + static_cast<size_t>(x0);
+            static_cast<size_t>(y0 + ty) * static_cast<size_t>(curW) + static_cast<size_t>(x0);
         for (size_t tx = 0; tx < maxCols; ++tx) {
             const size_t srcIdx = tileRowOffset + tx;
             if (writeMask[srcIdx] == 0u) {
@@ -363,28 +381,34 @@ void Framebuffer::writeMaskedTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, 
 
 void Framebuffer::writePreResolvedStrip(uint32_t y0, uint32_t stripHeight,
                                         std::span<const glm::vec3> linearStrip,
-                                        std::span<const uint8_t> rgba8Strip) {
+                                        std::span<const uint8_t> rgba8Strip,
+                                        uint32_t expectedWidth) {
     if (stripHeight == 0u) {
         return;
     }
 
     auto guard = m_gate.lockShared();
-    if (m_width == 0u || m_height == 0u || y0 >= m_height) {
+    const uint32_t curW = m_width.load(std::memory_order_relaxed);
+    const uint32_t curH = m_height.load(std::memory_order_relaxed);
+    if (curW == 0u || curH == 0u || y0 >= curH) {
+        return;
+    }
+    if (expectedWidth != 0u && expectedWidth != curW) {
         return;
     }
 
-    const uint32_t copyRows = std::min(stripHeight, m_height - y0);
-    const size_t pixelCount = static_cast<size_t>(copyRows) * static_cast<size_t>(m_width);
+    const uint32_t copyRows = std::min(stripHeight, curH - y0);
+    const size_t pixelCount = static_cast<size_t>(copyRows) * static_cast<size_t>(curW);
     if (linearStrip.size() < pixelCount || rgba8Strip.size() < pixelCount * 4u) {
         return;
     }
 
-    const size_t dstPixelOffset = static_cast<size_t>(y0) * static_cast<size_t>(m_width);
-    std::memcpy(m_linearRgb.data() + dstPixelOffset, linearStrip.data(),
-                pixelCount * sizeof(glm::vec3));
-    std::memcpy(m_rgba8.data() + dstPixelOffset * 4u, rgba8Strip.data(), pixelCount * 4u);
+    const size_t dstPixelOffset = static_cast<size_t>(y0) * static_cast<size_t>(curW);
+    std::memmove(m_linearRgb.data() + dstPixelOffset, linearStrip.data(),
+                 pixelCount * sizeof(glm::vec3));
+    std::memmove(m_rgba8.data() + dstPixelOffset * 4u, rgba8Strip.data(), pixelCount * 4u);
 
-    markDirtyRegion(0u, y0, m_width, y0 + copyRows);
+    markDirtyRegion(0u, y0, curW, y0 + copyRows);
     bumpRevision();
 }
 
@@ -399,10 +423,12 @@ void Framebuffer::clearAuxBuffers() {
 
 void Framebuffer::ensureAuxAllocated(bool needVariance) {
     auto guard = m_gate.lockExclusive();
-    if (m_width == 0u || m_height == 0u) {
+    const uint32_t curW = m_width.load(std::memory_order_relaxed);
+    const uint32_t curH = m_height.load(std::memory_order_relaxed);
+    if (curW == 0u || curH == 0u) {
         return;
     }
-    const size_t pixelCount = static_cast<size_t>(m_width) * static_cast<size_t>(m_height);
+    const size_t pixelCount = static_cast<size_t>(curW) * static_cast<size_t>(curH);
     if (!m_hasAuxBuffers.load(std::memory_order_relaxed) || m_auxAlbedo.size() != pixelCount ||
         m_auxNormal.size() != pixelCount) {
         m_auxAlbedo.assign(pixelCount, glm::vec3{0.0f});
@@ -437,19 +463,21 @@ void Framebuffer::writeAuxTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uin
     for (;;) {
         {
             auto guard = m_gate.lockShared();
-            if (m_width == 0u || m_height == 0u || x0 >= m_width || y0 >= m_height) {
+            const uint32_t curW = m_width.load(std::memory_order_relaxed);
+            const uint32_t curH = m_height.load(std::memory_order_relaxed);
+            if (curW == 0u || curH == 0u || x0 >= curW || y0 >= curH) {
                 return;
             }
-            const size_t fbPixelCount =
-                static_cast<size_t>(m_width) * static_cast<size_t>(m_height);
+            const size_t fbPixelCount = static_cast<size_t>(curW) * static_cast<size_t>(curH);
             const bool auxReady = m_hasAuxBuffers.load(std::memory_order_acquire) &&
                                   m_auxAlbedo.size() >= fbPixelCount &&
                                   m_auxNormal.size() >= fbPixelCount;
-            const bool varReady = !hasVar || (m_hasAuxVariance.load(std::memory_order_acquire) &&
-                                              m_auxVariance.size() >= fbPixelCount);
+            const bool varAllocated = m_hasAuxVariance.load(std::memory_order_acquire) &&
+                                      m_auxVariance.size() >= fbPixelCount;
+            const bool varReady = !hasVar || varAllocated;
             if (auxReady && varReady) {
-                const uint32_t copyWidth = std::min(tileWidth, m_width - x0);
-                const uint32_t copyHeight = std::min(tileHeight, m_height - y0);
+                const uint32_t copyWidth = std::min(tileWidth, curW - x0);
+                const uint32_t copyHeight = std::min(tileHeight, curH - y0);
 
                 for (uint32_t ty = 0u; ty < copyHeight; ++ty) {
                     const size_t tileRowOffset =
@@ -460,17 +488,21 @@ void Framebuffer::writeAuxTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uin
                     const size_t maxCols =
                         std::min(static_cast<size_t>(copyWidth), tileCount - tileRowOffset);
                     const size_t fbRowOffset =
-                        static_cast<size_t>(y0 + ty) * static_cast<size_t>(m_width) +
+                        static_cast<size_t>(y0 + ty) * static_cast<size_t>(curW) +
                         static_cast<size_t>(x0);
-                    std::memcpy(&m_auxAlbedo[fbRowOffset], &albedoTile[tileRowOffset],
-                                maxCols * sizeof(glm::vec3));
-                    std::memcpy(&m_auxNormal[fbRowOffset], &normalTile[tileRowOffset],
-                                maxCols * sizeof(glm::vec3));
+                    std::memmove(&m_auxAlbedo[fbRowOffset], &albedoTile[tileRowOffset],
+                                 maxCols * sizeof(glm::vec3));
+                    std::memmove(&m_auxNormal[fbRowOffset], &normalTile[tileRowOffset],
+                                 maxCols * sizeof(glm::vec3));
                     if (hasVar && tileRowOffset < varianceTile.size()) {
                         const size_t varCols =
                             std::min(maxCols, varianceTile.size() - tileRowOffset);
-                        std::memcpy(&m_auxVariance[fbRowOffset], &varianceTile[tileRowOffset],
-                                    varCols * sizeof(float));
+                        std::memmove(&m_auxVariance[fbRowOffset], &varianceTile[tileRowOffset],
+                                     varCols * sizeof(float));
+                    } else if (!hasVar && varAllocated) {
+                        // Reset variance for rewritten pixels so stale variance from an earlier
+                        // write cannot poison SVGF edge-stopping.
+                        std::fill_n(&m_auxVariance[fbRowOffset], maxCols, -1.0f);
                     }
                 }
                 return;
@@ -483,7 +515,7 @@ void Framebuffer::writeAuxTile(uint32_t x0, uint32_t y0, uint32_t tileWidth, uin
 void Framebuffer::writeAuxStrip(uint32_t y0, uint32_t stripHeight,
                                 std::span<const glm::vec3> albedoStrip,
                                 std::span<const glm::vec3> normalStrip,
-                                std::span<const float> varianceStrip) {
+                                std::span<const float> varianceStrip, uint32_t expectedWidth) {
     if (stripHeight == 0u || albedoStrip.empty() || normalStrip.empty()) {
         return;
     }
@@ -497,34 +529,40 @@ void Framebuffer::writeAuxStrip(uint32_t y0, uint32_t stripHeight,
     for (;;) {
         {
             auto guard = m_gate.lockShared();
-            if (m_width == 0u || m_height == 0u || y0 >= m_height) {
+            const uint32_t curW = m_width.load(std::memory_order_relaxed);
+            const uint32_t curH = m_height.load(std::memory_order_relaxed);
+            if (curW == 0u || curH == 0u || y0 >= curH) {
                 return;
             }
-            const size_t fbPixelCount =
-                static_cast<size_t>(m_width) * static_cast<size_t>(m_height);
+            if (expectedWidth != 0u && expectedWidth != curW) {
+                return;
+            }
+            const size_t fbPixelCount = static_cast<size_t>(curW) * static_cast<size_t>(curH);
             const bool auxReady = m_hasAuxBuffers.load(std::memory_order_acquire) &&
                                   m_auxAlbedo.size() >= fbPixelCount &&
                                   m_auxNormal.size() >= fbPixelCount;
-            const bool varReady = !hasVar || (m_hasAuxVariance.load(std::memory_order_acquire) &&
-                                              m_auxVariance.size() >= fbPixelCount);
+            const bool varAllocated = m_hasAuxVariance.load(std::memory_order_acquire) &&
+                                      m_auxVariance.size() >= fbPixelCount;
+            const bool varReady = !hasVar || varAllocated;
             if (auxReady && varReady) {
-                const uint32_t copyRows = std::min(stripHeight, m_height - y0);
+                const uint32_t copyRows = std::min(stripHeight, curH - y0);
                 const size_t stripPixels =
-                    static_cast<size_t>(copyRows) * static_cast<size_t>(m_width);
+                    static_cast<size_t>(copyRows) * static_cast<size_t>(curW);
                 if (albedoStrip.size() < stripPixels || normalStrip.size() < stripPixels) {
                     return;
                 }
 
-                const size_t dstPixelOffset =
-                    static_cast<size_t>(y0) * static_cast<size_t>(m_width);
-                std::memcpy(m_auxAlbedo.data() + dstPixelOffset, albedoStrip.data(),
-                            stripPixels * sizeof(glm::vec3));
-                std::memcpy(m_auxNormal.data() + dstPixelOffset, normalStrip.data(),
-                            stripPixels * sizeof(glm::vec3));
+                const size_t dstPixelOffset = static_cast<size_t>(y0) * static_cast<size_t>(curW);
+                std::memmove(m_auxAlbedo.data() + dstPixelOffset, albedoStrip.data(),
+                             stripPixels * sizeof(glm::vec3));
+                std::memmove(m_auxNormal.data() + dstPixelOffset, normalStrip.data(),
+                             stripPixels * sizeof(glm::vec3));
                 if (hasVar) {
                     const size_t varPixels = std::min(stripPixels, varianceStrip.size());
-                    std::memcpy(m_auxVariance.data() + dstPixelOffset, varianceStrip.data(),
-                                varPixels * sizeof(float));
+                    std::memmove(m_auxVariance.data() + dstPixelOffset, varianceStrip.data(),
+                                 varPixels * sizeof(float));
+                } else if (varAllocated) {
+                    std::fill_n(m_auxVariance.data() + dstPixelOffset, stripPixels, -1.0f);
                 }
                 return;
             }
@@ -545,19 +583,63 @@ void Framebuffer::resolveToRgba8(float exposure, bool acesToneMap) {
 }
 
 void Framebuffer::applyEdgePreservingDenoise(float exposure, bool acesToneMap, uint32_t iterations,
-                                             float strength) {
-    auto guard = m_gate.lockExclusive();
-    if (m_width == 0u || m_height == 0u || m_linearRgb.empty()) {
+                                             float strength, const std::atomic<bool>* cancelFlag) {
+    auto isCancelled = [&]() noexcept -> bool {
+        return cancelFlag != nullptr && cancelFlag->load(std::memory_order_acquire);
+    };
+
+    // Snapshot input buffers under a brief exclusive lock, then release the gate completely so UI
+    // uploads and hover pixel sampling never stall while multi-pass denoising runs.
+    uint32_t snapW = 0u;
+    uint32_t snapH = 0u;
+    uint64_t snapGen = 0u;
+    size_t pixelCount = 0u;
+    bool useGuides = false;
+    bool useVariance = false;
+    std::vector<glm::vec3> raw;
+    std::vector<glm::vec3> snapAuxAlbedo;
+    std::vector<glm::vec3> snapAuxNormal;
+    std::vector<float> snapAuxVariance;
+
+    {
+        auto guard = m_gate.lockExclusive();
+        snapW = m_width.load(std::memory_order_relaxed);
+        snapH = m_height.load(std::memory_order_relaxed);
+        snapGen = m_resizeGeneration;
+        if (snapW == 0u || snapH == 0u || m_linearRgb.empty()) {
+            return;
+        }
+        pixelCount = static_cast<size_t>(snapW) * static_cast<size_t>(snapH);
+        if (m_linearRgb.size() < pixelCount || m_rgba8.size() < pixelCount * 4u) {
+            return;
+        }
+        raw.resize(pixelCount);
+        for (size_t i = 0; i < pixelCount; ++i) {
+            raw[i] = sanitizeLinearRgb(m_linearRgb[i]);
+        }
+        useGuides = m_hasAuxBuffers.load(std::memory_order_acquire) &&
+                    m_auxAlbedo.size() >= pixelCount && m_auxNormal.size() >= pixelCount;
+        useVariance = useGuides && m_hasAuxVariance.load(std::memory_order_acquire) &&
+                      m_auxVariance.size() >= pixelCount;
+        if (useGuides) {
+            snapAuxAlbedo.assign(m_auxAlbedo.begin(),
+                                 m_auxAlbedo.begin() + static_cast<std::ptrdiff_t>(pixelCount));
+            snapAuxNormal.assign(m_auxNormal.begin(),
+                                 m_auxNormal.begin() + static_cast<std::ptrdiff_t>(pixelCount));
+            if (useVariance) {
+                snapAuxVariance.assign(m_auxVariance.begin(),
+                                       m_auxVariance.begin() +
+                                           static_cast<std::ptrdiff_t>(pixelCount));
+            }
+        }
+    }
+
+    if (isCancelled()) {
         return;
     }
 
-    const size_t width = static_cast<size_t>(m_width);
-    const size_t height = static_cast<size_t>(m_height);
-    const size_t pixelCount = width * height;
-    if (m_linearRgb.size() < pixelCount || m_rgba8.size() < pixelCount * 4u) {
-        return;
-    }
-
+    const size_t width = static_cast<size_t>(snapW);
+    const size_t height = static_cast<size_t>(snapH);
     const uint32_t passCount = std::clamp(iterations, 1u, 5u);
     constexpr std::array<float, 5> kB3Spline1D = {
         1.0f / 16.0f, 1.0f / 4.0f, 3.0f / 8.0f, 1.0f / 4.0f, 1.0f / 16.0f,
@@ -568,27 +650,44 @@ void Framebuffer::applyEdgePreservingDenoise(float exposure, bool acesToneMap, u
                                    ? std::min<size_t>({static_cast<size_t>(hwThreads), 16u, height})
                                    : 1u;
 
+    // RAII thread joiner + graceful serial fallback on std::system_error guarantees zero
+    // std::terminate() if worker creation fails under thread-limit pressure.
+    struct ScopedThreadJoiner {
+        std::vector<std::thread> workers;
+        ~ScopedThreadJoiner() noexcept {
+            for (auto& w : workers) {
+                if (w.joinable()) {
+                    w.join();
+                }
+            }
+        }
+    };
+
     auto runRowRange = [&](auto&& rowFn) {
         if (workerCount <= 1u) {
             rowFn(size_t{0}, height);
             return;
         }
-        std::vector<std::thread> workers;
-        workers.reserve(workerCount - 1u);
+        ScopedThreadJoiner team;
+        team.workers.reserve(workerCount - 1u);
         const size_t rowsPerWorker = (height + workerCount - 1u) / workerCount;
+        size_t serialFallbackBegin = height;
         for (size_t t = 1u; t < workerCount; ++t) {
             const size_t yBegin = t * rowsPerWorker;
             const size_t yEnd = std::min(height, yBegin + rowsPerWorker);
             if (yBegin >= yEnd) {
                 break;
             }
-            workers.emplace_back([&, yBegin, yEnd]() { rowFn(yBegin, yEnd); });
+            try {
+                team.workers.emplace_back([&, yBegin, yEnd]() { rowFn(yBegin, yEnd); });
+            } catch (const std::system_error&) {
+                serialFallbackBegin = yBegin;
+                break;
+            }
         }
         rowFn(size_t{0}, std::min(height, rowsPerWorker));
-        for (auto& w : workers) {
-            if (w.joinable()) {
-                w.join();
-            }
+        if (serialFallbackBegin < height) {
+            rowFn(serialFallbackBegin, height);
         }
     };
 
@@ -615,16 +714,6 @@ void Framebuffer::applyEdgePreservingDenoise(float exposure, bool acesToneMap, u
         return d16 * d16;
     };
 
-    std::vector<glm::vec3> raw(pixelCount);
-    for (size_t i = 0; i < pixelCount; ++i) {
-        raw[i] = sanitizeLinearRgb(m_linearRgb[i]);
-    }
-
-    const bool useGuides = m_hasAuxBuffers.load(std::memory_order_acquire) &&
-                           m_auxAlbedo.size() >= pixelCount && m_auxNormal.size() >= pixelCount;
-    const bool useVariance = useGuides && m_hasAuxVariance.load(std::memory_order_acquire) &&
-                             m_auxVariance.size() >= pixelCount;
-
     std::vector<glm::vec3> guideAlbedo;
     std::vector<glm::vec3> guideNormal;
     std::vector<uint8_t> hasNormal;
@@ -637,12 +726,12 @@ void Framebuffer::applyEdgePreservingDenoise(float exposure, bool acesToneMap, u
                 const size_t rowBase = y * width;
                 for (size_t x = 0; x < width; ++x) {
                     const size_t idx = rowBase + x;
-                    const glm::vec3 safeA = glm::clamp(sanitizeLinearRgb(m_auxAlbedo[idx]),
+                    const glm::vec3 safeA = glm::clamp(sanitizeLinearRgb(snapAuxAlbedo[idx]),
                                                        glm::vec3{0.0f}, glm::vec3{1.0f});
                     guideAlbedo[idx] =
                         glm::vec3{std::sqrt(safeA.r), std::sqrt(safeA.g), std::sqrt(safeA.b)};
 
-                    const glm::vec3 n = m_auxNormal[idx];
+                    const glm::vec3 n = snapAuxNormal[idx];
                     const bool finiteN =
                         std::isfinite(n.x) && std::isfinite(n.y) && std::isfinite(n.z);
                     const float lenSq = finiteN ? glm::dot(n, n) : 0.0f;
@@ -724,9 +813,16 @@ void Framebuffer::applyEdgePreservingDenoise(float exposure, bool acesToneMap, u
                         ((k & 1u) != 0u) ? neighLums[k / 2u]
                                          : 0.5f * (neighLums[k / 2u - 1u] + neighLums[k / 2u]);
                     const float secondMaxLum = neighLums[k - 2u];
+                    const bool zeroVariance =
+                        useVariance && std::isfinite(snapAuxVariance[centerIdx]) &&
+                        snapAuxVariance[centerIdx] >= 0.0f && snapAuxVariance[centerIdx] < 1e-8f;
+                    if (zeroVariance) {
+                        src[centerIdx] = center;
+                        continue;
+                    }
                     const bool deeplyConverged =
-                        useVariance && std::isfinite(m_auxVariance[centerIdx]) &&
-                        m_auxVariance[centerIdx] >= 0.0f && m_auxVariance[centerIdx] < 1e-4f;
+                        useVariance && std::isfinite(snapAuxVariance[centerIdx]) &&
+                        snapAuxVariance[centerIdx] >= 0.0f && snapAuxVariance[centerIdx] < 1e-4f;
                     const float spikeThreshold =
                         deeplyConverged
                             ? (std::max(3.5f * secondMaxLum, 6.0f * medianLum) + 0.25f)
@@ -854,7 +950,7 @@ void Framebuffer::applyEdgePreservingDenoise(float exposure, bool acesToneMap, u
                 for (size_t x = 0; x < width; ++x) {
                     const size_t idx = rowBase + x;
                     if (useVariance) {
-                        const float v = m_auxVariance[idx];
+                        const float v = snapAuxVariance[idx];
                         if (std::isfinite(v) && v >= 0.0f) {
                             varSrc[idx] = std::min(v, 0.25f);
                         } else {
@@ -879,6 +975,9 @@ void Framebuffer::applyEdgePreservingDenoise(float exposure, bool acesToneMap, u
         constexpr float kCenterSpatialWeight = kB3Spline1D[2] * kB3Spline1D[2];
 
         for (uint32_t pass = 0u; pass < passCount; ++pass) {
+            if (isCancelled()) {
+                return;
+            }
             // Precompute perceptual RGB mapping and 3x3 Gaussian-filtered variance gated by
             // sky/geometry membership so sky variance never bleeds onto geometry.
             runRowRange([&](size_t yBegin, size_t yEnd) {
@@ -1046,6 +1145,9 @@ void Framebuffer::applyEdgePreservingDenoise(float exposure, bool acesToneMap, u
         constexpr float kSigmaDecay = 0.85f;
 
         for (uint32_t pass = 0u; pass < passCount; ++pass) {
+            if (isCancelled()) {
+                return;
+            }
             runRowRange([&](size_t yBegin, size_t yEnd) {
                 for (size_t y = yBegin; y < yEnd; ++y) {
                     const size_t rowBase = y * width;
@@ -1106,32 +1208,54 @@ void Framebuffer::applyEdgePreservingDenoise(float exposure, bool acesToneMap, u
         }
     }
 
-    m_linearRgb = std::move(src);
+    if (isCancelled()) {
+        return;
+    }
+
     const float safeExposure = sanitizeExposure(exposure);
+    std::vector<uint8_t> resolvedRgba8(pixelCount * 4u);
     runRowRange([&](size_t yBegin, size_t yEnd) {
         for (size_t y = yBegin; y < yEnd; ++y) {
             const size_t rowBase = y * width;
             for (size_t x = 0; x < width; ++x) {
                 const size_t idx = rowBase + x;
-                encodePixelToRgba8(&m_rgba8[idx * 4u], m_linearRgb[idx], safeExposure, acesToneMap);
+                encodePixelToRgba8(&resolvedRgba8[idx * 4u], src[idx], safeExposure, acesToneMap);
             }
         }
     });
-    markAllDirtyLocked();
-    bumpRevision();
+
+    if (isCancelled()) {
+        return;
+    }
+
+    // Commit denoised buffers under a brief exclusive lock only if framebuffer wasn't
+    // resized/cleared.
+    {
+        auto guard = m_gate.lockExclusive();
+        if (m_resizeGeneration != snapGen || m_width.load(std::memory_order_relaxed) != snapW ||
+            m_height.load(std::memory_order_relaxed) != snapH) {
+            return;
+        }
+        m_linearRgb = std::move(src);
+        m_rgba8 = std::move(resolvedRgba8);
+        markAllDirtyLocked();
+        bumpRevision();
+    }
 }
 
 bool Framebuffer::copyRgba8(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,
                             uint32_t& outHeight) const {
     auto guard = m_gate.lockExclusive();
-    if (m_width == 0 || m_height == 0 || m_rgba8.empty()) {
+    const uint32_t curW = m_width.load(std::memory_order_relaxed);
+    const uint32_t curH = m_height.load(std::memory_order_relaxed);
+    if (curW == 0 || curH == 0 || m_rgba8.empty()) {
         outWidth = 0;
         outHeight = 0;
         outRgba8.clear();
         return false;
     }
-    outWidth = m_width;
-    outHeight = m_height;
+    outWidth = curW;
+    outHeight = curH;
     outRgba8 = m_rgba8;
     return true;
 }
@@ -1139,7 +1263,9 @@ bool Framebuffer::copyRgba8(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,
 bool Framebuffer::copyDirtyRgba8(std::vector<uint8_t>& inOutRgba8, uint32_t& outWidth,
                                  uint32_t& outHeight, DirtyRect& outDirtyRect) {
     auto guard = m_gate.lockExclusive();
-    if (m_width == 0 || m_height == 0 || m_rgba8.empty()) {
+    const uint32_t curW = m_width.load(std::memory_order_relaxed);
+    const uint32_t curH = m_height.load(std::memory_order_relaxed);
+    if (curW == 0 || curH == 0 || m_rgba8.empty()) {
         outWidth = 0;
         outHeight = 0;
         outDirtyRect = {};
@@ -1147,21 +1273,22 @@ bool Framebuffer::copyDirtyRgba8(std::vector<uint8_t>& inOutRgba8, uint32_t& out
         return false;
     }
 
-    outWidth = m_width;
-    outHeight = m_height;
+    outWidth = curW;
+    outHeight = curH;
     const size_t fullBytes = m_rgba8.size();
+    const bool overflowed = m_dirtyOverflow.exchange(false, std::memory_order_acq_rel);
     const uint64_t claimed = m_dirtyBox.exchange(kEmptyDirtyBox, std::memory_order_acq_rel);
 
-    if (inOutRgba8.size() != fullBytes) {
+    if (inOutRgba8.size() != fullBytes || overflowed) {
         inOutRgba8 = m_rgba8;
-        outDirtyRect = DirtyRect{0u, 0u, m_width, m_height};
+        outDirtyRect = DirtyRect{0u, 0u, curW, curH};
         return true;
     }
 
     const uint32_t minX = static_cast<uint32_t>(claimed & 0xFFFFu);
     const uint32_t minY = static_cast<uint32_t>((claimed >> 16u) & 0xFFFFu);
-    const uint32_t maxX = std::min(static_cast<uint32_t>((claimed >> 32u) & 0xFFFFu), m_width);
-    const uint32_t maxY = std::min(static_cast<uint32_t>((claimed >> 48u) & 0xFFFFu), m_height);
+    const uint32_t maxX = std::min(static_cast<uint32_t>((claimed >> 32u) & 0xFFFFu), curW);
+    const uint32_t maxY = std::min(static_cast<uint32_t>((claimed >> 48u) & 0xFFFFu), curH);
 
     if (minX >= maxX || minY >= maxY) {
         outDirtyRect = {};
@@ -1170,7 +1297,7 @@ bool Framebuffer::copyDirtyRgba8(std::vector<uint8_t>& inOutRgba8, uint32_t& out
 
     const uint32_t dirtyW = maxX - minX;
     const uint32_t dirtyH = maxY - minY;
-    const size_t rowStrideBytes = static_cast<size_t>(m_width) * 4u;
+    const size_t rowStrideBytes = static_cast<size_t>(curW) * 4u;
     const size_t copyRowBytes = static_cast<size_t>(dirtyW) * 4u;
     const size_t xOffsetBytes = static_cast<size_t>(minX) * 4u;
 
@@ -1184,12 +1311,16 @@ bool Framebuffer::copyDirtyRgba8(std::vector<uint8_t>& inOutRgba8, uint32_t& out
 }
 
 std::optional<glm::vec3> Framebuffer::sampleLinearPixel(uint32_t x, uint32_t y) const {
-    auto guard = m_gate.lockExclusive();
-    if (x >= m_width || y >= m_height) {
+    auto guard = m_gate.lockShared();
+    const uint32_t curW = m_width.load(std::memory_order_relaxed);
+    const uint32_t curH = m_height.load(std::memory_order_relaxed);
+    if (x >= curW || y >= curH) {
         return std::nullopt;
     }
-    const size_t idx =
-        static_cast<size_t>(y) * static_cast<size_t>(m_width) + static_cast<size_t>(x);
+    const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(curW) + static_cast<size_t>(x);
+    if (idx >= m_linearRgb.size()) {
+        return std::nullopt;
+    }
     return m_linearRgb[idx];
 }
 

@@ -375,3 +375,112 @@ TEST_CASE("pickObjectsInScreenRect supports perspective, ortho, floor planes, an
         CHECK(pickedFloor == std::vector<ObjectId>{floorId});
     }
 }
+
+TEST_CASE("Audit Wave 1: Far-ortho proxy picking, default-scene floor marquee, tilted Plane "
+          "marquee, Framebuffer writeMaskedTile/setPixelLinear/exposure/SVGF",
+          "[picking][framebuffer][audit]") {
+    using rs::core::ObjectId;
+    using rs::core::Ray;
+    using rs::core::Transform;
+    using rs::scene::Camera;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::pickObjectsInScreenRect;
+    using rs::scene::pickScene;
+    using rs::scene::PrimitiveType;
+    using rs::scene::ProjectionType;
+    using rs::scene::Scene;
+    using rs::scene::SelectionKind;
+
+    SECTION(
+        "C1-010: Far-origin orthographic ray picks Light proxy accurately without cancellation") {
+        Scene scene;
+        const auto lightId = scene.addLight(
+            LightType::Point, "Far Light",
+            Transform{glm::vec3{0.0f, 0.0f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+        const Ray farOrthoRay{glm::vec3{0.0f, 0.0f, 5000.0f}, glm::vec3{0.0f, 0.0f, -1.0f}};
+        const auto hit = pickScene(scene, farOrthoRay);
+        REQUIRE(hit.hit());
+        CHECK(hit.selection.kind == SelectionKind::Light);
+        CHECK(hit.selection.id == lightId.value);
+        CHECK(hit.distance == Catch::Approx(5000.0f - 0.28f).margin(1e-2f));
+    }
+
+    SECTION("C1-019: Boxing Center Sphere in default scene does not grab Ground Plane, and "
+            "vertical wall Plane uses actual transformed corners") {
+        Scene def = Scene::createDefaultScene();
+        Camera cam = def.renderCamera();
+        // Box around screen center where Center Sphere sits right over Ground Plane's center.
+        const auto picked = pickObjectsInScreenRect(def, cam, 16.0f / 9.0f, glm::vec2{0.35f, 0.30f},
+                                                    glm::vec2{0.65f, 0.70f});
+        REQUIRE_FALSE(picked.empty());
+        // Ground Plane is objects()[0]; it must NOT be dragged into the selection!
+        const ObjectId groundId = def.objects().front().id;
+        CHECK(std::find(picked.begin(), picked.end(), groundId) == picked.end());
+
+        // Orthographic depth clip: object beyond orthoFar must NOT be marquee-selected.
+        Scene orthoScene;
+        const ObjectId behindFar = orthoScene.addObject(
+            PrimitiveType::Sphere, "BehindFar",
+            Transform{glm::vec3{0.0f, 0.0f, -600.0f}, glm::vec3{0.0f}, glm::vec3{1.0f}});
+        Camera ortho;
+        ortho.projection = ProjectionType::Orthographic;
+        ortho.position = glm::vec3{0.0f, 0.0f, 10.0f};
+        ortho.target = glm::vec3{0.0f, 0.0f, 0.0f};
+        ortho.orthoHalfHeight = 5.0f;
+        ortho.orthoNear = -50.0f;
+        ortho.orthoFar = 50.0f;
+        const auto orthoPicked = pickObjectsInScreenRect(
+            orthoScene, ortho, 1.0f, glm::vec2{0.0f, 0.0f}, glm::vec2{1.0f, 1.0f});
+        CHECK(std::find(orthoPicked.begin(), orthoPicked.end(), behindFar) == orthoPicked.end());
+    }
+
+    SECTION("C1-004, C1-021, C1-030: writeMaskedTile accepts 0xFF mask, setPixelLinear bumps "
+            "revision, and non-ACES +Inf exposure maps to white (255)") {
+        Framebuffer fb{4, 4};
+        const std::vector<glm::vec3> tile(4, glm::vec3{1.0f, 0.0f, 0.0f});
+        const std::vector<uint8_t> mask255 = {0xFFu, 0x00u, 0x02u, 0xFFu};
+        fb.writeMaskedTile(0, 0, 2, 2, tile, mask255, 1.0f, false);
+        // 4x4 framebuffer: row 0 pixels (0,0)=byte 0, (1,0)=byte 4; row 1 (0,1)=byte 16,
+        // (1,1)=byte 20.
+        CHECK(fb.rgba8Pixels()[0] == 255u);
+        CHECK(fb.rgba8Pixels()[4] == 0u);
+        CHECK(fb.rgba8Pixels()[16] == 255u);
+        CHECK(fb.rgba8Pixels()[20] == 255u);
+
+        const uint64_t revBefore = fb.revision();
+        fb.setPixelLinear(2, 2, glm::vec3{0.5f, 0.5f, 0.5f});
+        CHECK(fb.revision() > revBefore);
+
+        // Non-ACES positive overflow: 1e38 * 100 -> +Inf must encode as white (255), NOT black (0).
+        const std::vector<glm::vec3> bright(1, glm::vec3{1e38f, 1e38f, 1e38f});
+        fb.writeTile(0, 0, 1, 1, bright, 100.0f, false);
+        CHECK(fb.rgba8Pixels()[0] == 255u);
+        CHECK(fb.rgba8Pixels()[1] == 255u);
+        CHECK(fb.rgba8Pixels()[2] == 255u);
+    }
+
+    SECTION("C1-022: SVGF exact zero-variance bright pixel is preserved untouched by despeckler, "
+            "and variance-less aux overwrite clears stale variance") {
+        constexpr uint32_t kW = 8;
+        constexpr uint32_t kH = 8;
+        Framebuffer fb{kW, kH};
+        std::vector<glm::vec3> lin(kW * kH, glm::vec3{0.1f, 0.1f, 0.1f});
+        lin[4 * kW + 4] = glm::vec3{20.0f, 20.0f, 20.0f}; // Crisp deterministic specular glint
+        fb.writeTile(0, 0, kW, kH, lin, 1.0f, false);
+
+        std::vector<glm::vec3> albedo(kW * kH, glm::vec3{0.8f});
+        std::vector<glm::vec3> normal(kW * kH, glm::vec3{0.0f, 1.0f, 0.0f});
+        std::vector<float> zeroVar(kW * kH, 0.0f);
+        fb.writeAuxTile(0, 0, kW, kH, albedo, normal, zeroVar);
+
+        fb.applyEdgePreservingDenoise(1.0f, false, 3u, 1.0f);
+        const auto px = fb.sampleLinearPixel(4, 4);
+        REQUIRE(px.has_value());
+        CHECK(px->r == Catch::Approx(20.0f).margin(1e-3f));
+
+        // Overwriting aux without variance must reset tile variance to -1 sentinel, not keep 0.0.
+        fb.writeAuxTile(0, 0, kW, kH, albedo, normal);
+        CHECK(fb.auxVariancePixels()[0] < 0.0f);
+    }
+}

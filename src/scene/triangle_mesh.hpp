@@ -45,6 +45,8 @@ struct TriangleMesh {
     std::vector<glm::vec4> tangents;  // Always parallel to `positions` after finalize()
     bool hasTexCoords = false;
     bool hasTangents = false;
+    bool generatedDefaultTexCoords = false;
+    bool generatedDefaultTangents = false;
 
     std::vector<uint32_t> indices; // Triangle index list (`indices.size() % 3 == 0`)
 

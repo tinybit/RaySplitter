@@ -369,3 +369,57 @@ TEST_CASE("Large-scale cone intersection stays scale-invariant without phantom h
     CHECK_FALSE(
         intersectTransformedPrimitive(PrimitiveType::Cone, hugeCone, missRay, kTMin, kTMax).hit);
 }
+
+TEST_CASE("Audit Wave 1: Non-finite rays, far-origin cone apex normals, near-generatrix cone "
+          "roots, and extreme-scale world normals",
+          "[primitives][audit]") {
+    using rs::core::Ray;
+    using rs::core::Transform;
+    using rs::scene::intersectTransformedPrimitive;
+    using rs::scene::intersectUnitPrimitive;
+    using rs::scene::intersectUnitPrimitiveShadow;
+    using rs::scene::PrimitiveType;
+
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+
+    SECTION("C1-017: NaN rays never return hit == true on any primitive") {
+        const Ray nanOrigin{glm::vec3{kNan, 0.0f, 2.0f}, glm::vec3{0.0f, 0.0f, -1.0f}};
+        const Ray nanDir{glm::vec3{0.0f, 0.0f, 2.0f}, glm::vec3{0.0f, kNan, -1.0f}};
+        const Transform id{};
+        const PrimitiveType allTypes[5] = {
+            PrimitiveType::Sphere, PrimitiveType::Box,   PrimitiveType::Cylinder,
+            PrimitiveType::Cone,   PrimitiveType::Plane,
+        };
+        for (const PrimitiveType type : allTypes) {
+            CHECK_FALSE(intersectUnitPrimitive(type, nanOrigin, kTMin, kTMax).hit);
+            CHECK_FALSE(intersectUnitPrimitive(type, nanDir, kTMin, kTMax).hit);
+            CHECK_FALSE(intersectTransformedPrimitive(type, id, nanOrigin, kTMin, kTMax).hit);
+            CHECK_FALSE(intersectTransformedPrimitive(type, id, nanDir, kTMin, kTMax).hit);
+            float t = 0.0f;
+            bool front = true;
+            CHECK_FALSE(intersectUnitPrimitiveShadow(type, nanOrigin, kTMin, kTMax, t, front));
+            CHECK_FALSE(intersectUnitPrimitiveShadow(type, nanDir, kTMin, kTMax, t, front));
+        }
+    }
+
+    SECTION("C1-018: Far-origin orthographic ray near cone apex keeps exact unit normal") {
+        // Ray at y = 0.4999 (r = 5e-5) from z = 5000 along -Z.
+        const Ray apexRay{glm::vec3{0.0f, 0.4999f, 5000.0f}, glm::vec3{0.0f, 0.0f, -1.0f}};
+        const auto hit = intersectUnitPrimitive(PrimitiveType::Cone, apexRay, kTMin, 1e5f);
+        REQUIRE(hit.hit);
+        CHECK(glm::length(hit.normal) == Catch::Approx(1.0f).margin(1e-4f));
+        const glm::vec3 expectedNormal = glm::normalize(glm::vec3{0.0f, 0.5f, 1.0f});
+        checkVec3Near(hit.normal, expectedNormal, 1e-3f);
+    }
+
+    SECTION(
+        "C1-031: Extreme scale >= 1e6 preserves true world normal instead of (0,1,0) fallback") {
+        Transform giantSphere;
+        giantSphere.scale = glm::vec3{1e7f, 1e7f, 1e7f};
+        const Ray ray{glm::vec3{1e7f, 0.0f, 0.0f}, glm::vec3{-1.0f, 0.0f, 0.0f}};
+        const auto hit =
+            intersectTransformedPrimitive(PrimitiveType::Sphere, giantSphere, ray, 1e-2f, 1e9f);
+        REQUIRE(hit.hit);
+        checkVec3Near(hit.normal, glm::vec3{1.0f, 0.0f, 0.0f}, 1e-4f);
+    }
+}

@@ -32,6 +32,10 @@ struct DirtyRect {
 /// - Dirty bounding box `(minX, minY, maxX, maxY)` is packed into one 64-bit
 /// `std::atomic<uint64_t>`
 ///   for single-instruction CAS expansion and tear-free snapshot claiming.
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 class Framebuffer {
 public:
     Framebuffer() = default;
@@ -65,10 +69,10 @@ public:
                          float exposure = 1.0f, bool acesToneMap = false);
 
     /// Commits a contiguous full-width horizontal strip that has already been tone-mapped and
-    /// sRGB-encoded (e.g., directly from a GPU compute buffer) using two contiguous memcpy calls.
+    /// sRGB-encoded (e.g., directly from a GPU compute buffer) using two contiguous memmove calls.
     void writePreResolvedStrip(uint32_t y0, uint32_t stripHeight,
                                std::span<const glm::vec3> linearStrip,
-                               std::span<const uint8_t> rgba8Strip);
+                               std::span<const uint8_t> rgba8Strip, uint32_t expectedWidth = 0u);
 
     /// Resets optional first-hit G-Buffer auxiliary channels (albedo + world normal) so subsequent
     /// denoise calls only use fresh AOVs when explicitly written by a render engine.
@@ -87,18 +91,18 @@ public:
     /// when called.
     void writeAuxStrip(uint32_t y0, uint32_t stripHeight, std::span<const glm::vec3> albedoStrip,
                        std::span<const glm::vec3> normalStrip,
-                       std::span<const float> varianceStrip = {});
+                       std::span<const float> varianceStrip = {}, uint32_t expectedWidth = 0u);
 
     /// Converts all linear RGB pixels into sRGB RGBA8 (with optional exposure & ACES tone mapping)
     /// and bumps the revision counter.
     void resolveToRgba8(float exposure = 1.0f, bool acesToneMap = false);
 
     /// Applies an edge-preserving À-Trous bilateral denoiser in linear HDR space, then re-resolves
-    /// to sRGB RGBA8 and bumps the revision counter. When first-hit G-Buffer auxiliary buffers
-    /// (albedo + world normal) have been populated via writeAuxTile/writeAuxStrip, automatically
-    /// runs joint-bilateral albedo+normal edge-stopping to preserve fine textures and crisp edges.
+    /// to sRGB RGBA8 and bumps the revision counter. Snapshots inputs under a brief lock and
+    /// performs filtering outside the gate so UI reads never freeze during denoising.
     void applyEdgePreservingDenoise(float exposure = 1.0f, bool acesToneMap = true,
-                                    uint32_t iterations = 3u, float strength = 1.0f);
+                                    uint32_t iterations = 3u, float strength = 1.0f,
+                                    const std::atomic<bool>* cancelFlag = nullptr);
 
     /// Thread-safely copies the current RGBA8 buffer and dimensions for UI upload or PNG export.
     /// Returns false if the framebuffer is empty (width == 0 || height == 0).
@@ -116,12 +120,18 @@ public:
 
     void bumpRevision() noexcept { m_revision.fetch_add(1, std::memory_order_release); }
 
-    [[nodiscard]] uint32_t width() const noexcept { return m_width; }
-    [[nodiscard]] uint32_t height() const noexcept { return m_height; }
+    [[nodiscard]] uint32_t width() const noexcept {
+        return m_width.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint32_t height() const noexcept {
+        return m_height.load(std::memory_order_acquire);
+    }
     [[nodiscard]] uint64_t revision() const noexcept {
         return m_revision.load(std::memory_order_acquire);
     }
 
+    /// Direct non-locking inspection spans intended strictly for single-threaded / post-wait use.
+    /// Concurrent readers must use `copyRgba8()`, `copyDirtyRgba8()`, or `sampleLinearPixel()`.
     [[nodiscard]] std::span<const glm::vec3> linearPixels() const noexcept { return m_linearRgb; }
     [[nodiscard]] std::span<const uint8_t> rgba8Pixels() const noexcept { return m_rgba8; }
     [[nodiscard]] bool hasAuxBuffers() const noexcept {
@@ -240,8 +250,9 @@ private:
     void resetDirtyAtomic() noexcept;
 
     mutable StripedRwGate m_gate;
-    uint32_t m_width = 0;
-    uint32_t m_height = 0;
+    std::atomic<uint32_t> m_width{0};
+    std::atomic<uint32_t> m_height{0};
+    uint64_t m_resizeGeneration = 0;
     std::vector<glm::vec3> m_linearRgb;
     std::vector<uint8_t> m_rgba8;
     std::vector<glm::vec3> m_auxAlbedo;
@@ -250,7 +261,11 @@ private:
     std::atomic<bool> m_hasAuxBuffers{false};
     std::atomic<bool> m_hasAuxVariance{false};
     std::atomic<uint64_t> m_revision{0};
+    std::atomic<bool> m_dirtyOverflow{false};
     alignas(128) std::atomic<uint64_t> m_dirtyBox{kEmptyDirtyBox};
 };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 } // namespace rs::scene

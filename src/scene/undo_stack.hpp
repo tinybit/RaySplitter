@@ -14,8 +14,10 @@ namespace rs::scene {
 class UndoStack {
 public:
     static constexpr size_t kDefaultMaxDepth = 100;
+    static constexpr size_t kDefaultMaxMemoryBytes = 256ull * 1024ull * 1024ull;
 
-    explicit UndoStack(size_t maxDepth = kDefaultMaxDepth);
+    explicit UndoStack(size_t maxDepth = kDefaultMaxDepth,
+                       size_t maxMemoryBytes = kDefaultMaxMemoryBytes);
 
     /// Records the pre-edit scene state and clears any pending redo branch.
     void pushUndoState(Scene beforeState, std::string label = {});
@@ -25,6 +27,7 @@ public:
 
     [[nodiscard]] size_t undoCount() const noexcept { return m_undoStack.size(); }
     [[nodiscard]] size_t redoCount() const noexcept { return m_redoStack.size(); }
+    [[nodiscard]] size_t estimatedBytes() const noexcept { return m_undoBytes + m_redoBytes; }
 
     [[nodiscard]] std::string nextUndoLabel() const;
     [[nodiscard]] std::string nextRedoLabel() const;
@@ -41,9 +44,17 @@ private:
     struct Entry {
         Scene snapshot;
         std::string label;
+        size_t estimatedBytes = 0;
     };
 
+    [[nodiscard]] static size_t estimateEntryBytes(const Scene& snapshot,
+                                                   const std::string& label) noexcept;
+    void enforceLimits(std::deque<Entry>& stack, size_t& totalBytes) noexcept;
+
     size_t m_maxDepth = kDefaultMaxDepth;
+    size_t m_maxMemoryBytes = kDefaultMaxMemoryBytes;
+    size_t m_undoBytes = 0;
+    size_t m_redoBytes = 0;
     std::deque<Entry> m_undoStack;
     std::deque<Entry> m_redoStack;
 };

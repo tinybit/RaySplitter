@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -169,6 +170,8 @@ struct PickOptions {
     bool includeRenderCamera = true;
     float lightProxyRadius = 0.28f;
     float cameraProxyRadius = 0.35f;
+    float tMin = core::kEpsilon;
+    float tMax = std::numeric_limits<float>::max();
 };
 
 /// Computes the tight world-space AABB for any SceneObject (analytic primitive or TriangleMesh).

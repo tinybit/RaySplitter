@@ -130,3 +130,34 @@ TEST_CASE("UndoStack with zero maxDepth safely discards pushed states", "[undo]"
     CHECK_FALSE(stack.canRedo());
     CHECK(stack.undoCount() == 0);
 }
+
+TEST_CASE("Audit Wave 1: UndoStack preserves monotonic entity IDs across undo/branch and honors "
+          "memory budget",
+          "[undo][audit]") {
+    SECTION(
+        "C1-032: Undo does not roll back ID counters when branching and enforces memory budget") {
+        rs::scene::UndoStack stack;
+        rs::scene::Scene current;
+
+        stack.pushUndoState(current, "Add First");
+        const auto id1 = current.addObject(rs::scene::PrimitiveType::Sphere, "S1");
+
+        REQUIRE(stack.undo(current));
+        const auto id2 = current.addObject(rs::scene::PrimitiveType::Box, "B2");
+        CHECK(id2 != id1);
+        CHECK(id2.value > id1.value);
+
+        // Byte-budget eviction must keep at least 1 entry while bounding total memory.
+        rs::scene::UndoStack tightStack{100u, 8192u};
+        rs::scene::Scene big;
+        for (int i = 0; i < 60; ++i) {
+            big.addObject(rs::scene::PrimitiveType::Sphere, "Sphere_" + std::to_string(i));
+        }
+        for (int step = 0; step < 10; ++step) {
+            tightStack.pushUndoState(big, "Step " + std::to_string(step));
+            big.objects().front().transform.position.x += 1.0f;
+        }
+        CHECK(tightStack.undoCount() >= 1u);
+        CHECK(tightStack.undoCount() < 10u);
+    }
+}

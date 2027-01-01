@@ -9,9 +9,11 @@ namespace rs::scene {
 
 namespace {
 
-[[nodiscard]] float boxSurfaceArea(const glm::vec3& bMin, const glm::vec3& bMax) noexcept {
-    const glm::vec3 e = bMax - bMin;
-    return 2.0f * (e.x * e.y + e.y * e.z + e.z * e.x);
+[[nodiscard]] double boxSurfaceArea(const glm::vec3& bMin, const glm::vec3& bMax) noexcept {
+    const double dx = static_cast<double>(bMax.x) - static_cast<double>(bMin.x);
+    const double dy = static_cast<double>(bMax.y) - static_cast<double>(bMin.y);
+    const double dz = static_cast<double>(bMax.z) - static_cast<double>(bMin.z);
+    return 2.0 * (dx * dy + dy * dz + dz * dx);
 }
 
 [[nodiscard]] Bvh4Node makeEmptyNode() noexcept {
@@ -59,11 +61,11 @@ uint32_t collapseRecursive(CollapseContext& ctx, uint32_t bvh2NodeIdx, uint32_t 
         // leaves remain), matching Intel Embree's classic BVH2 -> BVH4 collapse heuristic.
         while (childCount < 4u) {
             int bestSlot = -1;
-            float bestArea = -1.0f;
+            double bestArea = -1.0;
             for (uint32_t i = 0u; i < childCount; ++i) {
                 const BvhNode& c = ctx.srcNodes[children[i]];
                 if (!c.isLeaf()) {
-                    const float area = boxSurfaceArea(c.boundsMin, c.boundsMax);
+                    const double area = boxSurfaceArea(c.boundsMin, c.boundsMax);
                     if (area > bestArea) {
                         bestArea = area;
                         bestSlot = static_cast<int>(i);
@@ -118,24 +120,31 @@ uint32_t collapseRecursive(CollapseContext& ctx, uint32_t bvh2NodeIdx, uint32_t 
 } // namespace
 
 void Bvh4::buildFromBvh2(const Bvh& bvh2) {
-    clear();
     if (bvh2.empty()) {
+        clear();
+        return;
+    }
+
+    const auto srcPrims = bvh2.primitiveIndices();
+    if (srcPrims.size() >= static_cast<size_t>(Bvh4Node::kLeafFlag)) {
+        clear();
         return;
     }
 
     const auto startTime = std::chrono::steady_clock::now();
 
+    // Build all output buffers before touching member state for strong exception safety on OOM.
     CollapseContext ctx{};
     ctx.srcNodes = bvh2.nodes();
     ctx.dstNodes.reserve(std::max<size_t>(1u, ctx.srcNodes.size() / 2u));
 
     collapseRecursive(ctx, 0u, 0u);
+    std::vector<uint32_t> copiedIndices(srcPrims.begin(), srcPrims.end());
 
     const auto endTime = std::chrono::steady_clock::now();
 
     m_nodes = std::move(ctx.dstNodes);
-    const auto srcPrims = bvh2.primitiveIndices();
-    m_primitiveIndices.assign(srcPrims.begin(), srcPrims.end());
+    m_primitiveIndices = std::move(copiedIndices);
     m_stats.primitiveCount = static_cast<uint32_t>(m_primitiveIndices.size());
     m_stats.nodeCount = static_cast<uint32_t>(m_nodes.size());
     m_stats.leafCount = ctx.leafCount;
