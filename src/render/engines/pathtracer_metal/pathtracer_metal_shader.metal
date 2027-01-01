@@ -133,7 +133,12 @@ struct GpuPtRenderParams {
     uint enableAuxAov;
     uint useHwRt;
     uint hwInstanceCount;
-    uint padHw;
+    float orthoNear;
+
+    uint gridDimY;
+    uint pad0;
+    uint pad1;
+    uint pad2;
 
     float4 backgroundColor;
     float4 fogColor;
@@ -145,14 +150,17 @@ struct GpuPtRenderParams {
     float4 camStepU;
     float4 camStepV;
 };
-static_assert(sizeof(GpuPtRenderParams) == 320,
-              "GpuPtRenderParams must match C++ layout (320 bytes)");
+static_assert(sizeof(GpuPtRenderParams) == 336,
+              "GpuPtRenderParams must match C++ layout (336 bytes)");
 static_assert(sizeof(GpuPtRenderParams) % 16 == 0, "GpuPtRenderParams must be 16-byte aligned");
 
 struct GpuPtCounters {
-    atomic_uint passRays;
-    atomic_uint passSamples;
+    atomic_uint passRaysLo;
+    atomic_uint passRaysHi;
+    atomic_uint passSamplesLo;
+    atomic_uint passSamplesHi;
 };
+static_assert(sizeof(GpuPtCounters) == 16, "GpuPtCounters must match C++ layout (16 bytes)");
 
 struct MeshBuffers {
     const device GpuMeshDesc* descs;
@@ -201,12 +209,16 @@ constant uint kPatternStratified = 1u;
 constant uint kPatternUniformGrid = 2u;
 constant uint kPatternRandom = 3u;
 
+constant float kMaxRayT = 1e30f; // Finite ray-bound sentinel (safe under all FP modes)
 constant float kBaseRayBias = 1e-4f;
-constant float kZeroNormalSqEps = 1e-12f;
-constant float kUnitBoxSlabEps = 1e-4f;
-constant float kRobustExitPad = 1.00000024f;
-constant float kDetEps = 1e-10f;
+constant float kBiasedRayTMin = 1e-7f;
+constant float kMinDirSqEps = 1e-30f;
+constant float kZeroNormalSqEps = 1e-30f;
+constant float kSlabExitPadEps = 4.8e-7f;
+constant float kMinAbsDet = 1e-30f;
 constant float kBaryEps = 1e-6f;
+constant float kMinAlpha = 0.002f;
+constant float kSmoothGlassRoughnessCutoff = 0.03f;
 constant float kMaxSampleRadiance = 1e6f;
 constant uint kLensSeedOffset = 9973u;
 constant uint kMaxDirectLoopLights = 8u;
@@ -218,19 +230,66 @@ constant float kInvPi = 1.0f / 3.14159265358979323846f;
 constant float kTwoPiSq = 2.0f * 3.14159265358979323846f * 3.14159265358979323846f;
 
 // -----------------------------------------------------------------------------
-// Bit-Exact Finite Guards (safe even under MTLMathModeFast)
+// Bit-Exact Finite Guards & Scale-Safe Vector Helpers
 // -----------------------------------------------------------------------------
 
 static inline bool isFiniteFloat(float x) {
     return (as_type<uint>(x) & 0x7F800000u) != 0x7F800000u;
 }
 
+static inline bool isNanFloat(float x) {
+    return (as_type<uint>(x) & 0x7FFFFFFFu) > 0x7F800000u;
+}
+
 static inline bool isFiniteVec3(float3 v) {
     return isFiniteFloat(v.x) && isFiniteFloat(v.y) && isFiniteFloat(v.z);
 }
 
+static inline float maxAbsComponent(float3 v) {
+    return max(abs(v.x), max(abs(v.y), abs(v.z)));
+}
+
+static inline float3 safeNormalize(float3 v, float3 fallback) {
+    if (!isFiniteVec3(v)) {
+        return fallback;
+    }
+    float lenSq = dot(v, v);
+    if (lenSq > kZeroNormalSqEps && isFiniteFloat(lenSq)) {
+        return v * rsqrt(lenSq);
+    }
+    // Scale-invariant fallback for tiny (< 1e-15) or huge (> 1e19) vectors (C4-037).
+    float maxC = maxAbsComponent(v);
+    if (maxC > 0.0f && isFiniteFloat(maxC)) {
+        float3 scaled = v / maxC;
+        float sLenSq = dot(scaled, scaled);
+        if (sLenSq > 0.0f && isFiniteFloat(sLenSq)) {
+            return scaled * rsqrt(sLenSq);
+        }
+    }
+    return fallback;
+}
+
+static inline float3 safeNormalizeCross(float3 a, float3 b, float3 fallback) {
+    float3 c = cross(a, b);
+    float lenSq = dot(c, c);
+    if (lenSq > kZeroNormalSqEps && isFiniteFloat(lenSq)) {
+        return c * rsqrt(lenSq);
+    }
+    float sa = maxAbsComponent(a);
+    float sb = maxAbsComponent(b);
+    if (sa > 0.0f && sb > 0.0f && isFiniteFloat(sa) && isFiniteFloat(sb)) {
+        return safeNormalize(cross(a / sa, b / sb), fallback);
+    }
+    return fallback;
+}
+
+static inline float3 makeFallbackTangent(float3 n) {
+    float3 ref = (abs(n.y) < 0.999f) ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, 0.0f, -1.0f);
+    return safeNormalize(cross(ref, n), float3(1.0f, 0.0f, 0.0f));
+}
+
 // -----------------------------------------------------------------------------
-// Deterministic PCG-32 Per-Pixel Per-Sample RNG & Subpixel Sampling
+// Deterministic PCG-32 Per-Pixel Per-Sample RNG & Subpixel/Lens Quasi-Random Sampling
 // -----------------------------------------------------------------------------
 
 struct PcgRng {
@@ -265,38 +324,58 @@ static inline float rngNextFloat(thread PcgRng& rng) {
     return float(rngNextU32(rng) >> 8u) * (1.0f / 16777216.0f);
 }
 
+/// Computes `fract(seed + n * alpha)` in double-equivalent precision using exact 32-bit unsigned
+/// integer modular reduction (`alpha = alphaHi32 / 2^32 + alphaRem`) so R2/R4 lattices remain
+/// crisp even at 65,536 SPP without FP32 mantissa truncation (C4-018).
+static inline float quasiFract(uint n, float seed, uint alphaHi32, float alphaRem) {
+    uint frac32 = n * alphaHi32;
+    float base = float(frac32 >> 8u) * (1.0f / 16777216.0f);
+    float lo = float(frac32 & 0xFFu) * (1.0f / 4294967296.0f) + float(n) * alphaRem;
+    float u = fract(seed + base + lo);
+    return (u >= 1.0f || u < 0.0f) ? 0.0f : u;
+}
+
 static inline float2 r2Subpixel(uint index, float2 pixelShift) {
-    const float kAlpha1 = 0.7548776662466927f;
-    const float kAlpha2 = 0.5698402909980532f;
-    float idx = float(index + 1u);
-    float u = fract(pixelShift.x + idx * kAlpha1);
-    float v = fract(pixelShift.y + idx * kAlpha2);
+    // Plastic constant g = 1.32471795724474602596, a1 = 1/g, a2 = 1/g^2.
+    uint n = index + 1u;
+    float u = quasiFract(n, pixelShift.x, 0xC13FA9A9u, 2.4094060080e-12f);
+    float v = quasiFract(n, pixelShift.y, 0x91E10DA5u, 1.8155243975e-10f);
     return float2(u, v);
 }
 
-static inline float2 generatePixelSample(uint pattern, uint sampleIdx, uint gridDim, float2 cpShift,
-                                         uint pixelHash) {
+static inline float2 sampleLens2D(uint sampleIdx, float2 lensShift) {
+    // Independent R4 generalized golden-ratio dimensions (phi_4^5 = phi_4 + 1,
+    // a3 = 1/phi_4^3, a4 = 1/phi_4^4), algebraically independent of 2D R2 subpixel lattice
+    // (C4-018, C4-030).
+    uint n = sampleIdx + 1u;
+    float u = quasiFract(n, lensShift.x, 0xA0F2EC75u, 1.4733125830e-10f);
+    float v = quasiFract(n, lensShift.y, 0x89E18285u, 1.1425105306e-10f);
+    return float2(u, v);
+}
+
+static inline float2 generatePixelSample(uint pattern, uint sampleIdx, uint gridDimX, uint gridDimY,
+                                         float2 cpShift, uint2 gridShift, uint pixelHash,
+                                         const device uint* progressiveCells) {
     if (pattern == kPatternR2) {
         return r2Subpixel(sampleIdx, cpShift);
     }
     if (pattern == kPatternStratified) {
-        uint totalCells = gridDim * gridDim;
-        uint cell = sampleIdx % totalCells;
-        uint gx = cell % gridDim;
-        uint gy = cell / gridDim;
+        uint totalCells = max(1u, gridDimX * gridDimY);
+        uint baseCell = progressiveCells[sampleIdx % totalCells];
+        uint gx = ((baseCell % gridDimX) + gridShift.x) % gridDimX;
+        uint gy = ((baseCell / gridDimX) + gridShift.y) % gridDimY;
         uint h0 = pcgHash(pixelHash ^ (sampleIdx * 0x9E3779B9u + 0xA511E9B3u));
         uint h1 = pcgHash(h0 ^ 0x63D83595u);
-        float invDim = 1.0f / float(gridDim);
-        return float2((float(gx) + uintToUnitFloat(h0)) * invDim,
-                      (float(gy) + uintToUnitFloat(h1)) * invDim);
+        return float2((float(gx) + uintToUnitFloat(h0)) / float(gridDimX),
+                      (float(gy) + uintToUnitFloat(h1)) / float(gridDimY));
     }
     if (pattern == kPatternUniformGrid) {
-        uint totalCells = gridDim * gridDim;
-        uint cell = sampleIdx % totalCells;
-        uint gx = cell % gridDim;
-        uint gy = cell / gridDim;
-        float invDim = 1.0f / float(gridDim);
-        return float2((float(gx) + 0.5f) * invDim, (float(gy) + 0.5f) * invDim);
+        uint totalCells = max(1u, gridDimX * gridDimY);
+        uint baseCell = progressiveCells[sampleIdx % totalCells];
+        uint gx = ((baseCell % gridDimX) + gridShift.x) % gridDimX;
+        uint gy = ((baseCell / gridDimX) + gridShift.y) % gridDimY;
+        return float2((float(gx) + 0.5f) / float(gridDimX),
+                      (float(gy) + 0.5f) / float(gridDimY));
     }
     uint h0 = pcgHash(pixelHash ^ (sampleIdx * 0x85EBCA6Bu + 0xC2B2AE35u));
     uint h1 = pcgHash(h0 ^ 0x27D4EB2Fu);
@@ -346,31 +425,60 @@ static inline RaySlabData makeRaySlabData(Ray ray) {
     s.origin = ray.origin;
     s.zeroAxisMask = 0u;
 
+    if (!isFiniteVec3(ray.origin) || !isFiniteVec3(ray.dir)) {
+        s.invDir = float3(0.0f);
+        s.zeroAxisMask = 0x80u;
+        return s;
+    }
+
     if (abs(ray.dir.x) < 1e-15f) {
         s.zeroAxisMask |= 1u;
         s.invDir.x = 0.0f;
     } else {
-        s.invDir.x = 1.0f / ray.dir.x;
+        float inv = 1.0f / ray.dir.x;
+        if (!isFiniteFloat(inv)) {
+            s.zeroAxisMask |= 1u;
+            s.invDir.x = 0.0f;
+        } else {
+            s.invDir.x = inv;
+        }
     }
 
     if (abs(ray.dir.y) < 1e-15f) {
         s.zeroAxisMask |= 2u;
         s.invDir.y = 0.0f;
     } else {
-        s.invDir.y = 1.0f / ray.dir.y;
+        float inv = 1.0f / ray.dir.y;
+        if (!isFiniteFloat(inv)) {
+            s.zeroAxisMask |= 2u;
+            s.invDir.y = 0.0f;
+        } else {
+            s.invDir.y = inv;
+        }
     }
 
     if (abs(ray.dir.z) < 1e-15f) {
         s.zeroAxisMask |= 4u;
         s.invDir.z = 0.0f;
     } else {
-        s.invDir.z = 1.0f / ray.dir.z;
+        float inv = 1.0f / ray.dir.z;
+        if (!isFiniteFloat(inv)) {
+            s.zeroAxisMask |= 4u;
+            s.invDir.z = 0.0f;
+        } else {
+            s.invDir.z = inv;
+        }
     }
     return s;
 }
 
 static inline bool intersectAabb(RaySlabData slab, float3 bMin, float3 bMax, float tMin,
                                  float tMax, thread float& outTNear) {
+    if ((slab.zeroAxisMask & 0x80u) != 0u || !isFiniteFloat(tMin) || isNanFloat(tMax) ||
+        tMin > tMax) {
+        return false;
+    }
+
     if (slab.zeroAxisMask == 0u) {
         float3 t0 = (bMin - slab.origin) * slab.invDir;
         float3 t1 = (bMax - slab.origin) * slab.invDir;
@@ -378,8 +486,12 @@ static inline bool intersectAabb(RaySlabData slab, float3 bMin, float3 bMax, flo
         float3 tBig = max(t0, t1);
         float tEnter = max(tMin, max(tSmall.x, max(tSmall.y, tSmall.z)));
         float tExit = min(tMax, min(tBig.x, min(tBig.y, tBig.z)));
-        outTNear = tEnter;
-        return tEnter <= tExit * kRobustExitPad;
+        float paddedExit = tExit + abs(tExit) * kSlabExitPadEps;
+        if (isFiniteFloat(tEnter) && tEnter <= paddedExit) {
+            outTNear = tEnter;
+            return true;
+        }
+        return false;
     }
 
     float tEnter = tMin;
@@ -395,12 +507,17 @@ static inline bool intersectAabb(RaySlabData slab, float3 bMin, float3 bMax, flo
         float t1 = (bMax[axis] - slab.origin[axis]) * slab.invDir[axis];
         tEnter = max(tEnter, min(t0, t1));
         tExit = min(tExit, max(t0, t1));
-        if (tEnter > tExit * kRobustExitPad) {
+        float paddedExit = tExit + abs(tExit) * kSlabExitPadEps;
+        if (!isFiniteFloat(tEnter) || !(tEnter <= paddedExit)) {
             return false;
         }
     }
-    outTNear = tEnter;
-    return tEnter <= tExit * kRobustExitPad;
+    float finalPaddedExit = tExit + abs(tExit) * kSlabExitPadEps;
+    if (isFiniteFloat(tEnter) && tEnter <= finalPaddedExit) {
+        outTNear = tEnter;
+        return true;
+    }
+    return false;
 }
 
 // -----------------------------------------------------------------------------
@@ -411,41 +528,76 @@ static inline bool intersectUnitSphere(Ray ray, float tMin, float tMax, thread f
                                        thread float3& outNormal, thread bool& outFrontFace) {
     const float kR2 = 0.25f;
     float dirLenSq = dot(ray.dir, ray.dir);
-    if (dirLenSq <= 1e-24f) {
+    if (dirLenSq < kMinDirSqEps || !isFiniteFloat(dirLenSq)) {
         return false;
     }
-    float tClosest = -dot(ray.origin, ray.dir) / dirLenSq;
-    float3 closest = ray.origin + ray.dir * tClosest;
-    float d2 = dot(closest, closest);
-    if (d2 > kR2) {
+    float invA = 1.0f / dirLenSq;
+    float tc = -dot(ray.origin, ray.dir) * invA;
+    float3 closest = ray.origin + ray.dir * tc;
+    float q = kR2 - dot(closest, closest);
+    if (!(q >= 0.0f)) {
         return false;
     }
-    float halfT = sqrt(max(0.0f, (kR2 - d2) / dirLenSq));
-    float t = tClosest - halfT;
-    if (t < tMin || t > tMax) {
-        t = tClosest + halfT;
-        if (t < tMin || t > tMax) {
+    float dt = sqrt(q * invA);
+    float signedDt = -dt;
+    float t = tc - dt;
+    if (!isFiniteFloat(t) || t < tMin || t > tMax) {
+        signedDt = dt;
+        t = tc + dt;
+        if (!isFiniteFloat(t) || t < tMin || t > tMax) {
             return false;
         }
     }
-    float3 outward = (ray.origin + ray.dir * t) * 2.0f;
+    // Reconstruct hit point relative to `closest` for full FP32 normal precision at far origins.
+    float3 outward = safeNormalize(closest + signedDt * ray.dir, float3(0.0f, 1.0f, 0.0f));
     outFrontFace = dot(ray.dir, outward) < 0.0f;
     outNormal = outFrontFace ? outward : -outward;
     outT = t;
     return true;
 }
 
+static inline bool intersectUnitSphereShadow(Ray ray, float tMin, float tMax) {
+    const float kR2 = 0.25f;
+    float dirLenSq = dot(ray.dir, ray.dir);
+    if (dirLenSq < kMinDirSqEps || !isFiniteFloat(dirLenSq)) {
+        return false;
+    }
+    float invA = 1.0f / dirLenSq;
+    float tc = -dot(ray.origin, ray.dir) * invA;
+    float3 closest = ray.origin + ray.dir * tc;
+    float q = kR2 - dot(closest, closest);
+    if (!(q >= 0.0f)) {
+        return false;
+    }
+    float dt = sqrt(q * invA);
+    float t0 = tc - dt;
+    if (isFiniteFloat(t0) && t0 >= tMin && t0 <= tMax) {
+        return true;
+    }
+    float t1 = tc + dt;
+    return isFiniteFloat(t1) && t1 >= tMin && t1 <= tMax;
+}
+
 static inline bool intersectUnitBox(Ray ray, float tMin, float tMax, thread float& outT,
                                     thread float3& outNormal, thread bool& outFrontFace) {
-    float tEnter = tMin;
-    float tExit = tMax;
-    int hitAxis = -1;
-    float hitSign = 1.0f;
+    float dirScale = maxAbsComponent(ray.dir);
+    if (dirScale <= 0.0f || !isFiniteFloat(dirScale)) {
+        return false;
+    }
+    float parallelTol = 1e-12f * dirScale;
+
+    // Unbounded slab interval so interior rays never fabricate phantom hits at t == tMax (C4-001).
+    float tEnter = -1e30f;
+    float tExit = 1e30f;
+    int enterAxis = -1;
+    int exitAxis = -1;
+    float enterSign = 0.0f;
+    float exitSign = 0.0f;
 
     for (int axis = 0; axis < 3; ++axis) {
         float o = ray.origin[axis];
         float d = ray.dir[axis];
-        if (abs(d) < 1e-12f) {
+        if (abs(d) < parallelTol) {
             if (o < -0.5f || o > 0.5f) {
                 return false;
             }
@@ -454,94 +606,152 @@ static inline bool intersectUnitBox(Ray ray, float tMin, float tMax, thread floa
         float invD = 1.0f / d;
         float t0 = (-0.5f - o) * invD;
         float t1 = (0.5f - o) * invD;
-        float s0 = -1.0f;
+        float nearFaceSign = -1.0f;
         if (t0 > t1) {
             float tmp = t0;
             t0 = t1;
             t1 = tmp;
-            s0 = 1.0f;
+            nearFaceSign = 1.0f;
         }
-        if (t0 > tEnter) {
+        if (enterAxis < 0 || t0 > tEnter) {
             tEnter = t0;
-            hitAxis = axis;
-            hitSign = s0;
+            enterAxis = axis;
+            enterSign = nearFaceSign;
         }
-        tExit = min(tExit, t1);
+        if (exitAxis < 0 || t1 < tExit) {
+            tExit = t1;
+            exitAxis = axis;
+            exitSign = -nearFaceSign;
+        }
         if (tEnter > tExit) {
             return false;
         }
     }
 
-    bool inside = (hitAxis < 0);
-    float t = inside ? tExit : tEnter;
-    if (t < tMin || t > tMax) {
+    if (enterAxis < 0 || exitAxis < 0 || tExit < tMin || tEnter > tMax) {
         return false;
     }
 
+    float hitT = 0.0f;
     float3 outward = float3(0.0f);
-    if (!inside) {
-        outward[hitAxis] = hitSign;
+    if (isFiniteFloat(tEnter) && tEnter >= tMin && tEnter <= tMax) {
+        hitT = tEnter;
+        outward[enterAxis] = enterSign;
+    } else if (isFiniteFloat(tExit) && tExit >= tMin && tExit <= tMax) {
+        hitT = tExit;
+        outward[exitAxis] = exitSign;
     } else {
-        float3 p = ray.origin + ray.dir * t;
-        float ax = abs(p.x);
-        float ay = abs(p.y);
-        float az = abs(p.z);
-        if (ax >= ay && ax >= az) {
-            outward = float3(p.x >= 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f);
-        } else if (ay >= az) {
-            outward = float3(0.0f, p.y >= 0.0f ? 1.0f : -1.0f, 0.0f);
+        return false;
+    }
+
+    outFrontFace = dot(ray.dir, outward) < 0.0f;
+    outNormal = outFrontFace ? outward : -outward;
+    outT = hitT;
+    return true;
+}
+
+static inline bool intersectUnitBoxShadow(Ray ray, float tMin, float tMax) {
+    float dirScale = maxAbsComponent(ray.dir);
+    if (dirScale <= 0.0f || !isFiniteFloat(dirScale)) {
+        return false;
+    }
+    float parallelTol = 1e-12f * dirScale;
+
+    // Unbounded slab interval so interior rays never fabricate phantom hits at t == tMax (C4-001).
+    float tEnter = -1e30f;
+    float tExit = 1e30f;
+    bool hasSlab = false;
+
+    for (int axis = 0; axis < 3; ++axis) {
+        float o = ray.origin[axis];
+        float d = ray.dir[axis];
+        if (abs(d) < parallelTol) {
+            if (o < -0.5f || o > 0.5f) {
+                return false;
+            }
+            continue;
+        }
+        float invD = 1.0f / d;
+        float t0 = (-0.5f - o) * invD;
+        float t1 = (0.5f - o) * invD;
+        if (t0 > t1) {
+            float tmp = t0;
+            t0 = t1;
+            t1 = tmp;
+        }
+        if (!hasSlab) {
+            tEnter = t0;
+            tExit = t1;
+            hasSlab = true;
         } else {
-            outward = float3(0.0f, 0.0f, p.z >= 0.0f ? 1.0f : -1.0f);
+            tEnter = max(tEnter, t0);
+            tExit = min(tExit, t1);
+        }
+        if (tEnter > tExit) {
+            return false;
         }
     }
-    outFrontFace = !inside;
-    outNormal = outFrontFace ? outward : -outward;
-    outT = t;
-    return true;
+
+    if (!hasSlab) {
+        return false;
+    }
+    if (isFiniteFloat(tEnter) && tEnter >= tMin && tEnter <= tMax) {
+        return true;
+    }
+    return isFiniteFloat(tExit) && tExit >= tMin && tExit <= tMax;
 }
 
 static inline bool intersectUnitCylinder(Ray ray, float tMin, float tMax, thread float& outT,
                                          thread float3& outNormal, thread bool& outFrontFace) {
     const float kR2 = 0.25f;
+    float dirLenSq = dot(ray.dir, ray.dir);
+    if (dirLenSq < kMinDirSqEps || !isFiniteFloat(dirLenSq)) {
+        return false;
+    }
+    float dirScale = maxAbsComponent(ray.dir);
+
     float bestT = tMax;
     bool hit = false;
     float3 bestOutward = float3(0.0f, 1.0f, 0.0f);
 
     float a = ray.dir.x * ray.dir.x + ray.dir.z * ray.dir.z;
-    if (a > 1e-18f) {
-        float tClosest = -(ray.origin.x * ray.dir.x + ray.origin.z * ray.dir.z) / a;
-        float cx = ray.origin.x + ray.dir.x * tClosest;
-        float cz = ray.origin.z + ray.dir.z * tClosest;
-        float d2 = cx * cx + cz * cz;
-        if (d2 <= kR2) {
-            float halfT = sqrt(max(0.0f, (kR2 - d2) / a));
-            float candidates[2] = {tClosest - halfT, tClosest + halfT};
+    if (a > 1e-24f * dirLenSq) {
+        float invA = 1.0f / a;
+        float tc = -(ray.origin.x * ray.dir.x + ray.origin.z * ray.dir.z) * invA;
+        float cx = ray.origin.x + ray.dir.x * tc;
+        float cz = ray.origin.z + ray.dir.z * tc;
+        float q = kR2 - (cx * cx + cz * cz);
+        if (q >= 0.0f) {
+            float dt = sqrt(q * invA);
+            float signedDts[2] = {-dt, dt};
             for (int i = 0; i < 2; ++i) {
-                float t = candidates[i];
-                if (t >= tMin && t < bestT) {
+                float signedDt = signedDts[i];
+                float t = tc + signedDt;
+                if (isFiniteFloat(t) && t >= tMin && (hit ? (t < bestT) : (t <= bestT))) {
                     float y = ray.origin.y + ray.dir.y * t;
                     if (y >= -0.5f && y <= 0.5f) {
                         bestT = t;
                         hit = true;
-                        float x = ray.origin.x + ray.dir.x * t;
-                        float z = ray.origin.z + ray.dir.z * t;
-                        bestOutward = float3(x * 2.0f, 0.0f, z * 2.0f);
+                        float px = cx + signedDt * ray.dir.x;
+                        float pz = cz + signedDt * ray.dir.z;
+                        bestOutward = safeNormalize(float3(px, 0.0f, pz), float3(1.0f, 0.0f, 0.0f));
                     }
                 }
             }
         }
     }
 
-    if (abs(ray.dir.y) > 1e-12f) {
+    // Exact cap disk radius^2 <= 0.25f (no 0.2501 overhang — C4-037).
+    if (abs(ray.dir.y) > 1e-12f * dirScale) {
         float invDy = 1.0f / ray.dir.y;
         float capYs[2] = {-0.5f, 0.5f};
         for (int i = 0; i < 2; ++i) {
             float capY = capYs[i];
             float t = (capY - ray.origin.y) * invDy;
-            if (t >= tMin && t < bestT) {
+            if (isFiniteFloat(t) && t >= tMin && (hit ? (t < bestT) : (t <= bestT))) {
                 float x = ray.origin.x + ray.dir.x * t;
                 float z = ray.origin.z + ray.dir.z * t;
-                if (x * x + z * z <= kR2 + kUnitBoxSlabEps) {
+                if (x * x + z * z <= kR2) {
                     bestT = t;
                     hit = true;
                     bestOutward = float3(0.0f, capY > 0.0f ? 1.0f : -1.0f, 0.0f);
@@ -559,76 +769,127 @@ static inline bool intersectUnitCylinder(Ray ray, float tMin, float tMax, thread
     return true;
 }
 
-static inline bool intersectUnitCone(Ray ray, float tMin, float tMax, thread float& outT,
-                                     thread float3& outNormal, thread bool& outFrontFace) {
-    const float k2 = 0.25f;
-    float bestT = tMax;
-    bool hit = false;
-    float3 bestOutward = float3(0.0f, 1.0f, 0.0f);
-
+static inline bool intersectUnitCylinderShadow(Ray ray, float tMin, float tMax) {
+    const float kR2 = 0.25f;
     float dirLenSq = dot(ray.dir, ray.dir);
-    if (dirLenSq <= 1e-24f) {
+    if (dirLenSq < kMinDirSqEps || !isFiniteFloat(dirLenSq)) {
         return false;
     }
-    float tShift = -dot(ray.origin, ray.dir) / dirLenSq;
-    float3 o = ray.origin + ray.dir * tShift;
-    float oy = 0.5f - o.y;
-    float d = ray.dir.y;
+    float dirScale = maxAbsComponent(ray.dir);
 
-    float a = ray.dir.x * ray.dir.x + ray.dir.z * ray.dir.z - k2 * d * d;
-    float bHalf = o.x * ray.dir.x + o.z * ray.dir.z + k2 * oy * d;
-    float c = o.x * o.x + o.z * o.z - k2 * oy * oy;
-
-    if (abs(a) > 1e-12f * dirLenSq) {
-        float disc = bHalf * bHalf - a * c;
-        if (disc >= 0.0f) {
-            float sqrtDisc = sqrt(disc);
-            float candidates[2] = {tShift + (-bHalf - sqrtDisc) / a,
-                                   tShift + (-bHalf + sqrtDisc) / a};
+    float a = ray.dir.x * ray.dir.x + ray.dir.z * ray.dir.z;
+    if (a > 1e-24f * dirLenSq) {
+        float invA = 1.0f / a;
+        float tc = -(ray.origin.x * ray.dir.x + ray.origin.z * ray.dir.z) * invA;
+        float cx = ray.origin.x + ray.dir.x * tc;
+        float cz = ray.origin.z + ray.dir.z * tc;
+        float q = kR2 - (cx * cx + cz * cz);
+        if (q >= 0.0f) {
+            float dt = sqrt(q * invA);
+            float roots[2] = {tc - dt, tc + dt};
             for (int i = 0; i < 2; ++i) {
-                float t = candidates[i];
-                if (t >= tMin && t < bestT) {
+                float t = roots[i];
+                if (isFiniteFloat(t) && t >= tMin && t <= tMax) {
                     float y = ray.origin.y + ray.dir.y * t;
                     if (y >= -0.5f && y <= 0.5f) {
-                        bestT = t;
-                        hit = true;
-                        float x = ray.origin.x + ray.dir.x * t;
-                        float z = ray.origin.z + ray.dir.z * t;
-                        float r = 0.5f * (0.5f - y);
-                        if (r > 1e-6f) {
-                            float invRadial = 0.89442719f / r;
-                            bestOutward = float3(x * invRadial, 0.44721360f, z * invRadial);
-                        } else {
-                            bestOutward = float3(0.0f, 1.0f, 0.0f);
-                        }
+                        return true;
                     }
                 }
             }
         }
-    } else if (abs(bHalf) > 1e-12f) {
-        float t = tShift - c / (2.0f * bHalf);
-        if (t >= tMin && t < bestT) {
-            float y = ray.origin.y + ray.dir.y * t;
-            if (y >= -0.5f && y <= 0.5f) {
-                bestT = t;
-                hit = true;
+    }
+
+    if (abs(ray.dir.y) > 1e-12f * dirScale) {
+        float invDy = 1.0f / ray.dir.y;
+        float capYs[2] = {-0.5f, 0.5f};
+        for (int i = 0; i < 2; ++i) {
+            float t = (capYs[i] - ray.origin.y) * invDy;
+            if (isFiniteFloat(t) && t >= tMin && t <= tMax) {
                 float x = ray.origin.x + ray.dir.x * t;
                 float z = ray.origin.z + ray.dir.z * t;
-                float r = 0.5f * (0.5f - y);
-                bestOutward =
-                    (r > 1e-6f)
-                        ? float3(x * (0.89442719f / r), 0.44721360f, z * (0.89442719f / r))
-                        : float3(0.0f, 1.0f, 0.0f);
+                if (x * x + z * z <= kR2) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static inline bool intersectUnitCone(Ray ray, float tMin, float tMax, thread float& outT,
+                                     thread float3& outNormal, thread bool& outFrontFace) {
+    const float k2 = 0.25f;
+    float dirLenSq = dot(ray.dir, ray.dir);
+    if (dirLenSq < kMinDirSqEps || !isFiniteFloat(dirLenSq)) {
+        return false;
+    }
+    float dirScale = maxAbsComponent(ray.dir);
+
+    float bestT = tMax;
+    bool hit = false;
+    float3 bestOutward = float3(0.0f, 1.0f, 0.0f);
+
+    float tShift = -dot(ray.origin, ray.dir) / dirLenSq;
+    float3 o = ray.origin + ray.dir * tShift;
+    float oy = 0.5f - o.y;
+    float dy = ray.dir.y;
+
+    float a = ray.dir.x * ray.dir.x + ray.dir.z * ray.dir.z - k2 * dy * dy;
+    float bHalf = o.x * ray.dir.x + o.z * ray.dir.z + k2 * oy * dy;
+    float c = o.x * o.x + o.z * o.z - k2 * oy * oy;
+
+    float relRoots[2];
+    int rootCount = 0;
+
+    if (abs(a) <= 1e-12f * dirLenSq) {
+        if (abs(bHalf) > 1e-12f * sqrt(dirLenSq)) {
+            relRoots[rootCount++] = -c / (2.0f * bHalf);
+        }
+    } else {
+        float disc = bHalf * bHalf - a * c;
+        if (disc >= 0.0f) {
+            float sqrtDisc = sqrt(disc);
+            float q = -bHalf - ((bHalf >= 0.0f) ? sqrtDisc : -sqrtDisc);
+            if (abs(q) > 0.0f) {
+                relRoots[rootCount++] = q / a;
+                relRoots[rootCount++] = c / q;
+            } else {
+                float root = sqrt(max(0.0f, -c / a));
+                relRoots[rootCount++] = -root;
+                relRoots[rootCount++] = root;
             }
         }
     }
 
-    if (abs(ray.dir.y) > 1e-12f) {
-        float t = (-0.5f - ray.origin.y) / ray.dir.y;
-        if (t >= tMin && t < bestT) {
-            float x = ray.origin.x + ray.dir.x * t;
-            float z = ray.origin.z + ray.dir.z * t;
-            if (x * x + z * z <= 0.25f + kUnitBoxSlabEps) {
+    for (int i = 0; i < rootCount; ++i) {
+        float tRel = relRoots[i];
+        float t = tShift + tRel;
+        if (isFiniteFloat(t) && t >= tMin && (hit ? (t < bestT) : (t <= bestT))) {
+            float y = o.y + dy * tRel;
+            if (y >= -0.5f && y <= 0.5f) {
+                bestT = t;
+                hit = true;
+                float x = o.x + ray.dir.x * tRel;
+                float z = o.z + ray.dir.z * tRel;
+                float r = sqrt(x * x + z * z);
+                if (r > 1e-6f) {
+                    float invRadial = 0.89442719f / r;
+                    bestOutward = float3(x * invRadial, 0.44721360f, z * invRadial);
+                } else {
+                    bestOutward = float3(0.0f, 1.0f, 0.0f);
+                }
+            }
+        }
+    }
+
+    // Exact base cap disk radius^2 <= 0.25f (no 0.2501 overhang — C4-037).
+    if (abs(dy) > 1e-12f * dirScale) {
+        float tRel = (-0.5f - o.y) / dy;
+        float t = tShift + tRel;
+        if (isFiniteFloat(t) && t >= tMin && (hit ? (t < bestT) : (t <= bestT))) {
+            float x = o.x + ray.dir.x * tRel;
+            float z = o.z + ray.dir.z * tRel;
+            if (x * x + z * z <= 0.25f) {
                 bestT = t;
                 hit = true;
                 bestOutward = float3(0.0f, -1.0f, 0.0f);
@@ -645,18 +906,84 @@ static inline bool intersectUnitCone(Ray ray, float tMin, float tMax, thread flo
     return true;
 }
 
+static inline bool intersectUnitConeShadow(Ray ray, float tMin, float tMax) {
+    const float k2 = 0.25f;
+    float dirLenSq = dot(ray.dir, ray.dir);
+    if (dirLenSq < kMinDirSqEps || !isFiniteFloat(dirLenSq)) {
+        return false;
+    }
+    float dirScale = maxAbsComponent(ray.dir);
+
+    float tShift = -dot(ray.origin, ray.dir) / dirLenSq;
+    float3 o = ray.origin + ray.dir * tShift;
+    float oy = 0.5f - o.y;
+    float dy = ray.dir.y;
+
+    float a = ray.dir.x * ray.dir.x + ray.dir.z * ray.dir.z - k2 * dy * dy;
+    float bHalf = o.x * ray.dir.x + o.z * ray.dir.z + k2 * oy * dy;
+    float c = o.x * o.x + o.z * o.z - k2 * oy * oy;
+
+    float relRoots[2];
+    int rootCount = 0;
+
+    if (abs(a) <= 1e-12f * dirLenSq) {
+        if (abs(bHalf) > 1e-12f * sqrt(dirLenSq)) {
+            relRoots[rootCount++] = -c / (2.0f * bHalf);
+        }
+    } else {
+        float disc = bHalf * bHalf - a * c;
+        if (disc >= 0.0f) {
+            float sqrtDisc = sqrt(disc);
+            float q = -bHalf - ((bHalf >= 0.0f) ? sqrtDisc : -sqrtDisc);
+            if (abs(q) > 0.0f) {
+                relRoots[rootCount++] = q / a;
+                relRoots[rootCount++] = c / q;
+            } else {
+                float root = sqrt(max(0.0f, -c / a));
+                relRoots[rootCount++] = -root;
+                relRoots[rootCount++] = root;
+            }
+        }
+    }
+
+    for (int i = 0; i < rootCount; ++i) {
+        float tRel = relRoots[i];
+        float t = tShift + tRel;
+        if (isFiniteFloat(t) && t >= tMin && t <= tMax) {
+            float y = o.y + dy * tRel;
+            if (y >= -0.5f && y <= 0.5f) {
+                return true;
+            }
+        }
+    }
+
+    if (abs(dy) > 1e-12f * dirScale) {
+        float tRel = (-0.5f - o.y) / dy;
+        float t = tShift + tRel;
+        if (isFiniteFloat(t) && t >= tMin && t <= tMax) {
+            float x = o.x + ray.dir.x * tRel;
+            float z = o.z + ray.dir.z * tRel;
+            if (x * x + z * z <= 0.25f) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static inline bool intersectUnitPlane(Ray ray, float tMin, float tMax, thread float& outT,
                                       thread float3& outNormal, thread bool& outFrontFace) {
-    if (abs(ray.dir.y) < 1e-12f) {
+    float dirScale = maxAbsComponent(ray.dir);
+    if (dirScale <= 0.0f || !isFiniteFloat(dirScale) || abs(ray.dir.y) < 1e-12f * dirScale) {
         return false;
     }
     float t = -ray.origin.y / ray.dir.y;
-    if (t < tMin || t > tMax) {
+    if (!isFiniteFloat(t) || t < tMin || t > tMax) {
         return false;
     }
     float x = ray.origin.x + ray.dir.x * t;
     float z = ray.origin.z + ray.dir.z * t;
-    if (abs(x) > 0.5f || abs(z) > 0.5f) {
+    if (!isFiniteFloat(x) || !isFiniteFloat(z) || abs(x) > 0.5f || abs(z) > 0.5f) {
         return false;
     }
     outFrontFace = (ray.dir.y < 0.0f);
@@ -665,22 +992,23 @@ static inline bool intersectUnitPlane(Ray ray, float tMin, float tMax, thread fl
     return true;
 }
 
-// -----------------------------------------------------------------------------
-// Vector / Basis Helpers, Watertight Triangle Mesh BLAS & Object Intersectors
-// -----------------------------------------------------------------------------
-
-static inline float3 safeNormalize(float3 v, float3 fallback) {
-    float lenSq = dot(v, v);
-    if (lenSq > 1e-20f && isFiniteFloat(lenSq)) {
-        return v * rsqrt(lenSq);
+static inline bool intersectUnitPlaneShadow(Ray ray, float tMin, float tMax) {
+    float dirScale = maxAbsComponent(ray.dir);
+    if (dirScale <= 0.0f || !isFiniteFloat(dirScale) || abs(ray.dir.y) < 1e-12f * dirScale) {
+        return false;
     }
-    return fallback;
+    float t = -ray.origin.y / ray.dir.y;
+    if (!isFiniteFloat(t) || t < tMin || t > tMax) {
+        return false;
+    }
+    float x = ray.origin.x + ray.dir.x * t;
+    float z = ray.origin.z + ray.dir.z * t;
+    return isFiniteFloat(x) && isFiniteFloat(z) && abs(x) <= 0.5f && abs(z) <= 0.5f;
 }
 
-static inline float3 makeFallbackTangent(float3 n) {
-    float3 ref = (abs(n.y) < 0.999f) ? float3(0.0f, 1.0f, 0.0f) : float3(1.0f, 0.0f, 0.0f);
-    return safeNormalize(cross(ref, n), float3(1.0f, 0.0f, 0.0f));
-}
+// -----------------------------------------------------------------------------
+// Watertight Triangle Mesh BLAS & Object Intersectors
+// -----------------------------------------------------------------------------
 
 struct LocalHitInfo {
     float t;
@@ -699,27 +1027,29 @@ static inline bool intersectTriangle(Ray ray, float3 v0, float3 v1, float3 v2, f
                                      thread float& outV) {
     float3 e1 = v1 - v0;
     float3 e2 = v2 - v0;
+    float detEps = max(kMinAbsDet, (maxAbsComponent(e1) * 1e-3f) * (maxAbsComponent(e2) * 5e-4f) *
+                                       maxAbsComponent(ray.dir));
     float3 pvec = cross(ray.dir, e2);
     float det = dot(e1, pvec);
-    if (abs(det) <= kDetEps || !isFiniteFloat(det)) {
+    if (!isFiniteFloat(det) || abs(det) <= detEps) {
         return false;
     }
 
     float invDet = 1.0f / det;
     float3 tvec = ray.origin - v0;
     float u = dot(tvec, pvec) * invDet;
-    if (u < -kBaryEps || u > 1.0f + kBaryEps) {
+    if (!(u >= -kBaryEps && u <= 1.0f + kBaryEps)) {
         return false;
     }
 
     float3 qvec = cross(tvec, e1);
     float v = dot(ray.dir, qvec) * invDet;
-    if (v < -kBaryEps || u + v > 1.0f + kBaryEps) {
+    if (!(v >= -kBaryEps && u + v <= 1.0f + kBaryEps)) {
         return false;
     }
 
     float t = dot(e2, qvec) * invDet;
-    if (t < tMin || t > tMax) {
+    if (!isFiniteFloat(t) || t < tMin || t > tMax) {
         return false;
     }
 
@@ -749,23 +1079,27 @@ static inline void fillMeshLocalHit(const device GpuMeshDesc& desc, MeshBuffers 
     float3 p1 = mv1.posAndU.xyz;
     float3 p2 = mv2.posAndU.xyz;
 
-    float3 geomN = safeNormalize(cross(p1 - p0, p2 - p0), float3(0.0f, 1.0f, 0.0f));
+    float3 geomN = safeNormalizeCross(p1 - p0, p2 - p0, float3(0.0f, 1.0f, 0.0f));
     bool frontFace = dot(localRayDir, geomN) < 0.0f;
     if (!frontFace) {
         geomN = -geomN;
     }
 
     float3 interpN = mv0.normAndV.xyz * w + mv1.normAndV.xyz * u + mv2.normAndV.xyz * v;
-    float3 shadeN = geomN;
-    float shadeLenSq = dot(interpN, interpN);
-    if (shadeLenSq > 1e-20f && isFiniteFloat(shadeLenSq)) {
-        shadeN = interpN * rsqrt(shadeLenSq);
-        if (!frontFace) {
-            shadeN = -shadeN;
-        }
-        if (dot(shadeN, localRayDir) > 0.0f) {
-            shadeN = -shadeN;
-        }
+    float3 shadeN = safeNormalize(interpN, geomN);
+    if (!frontFace) {
+        shadeN = -shadeN;
+    }
+    // Keep shading normal in same hemisphere as geomN, then bend toward view plane at grazing
+    // silhouettes instead of negating into the surface (C4-027).
+    if (dot(shadeN, geomN) < 0.0f) {
+        shadeN = geomN;
+    }
+    float3 viewDir = safeNormalize(-localRayDir, geomN);
+    float nDotV = dot(shadeN, viewDir);
+    if (nDotV < 1e-4f) {
+        float3 bent = safeNormalize(shadeN + (1e-3f - nDotV) * viewDir, geomN);
+        shadeN = (dot(bent, geomN) > 0.0f) ? bent : geomN;
     }
 
     float2 uv0 = float2(mv0.posAndU.w, mv0.normAndV.w);
@@ -775,15 +1109,12 @@ static inline void fillMeshLocalHit(const device GpuMeshDesc& desc, MeshBuffers 
 
     float3 interpT = mv0.tangent.xyz * w + mv1.tangent.xyz * u + mv2.tangent.xyz * v;
     float3 orthoT = interpT - shadeN * dot(shadeN, interpT);
-    float orthoLenSq = dot(orthoT, orthoT);
     float handedness =
         ((mv0.tangent.w * w + mv1.tangent.w * u + mv2.tangent.w * v) < 0.0f) ? -1.0f : 1.0f;
-    float4 tangent;
-    if (orthoLenSq > 1e-16f && isFiniteFloat(orthoLenSq)) {
-        tangent = float4(orthoT * rsqrt(orthoLenSq), handedness);
-    } else {
-        tangent = float4(makeFallbackTangent(shadeN), handedness);
-    }
+    float3 normT = safeNormalize(orthoT, float3(0.0f));
+    float4 tangent = (dot(normT, normT) > 0.5f)
+                         ? float4(normT, handedness)
+                         : float4(makeFallbackTangent(shadeN), handedness);
 
     outHit.t = bestT;
     outHit.shadingNormal = shadeN;
@@ -812,12 +1143,30 @@ static inline bool intersectMeshClosest(const device GpuMeshDesc& desc, MeshBuff
         return false;
     }
 
-    uint stack[48];
-    float stackT[48];
+    // Rebase far local ray origin onto the mesh AABB entry boundary for watertight FP32 precision.
+    float tShift = 0.0f;
+    if (rootTNear > 0.0f && isFiniteFloat(rootTNear)) {
+        float backoff = max(1e-3f, rootTNear * 1e-3f);
+        if (rootTNear > backoff) {
+            tShift = rootTNear - backoff;
+        }
+    }
+    Ray testRay = localRay;
+    float tMinLocal = tMin;
+    float tMaxLocal = tMax;
+    if (tShift > 0.0f) {
+        testRay.origin = localRay.origin + localRay.dir * tShift;
+        tMinLocal = max(0.0f, tMin - tShift);
+        tMaxLocal = max(0.0f, tMax - tShift);
+        slab = makeRaySlabData(testRay);
+    }
+
+    uint stack[64];
+    float stackT[64];
     int stackTop = 0;
 
     bool found = false;
-    float bestT = tMax;
+    float bestT = tMaxLocal;
     uint bestTri = 0xFFFFFFFFu;
     float bestU = 0.0f;
     float bestV = 0.0f;
@@ -844,7 +1193,7 @@ static inline bool intersectMeshClosest(const device GpuMeshDesc& desc, MeshBuff
                 float hitT = 0.0f;
                 float hitU = 0.0f;
                 float hitV = 0.0f;
-                if (intersectTriangle(localRay, v0, v1, v2, tMin, bestT, hitT, hitU, hitV)) {
+                if (intersectTriangle(testRay, v0, v1, v2, tMinLocal, bestT, hitT, hitU, hitV)) {
                     if (!found || hitT < bestT || (hitT == bestT && triIdx < bestTri)) {
                         found = true;
                         bestT = hitT;
@@ -863,13 +1212,14 @@ static inline bool intersectMeshClosest(const device GpuMeshDesc& desc, MeshBuff
             float tLeft = 0.0f;
             float tRight = 0.0f;
             bool hitLeft = intersectAabb(slab, leftNode.boundsMinAndChild.xyz,
-                                         leftNode.boundsMaxAndCount.xyz, tMin, bestT, tLeft);
+                                         leftNode.boundsMaxAndCount.xyz, tMinLocal, bestT, tLeft);
             bool hitRight = intersectAabb(slab, rightNode.boundsMinAndChild.xyz,
-                                          rightNode.boundsMaxAndCount.xyz, tMin, bestT, tRight);
+                                          rightNode.boundsMaxAndCount.xyz, tMinLocal, bestT,
+                                          tRight);
 
             if (hitLeft && hitRight) {
                 if (tLeft <= tRight) {
-                    if (stackTop < 48) {
+                    if (stackTop < 64) {
                         stack[stackTop] = rightIdx;
                         stackT[stackTop] = tRight;
                         ++stackTop;
@@ -877,7 +1227,7 @@ static inline bool intersectMeshClosest(const device GpuMeshDesc& desc, MeshBuff
                     localNodeIdx = leftIdx;
                     continue;
                 } else {
-                    if (stackTop < 48) {
+                    if (stackTop < 64) {
                         stack[stackTop] = leftIdx;
                         stackT[stackTop] = tLeft;
                         ++stackTop;
@@ -897,7 +1247,7 @@ static inline bool intersectMeshClosest(const device GpuMeshDesc& desc, MeshBuff
         bool popped = false;
         while (stackTop > 0) {
             --stackTop;
-            if (stackT[stackTop] <= bestT) {
+            if (stackT[stackTop] <= bestT + abs(bestT) * kSlabExitPadEps) {
                 localNodeIdx = stack[stackTop];
                 popped = true;
                 break;
@@ -912,7 +1262,12 @@ static inline bool intersectMeshClosest(const device GpuMeshDesc& desc, MeshBuff
         return false;
     }
 
-    fillMeshLocalHit(desc, meshes, bestTri, bestT, bestU, bestV, localRay.dir, outHit);
+    float finalT = tShift + bestT;
+    if (!isFiniteFloat(finalT) || finalT < tMin || finalT > tMax) {
+        return false;
+    }
+
+    fillMeshLocalHit(desc, meshes, bestTri, finalT, bestU, bestV, localRay.dir, outHit);
     return true;
 }
 
@@ -931,7 +1286,24 @@ static inline bool intersectMeshAnyHit(const device GpuMeshDesc& desc, MeshBuffe
         return false;
     }
 
-    uint stack[48];
+    float tShift = 0.0f;
+    if (rootTNear > 0.0f && isFiniteFloat(rootTNear)) {
+        float backoff = max(1e-3f, rootTNear * 1e-3f);
+        if (rootTNear > backoff) {
+            tShift = rootTNear - backoff;
+        }
+    }
+    Ray testRay = localRay;
+    float tMinLocal = tMin;
+    float tMaxLocal = tMax;
+    if (tShift > 0.0f) {
+        testRay.origin = localRay.origin + localRay.dir * tShift;
+        tMinLocal = max(0.0f, tMin - tShift);
+        tMaxLocal = max(0.0f, tMax - tShift);
+        slab = makeRaySlabData(testRay);
+    }
+
+    uint stack[64];
     int stackTop = 0;
     uint localNodeIdx = 0u;
     for (;;) {
@@ -955,22 +1327,28 @@ static inline bool intersectMeshAnyHit(const device GpuMeshDesc& desc, MeshBuffe
                 float hitT = 0.0f;
                 float hitU = 0.0f;
                 float hitV = 0.0f;
-                if (intersectTriangle(localRay, v0, v1, v2, tMin, tMax, hitT, hitU, hitV)) {
-                    return true;
+                if (intersectTriangle(testRay, v0, v1, v2, tMinLocal, tMaxLocal, hitT, hitU,
+                                      hitV)) {
+                    float finalT = tShift + hitT;
+                    if (isFiniteFloat(finalT) && finalT >= tMin && finalT <= tMax) {
+                        return true;
+                    }
                 }
             }
         } else {
             uint leftIdx = localNodeIdx + 1u;
             uint rightIdx = firstOrRight;
             float tDummy = 0.0f;
-            bool hitLeft = intersectAabb(slab, meshes.blasNodes[nodeBase + leftIdx].boundsMinAndChild.xyz,
-                                         meshes.blasNodes[nodeBase + leftIdx].boundsMaxAndCount.xyz,
-                                         tMin, tMax, tDummy);
-            bool hitRight = intersectAabb(slab, meshes.blasNodes[nodeBase + rightIdx].boundsMinAndChild.xyz,
-                                          meshes.blasNodes[nodeBase + rightIdx].boundsMaxAndCount.xyz,
-                                          tMin, tMax, tDummy);
+            bool hitLeft =
+                intersectAabb(slab, meshes.blasNodes[nodeBase + leftIdx].boundsMinAndChild.xyz,
+                              meshes.blasNodes[nodeBase + leftIdx].boundsMaxAndCount.xyz, tMinLocal,
+                              tMaxLocal, tDummy);
+            bool hitRight =
+                intersectAabb(slab, meshes.blasNodes[nodeBase + rightIdx].boundsMinAndChild.xyz,
+                              meshes.blasNodes[nodeBase + rightIdx].boundsMaxAndCount.xyz,
+                              tMinLocal, tMaxLocal, tDummy);
             if (hitLeft && hitRight) {
-                if (stackTop < 48) {
+                if (stackTop < 64) {
                     stack[stackTop++] = rightIdx;
                 }
                 localNodeIdx = leftIdx;
@@ -1064,22 +1442,19 @@ static inline bool intersectCompiledObjectAnyHit(const device GpuPtObject& obj, 
         return intersectMeshAnyHit(meshes.descs[meshIdx], meshes, localRay, tMin, tMax);
     }
 
-    float hitT = 0.0f;
-    float3 ln = float3(0.0f);
-    bool ff = true;
     if (prim == kPrimSphere) {
-        return intersectUnitSphere(localRay, tMin, tMax, hitT, ln, ff);
+        return intersectUnitSphereShadow(localRay, tMin, tMax);
     }
     if (prim == kPrimBox) {
-        return intersectUnitBox(localRay, tMin, tMax, hitT, ln, ff);
+        return intersectUnitBoxShadow(localRay, tMin, tMax);
     }
     if (prim == kPrimCylinder) {
-        return intersectUnitCylinder(localRay, tMin, tMax, hitT, ln, ff);
+        return intersectUnitCylinderShadow(localRay, tMin, tMax);
     }
     if (prim == kPrimCone) {
-        return intersectUnitCone(localRay, tMin, tMax, hitT, ln, ff);
+        return intersectUnitConeShadow(localRay, tMin, tMax);
     }
-    return intersectUnitPlane(localRay, tMin, tMax, hitT, ln, ff);
+    return intersectUnitPlaneShadow(localRay, tMin, tMax);
 }
 
 // -----------------------------------------------------------------------------
@@ -1236,11 +1611,8 @@ static inline float evalHdriPdf(float3 worldDir, constant GpuPtRenderParams& par
     float azimuth = (d.x == 0.0f && d.z == 0.0f) ? 0.0f : atan2(d.z, d.x);
     float u = wrapUnit(azimuth * kInvTwoPi + 0.5f + rotOffset);
     float theta = acos(clamp(d.y, -1.0f, 1.0f));
-    float sinTheta = sin(theta);
-    if (sinTheta < 1e-5f) {
-        return 0.0f;
-    }
-    float v = clamp(theta * kInvPi, 0.0f, 1.0f);
+    float sinTheta = max(sin(theta), 1e-4f);
+    float v = clamp(theta * kInvPi, 0.0f, 0.999999f);
 
     uint w = params.hdriCdfWidth;
     uint h = params.hdriCdfHeight;
@@ -1278,18 +1650,16 @@ static inline bool sampleHdriDirection(float r1, float r2, constant GpuPtRenderP
     float u = (float(x) + uFrac) / float(w);
 
     float theta = v * kPi;
-    float sinTheta = sin(theta);
-    if (sinTheta < 1e-5f) {
-        return false;
-    }
+    float sinThetaRaw = sin(theta);
+    float sinThetaPdf = max(sinThetaRaw, 1e-4f);
     float rotOffset = isFiniteFloat(params.environmentRotationDeg)
                           ? (params.environmentRotationDeg * (1.0f / 360.0f))
                           : 0.0f;
     float phi = (u - 0.5f - rotOffset) * kTwoPi;
 
-    float3 dir = float3(sinTheta * cos(phi), cos(theta), sinTheta * sin(phi));
+    float3 dir = float3(sinThetaRaw * cos(phi), cos(theta), sinThetaRaw * sin(phi));
     float pDiscrete = hdri.pixelPdf[y * w + x];
-    float pdf = (pDiscrete * float(w) * float(h)) / (kTwoPiSq * sinTheta);
+    float pdf = (pDiscrete * float(w) * float(h)) / (kTwoPiSq * sinThetaPdf);
     if (pdf <= 1e-12f || !isFiniteFloat(pdf)) {
         return false;
     }
@@ -1464,8 +1834,8 @@ static inline SceneHit traceClosest(const device GpuPtObject* objects,
 
     if (params.useBvh != 0u && params.bvhNodeCount > 0u) {
         RaySlabData slab = makeRaySlabData(worldRay);
-        uint stackNode[48];
-        float stackT[48];
+        uint stackNode[64];
+        float stackT[64];
         int stackTop = 0;
 
         uint nodeIdx = 0u;
@@ -1484,7 +1854,7 @@ static inline SceneHit traceClosest(const device GpuPtObject* objects,
                         LocalHitInfo candidate;
                         if (intersectCompiledObject(objects[objIdx], meshes, params.meshCount,
                                                     worldRay, tMin, result.t, candidate)) {
-                            if (candidate.t < result.t ||
+                            if (!result.hit || candidate.t < result.t ||
                                 (candidate.t == result.t && objIdx < result.objIndex)) {
                                 result.hit = true;
                                 result.t = candidate.t;
@@ -1510,7 +1880,7 @@ static inline SceneHit traceClosest(const device GpuPtObject* objects,
 
                     if (hitLeft && hitRight) {
                         if (tLeft <= tRight) {
-                            if (stackTop < 48) {
+                            if (stackTop < 64) {
                                 stackNode[stackTop] = rightIdx;
                                 stackT[stackTop] = tRight;
                                 ++stackTop;
@@ -1518,7 +1888,7 @@ static inline SceneHit traceClosest(const device GpuPtObject* objects,
                             nodeIdx = leftIdx;
                             continue;
                         } else {
-                            if (stackTop < 48) {
+                            if (stackTop < 64) {
                                 stackNode[stackTop] = leftIdx;
                                 stackT[stackTop] = tLeft;
                                 ++stackTop;
@@ -1538,7 +1908,7 @@ static inline SceneHit traceClosest(const device GpuPtObject* objects,
                 bool popped = false;
                 while (stackTop > 0) {
                     --stackTop;
-                    if (stackT[stackTop] <= result.t) {
+                    if (stackT[stackTop] <= result.t + abs(result.t) * kSlabExitPadEps) {
                         nodeIdx = stackNode[stackTop];
                         popped = true;
                         break;
@@ -1560,7 +1930,8 @@ static inline SceneHit traceClosest(const device GpuPtObject* objects,
             LocalHitInfo candidate;
             if (intersectCompiledObject(objects[i], meshes, params.meshCount, worldRay, tMin,
                                         result.t, candidate)) {
-                if (candidate.t < result.t || (candidate.t == result.t && i < result.objIndex)) {
+                if (!result.hit || candidate.t < result.t ||
+                    (candidate.t == result.t && i < result.objIndex)) {
                     result.hit = true;
                     result.t = candidate.t;
                     result.objIndex = i;
@@ -1576,22 +1947,9 @@ static inline SceneHit traceClosest(const device GpuPtObject* objects,
 
     const device GpuPtObject& obj = objects[result.objIndex];
     float3 worldPos = worldRay.origin + worldRay.dir * result.t;
-
-    float3 worldNormal = float3(dot(obj.normRow0.xyz, bestLocal.shadingNormal),
-                                dot(obj.normRow1.xyz, bestLocal.shadingNormal),
-                                dot(obj.normRow2.xyz, bestLocal.shadingNormal));
-    float normalLenSq = dot(worldNormal, worldNormal);
-    if (normalLenSq > kZeroNormalSqEps && isFiniteFloat(normalLenSq)) {
-        worldNormal *= rsqrt(normalLenSq);
-    } else {
-        worldNormal = -worldRay.dir;
-    }
-    if (dot(worldNormal, worldRay.dir) > 0.0f) {
-        worldNormal = -worldNormal;
-    }
+    float3 viewDir = safeNormalize(-worldRay.dir, float3(0.0f, 1.0f, 0.0f));
 
     result.position = worldPos;
-    result.normal = worldNormal;
     result.frontFace = bestLocal.frontFace;
     result.texCoord = float2(0.0f);
     result.tangent = float4(1.0f, 0.0f, 0.0f, 1.0f);
@@ -1599,40 +1957,65 @@ static inline SceneHit traceClosest(const device GpuPtObject* objects,
     result.hasTangents = false;
 
     if (bestLocal.isMesh) {
-        float3 worldGeomN = float3(dot(obj.normRow0.xyz, bestLocal.geometricNormal),
-                                   dot(obj.normRow1.xyz, bestLocal.geometricNormal),
-                                   dot(obj.normRow2.xyz, bestLocal.geometricNormal));
-        float geomLenSq = dot(worldGeomN, worldGeomN);
-        if (geomLenSq > kZeroNormalSqEps && isFiniteFloat(geomLenSq)) {
-            worldGeomN *= rsqrt(geomLenSq);
-        } else {
-            worldGeomN = worldNormal;
-        }
+        float3 rawWorldGeomN = float3(dot(obj.normRow0.xyz, bestLocal.geometricNormal),
+                                      dot(obj.normRow1.xyz, bestLocal.geometricNormal),
+                                      dot(obj.normRow2.xyz, bestLocal.geometricNormal));
+        float3 worldGeomN = safeNormalize(rawWorldGeomN, viewDir);
         if (dot(worldGeomN, worldRay.dir) > 0.0f) {
             worldGeomN = -worldGeomN;
         }
+
+        float3 rawWorldNormal = float3(dot(obj.normRow0.xyz, bestLocal.shadingNormal),
+                                       dot(obj.normRow1.xyz, bestLocal.shadingNormal),
+                                       dot(obj.normRow2.xyz, bestLocal.shadingNormal));
+        float3 worldNormal = safeNormalize(rawWorldNormal, worldGeomN);
+        // Keep world shading normal in geometric hemisphere and bend toward view plane instead of
+        // negating into the surface at grazing silhouettes (C4-027).
+        if (dot(worldNormal, worldGeomN) < 0.0f) {
+            worldNormal = worldGeomN;
+        }
+        float nDotV = dot(worldNormal, viewDir);
+        if (nDotV < 1e-4f) {
+            float3 bent = safeNormalize(worldNormal + (1e-3f - nDotV) * viewDir, worldGeomN);
+            worldNormal = (dot(bent, worldGeomN) > 0.0f) ? bent : worldGeomN;
+        }
+
+        result.normal = worldNormal;
         result.geometricNormal = worldGeomN;
         result.texCoord = bestLocal.texCoord;
         result.hasTexCoords = bestLocal.hasTexCoords;
 
         if (bestLocal.hasTangents) {
-            float3 worldT = float3(dot(obj.modelRow0.xyz, bestLocal.tangent.xyz),
-                                   dot(obj.modelRow1.xyz, bestLocal.tangent.xyz),
-                                   dot(obj.modelRow2.xyz, bestLocal.tangent.xyz));
-            worldT -= worldNormal * dot(worldNormal, worldT);
-            float tanLenSq = dot(worldT, worldT);
-            if (tanLenSq > kZeroNormalSqEps && isFiniteFloat(tanLenSq)) {
-                worldT *= rsqrt(tanLenSq);
-                float detM = dot(cross(obj.modelRow0.xyz, obj.modelRow1.xyz), obj.modelRow2.xyz);
-                float handedness = (bestLocal.tangent.w < 0.0f) ? -1.0f : 1.0f;
-                if (detM < 0.0f) {
-                    handedness = -handedness;
+            float3 rawWorldT = float3(dot(obj.modelRow0.xyz, bestLocal.tangent.xyz),
+                                      dot(obj.modelRow1.xyz, bestLocal.tangent.xyz),
+                                      dot(obj.modelRow2.xyz, bestLocal.tangent.xyz));
+            float rawTMax = maxAbsComponent(rawWorldT);
+            if (rawTMax > 0.0f && isFiniteFloat(rawTMax)) {
+                float3 unitRawT = safeNormalize(rawWorldT, float3(0.0f));
+                float3 orthoT = unitRawT - worldNormal * dot(worldNormal, unitRawT);
+                float tanLenSq = dot(orthoT, orthoT);
+                if (tanLenSq > 1e-12f && isFiniteFloat(tanLenSq)) {
+                    float3 worldT = orthoT * rsqrt(tanLenSq);
+                    float detM =
+                        dot(cross(obj.modelRow0.xyz, obj.modelRow1.xyz), obj.modelRow2.xyz);
+                    float handedness = (bestLocal.tangent.w < 0.0f) ? -1.0f : 1.0f;
+                    if (detM < 0.0f) {
+                        handedness = -handedness;
+                    }
+                    result.tangent = float4(worldT, handedness);
+                    result.hasTangents = true;
                 }
-                result.tangent = float4(worldT, handedness);
-                result.hasTangents = true;
             }
         }
     } else {
+        float3 rawWorldNormal = float3(dot(obj.normRow0.xyz, bestLocal.shadingNormal),
+                                       dot(obj.normRow1.xyz, bestLocal.shadingNormal),
+                                       dot(obj.normRow2.xyz, bestLocal.shadingNormal));
+        float3 worldNormal = safeNormalize(rawWorldNormal, viewDir);
+        if (dot(worldNormal, worldRay.dir) > 0.0f) {
+            worldNormal = -worldNormal;
+        }
+        result.normal = worldNormal;
         result.geometricNormal = worldNormal;
     }
 
@@ -1645,25 +2028,25 @@ static inline bool traceOccluded(const device GpuPtObject* objects,
                                  constant GpuPtRenderParams& params, Ray shadowRay, float maxT,
                                  thread uint& rayCount RS_HWRT_PARAMS) {
     ++rayCount;
-    if (maxT <= kBaseRayBias) {
+    if (maxT <= kBiasedRayTMin) {
         return false;
     }
 
 #if defined(RS_METAL_HAS_HW_RT) && RS_METAL_HAS_HW_RT
     if (params.useHwRt != 0u &&
-        intersectHwMeshAnyHit(hwTlas, params, shadowRay, kBaseRayBias, maxT)) {
+        intersectHwMeshAnyHit(hwTlas, params, shadowRay, kBiasedRayTMin, maxT)) {
         return true;
     }
 #endif
 
     if (params.useBvh != 0u && params.bvhNodeCount > 0u) {
         RaySlabData slab = makeRaySlabData(shadowRay);
-        uint stackNode[48];
+        uint stackNode[64];
         int stackTop = 0;
         float rootTNear = 0.0f;
         const device GpuBvhNode& root = bvhNodes[0];
         if (!intersectAabb(slab, root.boundsMinAndChild.xyz, root.boundsMaxAndCount.xyz,
-                           kBaseRayBias, maxT, rootTNear)) {
+                           kBiasedRayTMin, maxT, rootTNear)) {
             return false;
         }
 
@@ -1677,7 +2060,7 @@ static inline bool traceOccluded(const device GpuPtObject* objects,
                 for (uint i = 0u; i < primCount; ++i) {
                     uint objIdx = bvhPrims[firstOrRight + i];
                     if (intersectCompiledObjectAnyHit(objects[objIdx], meshes, params.meshCount,
-                                                      shadowRay, kBaseRayBias, maxT)) {
+                                                      shadowRay, kBiasedRayTMin, maxT)) {
                         return true;
                     }
                 }
@@ -1686,13 +2069,13 @@ static inline bool traceOccluded(const device GpuPtObject* objects,
                 uint rightIdx = firstOrRight;
                 float tDummy = 0.0f;
                 bool hitLeft = intersectAabb(slab, bvhNodes[leftIdx].boundsMinAndChild.xyz,
-                                             bvhNodes[leftIdx].boundsMaxAndCount.xyz, kBaseRayBias,
-                                             maxT, tDummy);
+                                             bvhNodes[leftIdx].boundsMaxAndCount.xyz,
+                                             kBiasedRayTMin, maxT, tDummy);
                 bool hitRight = intersectAabb(slab, bvhNodes[rightIdx].boundsMinAndChild.xyz,
                                               bvhNodes[rightIdx].boundsMaxAndCount.xyz,
-                                              kBaseRayBias, maxT, tDummy);
+                                              kBiasedRayTMin, maxT, tDummy);
                 if (hitLeft && hitRight) {
-                    if (stackTop < 48) {
+                    if (stackTop < 64) {
                         stackNode[stackTop++] = rightIdx;
                     }
                     nodeIdx = leftIdx;
@@ -1721,12 +2104,12 @@ static inline bool traceOccluded(const device GpuPtObject* objects,
     RaySlabData slab = makeRaySlabData(shadowRay);
     for (uint i = 0u; i < params.objectCount; ++i) {
         float tNear = 0.0f;
-        if (!intersectAabb(slab, objects[i].aabbMin.xyz, objects[i].aabbMax.xyz, kBaseRayBias, maxT,
-                           tNear)) {
+        if (!intersectAabb(slab, objects[i].aabbMin.xyz, objects[i].aabbMax.xyz, kBiasedRayTMin,
+                           maxT, tNear)) {
             continue;
         }
         if (intersectCompiledObjectAnyHit(objects[i], meshes, params.meshCount, shadowRay,
-                                          kBaseRayBias, maxT)) {
+                                          kBiasedRayTMin, maxT)) {
             return true;
         }
     }
@@ -1741,7 +2124,8 @@ struct AreaLightHit {
 };
 
 static inline AreaLightHit intersectAreaLights(const device GpuPtLight* lights, uint lightCount,
-                                               Ray ray, float tMin, float tMax) {
+                                               Ray ray, float tMin, float tMax,
+                                               uint ignoreLightIdx) {
     AreaLightHit res;
     res.hit = false;
     res.t = tMax;
@@ -1749,6 +2133,9 @@ static inline AreaLightHit intersectAreaLights(const device GpuPtLight* lights, 
     res.lightIndex = 0xFFFFFFFFu;
 
     for (uint li = 0u; li < lightCount; ++li) {
+        if (li == ignoreLightIdx) {
+            continue;
+        }
         const device GpuPtLight& light = lights[li];
         uint ltype = uint(light.posAndType.w + 0.5f);
         if (ltype != kLightArea) {
@@ -1768,7 +2155,7 @@ static inline AreaLightHit intersectAreaLights(const device GpuPtLight* lights, 
         }
 
         float t = dot(light.posAndType.xyz - ray.origin, emitN) / denom;
-        if (t < tMin || t >= res.t) {
+        if (!isFiniteFloat(t) || t < tMin || t >= res.t) {
             continue;
         }
 
@@ -1792,10 +2179,23 @@ static inline AreaLightHit intersectAreaLights(const device GpuPtLight* lights, 
 // -----------------------------------------------------------------------------
 
 static inline float powerHeuristic(float pdfA, float pdfB) {
-    float a2 = pdfA * pdfA;
-    float b2 = pdfB * pdfB;
-    float denom = a2 + b2;
-    return (denom > 1e-24f) ? (a2 / denom) : 0.0f;
+    if (!isFiniteFloat(pdfA) || pdfA <= 0.0f) {
+        return 0.0f;
+    }
+    if (isNanFloat(pdfB) || pdfB <= 0.0f) {
+        return 1.0f;
+    }
+    if (!isFiniteFloat(pdfB)) {
+        return 0.0f;
+    }
+    // Scale by max(pdfA, pdfB) before squaring so tiny PDFs never underflow to 0 and huge PDFs
+    // (> 1.84e19) never overflow to Inf/Inf = NaN (C4-023).
+    float scale = max(pdfA, pdfB);
+    float a = pdfA / scale;
+    float b = pdfB / scale;
+    float a2 = a * a;
+    float b2 = b * b;
+    return a2 / (a2 + b2);
 }
 
 static inline float3 fresnelSchlick(float cosTheta, float3 f0) {
@@ -1859,7 +2259,8 @@ static inline float ggxAnisoG2(float3 wo, float3 wi, float ax, float ay) {
 
 /// Heitz (2018) JCGT VNDF sampling of anisotropic GGX microfacet normals in local space.
 static inline float3 sampleGgxVndfAniso(float3 ve, float ax, float ay, float u1, float u2) {
-    float3 vh = normalize(float3(ax * ve.x, ay * ve.y, max(ve.z, 1e-6f)));
+    float3 vh = safeNormalize(float3(ax * ve.x, ay * ve.y, max(ve.z, 1e-6f)),
+                              float3(0.0f, 0.0f, 1.0f));
     float lensq = vh.x * vh.x + vh.y * vh.y;
     float3 t1 =
         (lensq > 1e-12f) ? (float3(-vh.y, vh.x, 0.0f) * rsqrt(lensq)) : float3(1.0f, 0.0f, 0.0f);
@@ -1873,7 +2274,7 @@ static inline float3 sampleGgxVndfAniso(float3 ve, float ax, float ay, float u1,
     p2 = (1.0f - s) * sqrt(max(0.0f, 1.0f - p1 * p1)) + s * p2;
 
     float3 nh = p1 * t1 + p2 * t2 + sqrt(max(0.0f, 1.0f - p1 * p1 - p2 * p2)) * vh;
-    return normalize(float3(ax * nh.x, ay * nh.y, max(0.0f, nh.z)));
+    return safeNormalize(float3(ax * nh.x, ay * nh.y, max(0.0f, nh.z)), float3(0.0f, 0.0f, 1.0f));
 }
 
 static inline float ggxAnisoVndfReflPdf(float3 wo, float3 h, float ax, float ay) {
@@ -1931,8 +2332,8 @@ static inline LobeProbs computeLobeProbs(BsdfMaterial mat, float3 wo) {
     float wDiff = coatAtten * (1.0f - mat.metallic) * (1.0f - mat.transmission) *
                   max(1.0f - fDielV, 0.0f) * albedoMax;
 
-    float transTerm =
-        (mat.roughness <= 0.05f) ? max(1.0f - fDielV, 0.0f) : max(1.0f - fDielV, 0.05f);
+    float transTerm = (mat.roughness < kSmoothGlassRoughnessCutoff) ? max(1.0f - fDielV, 0.0f)
+                                                                    : max(1.0f - fDielV, 0.05f);
     float wTrans = coatAtten * (1.0f - mat.metallic) * mat.transmission * transTerm;
 
     float sum = wCoat + wSpec + wDiff + wTrans;
@@ -1967,16 +2368,19 @@ static inline float3 evalReflectionBsdf(BsdfMaterial mat, float3 wo, float3 wi,
     float3 result = float3(0.0f);
     float pdf = 0.0f;
 
-    // 1. Top Clearcoat GGX lobe (dielectric lacquer IOR = 1.5, F0 = 0.04)
+    // 1. Top Clearcoat GGX lobe (dielectric lacquer IOR = 1.5, F0 = 0.04) with symmetric grazing
+    //    transmittance `1 - coat * max(F_coat(wo.z), F_coat(wi.z))` (C4-012).
     float coatAtten = 1.0f;
     if (mat.enableSpecular && mat.clearcoat > 1e-4f) {
-        float fc = mat.clearcoat * fresnelSchlickScalar(voh, 0.04f);
-        coatAtten = max(1.0f - fc, 0.0f);
+        float fCoatH = mat.clearcoat * fresnelSchlickScalar(voh, 0.04f);
+        float fCoatO = fresnelSchlickScalar(wo.z, 0.04f);
+        float fCoatI = fresnelSchlickScalar(wi.z, 0.04f);
+        coatAtten = max(1.0f - mat.clearcoat * max(fCoatO, fCoatI), 0.0f);
 
         float Dc = ggxAnisoD(h, mat.coatAlpha, mat.coatAlpha);
         float soc = ggxAnisoSlopeTerm(wo, mat.coatAlpha, mat.coatAlpha);
         float sic = ggxAnisoSlopeTerm(wi, mat.coatAlpha, mat.coatAlpha);
-        float specCoat = (fc * Dc) / max(2.0f * (wi.z * soc + wo.z * sic), 1e-20f);
+        float specCoat = (fCoatH * Dc) / max(2.0f * (wi.z * soc + wo.z * sic), 1e-20f);
         result += float3(specCoat);
         pdf += lp.pCoat * ggxAnisoVndfReflPdf(wo, h, mat.coatAlpha, mat.coatAlpha);
     }
@@ -1994,10 +2398,15 @@ static inline float3 evalReflectionBsdf(BsdfMaterial mat, float3 wo, float3 wi,
         pdf += lp.pSpec * ggxAnisoVndfReflPdf(wo, h, mat.ax, mat.ay);
     }
 
-    // 3. Diffuse Lambertian lobe
+    // 3. Diffuse Lambertian lobe with roughness-aware symmetric dielectric Fresnel coupling
+    //    (strictly reciprocal, energy-conserving <= 1.0 at smooth grazing, no rough dark rim — C4-012).
     float diffScale = (1.0f - mat.metallic) * (1.0f - mat.transmission);
     if (diffScale > 1e-5f) {
-        float3 kd = coatAtten * diffScale * (1.0f - fDielH) * mat.albedo;
+        float avgAlpha = clamp(0.5f * (mat.ax + mat.ay), 0.0f, 1.0f);
+        float fDielO = fresnelDielectric(mix(wo.z, 0.5f, avgAlpha), 1.0f, mat.ior);
+        float fDielI = fresnelDielectric(mix(wi.z, 0.5f, avgAlpha), 1.0f, mat.ior);
+        float fDiffAtten = max(fDielH, max(fDielO, fDielI));
+        float3 kd = coatAtten * diffScale * max(1.0f - fDiffAtten, 0.0f) * mat.albedo;
         result += kd * kInvPi;
         pdf += lp.pDiff * (wi.z * kInvPi);
     }
@@ -2010,6 +2419,9 @@ struct BsdfSample {
     bool valid;
     bool isDelta;
     bool isTransmission;
+    bool isRoughBounce;
+    float nextMinRoughness;
+    float etaScaleFactor;
     float3 wi;
     float3 weight; // throughput multiplier: f * |cosTheta| / pdf
     float pdf;
@@ -2020,6 +2432,9 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
     out.valid = false;
     out.isDelta = false;
     out.isTransmission = false;
+    out.isRoughBounce = false;
+    out.nextMinRoughness = 0.0f;
+    out.etaScaleFactor = 1.0f;
     out.wi = float3(0.0f, 0.0f, 1.0f);
     out.weight = float3(0.0f);
     out.pdf = 0.0f;
@@ -2049,6 +2464,8 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
         out.wi = wi;
         out.pdf = pdf;
         out.weight = f * (wi.z / pdf);
+        out.isRoughBounce = (mat.coatAlpha > 0.15f);
+        out.nextMinRoughness = clamp(sqrt(mat.coatAlpha) * 0.70f, 0.30f, 0.65f);
         return out;
     }
 
@@ -2068,6 +2485,9 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
         out.wi = wi;
         out.pdf = pdf;
         out.weight = f * (wi.z / pdf);
+        float lobeAlpha = sqrt(mat.ax * mat.ay);
+        out.isRoughBounce = (lobeAlpha > 0.15f);
+        out.nextMinRoughness = clamp(mat.roughness * 0.70f, 0.30f, 0.65f);
         return out;
     }
 
@@ -2086,6 +2506,8 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
         out.wi = wi;
         out.pdf = pdf;
         out.weight = f * (wi.z / pdf);
+        out.isRoughBounce = true;
+        out.nextMinRoughness = clamp(max(mat.roughness, 0.5f) * 0.70f, 0.30f, 0.65f);
         return out;
     }
 
@@ -2094,7 +2516,7 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
         return out;
     }
 
-    bool smoothGlass = (mat.roughness <= 0.05f);
+    bool smoothGlass = (mat.roughness < kSmoothGlassRoughnessCutoff);
     float3 h = smoothGlass ? float3(0.0f, 0.0f, 1.0f)
                            : sampleGgxVndfAniso(wo, mat.ax, mat.ay, u1, u2);
     float cosI = clamp(dot(wo, h), 0.0f, 1.0f);
@@ -2104,27 +2526,33 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
         return out;
     }
     float cosT = sqrt(max(0.0f, 1.0f - sin2T));
-    float3 wi = normalize(-eta * wo + (eta * cosI - cosT) * h);
+    float3 wi = safeNormalize(-eta * wo + (eta * cosI - cosT) * h, float3(0.0f, 0.0f, -1.0f));
     if (wi.z >= -1e-6f) {
         return out;
     }
 
     float fDiel = fresnelDielectric(cosI, 1.0f, mat.ior);
     float coatAtten = (mat.enableSpecular && mat.clearcoat > 1e-4f)
-                          ? max(1.0f - mat.clearcoat * fresnelSchlickScalar(cosI, 0.04f), 0.0f)
+                          ? max(1.0f - mat.clearcoat * fresnelSchlickScalar(wo.z, 0.04f), 0.0f)
                           : 1.0f;
     float gRatio = smoothGlass ? 1.0f
                                : (ggxAnisoG2(wo, wi, mat.ax, mat.ay) /
                                   max(ggxAnisoG1(wo, mat.ax, mat.ay), 1e-6f));
     float transEnergy =
         coatAtten * (1.0f - mat.metallic) * mat.transmission * max(1.0f - fDiel, 0.0f);
+    // Radiance transport Jacobian `(etaI / etaT)^2` across air -> dielectric interface (C4-025),
+    // dividing directly by consistent `lp.pTrans > 1e-8f` (C4-038).
+    float etaSq = eta * eta;
 
     out.valid = true;
     out.isDelta = true;
     out.isTransmission = true;
+    out.isRoughBounce = (!smoothGlass && sqrt(mat.ax * mat.ay) > 0.15f);
+    out.nextMinRoughness = clamp(mat.roughness * 0.70f, 0.30f, 0.65f);
+    out.etaScaleFactor = etaSq;
     out.wi = wi;
     out.pdf = 0.0f;
-    out.weight = mat.albedo * ((transEnergy * gRatio) / max(lp.pTrans, 1e-6f));
+    out.weight = mat.albedo * ((transEnergy * gRatio * etaSq) / lp.pTrans);
     return out;
 }
 
@@ -2134,6 +2562,9 @@ static inline BsdfSample sampleInternalDielectric(BsdfMaterial mat, float3 wo, t
     out.valid = false;
     out.isDelta = true;
     out.isTransmission = false;
+    out.isRoughBounce = false;
+    out.nextMinRoughness = 0.0f;
+    out.etaScaleFactor = 1.0f;
     out.wi = float3(0.0f, 0.0f, 1.0f);
     out.weight = float3(1.0f);
     out.pdf = 0.0f;
@@ -2142,13 +2573,14 @@ static inline BsdfSample sampleInternalDielectric(BsdfMaterial mat, float3 wo, t
         return out;
     }
 
-    bool smoothGlass = (mat.roughness <= 0.05f);
+    bool smoothGlass = (mat.roughness < kSmoothGlassRoughnessCutoff);
     float u1 = rngNextFloat(rng);
     float u2 = rngNextFloat(rng);
     float3 h = smoothGlass ? float3(0.0f, 0.0f, 1.0f)
                            : sampleGgxVndfAniso(wo, mat.ax, mat.ay, u1, u2);
     float cosI = clamp(dot(wo, h), 0.0f, 1.0f);
     float f = fresnelDielectric(cosI, mat.ior, 1.0f);
+    bool roughGlass = (!smoothGlass && sqrt(mat.ax * mat.ay) > 0.15f);
 
     if (rngNextFloat(rng) < f) {
         // Internal reflection / Total Internal Reflection
@@ -2162,12 +2594,14 @@ static inline BsdfSample sampleInternalDielectric(BsdfMaterial mat, float3 wo, t
         out.valid = true;
         out.isDelta = true;
         out.isTransmission = false;
+        out.isRoughBounce = roughGlass;
+        out.nextMinRoughness = clamp(mat.roughness * 0.70f, 0.30f, 0.65f);
         out.wi = wi;
         out.weight = float3(gRatio);
         return out;
     }
 
-    // Refract back out into air (eta = ior / 1.0)
+    // Refract back out into air (eta = etaI / etaT = ior / 1.0)
     float eta = mat.ior;
     float sin2T = eta * eta * max(0.0f, 1.0f - cosI * cosI);
     if (sin2T >= 1.0f) {
@@ -2179,24 +2613,31 @@ static inline BsdfSample sampleInternalDielectric(BsdfMaterial mat, float3 wo, t
         out.valid = true;
         out.isDelta = true;
         out.isTransmission = false;
+        out.isRoughBounce = roughGlass;
+        out.nextMinRoughness = clamp(mat.roughness * 0.70f, 0.30f, 0.65f);
         out.wi = wi;
         out.weight = float3(1.0f);
         return out;
     }
 
     float cosT = sqrt(max(0.0f, 1.0f - sin2T));
-    float3 wi = normalize(-eta * wo + (eta * cosI - cosT) * h);
+    float3 wi = safeNormalize(-eta * wo + (eta * cosI - cosT) * h, float3(0.0f, 0.0f, -1.0f));
     if (wi.z >= -1e-6f) {
         return out;
     }
     float gRatio = smoothGlass ? 1.0f
                                : (ggxAnisoG2(wo, wi, mat.ax, mat.ay) /
                                   max(ggxAnisoG1(wo, mat.ax, mat.ay), 1e-6f));
+    // Radiance transport Jacobian `(etaI / etaT)^2 = ior^2` exiting dielectric -> air (C4-025).
+    float etaSq = eta * eta;
     out.valid = true;
     out.isDelta = true;
     out.isTransmission = true;
+    out.isRoughBounce = roughGlass;
+    out.nextMinRoughness = clamp(mat.roughness * 0.70f, 0.30f, 0.65f);
+    out.etaScaleFactor = etaSq;
     out.wi = wi;
-    out.weight = float3(gRatio);
+    out.weight = float3(gRatio * etaSq);
     return out;
 }
 
@@ -2211,36 +2652,58 @@ static inline float3 offsetOriginForDir(float3 pos, float3 geomN, float rayBias,
     return positive ? (pos + geomN * rayBias) : (pos - geomN * rayBias);
 }
 
-static inline float3 clampIndirectRadiance(float3 c, float maxVal) {
-    if (maxVal <= 0.0f) {
-        return c;
+static inline float3 clampIndirectRadiance(float3 c, float maxLum) {
+    if (!isFiniteVec3(c)) {
+        return float3(0.0f);
     }
-    float peak = max(c.r, max(c.g, c.b));
-    if (peak > maxVal) {
-        return c * (maxVal / peak);
+    float3 nonNeg = max(c, float3(0.0f));
+    if (maxLum <= 0.0f) {
+        return nonNeg;
     }
-    return c;
+    // Rec.709 luminance firefly clamp with prior finite guard so +Inf * 0 never yields NaN (C4-015).
+    float lum = 0.2126f * nonNeg.r + 0.7152f * nonNeg.g + 0.0722f * nonNeg.b;
+    if (!isFiniteFloat(lum)) {
+        return float3(0.0f);
+    }
+    if (lum > maxLum && lum > 1e-8f) {
+        return nonNeg * (maxLum / lum);
+    }
+    return nonNeg;
 }
 
-static inline float3 evaluateSingleLightNee(const device GpuPtLight& light, float pSelect,
-                                            float3 hitPos, float3 geomN, float3 T, float3 B,
-                                            float3 N, float3 woLocal, BsdfMaterial mat,
-                                            float rayBias, const device GpuPtObject* objects,
-                                            const device GpuBvhNode* bvhNodes,
-                                            const device uint* bvhPrims, MeshBuffers meshes,
-                                            constant GpuPtRenderParams& params, thread PcgRng& rng,
-                                            thread uint& rayCount RS_HWRT_PARAMS) {
+static inline void addPathRadiance(thread float3& radiance, float3 contrib, uint bounce,
+                                   float fireflyClamp) {
+    if (!isFiniteVec3(contrib)) {
+        return;
+    }
+    float3 nonNeg = max(contrib, float3(0.0f));
+    if (bounce > 0u && fireflyClamp > 0.0f) {
+        radiance += clampIndirectRadiance(nonNeg, fireflyClamp);
+    } else {
+        radiance += nonNeg;
+    }
+}
+
+static inline float3 evaluateSingleLightNee(
+    const device GpuPtLight* lights, uint lightIdx, float pSelect, float3 hitPos, float3 geomN,
+    float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat, float rayBias,
+    bool isTerminalBounce, const device GpuPtObject* objects, const device GpuBvhNode* bvhNodes,
+    const device uint* bvhPrims, MeshBuffers meshes, constant GpuPtRenderParams& params,
+    thread PcgRng& rng, thread uint& rayCount RS_HWRT_PARAMS) {
+    const device GpuPtLight& light = lights[lightIdx];
     uint ltype = uint(light.posAndType.w + 0.5f);
     float3 lightRadiance = light.radianceAndFlags.rgb;
-    if (max(lightRadiance.r, max(lightRadiance.g, lightRadiance.b)) <= 1e-9f) {
+    if (!isFiniteVec3(lightRadiance) ||
+        max(lightRadiance.r, max(lightRadiance.g, lightRadiance.b)) <= 1e-9f) {
         return float3(0.0f);
     }
 
     float3 L = float3(0.0f, 1.0f, 0.0f);
-    float shadowMaxT = INFINITY;
+    float shadowMaxT = kMaxRayT;
     float3 effectiveLi = float3(0.0f);
     float pdfLight = 0.0f;
     bool useMis = false;
+    uint ignoreLightIdx = 0xFFFFFFFFu;
 
     if (ltype == kLightPoint) {
         float3 lightPos = light.posAndType.xyz;
@@ -2257,6 +2720,7 @@ static inline float3 evaluateSingleLightNee(const device GpuPtLight& light, floa
                     sampleConcentricDisk(float2(rngNextFloat(rng), rngNextFloat(rng))) * lightRadius;
                 samplePos = lightPos + dT * disk.x + dB * disk.y;
             }
+            // When d <= radius, fall back smoothly to `lightPos` without blacking out (C4-002).
         }
         float3 toLight = samplePos - hitPos;
         float distSq = dot(toLight, toLight);
@@ -2265,9 +2729,10 @@ static inline float3 evaluateSingleLightNee(const device GpuPtLight& light, floa
         }
         float dist = sqrt(distSq);
         L = toLight / dist;
-        float atten = 1.0f / (1.0f + 0.09f * dist + 0.032f * distSq);
+        // Physical inverse-square attenuation matching CPU (C4-002).
+        float atten = 1.0f / max(distSq, 1e-4f);
         effectiveLi = lightRadiance * (atten / pSelect);
-        shadowMaxT = max(dist - rayBias, 0.0f);
+        shadowMaxT = dist - 2.0f * rayBias;
     } else if (ltype == kLightDirectional) {
         float3 dirToLight = safeNormalize(light.dirAndRadius.xyz, float3(0.0f, 1.0f, 0.0f));
         float angRad = light.dirAndRadius.w;
@@ -2278,12 +2743,13 @@ static inline float3 evaluateSingleLightNee(const device GpuPtLight& light, floa
             float phi = kTwoPi * rngNextFloat(rng);
             float3 dT = makeFallbackTangent(dirToLight);
             float3 dB = cross(dirToLight, dT);
-            L = normalize(sinTheta * (cos(phi) * dT + sin(phi) * dB) + cosTheta * dirToLight);
+            L = safeNormalize(sinTheta * (cos(phi) * dT + sin(phi) * dB) + cosTheta * dirToLight,
+                              dirToLight);
         } else {
             L = dirToLight;
         }
         effectiveLi = lightRadiance / pSelect;
-        shadowMaxT = INFINITY;
+        shadowMaxT = kMaxRayT;
     } else {
         // Rectangular Area light (exact solid-angle PDF + Power-Heuristic MIS)
         float width = max(light.axisUAndWidth.w, 1e-4f);
@@ -2314,8 +2780,9 @@ static inline float3 evaluateSingleLightNee(const device GpuPtLight& light, floa
             return float3(0.0f);
         }
         effectiveLi = lightRadiance / pdfLight;
-        shadowMaxT = max(dist - rayBias, 0.0f);
+        shadowMaxT = dist - 2.0f * rayBias;
         useMis = true;
+        ignoreLightIdx = lightIdx;
     }
 
     float ndotl = dot(N, L);
@@ -2330,24 +2797,35 @@ static inline float3 evaluateSingleLightNee(const device GpuPtLight& light, floa
         return float3(0.0f);
     }
 
-    if (params.enableShadows != 0u) {
+    if (params.enableShadows != 0u && shadowMaxT > kBiasedRayTMin) {
         float3 shadowOrigin = offsetOriginForDir(hitPos, geomN, rayBias, L, true);
         if (traceOccluded(objects, bvhNodes, bvhPrims, meshes, params, Ray{shadowOrigin, L},
                           shadowMaxT, rayCount RS_HWRT_ARGS)) {
             return float3(0.0f);
         }
+        // Check intervening rectangular Area softbox lights blocking this NEE ray (C4-016).
+        if (params.hasAreaLights != 0u) {
+            AreaLightHit blocker =
+                intersectAreaLights(lights, params.lightCount, Ray{shadowOrigin, L}, kBiasedRayTMin,
+                                    shadowMaxT, ignoreLightIdx);
+            if (blocker.hit) {
+                return float3(0.0f);
+            }
+        }
     }
 
-    float misW = useMis ? powerHeuristic(pdfLight, pdfBsdf) : 1.0f;
+    // Terminal vertex traces no continuation BSDF ray -> MIS weight = 1.0 (C4-005).
+    float misW = (useMis && !isTerminalBounce) ? powerHeuristic(pdfLight, pdfBsdf) : 1.0f;
     return effectiveLi * f * (ndotl * misW);
 }
 
 static inline float3 evaluateDirectLighting(
     float3 hitPos, float3 geomN, float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat,
-    float rayBias, const device GpuPtObject* objects, const device GpuPtLight* lights,
-    const device GpuBvhNode* bvhNodes, const device uint* bvhPrims, MeshBuffers meshes,
-    TextureBuffers textures, HdriCdfBuffers hdri, constant GpuPtRenderParams& params,
-    bool hdriNeeActive, thread PcgRng& rng, thread uint& rayCount RS_HWRT_PARAMS) {
+    float rayBias, bool isTerminalBounce, const device GpuPtObject* objects,
+    const device GpuPtLight* lights, const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
+    MeshBuffers meshes, TextureBuffers textures, HdriCdfBuffers hdri,
+    constant GpuPtRenderParams& params, bool hdriNeeActive, thread PcgRng& rng,
+    thread uint& rayCount RS_HWRT_PARAMS) {
 
     float3 direct = float3(0.0f);
 
@@ -2355,17 +2833,18 @@ static inline float3 evaluateDirectLighting(
     if (params.lightCount > 0u) {
         if (params.lightCount <= kMaxDirectLoopLights) {
             for (uint li = 0u; li < params.lightCount; ++li) {
-                direct += evaluateSingleLightNee(lights[li], 1.0f, hitPos, geomN, T, B, N, woLocal,
-                                                 mat, rayBias, objects, bvhNodes, bvhPrims, meshes,
-                                                 params, rng, rayCount RS_HWRT_ARGS);
+                direct += evaluateSingleLightNee(lights, li, 1.0f, hitPos, geomN, T, B, N, woLocal,
+                                                 mat, rayBias, isTerminalBounce, objects, bvhNodes,
+                                                 bvhPrims, meshes, params, rng,
+                                                 rayCount RS_HWRT_ARGS);
             }
         } else {
             uint li = min(uint(rngNextFloat(rng) * float(params.lightCount)),
                           params.lightCount - 1u);
             float pSelect = 1.0f / float(params.lightCount);
-            direct += evaluateSingleLightNee(lights[li], pSelect, hitPos, geomN, T, B, N, woLocal,
-                                             mat, rayBias, objects, bvhNodes, bvhPrims, meshes,
-                                             params, rng, rayCount RS_HWRT_ARGS);
+            direct += evaluateSingleLightNee(lights, li, pSelect, hitPos, geomN, T, B, N, woLocal,
+                                             mat, rayBias, isTerminalBounce, objects, bvhNodes,
+                                             bvhPrims, meshes, params, rng, rayCount RS_HWRT_ARGS);
         }
     }
 
@@ -2378,7 +2857,7 @@ static inline float3 evaluateDirectLighting(
         float r2 = rngNextFloat(rng);
         if (sampleHdriDirection(r1, r2, params, hdri, textures, envDir, envRad, pdfEnv)) {
             float ndotl = dot(N, envDir);
-            if (ndotl > 1e-6f && dot(geomN, envDir) > 1e-6f &&
+            if (ndotl > 1e-6f && dot(geomN, envDir) > 1e-6f && isFiniteVec3(envRad) &&
                 max(envRad.r, max(envRad.g, envRad.b)) > 1e-9f) {
                 float3 wiLocal = float3(dot(envDir, T), dot(envDir, B), ndotl);
                 float pdfBsdf = 0.0f;
@@ -2389,17 +2868,17 @@ static inline float3 evaluateDirectLighting(
                         float3 shadowOrigin =
                             offsetOriginForDir(hitPos, geomN, rayBias, envDir, true);
                         blocked = traceOccluded(objects, bvhNodes, bvhPrims, meshes, params,
-                                                Ray{shadowOrigin, envDir}, INFINITY,
+                                                Ray{shadowOrigin, envDir}, kMaxRayT,
                                                 rayCount RS_HWRT_ARGS);
                         if (!blocked && params.hasAreaLights != 0u) {
                             AreaLightHit ah = intersectAreaLights(
-                                lights, params.lightCount, Ray{shadowOrigin, envDir}, kBaseRayBias,
-                                INFINITY);
+                                lights, params.lightCount, Ray{shadowOrigin, envDir},
+                                kBiasedRayTMin, kMaxRayT, 0xFFFFFFFFu);
                             blocked = ah.hit;
                         }
                     }
                     if (!blocked) {
-                        float misW = powerHeuristic(pdfEnv, pdfBsdf);
+                        float misW = isTerminalBounce ? 1.0f : powerHeuristic(pdfEnv, pdfBsdf);
                         direct += envRad * f * ((ndotl * misW) / pdfEnv);
                     }
                 }
@@ -2426,6 +2905,7 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
                                thread uint& rayCount, thread PrimaryAov& outAov RS_HWRT_PARAMS) {
     float3 radiance = float3(0.0f);
     float3 throughput = float3(1.0f);
+    float etaScale = 1.0f;
     outAov.albedo = float3(0.0f);
     outAov.normal = float3(0.0f);
     bool aovCaptured = (params.enableAuxAov == 0u);
@@ -2433,11 +2913,19 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
     bool prevWasDelta = true;
     float prevBsdfPdf = 0.0f;
     // Path-space roughness regularization (Filter Glossy, Kaplanyan & Dachsbacher 2013):
-    // floors indirect GGX roughness after diffuse/rough bounces to eliminate SDS fireflies while
-    // keeping primary camera reflections and crystal-clear glass refractions 100% sharp.
+    // floors indirect GGX roughness ONLY after rough/diffuse bounces (alpha > 0.15), keeping
+    // smooth mirrors, clearcoats, and crystal-clear glass reflections/refractions sharp (C4-006).
     float pathMinRoughness = 0.0f;
 
+    // Active absorption medium stack so Beer-Lambert attenuation applies to embedded opaque objects
+    // and lights inside transmissive glass as well as direct glass exit segments (C4-024).
+    float3 mediumSigmaStack[4];
+    int mediumDepth = 0;
+
     bool fogActive = (params.enableFog != 0u && params.fogDensity > 0.0f);
+    bool applyPrimaryFog = false;
+    float primaryHitT = 0.0f;
+
     bool hdriNeeActive = (params.enableNee != 0u && params.enableHdriImportance != 0u &&
                           params.hdriCdfValid != 0u && params.environmentTexIndex >= 0 && !fogActive);
     float pSelectArea = (params.lightCount <= kMaxDirectLoopLights)
@@ -2445,14 +2933,15 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
                             : (1.0f / float(max(params.lightCount, 1u)));
 
     for (uint bounce = 0u; bounce <= params.maxBounces; ++bounce) {
-        SceneHit hit = traceClosest(objects, bvhNodes, bvhPrims, meshes, params, ray, kBaseRayBias,
-                                    INFINITY, rayCount RS_HWRT_ARGS);
+        float rayTMin = (bounce == 0u) ? kBaseRayBias : kBiasedRayTMin;
+        SceneHit hit = traceClosest(objects, bvhNodes, bvhPrims, meshes, params, ray, rayTMin,
+                                    kMaxRayT, rayCount RS_HWRT_ARGS);
 
         // Check direct intersection against rectangular Area lights in front of closest geometry
         if (params.hasAreaLights != 0u) {
-            float areaMaxT = hit.hit ? hit.t : INFINITY;
-            AreaLightHit areaHit =
-                intersectAreaLights(lights, params.lightCount, ray, kBaseRayBias, areaMaxT);
+            float areaMaxT = hit.hit ? hit.t : kMaxRayT;
+            AreaLightHit areaHit = intersectAreaLights(lights, params.lightCount, ray, rayTMin,
+                                                       areaMaxT, 0xFFFFFFFFu);
             if (areaHit.hit) {
                 const device GpuPtLight& light = lights[areaHit.lightIndex];
                 if (!aovCaptured) {
@@ -2464,28 +2953,22 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
                     outAov.normal = (dot(emitN, ray.dir) < 0.0f) ? emitN : -emitN;
                     aovCaptured = true;
                 }
-                float3 emitRad = light.radianceAndFlags.rgb;
-                if (fogActive) {
-                    float fogFactor =
-                        clamp(exp(-max(0.0f, areaHit.t * params.fogDensity)), 0.0f, 1.0f);
-                    float3 fogContrib = throughput * ((1.0f - fogFactor) * params.fogColor.rgb);
-                    radiance += (bounce > 0u)
-                                    ? clampIndirectRadiance(fogContrib, params.fireflyClamp)
-                                    : fogContrib;
-                    throughput *= fogFactor;
+                if (mediumDepth > 0) {
+                    throughput *= exp(-mediumSigmaStack[mediumDepth - 1] * max(areaHit.t, 0.0f));
                 }
+                if (bounce == 0u) {
+                    applyPrimaryFog = true;
+                    primaryHitT = areaHit.t;
+                }
+                float3 emitRad = light.radianceAndFlags.rgb;
                 float misW = 1.0f;
                 if (bounce > 0u && !prevWasDelta && params.enableNee != 0u) {
                     float area = max(light.axisUAndWidth.w * light.axisVAndHeight.w, 1e-6f);
-                    float pdfLight =
-                        pSelectArea * (areaHit.t * areaHit.t) / max(area * areaHit.cosLight, 1e-12f);
+                    float pdfLight = pSelectArea * (areaHit.t * areaHit.t) /
+                                     max(area * areaHit.cosLight, 1e-12f);
                     misW = powerHeuristic(prevBsdfPdf, pdfLight);
                 }
-                float3 contrib = throughput * emitRad * misW;
-                if (bounce > 0u) {
-                    contrib = clampIndirectRadiance(contrib, params.fireflyClamp);
-                }
-                radiance += contrib;
+                addPathRadiance(radiance, throughput * emitRad * misW, bounce, params.fireflyClamp);
                 break;
             }
         }
@@ -2509,27 +2992,14 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
                 float pdfEnv = evalHdriPdf(ray.dir, params, hdri);
                 misW = powerHeuristic(prevBsdfPdf, pdfEnv);
             }
-            float3 contrib = throughput * envRad * misW;
-            if (bounce > 0u) {
-                contrib = clampIndirectRadiance(contrib, params.fireflyClamp);
-            }
-            radiance += contrib;
+            addPathRadiance(radiance, throughput * envRad * misW, bounce, params.fireflyClamp);
             break;
         }
 
         const device GpuPtObject& obj = objects[hit.objIndex];
 
-        // Distance fog along path segment
-        if (fogActive) {
-            float fogFactor = clamp(exp(-max(0.0f, hit.t * params.fogDensity)), 0.0f, 1.0f);
-            float3 fogContrib = throughput * ((1.0f - fogFactor) * params.fogColor.rgb);
-            radiance +=
-                (bounce > 0u) ? clampIndirectRadiance(fogContrib, params.fireflyClamp) : fogContrib;
-            throughput *= fogFactor;
-        }
-
         // Unpack material parameters
-        float3 albedo = max(obj.albedoMetallic.rgb, float3(0.0f));
+        float3 albedo = clamp(obj.albedoMetallic.rgb, float3(0.0f), float3(1.0f));
         float metallic = clamp(obj.albedoMetallic.w, 0.0f, 1.0f);
         float3 emission = max(obj.emissionRoughness.rgb, float3(0.0f));
         float roughness = clamp(obj.emissionRoughness.w, 0.0f, 1.0f);
@@ -2537,7 +3007,7 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
         float transmission =
             (params.enableRefractions != 0u) ? clamp(obj.pbrParams.x, 0.0f, 1.0f) : 0.0f;
         float ior = max(obj.pbrParams.y, 1.0001f);
-        float anisotropy = clamp(obj.pbrParams.z, 0.0f, 1.0f);
+        float anisotropy = clamp(obj.pbrParams.z, -1.0f, 1.0f);
         float anisoRotRad = obj.pbrParams.w;
 
         float clearcoat = clamp(obj.coatParams.x, 0.0f, 1.0f);
@@ -2553,15 +3023,8 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
         int mrTexIdx = obj.meshAndTex0.w;
         int emissiveTexIdx = obj.primAndTex1.x;
 
-        // Beer-Lambert volumetric absorption when traversing inside a transmissive dielectric
-        bool isDielectric = (transmission > 1e-4f);
-        bool isInternalExit = isDielectric && !hit.frontFace;
-        if (isInternalExit && volumeDist > 1e-6f) {
-            float3 sigmaA = -log(volumeColor) / volumeDist;
-            throughput *= exp(-sigmaA * max(hit.t, 0.0f));
-        }
-
-        // Surface texture modulation + tangent-space normal mapping
+        // Surface texture modulation + tangent-space normal mapping (evaluated BEFORE
+        // `isInternalExit` so MR textures modulating metallic are honored cleanly — C4-021).
         float3 geomN = hit.geometricNormal;
         float3 N = hit.normal;
         float3 V = -ray.dir;
@@ -2570,7 +3033,7 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
             if (albedoTexIdx >= 0 && uint(albedoTexIdx) < params.textureCount) {
                 float4 s = sampleTextureBilinear(albedoTexIdx, hit.texCoord, textures,
                                                  params.textureCount);
-                albedo *= max(s.rgb, float3(0.0f));
+                albedo = clamp(albedo * max(s.rgb, float3(0.0f)), float3(0.0f), float3(1.0f));
             }
             if (emissiveTexIdx >= 0 && uint(emissiveTexIdx) < params.textureCount) {
                 float4 s = sampleTextureBilinear(emissiveTexIdx, hit.texCoord, textures,
@@ -2592,22 +3055,26 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
                 float3 tsN = nTex * 2.0f - float3(1.0f);
                 tsN.x *= normalStrength;
                 tsN.y *= normalStrength;
-                float tsLenSq = dot(tsN, tsN);
-                if (tsLenSq > kZeroNormalSqEps && isFiniteFloat(tsLenSq)) {
-                    tsN *= rsqrt(tsLenSq);
+                if (maxAbsComponent(tsN) > 0.0f && isFiniteVec3(tsN)) {
+                    tsN = safeNormalize(tsN, float3(0.0f, 0.0f, 1.0f));
+                    // Back faces negate N (which flips mB = cross(N, mT) * w), so negate tsN.x to
+                    // keep the perturbed normal strictly equal to -N_front (C4-036).
+                    if (!hit.frontFace) {
+                        tsN.x = -tsN.x;
+                    }
                     float3 mT = hit.tangent.xyz;
                     float3 mB = cross(N, mT) * hit.tangent.w;
-                    float3 perturbed = mT * tsN.x + mB * tsN.y + N * tsN.z;
-                    float pLenSq = dot(perturbed, perturbed);
-                    if (pLenSq > kZeroNormalSqEps && isFiniteFloat(pLenSq)) {
-                        perturbed *= rsqrt(pLenSq);
+                    float3 perturbedRaw = mT * tsN.x + mB * tsN.y + N * tsN.z;
+                    if (maxAbsComponent(perturbedRaw) > 0.0f && isFiniteVec3(perturbedRaw)) {
+                        float3 perturbed = safeNormalize(perturbedRaw, N);
                         float dotGeom = dot(perturbed, geomN);
                         if (dotGeom < 0.05f) {
                             float3 safeRef = (dot(hit.normal, geomN) >= 0.05f) ? hit.normal : geomN;
                             float refDot = dot(safeRef, geomN);
                             float denom = refDot - dotGeom;
-                            float alpha =
-                                (denom > 1e-5f) ? clamp((0.05f - dotGeom) / denom, 0.0f, 1.0f) : 1.0f;
+                            float alpha = (denom > 1e-5f)
+                                              ? clamp((0.05f - dotGeom) / denom, 0.0f, 1.0f)
+                                              : 1.0f;
                             perturbed = safeNormalize(mix(perturbed, safeRef, alpha), safeRef);
                         }
                         float dotRay = dot(perturbed, ray.dir);
@@ -2624,14 +3091,29 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
             }
         }
 
-        // Specular-chain AOV follow-through: capture the first rough/diffuse surface right after
-        // texture & tangent-space normal maps (or let smooth glass/mirrors continue to the surface
-        // visible through/reflected in them).
+        // Determine dielectric exit AFTER MR texture modulation (C4-021).
+        bool isDielectric = ((1.0f - metallic) * transmission > 1e-4f);
+        bool isInternalExit = isDielectric && !hit.frontFace;
+
+        // Primary camera fog applies ONLY on bounce == 0 exterior hits, never on indirect bounces
+        // or internal dielectric exits (C4-003).
+        if (bounce == 0u && !isInternalExit) {
+            applyPrimaryFog = true;
+            primaryHitT = hit.t;
+        }
+
+        // Beer-Lambert absorption along the incoming segment using tracked active medium (or
+        // fallback to hit material if the camera started inside glass — C4-024).
+        if (mediumDepth > 0) {
+            throughput *= exp(-mediumSigmaStack[mediumDepth - 1] * max(hit.t, 0.0f));
+        } else if (isInternalExit && volumeDist > 1e-6f) {
+            float3 sigmaA = -log(volumeColor) / volumeDist;
+            throughput *= exp(-sigmaA * max(hit.t, 0.0f));
+        }
+
+        // Capture noise-free deterministic first-hit AOVs right after textures & normal mapping.
         float3 aovAlb = float3(0.0f);
         if (!aovCaptured) {
-            // Capture noise-free deterministic first-hit AOVs (avoiding stochastic Fresnel
-            // reflection/refraction guide noise on glass/mirrors at low SPP; SVGF per-pixel
-            // variance guidance protects converged internal lens details at high SPP).
             aovAlb = isFiniteVec3(albedo) ? clamp(albedo, float3(0.0f), float3(1.0f))
                                           : float3(0.0f);
             float3 surfEm = emission * emissiveStrength;
@@ -2643,33 +3125,34 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
             aovCaptured = true;
         }
 
-        // Emissive surface contribution
+        // Emissive surface contribution (with finite guard before accumulation — C4-015)
         if (!isInternalExit) {
             float3 surfEmission = emission * emissiveStrength;
-            if (max(surfEmission.r, max(surfEmission.g, surfEmission.b)) > 0.0f) {
-                float3 emitContrib = throughput * surfEmission;
-                if (bounce > 0u) {
-                    emitContrib = clampIndirectRadiance(emitContrib, params.fireflyClamp);
-                }
-                radiance += emitContrib;
+            if (isFiniteVec3(surfEmission) &&
+                max(surfEmission.r, max(surfEmission.g, surfEmission.b)) > 0.0f) {
+                addPathRadiance(radiance, throughput * surfEmission, bounce, params.fireflyClamp);
             }
         }
 
-        // Stop tracing further bounces after hitting maxBounces
-        if (bounce >= params.maxBounces) {
-            break;
-        }
-
-        // Construct strictly right-handed orthonormal shading frame (T, B, N) + anisotropy rotation
+        // Construct orthonormal shading frame (T, B, N) honoring tangent.w handedness (C4-014) +
+        // anisotropy rotation.
         float3 T;
+        float3 B;
         if (hit.hasTangents) {
             float3 projT = hit.tangent.xyz - N * dot(N, hit.tangent.xyz);
-            T = (dot(projT, projT) > 1e-12f) ? normalize(projT) : makeFallbackTangent(N);
+            float projLenSq = dot(projT, projT);
+            if (projLenSq > kZeroNormalSqEps && isFiniteFloat(projLenSq)) {
+                T = projT * rsqrt(projLenSq);
+                B = cross(N, T) * hit.tangent.w;
+            } else {
+                T = makeFallbackTangent(N);
+                B = cross(N, T);
+            }
         } else {
             T = makeFallbackTangent(N);
+            B = cross(N, T);
         }
-        float3 B = cross(N, T);
-        if (abs(anisoRotRad) > 1e-6f && anisotropy > 1e-4f) {
+        if (abs(anisoRotRad) > 1e-6f && abs(anisotropy) > 1e-4f) {
             float ca = cos(anisoRotRad);
             float sa = sin(anisoRotRad);
             float3 rotT = T * ca + B * sa;
@@ -2678,59 +3161,54 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
             B = rotB;
         }
 
+        // Clamp grazing woLocal.z after normal mapping instead of terminating to black (C4-017).
         float3 woLocal = float3(dot(V, T), dot(V, B), dot(V, N));
-        if (woLocal.z <= 1e-6f) {
-            if (!aovCaptured) {
-                outAov.albedo = aovAlb;
-                outAov.normal = N;
-                aovCaptured = true;
-            }
-            break;
+        if (woLocal.z <= 1e-4f) {
+            woLocal.z = 1e-4f;
+            woLocal = safeNormalize(woLocal, float3(0.0f, 0.0f, 1.0f));
         }
 
-        // Apply path-space roughness regularization strictly on indirect bounces after a rough hit.
+        // Apply path-space roughness regularization strictly on indirect bounces after rough hits,
+        // and apply GGX kMinAlpha BEFORE anisotropy stretch (C4-006, C4-021).
         float regRoughness = (bounce > 0u) ? max(roughness, pathMinRoughness) : roughness;
         float regCoatRoughness =
             (bounce > 0u) ? max(clearcoatRoughness, pathMinRoughness) : clearcoatRoughness;
-        float alpha = max(regRoughness * regRoughness, 0.002f);
+        float alpha = max(regRoughness * regRoughness, kMinAlpha);
         BsdfMaterial mat;
         mat.albedo = albedo;
         mat.metallic = metallic;
         mat.roughness = regRoughness;
         mat.transmission = transmission;
         mat.ior = ior;
-        mat.ax = max(alpha * (1.0f + anisotropy), 0.002f);
-        mat.ay = max(alpha * (1.0f - anisotropy), 0.002f);
+        mat.ax = max(alpha * (1.0f + anisotropy), kMinAlpha);
+        mat.ay = max(alpha * (1.0f - anisotropy), kMinAlpha);
         mat.clearcoat = clearcoat;
-        mat.coatAlpha = max(regCoatRoughness * regCoatRoughness, 0.002f);
+        mat.coatAlpha = max(regCoatRoughness * regCoatRoughness, kMinAlpha);
         mat.enableSpecular = (params.enableReflections != 0u);
 
-        float rayBias = kBaseRayBias * (1.0f + hit.t * 1e-3f);
+        // Magnitude-scaled ray origin bias matching coordinate ULP scale (C4-028).
+        float rayBias = kBaseRayBias * max(1.0f, maxAbsComponent(hit.position));
 
-        // Next-Event Estimation on exterior non-internal surfaces
+        // Next-Event Estimation on exterior surfaces (evaluated on bounce = 0..maxBounces; uses
+        // MIS weight = 1.0 on terminal vertex bounce == maxBounces — C4-004, C4-005).
+        bool isTerminalBounce = (bounce >= params.maxBounces);
         if (!isInternalExit && params.enableNee != 0u) {
             float3 direct = evaluateDirectLighting(
-                hit.position, geomN, T, B, N, woLocal, mat, rayBias, objects, lights, bvhNodes,
-                bvhPrims, meshes, textures, hdri, params, hdriNeeActive, rng,
+                hit.position, geomN, T, B, N, woLocal, mat, rayBias, isTerminalBounce, objects,
+                lights, bvhNodes, bvhPrims, meshes, textures, hdri, params, hdriNeeActive, rng,
                 rayCount RS_HWRT_ARGS);
-            float3 directContrib = throughput * direct;
-            if (bounce > 0u) {
-                directContrib = clampIndirectRadiance(directContrib, params.fireflyClamp);
-            }
-            if (isFiniteVec3(directContrib)) {
-                radiance += max(directContrib, float3(0.0f));
-            }
+            addPathRadiance(radiance, throughput * direct, bounce, params.fireflyClamp);
+        }
+
+        // Stop tracing further continuation rays AFTER evaluating terminal vertex NEE (C4-004).
+        if (isTerminalBounce) {
+            break;
         }
 
         // Sample next path direction from Principled BSDF
         BsdfSample bsdf = isInternalExit ? sampleInternalDielectric(mat, woLocal, rng)
                                          : sampleFrontBsdf(mat, woLocal, rng);
         if (!bsdf.valid || !isFiniteVec3(bsdf.weight)) {
-            if (!aovCaptured) {
-                outAov.albedo = aovAlb;
-                outAov.normal = N;
-                aovCaptured = true;
-            }
             break;
         }
 
@@ -2738,48 +3216,69 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
         float geomDot = dot(nextDir, geomN);
         bool validGeomHemisphere = bsdf.isTransmission ? (geomDot < -1e-6f) : (geomDot > 1e-6f);
         if (!validGeomHemisphere) {
-            if (!aovCaptured) {
-                outAov.albedo = aovAlb;
-                outAov.normal = N;
-                aovCaptured = true;
-            }
             break;
         }
 
         throughput *= max(bsdf.weight, float3(0.0f));
+        etaScale *= bsdf.etaScaleFactor;
         float maxTp = max(throughput.r, max(throughput.g, throughput.b));
-        if (maxTp < 1e-5f || !isFiniteFloat(maxTp)) {
-            if (!aovCaptured) {
-                outAov.albedo = aovAlb;
-                outAov.normal = N;
-                aovCaptured = true;
-            }
+        // No biased 1e-5 hard throughput cutoff before RR — only terminate on zero/non-finite
+        // throughput (C4-039).
+        if (!isFiniteVec3(throughput) || maxTp <= 0.0f) {
             break;
         }
 
-        // Unbiased Russian Roulette path termination
+        // Unbiased Russian Roulette path termination (normalized by etaScale for refractive paths)
         if (bounce >= params.russianRouletteDepth) {
-            float pSurvive = clamp(maxTp, 0.05f, 0.95f);
+            float rrTp = maxTp / max(etaScale, 1e-4f);
+            float pSurvive = clamp(rrTp, 0.05f, 0.95f);
             if (rngNextFloat(rng) >= pSurvive) {
-                if (!aovCaptured) {
-                    outAov.albedo = aovAlb;
-                    outAov.normal = N;
-                    aovCaptured = true;
-                }
                 break;
             }
             throughput /= pSurvive;
         }
 
+        // Update active absorption medium stack when entering/exiting a dielectric volume (C4-024).
+        if (bsdf.isTransmission) {
+            if (hit.frontFace && isDielectric) {
+                float3 enterSigma =
+                    (volumeDist > 1e-6f) ? (-log(volumeColor) / volumeDist) : float3(0.0f);
+                if (mediumDepth < 4) {
+                    mediumSigmaStack[mediumDepth++] = enterSigma;
+                } else {
+                    mediumSigmaStack[3] = enterSigma;
+                }
+            } else if (isInternalExit && mediumDepth > 0) {
+                --mediumDepth;
+            }
+        } else if (isInternalExit && mediumDepth == 0) {
+            // Camera started inside glass and TIR reflected back inside: push medium for next seg.
+            float3 tirSigma =
+                (volumeDist > 1e-6f) ? (-log(volumeColor) / volumeDist) : float3(0.0f);
+            mediumSigmaStack[mediumDepth++] = tirSigma;
+        }
+
         prevWasDelta = bsdf.isDelta;
         prevBsdfPdf = bsdf.pdf;
-        if (!bsdf.isDelta) {
-            pathMinRoughness = max(pathMinRoughness, clamp(regRoughness * 0.70f, 0.30f, 0.65f));
+        // Apply roughness regularization ONLY after rough/diffuse bounces (alpha > 0.15 — C4-006).
+        if (bsdf.isRoughBounce) {
+            pathMinRoughness = max(pathMinRoughness, bsdf.nextMinRoughness);
         }
 
         ray.origin =
             offsetOriginForDir(hit.position, geomN, rayBias, nextDir, !bsdf.isTransmission);
         ray.dir = nextDir;
+    }
+
+    // Exponential distance fog applied strictly to primary camera rays (`bounce == 0`, excluding
+    // internal dielectric exits) with orthographic `orthoNear` offset subtraction (C4-003).
+    if (applyPrimaryFog && fogActive) {
+        float fogDist = primaryHitT;
+        if (params.isPerspective == 0u && params.orthoNear < 0.0f) {
+            fogDist = max(0.0f, primaryHitT + params.orthoNear);
+        }
+        float fogTrans = clamp(exp(-max(0.0f, fogDist * params.fogDensity)), 0.0f, 1.0f);
+        radiance = mix(params.fogColor.rgb, radiance, fogTrans);
     }
 
     return radiance;
@@ -2819,7 +3318,7 @@ static inline uchar4 encodeRgba8(float3 linearRgb, float exposure, uint aces) {
 }
 
 // -----------------------------------------------------------------------------
-// Main Progressive Path-Tracing + Inline Resolve Kernel (23..25 Buffer Bindings)
+// Main Progressive Path-Tracing + Inline Resolve Kernel (24..26 Buffer Bindings)
 // -----------------------------------------------------------------------------
 
 kernel void pathtracePassKernel(
@@ -2850,6 +3349,7 @@ kernel void pathtracePassKernel(
     const device uint* hwInstanceToObj [[buffer(23)]],
 #endif
     device float2* auxMomentBuf [[buffer(24)]],
+    const device uint* progressiveCells [[buffer(25)]],
     uint2 gid [[thread_position_in_grid]],
     uint simdLane [[thread_index_in_simdgroup]]) {
 
@@ -2869,35 +3369,56 @@ kernel void pathtracePassKernel(
         uint hShift1 = pcgHash(hShift0 ^ 0x2545F491u);
         float2 cpShift = float2(uintToUnitFloat(hShift0), uintToUnitFloat(hShift1));
 
-        uint hLens0 = pcgHash(pixelHash ^ (kLensSeedOffset * 0x9E3779B9u));
-        uint hLens1 = pcgHash(hLens0 ^ 0xB5297A4Du);
+        uint gridDimX = max(params.gridDim, 1u);
+        uint gridDimY = max(params.gridDimY, 1u);
+        uint2 gridShift = uint2(0u, 0u);
+        if (gridDimX > 1u || gridDimY > 1u) {
+            gridShift.x = pixelHash % gridDimX;
+            gridShift.y = pcgHash(pixelHash + 0x517CC1B7u) % gridDimY;
+        }
+
+        // Independent pixel hash for DoF lens Cranley-Patterson shift (decorrelated from subpixel
+        // shift — C4-018, C4-030).
+        uint lensHash =
+            pcgHash((px * 3989u) ^ pcgHash((py * 6133u) + 0x27D4EB2Du) ^ pcgHash(kLensSeedOffset));
+        uint hLens0 = pcgHash(lensHash ^ 0xA511E9B3u);
+        uint hLens1 = pcgHash(lensHash + 0x85EBCA6Bu);
         float2 lensShift = float2(uintToUnitFloat(hLens0), uintToUnitFloat(hLens1));
+
+        uint fullIdx = py * params.width + px;
+        float4 prev = (params.sampleOffset == 0u) ? float4(0.0f) : accumBuf[fullIdx];
+        float welfordCount = prev.w;
+        float2 welfordState = (params.enableAuxAov != 0u && params.sampleOffset != 0u)
+                                  ? auxMomentBuf[fullIdx]
+                                  : float2(0.0f);
 
         float3 passSum = float3(0.0f);
         float passValid = 0.0f;
         float3 passAlbedoSum = float3(0.0f);
         float3 passNormalSum = float3(0.0f);
         float passAovValid = 0.0f;
-        float passSumY = 0.0f;
-        float passSumY2 = 0.0f;
 
+        bool singleCenterRay = (params.totalSpp == 1u && params.dofActive == 0u);
         uint batchCount = params.samplesPerPass;
         for (uint s = 0u; s < batchCount; ++s) {
             uint globalS = params.sampleOffset + s;
             PcgRng rng = makeRng(px, py, globalS);
 
-            float2 sub = (params.totalSpp == 1u)
+            float2 sub = singleCenterRay
                              ? float2(0.5f, 0.5f)
-                             : generatePixelSample(params.samplePattern, globalS, params.gridDim,
-                                                   cpShift, pixelHash);
+                             : generatePixelSample(params.samplePattern, globalS, gridDimX,
+                                                   gridDimY, cpShift, gridShift, pixelHash,
+                                                   progressiveCells);
             float sx = float(px) + sub.x;
             float sy = float(py) + sub.y;
 
             Ray primary;
             if (params.isPerspective != 0u) {
                 primary.origin = params.camOrigin.xyz;
-                primary.dir = normalize(params.camTopLeft.xyz + sx * params.camStepU.xyz +
-                                        sy * params.camStepV.xyz);
+                primary.dir =
+                    safeNormalize(params.camTopLeft.xyz + sx * params.camStepU.xyz +
+                                      sy * params.camStepV.xyz,
+                                  params.camForward.xyz);
             } else {
                 primary.origin =
                     params.camTopLeft.xyz + sx * params.camStepU.xyz + sy * params.camStepV.xyz;
@@ -2905,16 +3426,16 @@ kernel void pathtracePassKernel(
             }
 
             if (params.dofActive != 0u) {
-                float2 lensU = r2Subpixel(globalS, lensShift);
+                // Independent R4 lens dimensions + camera-relative focal offset so large camera
+                // origins (e.g. 1e8) never cancel to NaN (C4-018, C4-030).
+                float2 lensU = sampleLens2D(globalS, lensShift);
                 float2 disk = sampleConcentricDisk(lensU);
                 float cosAngle = max(dot(primary.dir, params.camForward.xyz), 1e-4f);
-                float3 focalPoint =
-                    primary.origin + primary.dir * (params.focusDistance / cosAngle);
+                float3 focalOffset = primary.dir * (params.focusDistance / cosAngle);
                 float3 lensOffset =
                     (disk.x * params.camRight.xyz + disk.y * params.camUp.xyz) * params.aperture;
-                float3 dofOrigin = primary.origin + lensOffset;
-                primary.origin = dofOrigin;
-                primary.dir = normalize(focalPoint - dofOrigin);
+                primary.origin = primary.origin + lensOffset;
+                primary.dir = safeNormalize(focalOffset - lensOffset, primary.dir);
             }
 
             PrimaryAov sampleAov{float3(0.0f), float3(0.0f)};
@@ -2928,11 +3449,15 @@ kernel void pathtracePassKernel(
                 passSum += clampedColor;
                 passValid += 1.0f;
                 if (params.enableAuxAov != 0u) {
+                    // Online Welford update for perceptual luminance variance (C4-022).
                     float lum = 0.2126f * clampedColor.r + 0.7152f * clampedColor.g +
                                 0.0722f * clampedColor.b;
                     float y = sqrt(lum / (1.0f + lum));
-                    passSumY += y;
-                    passSumY2 += y * y;
+                    welfordCount += 1.0f;
+                    float delta = y - welfordState.x;
+                    welfordState.x += delta / welfordCount;
+                    float delta2 = y - welfordState.x;
+                    welfordState.y += delta * delta2;
                 }
             }
             if (params.enableAuxAov != 0u && isFiniteVec3(sampleAov.albedo) &&
@@ -2943,8 +3468,6 @@ kernel void pathtracePassKernel(
             }
         }
 
-        uint fullIdx = py * params.width + px;
-        float4 prev = (params.sampleOffset == 0u) ? float4(0.0f) : accumBuf[fullIdx];
         float3 newSum = prev.rgb + passSum;
         float newCount = prev.w + passValid;
         accumBuf[fullIdx] = float4(newSum, newCount);
@@ -2954,14 +3477,13 @@ kernel void pathtracePassKernel(
                 (params.sampleOffset == 0u) ? float4(0.0f) : auxAlbedoAccumBuf[fullIdx];
             float4 prevNrm =
                 (params.sampleOffset == 0u) ? float4(0.0f) : auxNormalAccumBuf[fullIdx];
-            float2 prevM = (params.sampleOffset == 0u) ? float2(0.0f) : auxMomentBuf[fullIdx];
-            auxAlbedoAccumBuf[fullIdx] = float4(prevAlb.rgb + passAlbedoSum,
-                                                prevAlb.w + passAovValid);
+            auxAlbedoAccumBuf[fullIdx] =
+                float4(prevAlb.rgb + passAlbedoSum, prevAlb.w + passAovValid);
             // Store exact valid-radiance sample count (`newCount`) in `auxNormalAccumBuf.w` so
-            // the host can resolve exact `auxMomentBuf` variance without reading private `accumBuf`
-            // (`auxAlbedoAccumBuf.w` holds the shared valid AOV count for both albedo and normal).
+            // the host resolves unbiased Welford variance `m2Y / (N * (N - 1))` without reading
+            // private `accumBuf` (`auxAlbedoAccumBuf.w` holds valid AOV count for albedo/normal).
             auxNormalAccumBuf[fullIdx] = float4(prevNrm.rgb + passNormalSum, newCount);
-            auxMomentBuf[fullIdx] = prevM + float2(passSumY, passSumY2);
+            auxMomentBuf[fullIdx] = welfordState;
         }
 
         float3 avgLinear = (newCount > 0.0f) ? (newSum / newCount) : float3(0.0f);
@@ -2970,15 +3492,24 @@ kernel void pathtracePassKernel(
         rgba8OutBuf[stripIdx] = encodeRgba8(avgLinear, params.exposure, params.acesToneMap);
     }
 
-    // Reduce ray & sample counters across the 32-wide Apple Silicon SIMD-group before 1 atomic add.
+    // Reduce ray & sample counters across the 32-wide Apple Silicon SIMD-group into 64-bit lo/hi
+    // atomic counters so huge high-bounce strips can never wrap uint32 (C4-041).
     uint groupRays = simd_sum(localRays);
     uint groupSamples = simd_sum(localSamples);
     if (simdLane == 0u) {
         if (groupRays > 0u) {
-            atomic_fetch_add_explicit(&counters->passRays, groupRays, memory_order_relaxed);
+            uint oldRays =
+                atomic_fetch_add_explicit(&counters->passRaysLo, groupRays, memory_order_relaxed);
+            if (oldRays > 0xFFFFFFFFu - groupRays) {
+                atomic_fetch_add_explicit(&counters->passRaysHi, 1u, memory_order_relaxed);
+            }
         }
         if (groupSamples > 0u) {
-            atomic_fetch_add_explicit(&counters->passSamples, groupSamples, memory_order_relaxed);
+            uint oldSamples = atomic_fetch_add_explicit(&counters->passSamplesLo, groupSamples,
+                                                        memory_order_relaxed);
+            if (oldSamples > 0xFFFFFFFFu - groupSamples) {
+                atomic_fetch_add_explicit(&counters->passSamplesHi, 1u, memory_order_relaxed);
+            }
         }
     }
 }

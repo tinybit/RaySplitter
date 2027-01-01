@@ -3,6 +3,7 @@
 #include "render/render_engine.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -38,6 +39,9 @@ public:
     }
 
 private:
+    void joinCoordinatorLocked();
+
+    std::mutex m_lifecycleMutex;
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_cancelRequested{false};
     std::atomic<uint32_t> m_tilesCompleted{0};
@@ -47,6 +51,8 @@ private:
 
     mutable std::mutex m_stateMutex;
     RenderProgress m_progress{};
+    std::chrono::steady_clock::time_point m_startTime{};
+    const char* m_staticErrorMessage = nullptr; // Allocation-free OOM/fatal error literal
     std::thread m_coordinatorThread;
 };
 
