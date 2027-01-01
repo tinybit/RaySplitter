@@ -14,6 +14,8 @@
 #include "scene/texture.hpp"
 #include "scene/triangle_mesh.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <glm/glm.hpp>
 #include <memory>
@@ -78,6 +80,20 @@ struct RenderConfig {
     uint32_t denoisePasses = 3u;
 
     [[nodiscard]] static RenderConfig fromSceneSettings(const scene::RenderSettings& s) noexcept {
+        auto safeClamp = [](float v, float lo, float hi, float fallback) noexcept -> float {
+            return std::isfinite(v) ? std::clamp(v, lo, hi) : fallback;
+        };
+        auto safeNonNeg = [](float v, float fallback) noexcept -> float {
+            return (std::isfinite(v) && v >= 0.0f) ? v : fallback;
+        };
+        auto safeColor = [](const glm::vec3& c, const glm::vec3& fallback) noexcept -> glm::vec3 {
+            return glm::vec3{
+                (std::isfinite(c.r) && c.r >= 0.0f) ? c.r : fallback.r,
+                (std::isfinite(c.g) && c.g >= 0.0f) ? c.g : fallback.g,
+                (std::isfinite(c.b) && c.b >= 0.0f) ? c.b : fallback.b,
+            };
+        };
+
         RenderConfig cfg{};
         cfg.width = s.width;
         cfg.height = s.height;
@@ -86,35 +102,36 @@ struct RenderConfig {
         cfg.threadCount = s.threadCount;
         cfg.samplePattern = s.samplePattern;
         cfg.reconstructionFilter = s.reconstructionFilter;
-        cfg.filterRadius = s.filterRadius;
+        cfg.filterRadius = safeClamp(s.filterRadius, 0.5f, 3.0f, 1.5f);
         cfg.adaptiveSampling = s.adaptiveSampling;
         cfg.minAdaptiveSamples = s.minAdaptiveSamples;
-        cfg.adaptiveThreshold = s.adaptiveThreshold;
+        cfg.adaptiveThreshold = safeClamp(s.adaptiveThreshold, 1e-5f, 1.0f, 0.015f);
         cfg.showSampleHeatmap = s.showSampleHeatmap;
         cfg.enableDof = s.enableDof;
-        cfg.aperture = s.aperture;
-        cfg.focusDistance = s.focusDistance;
-        cfg.backgroundColor = s.backgroundColor;
+        cfg.aperture = safeClamp(s.aperture, 0.0f, 10.0f, 0.08f);
+        cfg.focusDistance = safeClamp(s.focusDistance, 0.05f, 1e6f, 7.5f);
+        cfg.backgroundColor = safeColor(s.backgroundColor, glm::vec3{0.08f, 0.09f, 0.11f});
         cfg.useSkyGradient = s.useSkyGradient;
-        cfg.environmentIntensity = s.environmentIntensity;
-        cfg.environmentRotationDeg = s.environmentRotationDeg;
-        cfg.ambientStrength = s.ambientStrength;
+        cfg.environmentIntensity = safeClamp(s.environmentIntensity, 0.0f, 1e4f, 1.0f);
+        cfg.environmentRotationDeg =
+            std::isfinite(s.environmentRotationDeg) ? s.environmentRotationDeg : 0.0f;
+        cfg.ambientStrength = safeClamp(s.ambientStrength, 0.0f, 10.0f, 0.12f);
         cfg.enableShadows = s.enableShadows;
         cfg.enableReflections = s.enableReflections;
         cfg.enableRefractions = s.enableRefractions;
         cfg.enableFog = s.enableFog;
-        cfg.fogDensity = s.fogDensity;
-        cfg.fogColor = s.fogColor;
-        cfg.exposure = s.exposure;
+        cfg.fogDensity = safeClamp(s.fogDensity, 0.0f, 10.0f, 0.04f);
+        cfg.fogColor = safeColor(s.fogColor, glm::vec3{0.10f, 0.12f, 0.16f});
+        cfg.exposure = (std::isfinite(s.exposure) && s.exposure > 0.0f) ? s.exposure : 1.0f;
         cfg.acesToneMap = s.acesToneMap;
         cfg.pathTracerBounces = s.pathTracerBounces;
         cfg.russianRouletteDepth = s.russianRouletteDepth;
-        cfg.fireflyClamp = s.fireflyClamp;
+        cfg.fireflyClamp = safeNonNeg(s.fireflyClamp, 4.0f);
         cfg.enableNextEventEstimation = s.enableNextEventEstimation;
         cfg.enableHdriImportanceSampling = s.enableHdriImportanceSampling;
         cfg.enableDenoise = s.enableDenoise;
-        cfg.denoiseStrength = s.denoiseStrength;
-        cfg.denoisePasses = s.denoisePasses;
+        cfg.denoiseStrength = safeClamp(s.denoiseStrength, 0.25f, 3.0f, 1.0f);
+        cfg.denoisePasses = std::clamp(s.denoisePasses, 1u, 5u);
         return cfg;
     }
 };

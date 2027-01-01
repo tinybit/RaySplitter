@@ -3,6 +3,7 @@
 #include "render/render_engine.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -51,7 +52,9 @@ private:
     struct Impl;
     std::unique_ptr<Impl> m_impl;
 
+    std::mutex m_lifecycleMutex;
     mutable std::mutex m_progressMutex;
+    std::chrono::steady_clock::time_point m_startTime{};
     RenderProgress m_progress{};
     alignas(128) std::atomic<bool> m_cancelRequested{false};
     std::atomic<bool> m_running{false};

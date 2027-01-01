@@ -66,40 +66,52 @@ std::vector<RenderEngineInfo> availableRenderEngines() {
 }
 
 core::Result<std::unique_ptr<IRenderEngine>> createRenderEngine(std::string_view engineId) {
-    if (equalsIgnoreCaseAscii(engineId, "whitted_cpu")) {
-        return core::Result<std::unique_ptr<IRenderEngine>>::ok(
-            std::make_unique<whitted::WhittedCpuEngine>());
-    }
-    if (equalsIgnoreCaseAscii(engineId, "pathtracer_cpu")) {
-        return core::Result<std::unique_ptr<IRenderEngine>>::ok(
-            std::make_unique<pathtracer::PathTracerCpuEngine>());
-    }
+    try {
+        if (equalsIgnoreCaseAscii(engineId, "whitted_cpu")) {
+            return core::Result<std::unique_ptr<IRenderEngine>>::ok(
+                std::make_unique<whitted::WhittedCpuEngine>());
+        }
+        if (equalsIgnoreCaseAscii(engineId, "pathtracer_cpu")) {
+            return core::Result<std::unique_ptr<IRenderEngine>>::ok(
+                std::make_unique<pathtracer::PathTracerCpuEngine>());
+        }
 #if defined(RS_HAS_METAL_ENGINE)
-    if (equalsIgnoreCaseAscii(engineId, "whitted_metal_gpu")) {
-        if (!whitted_metal::WhittedMetalEngine::isAvailable()) {
-            return core::Result<std::unique_ptr<IRenderEngine>>::err(
-                "Metal GPU engine requested, but no Metal device is available on this system");
+        if (equalsIgnoreCaseAscii(engineId, "whitted_metal_gpu")) {
+            if (!whitted_metal::WhittedMetalEngine::isAvailable()) {
+                return core::Result<std::unique_ptr<IRenderEngine>>::err(
+                    "Metal GPU engine requested, but no Metal device is available on this system");
+            }
+            return core::Result<std::unique_ptr<IRenderEngine>>::ok(
+                std::make_unique<whitted_metal::WhittedMetalEngine>());
         }
-        return core::Result<std::unique_ptr<IRenderEngine>>::ok(
-            std::make_unique<whitted_metal::WhittedMetalEngine>());
-    }
-    if (equalsIgnoreCaseAscii(engineId, "pathtracer_metal_gpu")) {
-        if (!pathtracer_metal::PathTracerMetalEngine::isAvailable()) {
-            return core::Result<std::unique_ptr<IRenderEngine>>::err(
-                "Metal GPU path tracer requested, but no Metal device is available on this system");
+        if (equalsIgnoreCaseAscii(engineId, "pathtracer_metal_gpu")) {
+            if (!pathtracer_metal::PathTracerMetalEngine::isAvailable()) {
+                return core::Result<std::unique_ptr<IRenderEngine>>::err(
+                    "Metal GPU path tracer requested, but no Metal device is available on this "
+                    "system");
+            }
+            return core::Result<std::unique_ptr<IRenderEngine>>::ok(
+                std::make_unique<pathtracer_metal::PathTracerMetalEngine>());
         }
-        return core::Result<std::unique_ptr<IRenderEngine>>::ok(
-            std::make_unique<pathtracer_metal::PathTracerMetalEngine>());
-    }
-    return core::Result<std::unique_ptr<IRenderEngine>>::err(
-        "Unknown render engine '" + std::string{engineId} +
-        "'. Available engines: whitted_cpu, whitted_metal_gpu, pathtracer_cpu, "
-        "pathtracer_metal_gpu");
-#else
-    return core::Result<std::unique_ptr<IRenderEngine>>::err(
-        "Unknown render engine '" + std::string{engineId} +
-        "'. Available engines: whitted_cpu, pathtracer_cpu");
 #endif
+        std::string availableList;
+        const auto engines = availableRenderEngines();
+        for (size_t i = 0; i < engines.size(); ++i) {
+            if (i > 0) {
+                availableList += ", ";
+            }
+            availableList += engines[i].id;
+        }
+        return core::Result<std::unique_ptr<IRenderEngine>>::err(
+            "Unknown render engine '" + std::string{engineId} +
+            "'. Available engines: " + availableList);
+    } catch (const std::exception& ex) {
+        return core::Result<std::unique_ptr<IRenderEngine>>::err(
+            std::string("Failed to create render engine: ") + ex.what());
+    } catch (...) {
+        return core::Result<std::unique_ptr<IRenderEngine>>::err(
+            "Unknown error creating render engine");
+    }
 }
 
 } // namespace rs::render
