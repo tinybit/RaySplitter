@@ -45,16 +45,12 @@ enum class ReconstructionFilter {
     Box,            // Classic unweighted pixel average
 };
 
-struct RenderSettings {
-    // Modern default: 4K UHD headless/CLI; GUI auto-snaps new scenes to Native Display resolution.
-    // Freeform custom dimensions supported from 16x16 up to 16K (16384x16384).
-    uint32_t width = 3840;
-    uint32_t height = 2160;
+/// Settings exclusive to the Whitted & Distributed (Cook-Porter-Carpenter 1984) ray-tracing
+/// engines. Kept separate from PathTracerSettings so switching engines preserves independent
+/// sample budgets, shading toggles, and Distributed Ray Tracing options.
+struct WhittedSettings {
     uint32_t samplesPerPixel = 16;
     uint32_t maxDepth = 5;
-    glm::vec3 backgroundColor{0.08f, 0.09f, 0.11f};
-
-    // Modern multi-sampling, reconstruction filter, adaptive AA, and thin-lens Depth of Field
     SamplePattern samplePattern = SamplePattern::R2QuasiRandom;
     ReconstructionFilter reconstructionFilter = ReconstructionFilter::Mitchell;
     float filterRadius = 1.5f;
@@ -62,28 +58,12 @@ struct RenderSettings {
     uint32_t minAdaptiveSamples = 4;
     float adaptiveThreshold = 0.015f;
     bool showSampleHeatmap = false;
-    bool enableDof = false;
-    float aperture = 0.08f;
-    float focusDistance = 7.5f;
-
-    // Shading, environment, fog, and tone-mapping controls (persisted with safe v1 defaults)
-    bool useSkyGradient = true;
-    core::TextureId environmentTextureId{}; // Optional equirectangular HDRI / environment map
-    float environmentIntensity = 1.0f;
-    float environmentRotationDeg = 0.0f;
     float ambientStrength = 0.12f;
     bool enableShadows = true;
     bool enableReflections = true;
     bool enableRefractions = true;
-    bool enableFog = false;
-    float fogDensity = 0.04f;
-    glm::vec3 fogColor{0.10f, 0.12f, 0.16f};
-    float exposure = 1.0f;
-    bool acesToneMap = true;
-    uint32_t threadCount = 0; // 0 = auto (hardware_concurrency)
 
-    // Distributed Ray Tracing (Cook-Porter-Carpenter 1984) — Whitted-only controls keeping
-    // Whitted cleanly distinct from multi-bounce Path Tracing (zero diffuse GI recursion).
+    // Distributed Ray Tracing (Cook-Porter-Carpenter 1984) extensions (zero diffuse GI recursion)
     bool enableSoftShadows = true;       // Jitter shadow rays over light radius / area / sun disk
     bool enableGlossyReflRefr = false;   // Roughness-distributed reflection & frosted glass cones
     bool enableAmbientOcclusion = false; // Short-range ray-traced contact AO (no diffuse bounces)
@@ -95,15 +75,55 @@ struct RenderSettings {
     float fogScatterStrength = 1.0f;     // [0, 10] volumetric in-scattering radiance multiplier
     uint32_t fogSteps = 24u;             // [4, 128] stratified ray-march steps per primary ray
 
-    // Epic 4 Monte Carlo PBR Path Tracer controls (optional with safe defaults for v1-v3 JSON)
-    uint32_t pathTracerBounces = 8;
+    [[nodiscard]] bool operator==(const WhittedSettings&) const noexcept = default;
+};
+
+/// Settings exclusive to the Monte Carlo PBR Path Tracer engines.
+struct PathTracerSettings {
+    uint32_t samplesPerPixel = 64;
+    SamplePattern samplePattern = SamplePattern::R2QuasiRandom;
+    uint32_t maxBounces = 8;
     uint32_t russianRouletteDepth = 3;
     float fireflyClamp = 4.0f; // Indirect-bounce radiance clamp (0 = unclamped)
+    bool enableShadows = true;
+    bool enableReflections = true;
+    bool enableRefractions = true;
     bool enableNextEventEstimation = true;
     bool enableHdriImportanceSampling = true;
     bool enableDenoise = false;
     float denoiseStrength = 1.0f; // [0.25, 2.5] edge-stopping multiplier (1.0 = balanced)
     uint32_t denoisePasses = 3u;  // [1, 5] multi-scale A-Trous bilateral iterations
+
+    [[nodiscard]] bool operator==(const PathTracerSettings&) const noexcept = default;
+};
+
+struct RenderSettings {
+    // Shared output resolution, lens DoF, world environment, distance fog, tone mapping & CPU cap
+    // (applies identically to every render engine).
+    uint32_t width = 3840;
+    uint32_t height = 2160;
+    glm::vec3 backgroundColor{0.08f, 0.09f, 0.11f};
+
+    bool enableDof = false;
+    float aperture = 0.08f;
+    float focusDistance = 7.5f;
+
+    bool useSkyGradient = true;
+    core::TextureId environmentTextureId{}; // Optional equirectangular HDRI / environment map
+    float environmentIntensity = 1.0f;
+    float environmentRotationDeg = 0.0f;
+
+    bool enableFog = false;
+    float fogDensity = 0.04f;
+    glm::vec3 fogColor{0.10f, 0.12f, 0.16f};
+
+    float exposure = 1.0f;
+    bool acesToneMap = true;
+    uint32_t threadCount = 0; // 0 = auto (hardware_concurrency)
+
+    // Modular engine-specific settings (switching engines preserves both cleanly).
+    WhittedSettings whitted{};
+    PathTracerSettings pathTracer{};
 
     [[nodiscard]] float aspectRatio() const noexcept {
         return height > 0 ? static_cast<float>(width) / static_cast<float>(height) : 16.0f / 9.0f;

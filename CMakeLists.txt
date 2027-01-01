@@ -518,6 +518,8 @@ add_library(rs_editor STATIC
     src/editor/quad_viewport.cpp
     src/editor/hierarchy_panel.cpp
     src/editor/inspector_panel.cpp
+    src/editor/whitted_settings_ui.cpp
+    src/editor/pathtracer_settings_ui.cpp
     src/editor/render_panel.cpp
     src/editor/viewport_preview.cpp
     src/editor/editor_app.cpp

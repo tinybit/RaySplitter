@@ -1,6 +1,7 @@
 #include "editor/render_panel.hpp"
 
 #include "core/log.hpp"
+#include "editor/render_settings_ui.hpp"
 #include "io/image_io.hpp"
 #include "scene/texture.hpp"
 
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <glm/gtc/type_ptr.hpp>
 #include <imgui.h>
 #include <new>
@@ -46,7 +48,6 @@ constexpr float kPropertyLabelWidth = 108.0f;
 constexpr int kMinRenderDim = 16;
 constexpr int kMaxRenderDim = 16384;
 constexpr int64_t kLiveUploadIntervalMs = 65;
-constexpr float kMaxFiniteAbsValue = 1.0e12f;
 
 struct ResolutionPreset {
     const char* label;
@@ -71,25 +72,12 @@ constexpr std::array<ResolutionPreset, 10> kResolutionPresets = {{
     return std::max(ImGui::GetFontSize() / 15.0f, 1.0f);
 }
 
-[[nodiscard]] bool isSafeFinite(float value) noexcept {
-    return std::isfinite(value) && std::abs(value) <= kMaxFiniteAbsValue;
-}
-
-[[nodiscard]] float sanitizeClampedFloat(float value, float minVal, float maxVal,
-                                         float fallback) noexcept {
-    if (!isSafeFinite(value)) {
-        const float safeFallback = isSafeFinite(fallback) ? fallback : minVal;
-        return std::clamp(safeFallback, minVal, maxVal);
-    }
-    return std::clamp(value, minVal, maxVal);
-}
-
 [[nodiscard]] glm::vec3 sanitizeColorRgb(const glm::vec3& color,
                                          const glm::vec3& fallback) noexcept {
     return glm::vec3{
-        sanitizeClampedFloat(color.r, 0.0f, 1.0f, fallback.r),
-        sanitizeClampedFloat(color.g, 0.0f, 1.0f, fallback.g),
-        sanitizeClampedFloat(color.b, 0.0f, 1.0f, fallback.b),
+        sanitizeRenderSettingFloat(color.r, 0.0f, 1.0f, fallback.r),
+        sanitizeRenderSettingFloat(color.g, 0.0f, 1.0f, fallback.g),
+        sanitizeRenderSettingFloat(color.b, 0.0f, 1.0f, fallback.b),
     };
 }
 
@@ -199,36 +187,6 @@ void restoreAndRaiseDetachedWindow(const ImGuiViewport* vp, SDL_Window* sdlWin,
     return exposure;
 }
 
-[[nodiscard]] const char* samplePatternName(scene::SamplePattern pattern) noexcept {
-    switch (pattern) {
-    case scene::SamplePattern::R2QuasiRandom:
-        return "R2 Quasi-Random";
-    case scene::SamplePattern::Stratified:
-        return "Stratified Jittered";
-    case scene::SamplePattern::UniformGrid:
-        return "Uniform Grid (MSAA)";
-    case scene::SamplePattern::Random:
-        return "Random Monte Carlo";
-    }
-    return "R2 Quasi-Random";
-}
-
-[[nodiscard]] const char* reconstructionFilterName(scene::ReconstructionFilter filter) noexcept {
-    switch (filter) {
-    case scene::ReconstructionFilter::Mitchell:
-        return "Mitchell-Netravali";
-    case scene::ReconstructionFilter::BlackmanHarris:
-        return "Blackman-Harris";
-    case scene::ReconstructionFilter::Gaussian:
-        return "Gaussian";
-    case scene::ReconstructionFilter::Tent:
-        return "Tent";
-    case scene::ReconstructionFilter::Box:
-        return "Box";
-    }
-    return "Mitchell-Netravali";
-}
-
 struct HoveredPixelInfo {
     bool valid = false;
     uint32_t x = 0;
@@ -250,31 +208,6 @@ bool drawAccentToggleButton(const char* label, bool active) {
         ImGui::PopStyleColor(3);
     }
     return clicked;
-}
-
-bool beginPropertyTable(const char* id, float labelWidth = -1.0f) {
-    constexpr ImGuiTableFlags kFlags =
-        ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoBordersInBody;
-    if (!ImGui::BeginTable(id, 2, kFlags)) {
-        return false;
-    }
-    const float resolvedLabelWidth =
-        (labelWidth > 0.0f) ? labelWidth : std::round(kPropertyLabelWidth * currentUiScale());
-    ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, resolvedLabelWidth);
-    ImGui::TableSetupColumn("Control", ImGuiTableColumnFlags_WidthStretch);
-    return true;
-}
-
-void propertyRow(const char* label, const char* tooltip = nullptr) {
-    ImGui::TableNextRow();
-    ImGui::TableSetColumnIndex(0);
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(label);
-    if (tooltip != nullptr && ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("%s", tooltip);
-    }
-    ImGui::TableSetColumnIndex(1);
-    ImGui::SetNextItemWidth(-FLT_MIN);
 }
 
 [[nodiscard]] std::string utf8FilenameFromPath(std::string_view utf8Path) {
@@ -567,6 +500,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
     bool mutated = false;
     scene::RenderSettings& rs = scene.renderSettings();
     const float uiScale = currentUiScale();
+    const float labelWidth = std::round(kPropertyLabelWidth * uiScale);
     ImGui::PushID(includeEngineSelector ? "RenderSettingsWindow" : "RenderSettingsSidebar");
 
     auto applyResolution = [&](uint32_t newW, uint32_t newH, const char* undoLabel) {
@@ -597,37 +531,12 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
         applyResolution(newW, newH, undoLabel);
     };
 
-    auto drawSamplePatternCombo = [&]() {
-        constexpr std::array<scene::SamplePattern, 4> kPatterns = {
-            scene::SamplePattern::R2QuasiRandom,
-            scene::SamplePattern::Stratified,
-            scene::SamplePattern::UniformGrid,
-            scene::SamplePattern::Random,
-        };
-        if (ImGui::BeginCombo("##SamplePattern", samplePatternName(rs.samplePattern))) {
-            for (const auto pattern : kPatterns) {
-                const bool selected = (pattern == rs.samplePattern);
-                if (ImGui::Selectable(samplePatternName(pattern), selected)) {
-                    flushPendingUndo(scene, undoStack);
-                    if (pattern != rs.samplePattern) {
-                        undoStack.pushUndoState(scene, "Change Sample Pattern");
-                        rs.samplePattern = pattern;
-                        mutated = true;
-                    }
-                }
-                if (selected) {
-                    ImGui::SetItemDefaultFocus();
-                }
-            }
-            ImGui::EndCombo();
-        }
-    };
-
     if (showHeaderTitle) {
         ImGui::TextUnformatted("Render Settings");
         ImGui::Separator();
     }
 
+    // --- 1. Engine ---
     if (includeEngineSelector) {
         if (ImGui::CollapsingHeader("Engine", ImGuiTreeNodeFlags_DefaultOpen)) {
             ImGui::SetNextItemWidth(-FLT_MIN);
@@ -641,21 +550,9 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
     }
 
     const std::string_view activeEngineId = selectedEngineId();
-    const bool isPathTracer = activeEngineId.starts_with("pathtracer_");
-    const bool isWhittedMetal = (activeEngineId == "whitted_metal_gpu");
     const bool rendering = isRendering();
 
-    // Maintain minAdaptiveSamples invariant cleanly whenever adaptive sampling is active
-    // (including when switching from Path Tracer back to Whitted with spp == 1).
-    if (!isPathTracer && rs.adaptiveSampling) {
-        const uint32_t clampedMin =
-            std::clamp(rs.minAdaptiveSamples, 2u, std::max(2u, rs.samplesPerPixel));
-        if (rs.minAdaptiveSamples != clampedMin) {
-            rs.minAdaptiveSamples = clampedMin;
-        }
-    }
-
-    // --- 1. Output & Resolution ---
+    // --- 2. Output & Resolution ---
     if (ImGui::CollapsingHeader("Output & Resolution", ImGuiTreeNodeFlags_DefaultOpen)) {
         char nativeLabel[64]{};
         std::snprintf(nativeLabel, sizeof(nativeLabel), "Native Display (%ux%u)",
@@ -753,8 +650,8 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             ImGui::TextDisabled("%s", mpBuf);
         }
 
-        if (beginPropertyTable("##ResProps")) {
-            propertyRow("Width");
+        if (beginRenderSettingsTable("##ResProps", labelWidth)) {
+            renderSettingsPropertyRow("Width");
             {
                 const uint32_t prevW = rs.width;
                 const uint32_t prevH = rs.height;
@@ -800,7 +697,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                                     });
             }
 
-            propertyRow("Height");
+            renderSettingsPropertyRow("Height");
             {
                 const uint32_t prevW = rs.width;
                 const uint32_t prevH = rs.height;
@@ -846,7 +743,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                                     });
             }
 
-            propertyRow("Lock Aspect");
+            renderSettingsPropertyRow("Lock Aspect");
             if (ImGui::Checkbox("##LockAspect", &m_lockAspect)) {
                 flushPendingUndo(scene, undoStack);
             }
@@ -859,495 +756,29 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
         ImGui::Spacing();
     }
 
-    // --- 2. Sampling & Anti-Aliasing (Whitted CPU / Metal GPU) ---
-    if (!isPathTracer && ImGui::CollapsingHeader("Sampling & Anti-Aliasing")) {
-        if (beginPropertyTable("##SamplingProps")) {
-            enum class AaMode { Off, Fixed, Adaptive };
-            const AaMode currentMode =
-                (rs.samplesPerPixel <= 1u && !rs.enableDof)
-                    ? AaMode::Off
-                    : (rs.adaptiveSampling ? AaMode::Adaptive : AaMode::Fixed);
-            auto aaModeLabel = [](AaMode mode) -> const char* {
-                switch (mode) {
-                case AaMode::Off:
-                    return "Off (1 spp)";
-                case AaMode::Fixed:
-                    return "Fixed";
-                case AaMode::Adaptive:
-                    return "Adaptive";
-                }
-                return "Adaptive";
-            };
-
-            propertyRow("AA Mode",
-                        "Off: 1 center ray/px (fastest). Fixed: every pixel shoots all N samples. "
-                        "Adaptive: stops early on smooth pixels.");
-            if (ImGui::BeginCombo("##AaMode", aaModeLabel(currentMode))) {
-                constexpr std::array<AaMode, 3> kModes = {AaMode::Off, AaMode::Fixed,
-                                                          AaMode::Adaptive};
-                for (const AaMode mode : kModes) {
-                    const bool selected = (mode == currentMode);
-                    if (ImGui::Selectable(aaModeLabel(mode), selected)) {
-                        flushPendingUndo(scene, undoStack);
-                        if (mode != currentMode) {
-                            undoStack.pushUndoState(scene, "Change Anti-Aliasing Mode");
-                            if (mode == AaMode::Off) {
-                                rs.samplesPerPixel = 1u;
-                                rs.adaptiveSampling = false;
-                                rs.enableDof = false;
-                                rs.showSampleHeatmap = false;
-                            } else if (mode == AaMode::Fixed) {
-                                if (rs.samplesPerPixel <= 1u) {
-                                    rs.samplesPerPixel = 16u;
-                                }
-                                rs.adaptiveSampling = false;
-                                rs.showSampleHeatmap = false;
-                            } else {
-                                if (rs.samplesPerPixel < 2u) {
-                                    rs.samplesPerPixel = 16u;
-                                }
-                                rs.adaptiveSampling = true;
-                                rs.minAdaptiveSamples = std::clamp(
-                                    rs.minAdaptiveSamples, 2u, std::max(2u, rs.samplesPerPixel));
-                            }
-                            mutated = true;
-                        }
-                    }
-                    if (selected) {
-                        ImGui::SetItemDefaultFocus();
-                    }
-                }
-                ImGui::EndCombo();
-            }
-
-            if (currentMode != AaMode::Off) {
-                const int maxAllowedSpp = isWhittedMetal ? 256 : 1024;
-                propertyRow(
-                    rs.adaptiveSampling ? "Max Samples" : "Samples / px",
-                    rs.adaptiveSampling
-                        ? (isWhittedMetal ? "Upper bound on samples/px for noisy edges (Metal GPU "
-                                            "Whitted supports up to 256 spp)"
-                                          : "Upper bound on samples/px for noisy edges; smooth "
-                                            "regions stop early at Min SPP")
-                        : (isWhittedMetal ? "Fixed number of samples traced for every pixel (Metal "
-                                            "GPU Whitted supports up to 256 spp)"
-                                          : "Fixed number of samples traced for EVERY pixel in the "
-                                            "image"));
-                {
-                    const uint32_t prevSpp = rs.samplesPerPixel;
-                    const uint32_t prevMinSpp = rs.minAdaptiveSamples;
-                    const int minAllowedSpp = rs.adaptiveSampling ? 2 : 1;
-                    int spp = std::clamp(static_cast<int>(rs.samplesPerPixel), minAllowedSpp,
-                                         maxAllowedSpp);
-                    const bool edited =
-                        ImGui::DragInt("##Spp", &spp, 1.0f, minAllowedSpp, maxAllowedSpp, "%d",
-                                       ImGuiSliderFlags_AlwaysClamp);
-                    bool changed = false;
-                    if (edited) {
-                        const uint32_t clampedSpp =
-                            static_cast<uint32_t>(std::clamp(spp, minAllowedSpp, maxAllowedSpp));
-                        const uint32_t nextMinSpp =
-                            rs.adaptiveSampling
-                                ? std::clamp(rs.minAdaptiveSamples, 2u, std::max(2u, clampedSpp))
-                                : rs.minAdaptiveSamples;
-                        if (clampedSpp != rs.samplesPerPixel ||
-                            nextMinSpp != rs.minAdaptiveSamples) {
-                            rs.samplesPerPixel = clampedSpp;
-                            rs.minAdaptiveSamples = nextMinSpp;
-                            changed = true;
-                            mutated = true;
-                        }
-                    }
-                    trackLazyOptionUndo(scene, changed, undoStack, "Edit Samples Per Pixel",
-                                        [prevSpp, prevMinSpp](scene::Scene& snap) {
-                                            snap.renderSettings().samplesPerPixel = prevSpp;
-                                            snap.renderSettings().minAdaptiveSamples = prevMinSpp;
-                                        });
-                }
-
-                propertyRow("Pattern");
-                drawSamplePatternCombo();
-
-                propertyRow("Filter");
-                {
-                    constexpr std::array<scene::ReconstructionFilter, 5> kFilters = {
-                        scene::ReconstructionFilter::Mitchell,
-                        scene::ReconstructionFilter::BlackmanHarris,
-                        scene::ReconstructionFilter::Gaussian,
-                        scene::ReconstructionFilter::Tent,
-                        scene::ReconstructionFilter::Box,
-                    };
-                    if (ImGui::BeginCombo("##Filter",
-                                          reconstructionFilterName(rs.reconstructionFilter))) {
-                        for (const auto filter : kFilters) {
-                            const bool selected = (filter == rs.reconstructionFilter);
-                            if (ImGui::Selectable(reconstructionFilterName(filter), selected)) {
-                                flushPendingUndo(scene, undoStack);
-                                if (filter != rs.reconstructionFilter) {
-                                    undoStack.pushUndoState(scene, "Change Reconstruction Filter");
-                                    rs.reconstructionFilter = filter;
-                                    if (filter == scene::ReconstructionFilter::Mitchell &&
-                                        rs.filterRadius < 1.0f) {
-                                        rs.filterRadius = 1.0f;
-                                    }
-                                    mutated = true;
-                                }
-                            }
-                            if (selected) {
-                                ImGui::SetItemDefaultFocus();
-                            }
-                        }
-                        ImGui::EndCombo();
-                    }
-                }
-
-                const float minFilterR =
-                    (rs.reconstructionFilter == scene::ReconstructionFilter::Mitchell) ? 1.0f
-                                                                                       : 0.5f;
-                propertyRow("Filter Radius");
-                ImGui::BeginDisabled(rs.reconstructionFilter == scene::ReconstructionFilter::Box);
-                {
-                    const float prevRadius = rs.filterRadius;
-                    float radius = sanitizeClampedFloat(rs.filterRadius, minFilterR, 3.0f, 1.5f);
-                    const bool edited =
-                        ImGui::DragFloat("##FilterRadius", &radius, 0.05f, minFilterR, 3.0f, "%.2f",
-                                         ImGuiSliderFlags_AlwaysClamp);
-                    bool changed = false;
-                    if (edited) {
-                        const float sanitized =
-                            sanitizeClampedFloat(radius, minFilterR, 3.0f, prevRadius);
-                        if (sanitized != rs.filterRadius) {
-                            rs.filterRadius = sanitized;
-                            changed = true;
-                            mutated = true;
-                        }
-                    }
-                    trackLazyOptionUndo(scene, changed, undoStack, "Edit Filter Radius",
-                                        [prevRadius](scene::Scene& snap) {
-                                            snap.renderSettings().filterRadius = prevRadius;
-                                        });
-                }
-                ImGui::EndDisabled();
-
-                if (rs.adaptiveSampling) {
-                    propertyRow("Min SPP");
-                    const int maxMinSpp = std::max(2, static_cast<int>(rs.samplesPerPixel));
-                    ImGui::BeginDisabled(rs.samplesPerPixel < 2u);
-                    {
-                        const uint32_t prevMinSpp = rs.minAdaptiveSamples;
-                        int minSpp =
-                            std::clamp(static_cast<int>(rs.minAdaptiveSamples), 2, maxMinSpp);
-                        const bool edited = ImGui::DragInt("##MinSpp", &minSpp, 1.0f, 2, maxMinSpp,
-                                                           "%d", ImGuiSliderFlags_AlwaysClamp);
-                        bool changed = false;
-                        if (edited) {
-                            const uint32_t clamped =
-                                static_cast<uint32_t>(std::clamp(minSpp, 2, maxMinSpp));
-                            if (clamped != rs.minAdaptiveSamples) {
-                                rs.minAdaptiveSamples = clamped;
-                                changed = true;
-                                mutated = true;
-                            }
-                        }
-                        trackLazyOptionUndo(scene, changed, undoStack, "Edit Adaptive Min SPP",
-                                            [prevMinSpp](scene::Scene& snap) {
-                                                snap.renderSettings().minAdaptiveSamples =
-                                                    prevMinSpp;
-                                            });
-                    }
-                    ImGui::EndDisabled();
-
-                    propertyRow("Noise Thresh.");
-                    {
-                        const float prevThresh = rs.adaptiveThreshold;
-                        float thresh =
-                            sanitizeClampedFloat(rs.adaptiveThreshold, 0.001f, 0.2f, 0.015f);
-                        const bool edited =
-                            ImGui::DragFloat("##NoiseThresh", &thresh, 0.0005f, 0.001f, 0.2f,
-                                             "%.4f", ImGuiSliderFlags_AlwaysClamp);
-                        bool changed = false;
-                        if (edited) {
-                            const float sanitized =
-                                sanitizeClampedFloat(thresh, 0.001f, 0.2f, prevThresh);
-                            if (sanitized != rs.adaptiveThreshold) {
-                                rs.adaptiveThreshold = sanitized;
-                                changed = true;
-                                mutated = true;
-                            }
-                        }
-                        trackLazyOptionUndo(
-                            scene, changed, undoStack, "Edit Adaptive Noise Threshold",
-                            [prevThresh](scene::Scene& snap) {
-                                snap.renderSettings().adaptiveThreshold = prevThresh;
-                            });
-                    }
-
-                    propertyRow(
-                        "Sample Heatmap",
-                        "Visualize per-pixel adaptive sample density (blue = low, red = max)");
-                    {
-                        bool heatmap = rs.showSampleHeatmap;
-                        if (ImGui::Checkbox("##Heatmap", &heatmap)) {
-                            flushPendingUndo(scene, undoStack);
-                            undoStack.pushUndoState(scene, heatmap ? "Enable Sample Heatmap"
-                                                                   : "Disable Sample Heatmap");
-                            rs.showSampleHeatmap = heatmap;
-                            mutated = true;
-                        }
-                    }
-                }
-            }
-
-            ImGui::EndTable();
-        }
-        ImGui::Spacing();
-    }
-
-    // --- 3. Path Tracer (Monte Carlo GI) ---
-    if (isPathTracer &&
-        ImGui::CollapsingHeader("Path Tracer (Monte Carlo GI)", ImGuiTreeNodeFlags_DefaultOpen)) {
-        const float ptLabelW =
-            std::min(std::round(156.0f * uiScale), ImGui::GetContentRegionAvail().x * 0.56f);
-        if (beginPropertyTable("##PathTracerProps", ptLabelW)) {
-            propertyRow("Samples / px",
-                        "Monte Carlo path samples per pixel (higher = cleaner GI & reflections; "
-                        "64-256 recommended for final renders)");
-            {
-                const uint32_t prevSpp = rs.samplesPerPixel;
-                const uint32_t prevMinSpp = rs.minAdaptiveSamples;
-                int spp = std::clamp(static_cast<int>(rs.samplesPerPixel), 1, 4096);
-                const bool edited = ImGui::DragInt("##PtSpp", &spp, 2.0f, 1, 4096, "%d",
-                                                   ImGuiSliderFlags_AlwaysClamp);
-                bool changed = false;
-                if (edited) {
-                    const uint32_t clampedSpp = static_cast<uint32_t>(std::clamp(spp, 1, 4096));
-                    const uint32_t nextMinSpp =
-                        std::clamp(rs.minAdaptiveSamples, 2u, std::max(2u, clampedSpp));
-                    if (clampedSpp != rs.samplesPerPixel || nextMinSpp != rs.minAdaptiveSamples) {
-                        rs.samplesPerPixel = clampedSpp;
-                        rs.minAdaptiveSamples = nextMinSpp;
-                        changed = true;
-                        mutated = true;
-                    }
-                }
-                trackLazyOptionUndo(scene, changed, undoStack, "Edit Path Tracer Samples",
-                                    [prevSpp, prevMinSpp](scene::Scene& snap) {
-                                        snap.renderSettings().samplesPerPixel = prevSpp;
-                                        snap.renderSettings().minAdaptiveSamples = prevMinSpp;
-                                    });
-            }
-
-            propertyRow("Quality Presets", "Quick sample counts for Monte Carlo Path Tracing");
-            {
-                constexpr std::array<uint32_t, 5> kPtPresets = {16u, 64u, 128u, 256u, 512u};
-                ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
-                                    ImVec2(std::round(3.0f * uiScale), std::round(2.0f * uiScale)));
-                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
-                                    ImVec2(std::round(5.0f * uiScale), std::round(2.0f * uiScale)));
-                for (size_t pi = 0; pi < kPtPresets.size(); ++pi) {
-                    if (pi > 0u) {
-                        ImGui::SameLine();
-                    }
-                    const uint32_t presetSpp = kPtPresets[pi];
-                    const bool active = (rs.samplesPerPixel == presetSpp);
-                    if (active) {
-                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.46f, 0.84f, 1.0f));
-                    }
-                    char pLabel[24]{};
-                    std::snprintf(pLabel, sizeof(pLabel), "%u##PtPreset%u",
-                                  static_cast<unsigned>(presetSpp),
-                                  static_cast<unsigned>(presetSpp));
-                    if (ImGui::Button(pLabel)) {
-                        flushPendingUndo(scene, undoStack);
-                        if (rs.samplesPerPixel != presetSpp) {
-                            undoStack.pushUndoState(scene, "Set Path Tracer Samples");
-                            rs.samplesPerPixel = presetSpp;
-                            rs.minAdaptiveSamples = std::clamp(rs.minAdaptiveSamples, 2u,
-                                                               std::max(2u, rs.samplesPerPixel));
-                            mutated = true;
-                        }
-                    }
-                    if (active) {
-                        ImGui::PopStyleColor();
-                    }
-                }
-                ImGui::PopStyleVar(2);
-            }
-
-            propertyRow("Sample Pattern");
-            drawSamplePatternCombo();
-
-            propertyRow("Denoise",
-                        "3x3 firefly despeckler + multi-scale edge-preserving A-Trous bilateral "
-                        "denoiser applied on render completion");
-            {
-                bool denoise = rs.enableDenoise;
-                if (ImGui::Checkbox("##PtDenoise", &denoise)) {
-                    flushPendingUndo(scene, undoStack);
-                    undoStack.pushUndoState(scene, denoise ? "Enable Edge-Preserving Denoise"
-                                                           : "Disable Edge-Preserving Denoise");
-                    rs.enableDenoise = denoise;
-                    mutated = true;
-                }
-            }
-
-            if (rs.enableDenoise) {
-                propertyRow("Denoise Strength",
-                            "Edge-stopping sensitivity (0.5x = subtle/crisp, 1.0x = balanced, "
-                            "2.0x = smoother)");
-                {
-                    const float prevStrength = rs.denoiseStrength;
-                    float strength = sanitizeClampedFloat(rs.denoiseStrength, 0.25f, 2.5f, 1.0f);
-                    const bool edited =
-                        ImGui::SliderFloat("##PtDenoiseStrength", &strength, 0.25f, 2.5f, "%.2fx",
-                                           ImGuiSliderFlags_AlwaysClamp);
-                    bool changed = false;
-                    if (edited) {
-                        const float sanitized =
-                            sanitizeClampedFloat(strength, 0.25f, 2.5f, prevStrength);
-                        if (sanitized != rs.denoiseStrength) {
-                            rs.denoiseStrength = sanitized;
-                            changed = true;
-                            mutated = true;
-                        }
-                    }
-                    trackLazyOptionUndo(scene, changed, undoStack, "Edit Denoise Strength",
-                                        [prevStrength](scene::Scene& snap) {
-                                            snap.renderSettings().denoiseStrength = prevStrength;
-                                        });
-                }
-
-                propertyRow("Denoise Passes",
-                            "Number of multi-scale A-Trous bilateral filter iterations (1-5)");
-                {
-                    const uint32_t prevPasses = rs.denoisePasses;
-                    int passes = std::clamp(static_cast<int>(rs.denoisePasses), 1, 5);
-                    const bool edited = ImGui::SliderInt("##PtDenoisePasses", &passes, 1, 5, "%d",
-                                                         ImGuiSliderFlags_AlwaysClamp);
-                    bool changed = false;
-                    if (edited) {
-                        const uint32_t clamped = static_cast<uint32_t>(std::clamp(passes, 1, 5));
-                        if (clamped != rs.denoisePasses) {
-                            rs.denoisePasses = clamped;
-                            changed = true;
-                            mutated = true;
-                        }
-                    }
-                    trackLazyOptionUndo(scene, changed, undoStack, "Edit Denoise Passes",
-                                        [prevPasses](scene::Scene& snap) {
-                                            snap.renderSettings().denoisePasses = prevPasses;
-                                        });
-                }
-            }
-
-            propertyRow("GI Max Bounces",
-                        "Maximum Monte Carlo path bounce depth for global illumination");
-            {
-                const uint32_t prevBounces = rs.pathTracerBounces;
-                int bounces = std::clamp(static_cast<int>(rs.pathTracerBounces), 1, 32);
-                const bool edited = ImGui::SliderInt("##PtBounces", &bounces, 1, 32, "%d",
-                                                     ImGuiSliderFlags_AlwaysClamp);
-                bool changed = false;
-                if (edited) {
-                    const uint32_t clamped = static_cast<uint32_t>(std::clamp(bounces, 1, 32));
-                    if (clamped != rs.pathTracerBounces) {
-                        rs.pathTracerBounces = clamped;
-                        changed = true;
-                        mutated = true;
-                    }
-                }
-                trackLazyOptionUndo(scene, changed, undoStack, "Edit GI Max Bounces",
-                                    [prevBounces](scene::Scene& snap) {
-                                        snap.renderSettings().pathTracerBounces = prevBounces;
-                                    });
-            }
-
-            propertyRow("Russian Roulette Depth",
-                        "Bounce depth at which unbiased Russian Roulette termination begins");
-            {
-                const uint32_t prevRr = rs.russianRouletteDepth;
-                int rrDepth = std::clamp(static_cast<int>(rs.russianRouletteDepth), 1, 16);
-                const bool edited = ImGui::SliderInt("##PtRrDepth", &rrDepth, 1, 16, "%d",
-                                                     ImGuiSliderFlags_AlwaysClamp);
-                bool changed = false;
-                if (edited) {
-                    const uint32_t clamped = static_cast<uint32_t>(std::clamp(rrDepth, 1, 16));
-                    if (clamped != rs.russianRouletteDepth) {
-                        rs.russianRouletteDepth = clamped;
-                        changed = true;
-                        mutated = true;
-                    }
-                }
-                trackLazyOptionUndo(scene, changed, undoStack, "Edit Russian Roulette Depth",
-                                    [prevRr](scene::Scene& snap) {
-                                        snap.renderSettings().russianRouletteDepth = prevRr;
-                                    });
-            }
-
-            propertyRow(
-                "Firefly Clamp",
-                "Indirect-bounce radiance clamp to suppress bright fireflies (0 = Unclamped)");
-            {
-                const float prevClamp = rs.fireflyClamp;
-                float clampVal = sanitizeClampedFloat(rs.fireflyClamp, 0.0f, 100.0f, 4.0f);
-                const char* fmt = (clampVal <= 0.0f) ? "0 = Unclamped" : "%.1f";
-                const bool edited = ImGui::DragFloat("##PtFireflyClamp", &clampVal, 0.25f, 0.0f,
-                                                     100.0f, fmt, ImGuiSliderFlags_AlwaysClamp);
-                bool changed = false;
-                if (edited) {
-                    const float sanitized = sanitizeClampedFloat(clampVal, 0.0f, 100.0f, prevClamp);
-                    if (sanitized != rs.fireflyClamp) {
-                        rs.fireflyClamp = sanitized;
-                        changed = true;
-                        mutated = true;
-                    }
-                }
-                trackLazyOptionUndo(scene, changed, undoStack, "Edit Firefly Clamp",
-                                    [prevClamp](scene::Scene& snap) {
-                                        snap.renderSettings().fireflyClamp = prevClamp;
-                                    });
-            }
-
-            ImGui::EndTable();
-        }
-
-        {
-            bool nee = rs.enableNextEventEstimation;
-            if (ImGui::Checkbox("Next-Event Estimation (MIS)", &nee)) {
-                flushPendingUndo(scene, undoStack);
-                undoStack.pushUndoState(scene, nee ? "Enable Next-Event Estimation"
-                                                   : "Disable Next-Event Estimation");
-                rs.enableNextEventEstimation = nee;
-                mutated = true;
-            }
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-                ImGui::SetTooltip("Direct light sampling combined with BSDF sampling via "
-                                  "Multiple Importance Sampling");
-            }
-        }
-
-        {
-            bool hdriIs = rs.enableHdriImportanceSampling;
-            if (ImGui::Checkbox("HDRI Importance Sampling", &hdriIs)) {
-                flushPendingUndo(scene, undoStack);
-                undoStack.pushUndoState(scene, hdriIs ? "Enable HDRI Importance Sampling"
-                                                      : "Disable HDRI Importance Sampling");
-                rs.enableHdriImportanceSampling = hdriIs;
-                mutated = true;
-            }
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
-                ImGui::SetTooltip(
-                    "2D luminance-weighted CDF sampling of equirectangular HDRI environment maps");
-            }
-        }
-
-        ImGui::Spacing();
+    // --- 3. Modular Engine Settings Dispatch ---
+    RenderSettingsUiContext uiCtx{
+        scene,
+        undoStack,
+        activeEngineId,
+        rendering,
+        uiScale,
+        [this, &scene, &undoStack]() { flushPendingUndo(scene, undoStack); },
+        [this, &scene, &undoStack](bool edited, const char* label,
+                                   std::function<void(scene::Scene&)> restorePrevFn) {
+            trackLazyOptionUndo(scene, edited, undoStack, label, std::move(restorePrevFn));
+        },
+    };
+    if (activeEngineId.starts_with("pathtracer_")) {
+        mutated |= drawPathTracerEngineSettingsUi(uiCtx);
+    } else {
+        mutated |= drawWhittedEngineSettingsUi(uiCtx);
     }
 
     // --- 4. Depth of Field ---
     if (ImGui::CollapsingHeader("Depth of Field")) {
-        if (beginPropertyTable("##DofProps")) {
-            propertyRow("Enable DoF");
+        if (beginRenderSettingsTable("##DofProps", labelWidth)) {
+            renderSettingsPropertyRow("Enable DoF");
             {
                 bool dof = rs.enableDof;
                 if (ImGui::Checkbox("##EnableDof", &dof)) {
@@ -1360,16 +791,17 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             }
 
             if (rs.enableDof) {
-                propertyRow("Aperture");
+                renderSettingsPropertyRow("Aperture");
                 {
                     const float prevAp = rs.aperture;
-                    float aperture = sanitizeClampedFloat(rs.aperture, 0.0f, 2.0f, 0.08f);
+                    float aperture = sanitizeRenderSettingFloat(rs.aperture, 0.0f, 2.0f, 0.08f);
                     const bool edited =
                         ImGui::DragFloat("##Aperture", &aperture, 0.005f, 0.0f, 2.0f, "%.3f",
                                          ImGuiSliderFlags_AlwaysClamp);
                     bool changed = false;
                     if (edited) {
-                        const float sanitized = sanitizeClampedFloat(aperture, 0.0f, 2.0f, prevAp);
+                        const float sanitized =
+                            sanitizeRenderSettingFloat(aperture, 0.0f, 2.0f, prevAp);
                         if (sanitized != rs.aperture) {
                             rs.aperture = sanitized;
                             changed = true;
@@ -1381,17 +813,18 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                         [prevAp](scene::Scene& snap) { snap.renderSettings().aperture = prevAp; });
                 }
 
-                propertyRow("Focus Dist");
+                renderSettingsPropertyRow("Focus Dist");
                 {
                     const float prevFocus = rs.focusDistance;
-                    float focusDist = sanitizeClampedFloat(rs.focusDistance, 0.1f, 200.0f, 7.5f);
+                    float focusDist =
+                        sanitizeRenderSettingFloat(rs.focusDistance, 0.1f, 200.0f, 7.5f);
                     const bool edited =
                         ImGui::DragFloat("##FocusDist", &focusDist, 0.05f, 0.1f, 200.0f, "%.2f",
                                          ImGuiSliderFlags_AlwaysClamp);
                     bool changed = false;
                     if (edited) {
                         const float sanitized =
-                            sanitizeClampedFloat(focusDist, 0.1f, 200.0f, prevFocus);
+                            sanitizeRenderSettingFloat(focusDist, 0.1f, 200.0f, prevFocus);
                         if (sanitized != rs.focusDistance) {
                             rs.focusDistance = sanitized;
                             changed = true;
@@ -1434,96 +867,11 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
         ImGui::Spacing();
     }
 
-    // --- 5. Environment & Lighting ---
-    if (ImGui::CollapsingHeader("Environment & Lighting###Ray Tracing & Lighting")) {
-        if (beginPropertyTable("##RayProps")) {
-            if (!isPathTracer) {
-                const int maxAllowedDepth = isWhittedMetal ? 12 : 32;
-                propertyRow("Max Depth", isWhittedMetal
-                                             ? "Maximum reflection/refraction bounce depth (Metal "
-                                               "GPU Whitted supports up to 12)"
-                                             : "Maximum reflection/refraction bounce depth");
-                {
-                    const uint32_t prevDepth = rs.maxDepth;
-                    int maxDepth = std::clamp(static_cast<int>(rs.maxDepth), 0, maxAllowedDepth);
-                    const bool edited =
-                        ImGui::DragInt("##MaxDepth", &maxDepth, 0.25f, 0, maxAllowedDepth, "%d",
-                                       ImGuiSliderFlags_AlwaysClamp);
-                    bool changed = false;
-                    if (edited) {
-                        const uint32_t clamped =
-                            static_cast<uint32_t>(std::clamp(maxDepth, 0, maxAllowedDepth));
-                        if (clamped != rs.maxDepth) {
-                            rs.maxDepth = clamped;
-                            changed = true;
-                            mutated = true;
-                        }
-                    }
-                    trackLazyOptionUndo(scene, changed, undoStack, "Edit Max Ray Depth",
-                                        [prevDepth](scene::Scene& snap) {
-                                            snap.renderSettings().maxDepth = prevDepth;
-                                        });
-                }
-            }
-
-            propertyRow("Shadows");
-            {
-                bool shadows = rs.enableShadows;
-                if (ImGui::Checkbox("##Shadows", &shadows)) {
-                    flushPendingUndo(scene, undoStack);
-                    undoStack.pushUndoState(scene, shadows ? "Enable Shadows" : "Disable Shadows");
-                    rs.enableShadows = shadows;
-                    mutated = true;
-                }
-            }
-
-            propertyRow("Reflections");
-            {
-                bool reflections = rs.enableReflections;
-                if (ImGui::Checkbox("##Reflections", &reflections)) {
-                    flushPendingUndo(scene, undoStack);
-                    undoStack.pushUndoState(scene, reflections ? "Enable Reflections"
-                                                               : "Disable Reflections");
-                    rs.enableReflections = reflections;
-                    mutated = true;
-                }
-            }
-
-            propertyRow("Refractions");
-            {
-                bool refractions = rs.enableRefractions;
-                if (ImGui::Checkbox("##Refractions", &refractions)) {
-                    flushPendingUndo(scene, undoStack);
-                    undoStack.pushUndoState(scene, refractions ? "Enable Refractions"
-                                                               : "Disable Refractions");
-                    rs.enableRefractions = refractions;
-                    mutated = true;
-                }
-            }
-
-            propertyRow("Ambient");
-            {
-                const float prevAmb = rs.ambientStrength;
-                float ambient = sanitizeClampedFloat(rs.ambientStrength, 0.0f, 1.0f, 0.12f);
-                const bool edited = ImGui::SliderFloat("##Ambient", &ambient, 0.0f, 1.0f, "%.2f",
-                                                       ImGuiSliderFlags_AlwaysClamp);
-                bool changed = false;
-                if (edited) {
-                    const float sanitized = sanitizeClampedFloat(ambient, 0.0f, 1.0f, prevAmb);
-                    if (sanitized != rs.ambientStrength) {
-                        rs.ambientStrength = sanitized;
-                        changed = true;
-                        mutated = true;
-                    }
-                }
-                trackLazyOptionUndo(scene, changed, undoStack, "Edit Ambient Strength",
-                                    [prevAmb](scene::Scene& snap) {
-                                        snap.renderSettings().ambientStrength = prevAmb;
-                                    });
-            }
-
-            propertyRow("Env Map (HDRI)",
-                        "Equirectangular HDRI or LDR environment map (.hdr, .png, .jpg)");
+    // --- 5. World Environment ---
+    if (ImGui::CollapsingHeader("World Environment")) {
+        if (beginRenderSettingsTable("##WorldEnvProps", labelWidth)) {
+            renderSettingsPropertyRow(
+                "Env Map (HDRI)", "Equirectangular HDRI or LDR environment map (.hdr, .png, .jpg)");
             {
                 const auto envTex = scene.findTexture(rs.environmentTextureId);
                 if (envTex != nullptr) {
@@ -1576,18 +924,19 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             }
 
             if (rs.environmentTextureId.valid()) {
-                propertyRow("Env Intensity", "Brightness multiplier for the environment map");
+                renderSettingsPropertyRow("Env Intensity",
+                                          "Brightness multiplier for the environment map");
                 {
                     const float prevIntensity = rs.environmentIntensity;
                     float intensity =
-                        sanitizeClampedFloat(rs.environmentIntensity, 0.05f, 10.0f, 1.0f);
+                        sanitizeRenderSettingFloat(rs.environmentIntensity, 0.05f, 10.0f, 1.0f);
                     const bool edited =
                         ImGui::DragFloat("##EnvIntensity", &intensity, 0.02f, 0.05f, 10.0f, "%.2f",
                                          ImGuiSliderFlags_AlwaysClamp);
                     bool changed = false;
                     if (edited) {
                         const float sanitized =
-                            sanitizeClampedFloat(intensity, 0.05f, 10.0f, prevIntensity);
+                            sanitizeRenderSettingFloat(intensity, 0.05f, 10.0f, prevIntensity);
                         if (sanitized != rs.environmentIntensity) {
                             rs.environmentIntensity = sanitized;
                             changed = true;
@@ -1601,18 +950,19 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                                         });
                 }
 
-                propertyRow("Env Rotation",
-                            "Horizontal yaw rotation of the environment map in degrees");
+                renderSettingsPropertyRow(
+                    "Env Rotation", "Horizontal yaw rotation of the environment map in degrees");
                 {
                     const float prevRot = rs.environmentRotationDeg;
-                    float rot =
-                        sanitizeClampedFloat(rs.environmentRotationDeg, -180.0f, 180.0f, 0.0f);
+                    float rot = sanitizeRenderSettingFloat(rs.environmentRotationDeg, -180.0f,
+                                                           180.0f, 0.0f);
                     const bool edited =
                         ImGui::SliderFloat("##EnvRotation", &rot, -180.0f, 180.0f, "%.1f deg",
                                            ImGuiSliderFlags_AlwaysClamp);
                     bool changed = false;
                     if (edited) {
-                        const float sanitized = sanitizeClampedFloat(rot, -180.0f, 180.0f, prevRot);
+                        const float sanitized =
+                            sanitizeRenderSettingFloat(rot, -180.0f, 180.0f, prevRot);
                         if (sanitized != rs.environmentRotationDeg) {
                             rs.environmentRotationDeg = sanitized;
                             changed = true;
@@ -1626,7 +976,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                 }
             }
 
-            propertyRow("Sky Gradient");
+            renderSettingsPropertyRow("Sky Gradient");
             {
                 bool sky = rs.useSkyGradient;
                 if (ImGui::Checkbox("##SkyGradient", &sky)) {
@@ -1638,7 +988,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                 }
             }
 
-            propertyRow("Background");
+            renderSettingsPropertyRow("Background");
             {
                 const glm::vec3 prevBg = rs.backgroundColor;
                 glm::vec3 bg = sanitizeColorRgb(rs.backgroundColor, glm::vec3{0.08f, 0.09f, 0.11f});
@@ -1660,210 +1010,13 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
 
             ImGui::EndTable();
         }
-
-        if (!isPathTracer) {
-            ImGui::Spacing();
-            ImGui::SeparatorText("Distributed Ray Tracing (1984)");
-            ImGui::BeginDisabled(rendering);
-
-            const bool isClassicPreset = !rs.enableSoftShadows && !rs.enableGlossyReflRefr &&
-                                         !rs.enableAmbientOcclusion && !rs.enableVolumetricFog;
-            const bool isDistributedPreset =
-                rs.enableSoftShadows && rs.enableGlossyReflRefr && rs.enableAmbientOcclusion;
-            const float btnSpacing = ImGui::GetStyle().ItemSpacing.x;
-            const float halfWidth =
-                std::max(1.0f, (ImGui::GetContentRegionAvail().x - btnSpacing) * 0.5f);
-
-            auto drawPresetButton = [](const char* label, bool active, float width) -> bool {
-                if (active) {
-                    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.82f, 1.0f));
-                    ImGui::PushStyleColor(ImGuiCol_ButtonHovered,
-                                          ImVec4(0.28f, 0.54f, 0.90f, 1.0f));
-                    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.40f, 0.74f, 1.0f));
-                }
-                const bool clicked = ImGui::Button(label, ImVec2(width, 0.0f));
-                if (active) {
-                    ImGui::PopStyleColor(3);
-                }
-                return clicked;
-            };
-
-            if (drawPresetButton("Classic (1979)", isClassicPreset, halfWidth)) {
-                flushPendingUndo(scene, undoStack);
-                if (rs.enableSoftShadows || rs.enableGlossyReflRefr || rs.enableAmbientOcclusion ||
-                    rs.enableVolumetricFog) {
-                    undoStack.pushUndoState(scene, "Apply Classic (1979) Whitted Preset");
-                    rs.enableSoftShadows = false;
-                    rs.enableGlossyReflRefr = false;
-                    rs.enableAmbientOcclusion = false;
-                    rs.enableVolumetricFog = false;
-                    mutated = true;
-                }
-            }
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled |
-                                     ImGuiHoveredFlags_DelayShort)) {
-                ImGui::SetTooltip("Pure deterministic Turner Whitted (1979) mode: crisp hard "
-                                  "shadows, mirror reflections, and clear glass.");
-            }
-
-            ImGui::SameLine();
-            if (drawPresetButton("Distributed (1984)", isDistributedPreset, halfWidth)) {
-                flushPendingUndo(scene, undoStack);
-                if (!rs.enableSoftShadows || !rs.enableGlossyReflRefr ||
-                    !rs.enableAmbientOcclusion) {
-                    undoStack.pushUndoState(scene, "Apply Distributed (1984) Whitted Preset");
-                    rs.enableSoftShadows = true;
-                    rs.enableGlossyReflRefr = true;
-                    rs.enableAmbientOcclusion = true;
-                    mutated = true;
-                }
-            }
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled |
-                                     ImGuiHoveredFlags_DelayShort)) {
-                ImGui::SetTooltip("Cook-Porter-Carpenter (1984) distributed ray tracing: soft "
-                                  "shadows, glossy reflections/frosted glass, and RTAO.");
-            }
-
-            ImGui::Spacing();
-
-            {
-                bool softShadows = rs.enableSoftShadows;
-                if (ImGui::Checkbox("Soft Shadows (Umbra / Penumbra)", &softShadows)) {
-                    flushPendingUndo(scene, undoStack);
-                    undoStack.pushUndoState(scene, softShadows ? "Enable Soft Shadows"
-                                                               : "Disable Soft Shadows");
-                    rs.enableSoftShadows = softShadows;
-                    mutated = true;
-                }
-                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled |
-                                         ImGuiHoveredFlags_DelayShort)) {
-                    ImGui::SetTooltip(
-                        "Jitter shadow rays over light radius, area softbox, or sun disk (Cook "
-                        "1984). Uses crisp hard shadows when off or spp = 1.");
-                }
-            }
-
-            {
-                bool glossy = rs.enableGlossyReflRefr;
-                if (ImGui::Checkbox("Glossy Reflections & Frosted Glass", &glossy)) {
-                    flushPendingUndo(scene, undoStack);
-                    undoStack.pushUndoState(scene, glossy ? "Enable Glossy Reflections & Glass"
-                                                          : "Disable Glossy Reflections & Glass");
-                    rs.enableGlossyReflRefr = glossy;
-                    mutated = true;
-                }
-                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled |
-                                         ImGuiHoveredFlags_DelayShort)) {
-                    ImGui::SetTooltip(
-                        "Perturb reflection and refraction rays by material roughness without "
-                        "diffuse GI bounces.");
-                }
-            }
-
-            {
-                bool ao = rs.enableAmbientOcclusion;
-                if (ImGui::Checkbox("Ambient Occlusion (RTAO)", &ao)) {
-                    flushPendingUndo(scene, undoStack);
-                    undoStack.pushUndoState(scene, ao ? "Enable Ambient Occlusion"
-                                                      : "Disable Ambient Occlusion");
-                    rs.enableAmbientOcclusion = ao;
-                    mutated = true;
-                }
-                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled |
-                                         ImGuiHoveredFlags_DelayShort)) {
-                    ImGui::SetTooltip(
-                        "Local short-range hemisphere contact shadows (no multi-bounce GI).");
-                }
-            }
-
-            if (rs.enableAmbientOcclusion) {
-                const float indentPx = std::round(14.0f * uiScale);
-                ImGui::Indent(indentPx);
-                if (beginPropertyTable("##WhittedAoProps")) {
-                    propertyRow("AO Radius", "Hemisphere occlusion search distance in meters");
-                    {
-                        const float prevRadius = rs.aoRadius;
-                        float radius = sanitizeClampedFloat(rs.aoRadius, 0.05f, 50.0f, 1.5f);
-                        const bool edited =
-                            ImGui::DragFloat("##AoRadius", &radius, 0.05f, 0.05f, 50.0f, "%.2f m",
-                                             ImGuiSliderFlags_AlwaysClamp);
-                        bool changed = false;
-                        if (edited) {
-                            const float sanitized =
-                                sanitizeClampedFloat(radius, 0.05f, 50.0f, prevRadius);
-                            if (sanitized != rs.aoRadius) {
-                                rs.aoRadius = sanitized;
-                                changed = true;
-                                mutated = true;
-                            }
-                        }
-                        trackLazyOptionUndo(scene, changed, undoStack, "Edit AO Radius",
-                                            [prevRadius](scene::Scene& snap) {
-                                                snap.renderSettings().aoRadius = prevRadius;
-                                            });
-                    }
-
-                    propertyRow("AO Strength",
-                                "Ambient occlusion darkening weight (0 = none, 1 = full)");
-                    {
-                        const float prevStrength = rs.aoStrength;
-                        float strength = sanitizeClampedFloat(rs.aoStrength, 0.0f, 1.0f, 0.65f);
-                        const bool edited =
-                            ImGui::SliderFloat("##AoStrength", &strength, 0.0f, 1.0f, "%.2f",
-                                               ImGuiSliderFlags_AlwaysClamp);
-                        bool changed = false;
-                        if (edited) {
-                            const float sanitized =
-                                sanitizeClampedFloat(strength, 0.0f, 1.0f, prevStrength);
-                            if (sanitized != rs.aoStrength) {
-                                rs.aoStrength = sanitized;
-                                changed = true;
-                                mutated = true;
-                            }
-                        }
-                        trackLazyOptionUndo(scene, changed, undoStack, "Edit AO Strength",
-                                            [prevStrength](scene::Scene& snap) {
-                                                snap.renderSettings().aoStrength = prevStrength;
-                                            });
-                    }
-
-                    propertyRow("AO Samples",
-                                "Number of cosine-weighted hemisphere AO rays per primary hit");
-                    {
-                        const uint32_t prevSamples = rs.aoSamples;
-                        int samples = std::clamp(static_cast<int>(rs.aoSamples), 1, 16);
-                        const bool edited = ImGui::SliderInt("##AoSamples", &samples, 1, 16, "%d",
-                                                             ImGuiSliderFlags_AlwaysClamp);
-                        bool changed = false;
-                        if (edited) {
-                            const uint32_t clamped =
-                                static_cast<uint32_t>(std::clamp(samples, 1, 16));
-                            if (clamped != rs.aoSamples) {
-                                rs.aoSamples = clamped;
-                                changed = true;
-                                mutated = true;
-                            }
-                        }
-                        trackLazyOptionUndo(scene, changed, undoStack, "Edit AO Samples",
-                                            [prevSamples](scene::Scene& snap) {
-                                                snap.renderSettings().aoSamples = prevSamples;
-                                            });
-                    }
-
-                    ImGui::EndTable();
-                }
-                ImGui::Unindent(indentPx);
-            }
-
-            ImGui::EndDisabled();
-        }
         ImGui::Spacing();
     }
 
     // --- 6. Atmosphere ---
     if (ImGui::CollapsingHeader("Atmosphere")) {
-        if (beginPropertyTable("##AtmoProps")) {
-            propertyRow("Distance Fog");
+        if (beginRenderSettingsTable("##AtmoProps", labelWidth)) {
+            renderSettingsPropertyRow("Distance Fog");
             {
                 bool fog = rs.enableFog;
                 if (ImGui::Checkbox("##DistanceFog", &fog)) {
@@ -1876,15 +1029,16 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
             }
 
             ImGui::BeginDisabled(!rs.enableFog);
-            propertyRow("Fog Density");
+            renderSettingsPropertyRow("Fog Density");
             {
                 const float prevDensity = rs.fogDensity;
-                float density = sanitizeClampedFloat(rs.fogDensity, 0.0f, 2.0f, 0.04f);
+                float density = sanitizeRenderSettingFloat(rs.fogDensity, 0.0f, 2.0f, 0.04f);
                 const bool edited = ImGui::DragFloat("##FogDensity", &density, 0.005f, 0.0f, 2.0f,
                                                      "%.3f", ImGuiSliderFlags_AlwaysClamp);
                 bool changed = false;
                 if (edited) {
-                    const float sanitized = sanitizeClampedFloat(density, 0.0f, 2.0f, prevDensity);
+                    const float sanitized =
+                        sanitizeRenderSettingFloat(density, 0.0f, 2.0f, prevDensity);
                     if (sanitized != rs.fogDensity) {
                         rs.fogDensity = sanitized;
                         changed = true;
@@ -1897,7 +1051,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                                     });
             }
 
-            propertyRow("Fog Color");
+            renderSettingsPropertyRow("Fog Color");
             {
                 const glm::vec3 prevFogColor = rs.fogColor;
                 glm::vec3 fogColor = sanitizeColorRgb(rs.fogColor, glm::vec3{0.10f, 0.12f, 0.16f});
@@ -1920,127 +1074,22 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
 
             ImGui::EndTable();
         }
-
-        if (!isPathTracer && rs.enableFog) {
-            ImGui::BeginDisabled(rendering);
-            ImGui::Spacing();
-            {
-                bool volFog = rs.enableVolumetricFog;
-                if (ImGui::Checkbox("Volumetric God-Rays", &volFog)) {
-                    flushPendingUndo(scene, undoStack);
-                    undoStack.pushUndoState(scene, volFog ? "Enable Volumetric God-Rays"
-                                                          : "Disable Volumetric God-Rays");
-                    rs.enableVolumetricFog = volFog;
-                    mutated = true;
-                }
-                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled |
-                                         ImGuiHoveredFlags_DelayShort)) {
-                    ImGui::SetTooltip(
-                        "Single-scattering primary-ray march through fog for dramatic light "
-                        "shafts.");
-                }
-            }
-
-            if (rs.enableVolumetricFog) {
-                const float indentPx = std::round(14.0f * uiScale);
-                const float volLabelW = std::round(118.0f * uiScale);
-                ImGui::Indent(indentPx);
-                if (beginPropertyTable("##VolumetricFogProps", volLabelW)) {
-                    propertyRow("Anisotropy (g)",
-                                "Henyey-Greenstein phase asymmetry (-0.9 back-scatter, 0 "
-                                "isotropic, +0.9 forward-scatter)");
-                    {
-                        const float prevAniso = rs.fogAnisotropy;
-                        float aniso = sanitizeClampedFloat(rs.fogAnisotropy, -0.90f, 0.90f, 0.55f);
-                        const bool edited =
-                            ImGui::SliderFloat("##FogAnisotropy", &aniso, -0.90f, 0.90f, "%.2f",
-                                               ImGuiSliderFlags_AlwaysClamp);
-                        bool changed = false;
-                        if (edited) {
-                            const float sanitized =
-                                sanitizeClampedFloat(aniso, -0.90f, 0.90f, prevAniso);
-                            if (sanitized != rs.fogAnisotropy) {
-                                rs.fogAnisotropy = sanitized;
-                                changed = true;
-                                mutated = true;
-                            }
-                        }
-                        trackLazyOptionUndo(scene, changed, undoStack, "Edit Fog Anisotropy",
-                                            [prevAniso](scene::Scene& snap) {
-                                                snap.renderSettings().fogAnisotropy = prevAniso;
-                                            });
-                    }
-
-                    propertyRow("Scatter Strength",
-                                "Volumetric single-scattering light shaft intensity multiplier");
-                    {
-                        const float prevScatter = rs.fogScatterStrength;
-                        float scatter =
-                            sanitizeClampedFloat(rs.fogScatterStrength, 0.0f, 5.0f, 1.0f);
-                        const bool edited =
-                            ImGui::SliderFloat("##FogScatterStrength", &scatter, 0.0f, 5.0f, "%.2f",
-                                               ImGuiSliderFlags_AlwaysClamp);
-                        bool changed = false;
-                        if (edited) {
-                            const float sanitized =
-                                sanitizeClampedFloat(scatter, 0.0f, 5.0f, prevScatter);
-                            if (sanitized != rs.fogScatterStrength) {
-                                rs.fogScatterStrength = sanitized;
-                                changed = true;
-                                mutated = true;
-                            }
-                        }
-                        trackLazyOptionUndo(scene, changed, undoStack, "Edit Fog Scatter Strength",
-                                            [prevScatter](scene::Scene& snap) {
-                                                snap.renderSettings().fogScatterStrength =
-                                                    prevScatter;
-                                            });
-                    }
-
-                    propertyRow("March Steps",
-                                "Number of stratified ray-march steps per primary ray (4-128)");
-                    {
-                        const uint32_t prevSteps = rs.fogSteps;
-                        int steps = std::clamp(static_cast<int>(rs.fogSteps), 4, 128);
-                        const bool edited = ImGui::SliderInt("##FogSteps", &steps, 4, 128, "%d",
-                                                             ImGuiSliderFlags_AlwaysClamp);
-                        bool changed = false;
-                        if (edited) {
-                            const uint32_t clamped =
-                                static_cast<uint32_t>(std::clamp(steps, 4, 128));
-                            if (clamped != rs.fogSteps) {
-                                rs.fogSteps = clamped;
-                                changed = true;
-                                mutated = true;
-                            }
-                        }
-                        trackLazyOptionUndo(scene, changed, undoStack, "Edit Fog March Steps",
-                                            [prevSteps](scene::Scene& snap) {
-                                                snap.renderSettings().fogSteps = prevSteps;
-                                            });
-                    }
-
-                    ImGui::EndTable();
-                }
-                ImGui::Unindent(indentPx);
-            }
-            ImGui::EndDisabled();
-        }
         ImGui::Spacing();
     }
 
     // --- 7. Tone Mapping & Compute ---
     if (ImGui::CollapsingHeader("Tone Mapping & Compute")) {
-        if (beginPropertyTable("##OutputProps")) {
-            propertyRow("Exposure");
+        if (beginRenderSettingsTable("##OutputProps", labelWidth)) {
+            renderSettingsPropertyRow("Exposure");
             {
                 const float prevExp = rs.exposure;
-                float exposure = sanitizeClampedFloat(rs.exposure, 0.05f, 10.0f, 1.0f);
+                float exposure = sanitizeRenderSettingFloat(rs.exposure, 0.05f, 10.0f, 1.0f);
                 const bool edited = ImGui::DragFloat("##Exposure", &exposure, 0.02f, 0.05f, 10.0f,
                                                      "%.2f", ImGuiSliderFlags_AlwaysClamp);
                 bool changed = false;
                 if (edited) {
-                    const float sanitized = sanitizeClampedFloat(exposure, 0.05f, 10.0f, prevExp);
+                    const float sanitized =
+                        sanitizeRenderSettingFloat(exposure, 0.05f, 10.0f, prevExp);
                     if (sanitized != rs.exposure) {
                         rs.exposure = sanitized;
                         changed = true;
@@ -2052,7 +1101,7 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
                     [prevExp](scene::Scene& snap) { snap.renderSettings().exposure = prevExp; });
             }
 
-            propertyRow("ACES Filmic");
+            renderSettingsPropertyRow("ACES Filmic");
             {
                 bool aces = rs.acesToneMap;
                 if (ImGui::Checkbox("##AcesToneMap", &aces)) {
@@ -2066,15 +1115,9 @@ bool RenderPanel::drawRenderSettingsContent(scene::Scene& scene, const scene::Se
 
             const bool isGpuEngine =
                 (activeEngineId == "whitted_metal_gpu" || activeEngineId == "pathtracer_metal_gpu");
-            propertyRow("Threads",
-                        isGpuEngine
-                            ? "Compute threadgroups are scheduled automatically on Metal GPU"
-                            : "Number of CPU worker threads (0 = all available cores)");
-            if (isGpuEngine) {
-                ImGui::BeginDisabled();
-                ImGui::TextUnformatted("GPU Auto (Metal Compute)");
-                ImGui::EndDisabled();
-            } else {
+            if (!isGpuEngine) {
+                renderSettingsPropertyRow("Threads",
+                                          "Number of CPU worker threads (0 = all available cores)");
                 const uint32_t prevThreads = rs.threadCount;
                 int threads = std::clamp(static_cast<int>(rs.threadCount), 0, 256);
                 const char* fmt = (threads == 0) ? "0 (Auto)" : "%d";
@@ -2204,7 +1247,7 @@ void RenderPanel::startRender(const scene::Scene& scene) {
     try {
         auto snapshot = render::SceneSnapshot::buildFromScene(scene);
         const render::RenderConfig config =
-            render::RenderConfig::fromSceneSettings(scene.renderSettings());
+            render::RenderConfig::fromSceneSettings(scene.renderSettings(), selectedEngineId());
 
         const auto startResult = m_engine->startRender(std::move(snapshot), config, m_framebuffer);
         if (startResult.isErr()) {

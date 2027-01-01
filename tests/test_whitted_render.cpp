@@ -2293,7 +2293,7 @@ TEST_CASE("WhittedMetalEngine matches WhittedCpuEngine on triangle meshes, BLAS,
     REQUIRE(snapshot->textures.size() == 3u);
     REQUIRE(snapshot->environmentTexIndex >= 0);
 
-    RenderConfig cfg = RenderConfig::fromSceneSettings(scene.renderSettings());
+    RenderConfig cfg = RenderConfig::fromSceneSettings(scene.renderSettings(), "whitted_cpu");
     cfg.width = 160;
     cfg.height = 100;
     cfg.samplesPerPixel = 4;
@@ -2612,11 +2612,11 @@ TEST_CASE("Audit Wave 3: SceneSnapshot HDRI CDF/NaN guards, Box-room interior li
         scene.materials().back().shininess = kNan;
         scene.materials().back().ior = kNan;
         scene.renderSettings().focusDistance = kNan;
-        scene.renderSettings().ambientStrength = kNan;
+        scene.renderSettings().whitted.ambientStrength = kNan;
         scene.renderCamera().orthoNear = kNan;
 
         const auto snap = SceneSnapshot::buildFromScene(scene);
-        RenderConfig cfg = RenderConfig::fromSceneSettings(scene.renderSettings());
+        RenderConfig cfg = RenderConfig::fromSceneSettings(scene.renderSettings(), "whitted_cpu");
         cfg.width = 32;
         cfg.height = 32;
         cfg.samplesPerPixel = 0; // C3-031: clamped to 1 on both CPU and Metal
@@ -2734,7 +2734,8 @@ TEST_CASE(
     {
         const Scene defaultScene = Scene::createDefaultScene();
         const auto snap = SceneSnapshot::buildFromScene(defaultScene);
-        RenderConfig cfg = RenderConfig::fromSceneSettings(defaultScene.renderSettings());
+        RenderConfig cfg =
+            RenderConfig::fromSceneSettings(defaultScene.renderSettings(), "whitted_cpu");
         cfg.width = 64;
         cfg.height = 40;
         cfg.samplesPerPixel = 8;

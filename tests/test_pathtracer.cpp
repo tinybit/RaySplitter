@@ -946,7 +946,7 @@ TEST_CASE("PathTracerMetalEngine matches PathTracerCpuEngine on GI, PBR material
 
     const auto snapshot = SceneSnapshot::buildFromScene(scene);
 
-    RenderConfig cfg = RenderConfig::fromSceneSettings(scene.renderSettings());
+    RenderConfig cfg = RenderConfig::fromSceneSettings(scene.renderSettings(), "pathtracer_cpu");
     cfg.width = 96;
     cfg.height = 64;
     cfg.samplesPerPixel = 64;
@@ -1587,7 +1587,7 @@ TEST_CASE("PathTracerMetalEngine Hardware RT instanced meshes (positive & negati
     const auto snapshot = SceneSnapshot::buildFromScene(scene);
     REQUIRE(snapshot != nullptr);
 
-    RenderConfig cfg = RenderConfig::fromSceneSettings(scene.renderSettings());
+    RenderConfig cfg = RenderConfig::fromSceneSettings(scene.renderSettings(), "pathtracer_cpu");
     cfg.width = 96u;
     cfg.height = 64u;
     cfg.samplesPerPixel = 32u;
