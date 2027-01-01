@@ -13,6 +13,10 @@ namespace rs::editor {
 namespace {
 
 // Static storage keeps filter strings valid across asynchronous OS dialog execution.
+// NOTE: Save dialog filter arrays deliberately OMIT {"All Files", "*"} (C7-003), because SDL3's
+// macOS NSSavePanel disables `allowedContentTypes` whenever any filter contains "*", preventing
+// macOS from auto-appending extensions and checking native overwrite confirmation on the final
+// suffixed filename.
 constexpr SDL_DialogFileFilter kOpenFilters[] = {
     {"RaySplitter Projects & Models (*.raysplitter, *.json, *.obj, *.gltf, *.glb)",
      "raysplitter;json;obj;gltf;glb"},
@@ -26,19 +30,16 @@ constexpr int kOpenFilterCount = static_cast<int>(std::size(kOpenFilters));
 constexpr SDL_DialogFileFilter kSceneFilters[] = {
     {"RaySplitter Project (*.raysplitter)", "raysplitter"},
     {"Legacy Scene JSON (*.scene.json)", "json"},
-    {"All Files", "*"},
 };
 constexpr int kSceneFilterCount = static_cast<int>(std::size(kSceneFilters));
 
 constexpr SDL_DialogFileFilter kPngFilters[] = {
-    {"PNG Image", "png"},
-    {"All Files", "*"},
+    {"PNG Image (*.png)", "png"},
 };
 constexpr int kPngFilterCount = static_cast<int>(std::size(kPngFilters));
 
 constexpr SDL_DialogFileFilter kGlbFilters[] = {
     {"glTF 2.0 Binary (*.glb)", "glb"},
-    {"All Files", "*"},
 };
 constexpr int kGlbFilterCount = static_cast<int>(std::size(kGlbFilters));
 
@@ -118,106 +119,142 @@ constexpr int kEnvironmentFilterCount = static_cast<int>(std::size(kEnvironmentF
 
 FileDialogs::FileDialogs() : m_state(std::make_shared<SharedState>()) {}
 
-void FileDialogs::requestOpenScene(SDL_Window* window, const std::filesystem::path& defaultDir) {
+bool FileDialogs::tryBeginDialog() noexcept {
+    if (!m_state) {
+        return false;
+    }
+    uint32_t expected = 0u;
+    return m_state->inFlightCount.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel);
+}
+
+bool FileDialogs::requestOpenScene(SDL_Window* window, const std::filesystem::path& defaultDir,
+                                   uint64_t documentGeneration) {
+    if (!tryBeginDialog()) {
+        return false;
+    }
     auto ctx = std::make_unique<CallbackContext>();
     ctx->state = m_state;
     ctx->action = FileDialogAction::OpenScene;
+    ctx->documentGeneration = documentGeneration;
 
     const std::string defaultLocation = formatDefaultDirectory(defaultDir);
     const char* defaultLocationPtr = defaultLocation.empty() ? nullptr : defaultLocation.c_str();
 
-    // Ownership transfers to onDialogComplete, which always reclaims CallbackContext via
-    // unique_ptr.
     SDL_ShowOpenFileDialog(&FileDialogs::onDialogComplete, ctx.release(), window, kOpenFilters,
                            kOpenFilterCount, defaultLocationPtr, false);
+    return true;
 }
 
-void FileDialogs::requestSaveScene(SDL_Window* window, const std::filesystem::path& defaultPath) {
+bool FileDialogs::requestSaveScene(SDL_Window* window, const std::filesystem::path& defaultPath,
+                                   uint64_t documentGeneration) {
+    if (!tryBeginDialog()) {
+        return false;
+    }
     auto ctx = std::make_unique<CallbackContext>();
     ctx->state = m_state;
     ctx->action = FileDialogAction::SaveScene;
+    ctx->documentGeneration = documentGeneration;
 
     const std::string defaultLocation = pathToUtf8(defaultPath);
     const char* defaultLocationPtr = defaultLocation.empty() ? nullptr : defaultLocation.c_str();
 
-    // Ownership transfers to onDialogComplete, which always reclaims CallbackContext via
-    // unique_ptr.
     SDL_ShowSaveFileDialog(&FileDialogs::onDialogComplete, ctx.release(), window, kSceneFilters,
                            kSceneFilterCount, defaultLocationPtr);
+    return true;
 }
 
-void FileDialogs::requestSavePng(SDL_Window* window, const std::filesystem::path& defaultPath) {
+bool FileDialogs::requestSavePng(SDL_Window* window, const std::filesystem::path& defaultPath,
+                                 uint64_t documentGeneration) {
+    if (!tryBeginDialog()) {
+        return false;
+    }
     auto ctx = std::make_unique<CallbackContext>();
     ctx->state = m_state;
     ctx->action = FileDialogAction::SavePng;
+    ctx->documentGeneration = documentGeneration;
 
     const std::string defaultLocation = pathToUtf8(defaultPath);
     const char* defaultLocationPtr = defaultLocation.empty() ? nullptr : defaultLocation.c_str();
 
-    // Ownership transfers to onDialogComplete, which always reclaims CallbackContext via
-    // unique_ptr.
     SDL_ShowSaveFileDialog(&FileDialogs::onDialogComplete, ctx.release(), window, kPngFilters,
                            kPngFilterCount, defaultLocationPtr);
+    return true;
 }
 
-void FileDialogs::requestExportGlb(SDL_Window* window, const std::filesystem::path& defaultPath) {
+bool FileDialogs::requestExportGlb(SDL_Window* window, const std::filesystem::path& defaultPath,
+                                   uint64_t documentGeneration) {
+    if (!tryBeginDialog()) {
+        return false;
+    }
     auto ctx = std::make_unique<CallbackContext>();
     ctx->state = m_state;
     ctx->action = FileDialogAction::ExportGlb;
+    ctx->documentGeneration = documentGeneration;
 
     const std::string defaultLocation = pathToUtf8(defaultPath);
     const char* defaultLocationPtr = defaultLocation.empty() ? nullptr : defaultLocation.c_str();
 
-    // Ownership transfers to onDialogComplete, which always reclaims CallbackContext via
-    // unique_ptr.
     SDL_ShowSaveFileDialog(&FileDialogs::onDialogComplete, ctx.release(), window, kGlbFilters,
                            kGlbFilterCount, defaultLocationPtr);
+    return true;
 }
 
-void FileDialogs::requestImportModel(SDL_Window* window, const std::filesystem::path& defaultDir) {
+bool FileDialogs::requestImportModel(SDL_Window* window, const std::filesystem::path& defaultDir,
+                                     uint64_t documentGeneration) {
+    if (!tryBeginDialog()) {
+        return false;
+    }
     auto ctx = std::make_unique<CallbackContext>();
     ctx->state = m_state;
     ctx->action = FileDialogAction::ImportModel;
+    ctx->documentGeneration = documentGeneration;
 
     const std::string defaultLocation = formatDefaultDirectory(defaultDir);
     const char* defaultLocationPtr = defaultLocation.empty() ? nullptr : defaultLocation.c_str();
 
-    // Ownership transfers to onDialogComplete, which always reclaims CallbackContext via
-    // unique_ptr.
     SDL_ShowOpenFileDialog(&FileDialogs::onDialogComplete, ctx.release(), window, kModelFilters,
                            kModelFilterCount, defaultLocationPtr, false);
+    return true;
 }
 
-void FileDialogs::requestOpenTexture(SDL_Window* window, FileDialogAction action,
+bool FileDialogs::requestOpenTexture(SDL_Window* window, FileDialogAction action,
                                      core::MaterialId materialId,
-                                     const std::filesystem::path& defaultDir) {
+                                     const std::filesystem::path& defaultDir,
+                                     uint64_t documentGeneration) {
+    if (!tryBeginDialog()) {
+        return false;
+    }
     auto ctx = std::make_unique<CallbackContext>();
     ctx->state = m_state;
     ctx->action = action;
     ctx->targetId = materialId.value;
+    ctx->documentGeneration = documentGeneration;
 
     const std::string defaultLocation = formatDefaultDirectory(defaultDir);
     const char* defaultLocationPtr = defaultLocation.empty() ? nullptr : defaultLocation.c_str();
 
-    // Ownership transfers to onDialogComplete, which always reclaims CallbackContext via
-    // unique_ptr.
     SDL_ShowOpenFileDialog(&FileDialogs::onDialogComplete, ctx.release(), window, kTextureFilters,
                            kTextureFilterCount, defaultLocationPtr, false);
+    return true;
 }
 
-void FileDialogs::requestOpenEnvironmentMap(SDL_Window* window,
-                                            const std::filesystem::path& defaultDir) {
+bool FileDialogs::requestOpenEnvironmentMap(SDL_Window* window,
+                                            const std::filesystem::path& defaultDir,
+                                            uint64_t documentGeneration) {
+    if (!tryBeginDialog()) {
+        return false;
+    }
     auto ctx = std::make_unique<CallbackContext>();
     ctx->state = m_state;
     ctx->action = FileDialogAction::OpenEnvironmentMap;
+    ctx->documentGeneration = documentGeneration;
 
     const std::string defaultLocation = formatDefaultDirectory(defaultDir);
     const char* defaultLocationPtr = defaultLocation.empty() ? nullptr : defaultLocation.c_str();
 
-    // Ownership transfers to onDialogComplete, which always reclaims CallbackContext via
-    // unique_ptr.
     SDL_ShowOpenFileDialog(&FileDialogs::onDialogComplete, ctx.release(), window,
                            kEnvironmentFilters, kEnvironmentFilterCount, defaultLocationPtr, false);
+    return true;
 }
 
 std::optional<FileDialogResult> FileDialogs::pollResult() {
@@ -241,6 +278,7 @@ void SDLCALL FileDialogs::onDialogComplete(void* userData, const char* const* fi
     FileDialogResult result{};
     result.action = ctx->action;
     result.targetId = ctx->targetId;
+    result.documentGeneration = ctx->documentGeneration;
 
     if (fileList == nullptr) {
         const char* sdlErr = SDL_GetError();
@@ -252,10 +290,16 @@ void SDLCALL FileDialogs::onDialogComplete(void* userData, const char* const* fi
         // User cancelled the dialog.
         result.accepted = false;
     } else {
-        result.path = utf8ToPath(fileList[0]);
-        if (result.action == FileDialogAction::SaveScene && !result.path.empty() &&
-            !hasRaySplitterExtension(result.path) && !hasJsonExtension(result.path)) {
-            result.path += (filter == 1) ? ".scene.json" : ".raysplitter";
+        const std::filesystem::path rawPath = utf8ToPath(fileList[0]);
+        result.path = rawPath;
+        if (result.action == FileDialogAction::SaveScene && !result.path.empty()) {
+            // Honor Legacy JSON filter (filter == 1) even if default filename kept `.raysplitter`
+            // (C7-034a); otherwise append `.raysplitter` if neither supported extension is present.
+            if (filter == 1 && hasRaySplitterExtension(result.path)) {
+                result.path.replace_extension(".scene.json");
+            } else if (!hasRaySplitterExtension(result.path) && !hasJsonExtension(result.path)) {
+                result.path += (filter == 1) ? ".scene.json" : ".raysplitter";
+            }
         } else if (result.action == FileDialogAction::SavePng && !result.path.empty() &&
                    !hasPngExtension(result.path)) {
             result.path += ".png";
@@ -263,11 +307,17 @@ void SDLCALL FileDialogs::onDialogComplete(void* userData, const char* const* fi
                    !hasGlbExtension(result.path)) {
             result.path += ".glb";
         }
+        // Track whether we modified the filename after the OS Save dialog closed so EditorApp can
+        // confirm before overwriting an existing file at the modified path (C7-003).
+        result.extensionAppended = (result.path != rawPath);
         result.accepted = !result.path.empty();
     }
 
-    std::scoped_lock lock(ctx->state->mutex);
-    ctx->state->results.push(std::move(result));
+    {
+        std::scoped_lock lock(ctx->state->mutex);
+        ctx->state->results.push(std::move(result));
+    }
+    ctx->state->inFlightCount.fetch_sub(1u, std::memory_order_release);
 }
 
 } // namespace rs::editor

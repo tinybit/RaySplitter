@@ -3,6 +3,7 @@
 #include "core/log.hpp"
 #include "gfx/imgui_setup.hpp"
 #include "io/gltf_export.hpp"
+#include "io/image_io.hpp"
 #include "io/mesh_import.hpp"
 #include "io/scene_archive.hpp"
 #include "io/texture_io.hpp"
@@ -16,9 +17,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <initializer_list>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -49,19 +52,24 @@ enum class ToolbarIcon {
     SidebarRight,
 };
 
-bool drawToolbarIconButton(const char* id, ToolbarIcon icon, bool active, const char* tooltip) {
-    constexpr ImVec2 kBtnSize(28.0f, 24.0f);
+bool drawToolbarIconButton(const char* id, ToolbarIcon icon, bool active, const char* tooltip,
+                           float uiScale) {
+    const float s = std::max(uiScale, 1.0f);
+    const ImVec2 btnSize(std::round(28.0f * s), std::round(24.0f * s));
     if (active) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.82f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.54f, 0.90f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.40f, 0.74f, 1.0f));
     }
 
-    const bool clicked = ImGui::Button(id, kBtnSize);
+    const bool clicked = ImGui::Button(id, btnSize);
     const ImVec2 rMin = ImGui::GetItemRectMin();
     const ImVec2 rMax = ImGui::GetItemRectMax();
     const float cx = std::floor((rMin.x + rMax.x) * 0.5f) + 0.5f;
     const float cy = std::floor((rMin.y + rMax.y) * 0.5f) + 0.5f;
+    const auto pt = [cx, cy, s](float dx, float dy) noexcept {
+        return ImVec2(cx + dx * s, cy + dy * s);
+    };
 
     const ImU32 col = active ? IM_COL32(255, 255, 255, 255) : ImGui::GetColorU32(ImGuiCol_Text);
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -70,175 +78,175 @@ bool drawToolbarIconButton(const char* id, ToolbarIcon icon, bool active, const 
     case ToolbarIcon::Select: {
         // Classic crisp cursor pointer arrow
         const std::array<ImVec2, 7> pts = {{
-            {cx - 4.0f, cy - 6.0f},
-            {cx - 4.0f, cy + 5.0f},
-            {cx - 1.2f, cy + 2.4f},
-            {cx + 1.0f, cy + 6.2f},
-            {cx + 2.8f, cy + 5.3f},
-            {cx + 0.6f, cy + 1.6f},
-            {cx + 4.2f, cy + 1.6f},
+            pt(-4.0f, -6.0f),
+            pt(-4.0f, 5.0f),
+            pt(-1.2f, 2.4f),
+            pt(1.0f, 6.2f),
+            pt(2.8f, 5.3f),
+            pt(0.6f, 1.6f),
+            pt(4.2f, 1.6f),
         }};
-        dl->AddPolyline(pts.data(), static_cast<int>(pts.size()), col, ImDrawFlags_Closed, 1.5f);
+        dl->AddPolyline(pts.data(), static_cast<int>(pts.size()), col, ImDrawFlags_Closed,
+                        1.5f * s);
         break;
     }
     case ToolbarIcon::Move: {
         // Crisp 4-way directional arrows
         constexpr float kArm = 5.5f;
         constexpr float kHead = 2.6f;
-        dl->AddLine(ImVec2(cx - kArm, cy), ImVec2(cx + kArm, cy), col, 1.5f);
-        dl->AddLine(ImVec2(cx, cy - kArm), ImVec2(cx, cy + kArm), col, 1.5f);
+        dl->AddLine(pt(-kArm, 0.0f), pt(kArm, 0.0f), col, 1.5f * s);
+        dl->AddLine(pt(0.0f, -kArm), pt(0.0f, kArm), col, 1.5f * s);
         // Up, Down, Left, Right arrowheads
-        dl->AddTriangleFilled(ImVec2(cx, cy - kArm - 1.5f), ImVec2(cx - kHead, cy - kArm + 2.0f),
-                              ImVec2(cx + kHead, cy - kArm + 2.0f), col);
-        dl->AddTriangleFilled(ImVec2(cx, cy + kArm + 1.5f), ImVec2(cx - kHead, cy + kArm - 2.0f),
-                              ImVec2(cx + kHead, cy + kArm - 2.0f), col);
-        dl->AddTriangleFilled(ImVec2(cx - kArm - 1.5f, cy), ImVec2(cx - kArm + 2.0f, cy - kHead),
-                              ImVec2(cx - kArm + 2.0f, cy + kHead), col);
-        dl->AddTriangleFilled(ImVec2(cx + kArm + 1.5f, cy), ImVec2(cx + kArm - 2.0f, cy - kHead),
-                              ImVec2(cx + kArm - 2.0f, cy + kHead), col);
+        dl->AddTriangleFilled(pt(0.0f, -kArm - 1.5f), pt(-kHead, -kArm + 2.0f),
+                              pt(kHead, -kArm + 2.0f), col);
+        dl->AddTriangleFilled(pt(0.0f, kArm + 1.5f), pt(-kHead, kArm - 2.0f),
+                              pt(kHead, kArm - 2.0f), col);
+        dl->AddTriangleFilled(pt(-kArm - 1.5f, 0.0f), pt(-kArm + 2.0f, -kHead),
+                              pt(-kArm + 2.0f, kHead), col);
+        dl->AddTriangleFilled(pt(kArm + 1.5f, 0.0f), pt(kArm - 2.0f, -kHead),
+                              pt(kArm - 2.0f, kHead), col);
         break;
     }
     case ToolbarIcon::Rotate: {
         // Crisp circular rotation arc (~275 deg) + curved arrowhead
-        constexpr float kR = 5.5f;
+        const float r = 5.5f * s;
         constexpr int kSegs = 20;
         constexpr float kStart = -0.35f;
         constexpr float kEnd = 4.45f;
         std::array<ImVec2, kSegs + 1> arc{};
         for (int i = 0; i <= kSegs; ++i) {
             const float a = kStart + (kEnd - kStart) * (static_cast<float>(i) / kSegs);
-            arc[static_cast<size_t>(i)] = ImVec2(cx + std::cos(a) * kR, cy + std::sin(a) * kR);
+            arc[static_cast<size_t>(i)] = ImVec2(cx + std::cos(a) * r, cy + std::sin(a) * r);
         }
-        dl->AddPolyline(arc.data(), kSegs + 1, col, ImDrawFlags_None, 1.6f);
+        dl->AddPolyline(arc.data(), kSegs + 1, col, ImDrawFlags_None, 1.6f * s);
         // Arrowhead at the top-right end (kStart)
-        const ImVec2 tip(cx + std::cos(kStart) * kR, cy + std::sin(kStart) * kR);
-        dl->AddTriangleFilled(ImVec2(tip.x + 1.0f, tip.y - 2.0f),
-                              ImVec2(tip.x - 4.2f, tip.y - 1.8f),
-                              ImVec2(tip.x + 0.5f, tip.y + 3.0f), col);
+        const ImVec2 tip(cx + std::cos(kStart) * r, cy + std::sin(kStart) * r);
+        dl->AddTriangleFilled(ImVec2(tip.x + 1.0f * s, tip.y - 2.0f * s),
+                              ImVec2(tip.x - 4.2f * s, tip.y - 1.8f * s),
+                              ImVec2(tip.x + 0.5f * s, tip.y + 3.0f * s), col);
         break;
     }
     case ToolbarIcon::Scale: {
         // Classic scale icon: outer frame + inner origin square + diagonal expand arrow
-        dl->AddRect(ImVec2(cx - 5.5f, cy - 5.5f), ImVec2(cx + 5.5f, cy + 5.5f), col, 1.0f, 0, 1.3f);
-        dl->AddRectFilled(ImVec2(cx - 5.5f, cy + 0.5f), ImVec2(cx - 0.5f, cy + 5.5f), col, 0.5f);
-        dl->AddLine(ImVec2(cx - 0.5f, cy + 0.5f), ImVec2(cx + 4.0f, cy - 4.0f), col, 1.5f);
-        dl->AddTriangleFilled(ImVec2(cx + 4.8f, cy - 4.8f), ImVec2(cx + 1.0f, cy - 4.5f),
-                              ImVec2(cx + 4.5f, cy - 1.0f), col);
+        dl->AddRect(pt(-5.5f, -5.5f), pt(5.5f, 5.5f), col, 1.0f * s, 0, 1.3f * s);
+        dl->AddRectFilled(pt(-5.5f, 0.5f), pt(-0.5f, 5.5f), col, 0.5f * s);
+        dl->AddLine(pt(-0.5f, 0.5f), pt(4.0f, -4.0f), col, 1.5f * s);
+        dl->AddTriangleFilled(pt(4.8f, -4.8f), pt(1.0f, -4.5f), pt(4.5f, -1.0f), col);
         break;
     }
     case ToolbarIcon::SpaceWorld: {
         // Crisp globe: outer circle + equator + vertical axis + meridian ellipse
-        constexpr float kR = 6.0f;
-        dl->AddCircle(ImVec2(cx, cy), kR, col, 24, 1.4f);
-        dl->AddLine(ImVec2(cx - kR, cy), ImVec2(cx + kR, cy), col, 1.2f);
-        dl->AddLine(ImVec2(cx, cy - kR), ImVec2(cx, cy + kR), col, 1.2f);
+        const float r = 6.0f * s;
+        dl->AddCircle(ImVec2(cx, cy), r, col, 24, 1.4f * s);
+        dl->AddLine(ImVec2(cx - r, cy), ImVec2(cx + r, cy), col, 1.2f * s);
+        dl->AddLine(ImVec2(cx, cy - r), ImVec2(cx, cy + r), col, 1.2f * s);
         constexpr int kSegs = 16;
         std::array<ImVec2, kSegs + 1> meridian{};
         for (int i = 0; i <= kSegs; ++i) {
             const float a = (2.0f * core::kPi * static_cast<float>(i)) / kSegs;
             meridian[static_cast<size_t>(i)] =
-                ImVec2(cx + std::cos(a) * (kR * 0.48f), cy + std::sin(a) * kR);
+                ImVec2(cx + std::cos(a) * (r * 0.48f), cy + std::sin(a) * r);
         }
-        dl->AddPolyline(meridian.data(), kSegs + 1, col, ImDrawFlags_Closed, 1.1f);
+        dl->AddPolyline(meridian.data(), kSegs + 1, col, ImDrawFlags_Closed, 1.1f * s);
         break;
     }
     case ToolbarIcon::SpaceLocal: {
         // Crisp 3D isometric cube (local object coordinates)
-        const ImVec2 top(cx, cy - 6.0f);
-        const ImVec2 rTop(cx + 5.2f, cy - 3.0f);
-        const ImVec2 rBot(cx + 5.2f, cy + 3.0f);
-        const ImVec2 bot(cx, cy + 6.0f);
-        const ImVec2 lBot(cx - 5.2f, cy + 3.0f);
-        const ImVec2 lTop(cx - 5.2f, cy - 3.0f);
+        const ImVec2 top = pt(0.0f, -6.0f);
+        const ImVec2 rTop = pt(5.2f, -3.0f);
+        const ImVec2 rBot = pt(5.2f, 3.0f);
+        const ImVec2 bot = pt(0.0f, 6.0f);
+        const ImVec2 lBot = pt(-5.2f, 3.0f);
+        const ImVec2 lTop = pt(-5.2f, -3.0f);
         const ImVec2 mid(cx, cy);
         const std::array<ImVec2, 6> hex = {{top, rTop, rBot, bot, lBot, lTop}};
-        dl->AddPolyline(hex.data(), 6, col, ImDrawFlags_Closed, 1.4f);
-        dl->AddLine(mid, lTop, col, 1.2f);
-        dl->AddLine(mid, rTop, col, 1.2f);
-        dl->AddLine(mid, bot, col, 1.2f);
+        dl->AddPolyline(hex.data(), 6, col, ImDrawFlags_Closed, 1.4f * s);
+        dl->AddLine(mid, lTop, col, 1.2f * s);
+        dl->AddLine(mid, rTop, col, 1.2f * s);
+        dl->AddLine(mid, bot, col, 1.2f * s);
         break;
     }
     case ToolbarIcon::Snap: {
         // Classic horseshoe magnet (universal 3D Snap icon)
-        constexpr float kR = 4.2f;
+        const float r = 4.2f * s;
         constexpr int kSegs = 14;
         std::array<ImVec2, kSegs + 3> uShape{};
-        uShape[0] = ImVec2(cx - kR, cy - 5.2f);
+        uShape[0] = ImVec2(cx - r, cy - 5.2f * s);
         for (int i = 0; i <= kSegs; ++i) {
             const float a = core::kPi - core::kPi * (static_cast<float>(i) / kSegs);
             uShape[static_cast<size_t>(i + 1)] =
-                ImVec2(cx + std::cos(a) * kR, cy + 1.2f + std::sin(a) * kR);
+                ImVec2(cx + std::cos(a) * r, cy + 1.2f * s + std::sin(a) * r);
         }
-        uShape[kSegs + 2] = ImVec2(cx + kR, cy - 5.2f);
+        uShape[kSegs + 2] = ImVec2(cx + r, cy - 5.2f * s);
         dl->AddPolyline(uShape.data(), static_cast<int>(uShape.size()), col, ImDrawFlags_None,
-                        2.1f);
+                        2.1f * s);
         // Distinct pole caps at the magnet tips
-        dl->AddLine(ImVec2(cx - kR - 1.2f, cy - 3.0f), ImVec2(cx - kR + 1.2f, cy - 3.0f), col,
-                    1.4f);
-        dl->AddLine(ImVec2(cx + kR - 1.2f, cy - 3.0f), ImVec2(cx + kR + 1.2f, cy - 3.0f), col,
-                    1.4f);
+        dl->AddLine(ImVec2(cx - r - 1.2f * s, cy - 3.0f * s),
+                    ImVec2(cx - r + 1.2f * s, cy - 3.0f * s), col, 1.4f * s);
+        dl->AddLine(ImVec2(cx + r - 1.2f * s, cy - 3.0f * s),
+                    ImVec2(cx + r + 1.2f * s, cy - 3.0f * s), col, 1.4f * s);
         break;
     }
     case ToolbarIcon::Maximize: {
         // Single full-frame expand viewport icon
-        dl->AddRect(ImVec2(cx - 5.8f, cy - 5.0f), ImVec2(cx + 5.8f, cy + 5.0f), col, 1.0f, 0, 1.5f);
+        dl->AddRect(pt(-5.8f, -5.0f), pt(5.8f, 5.0f), col, 1.0f * s, 0, 1.5f * s);
         // Corner expand ticks inside
-        dl->AddLine(ImVec2(cx - 3.2f, cy - 2.4f), ImVec2(cx - 3.2f, cy - 0.2f), col, 1.3f);
-        dl->AddLine(ImVec2(cx - 3.2f, cy - 2.4f), ImVec2(cx - 1.0f, cy - 2.4f), col, 1.3f);
-        dl->AddLine(ImVec2(cx + 3.2f, cy + 2.4f), ImVec2(cx + 3.2f, cy + 0.2f), col, 1.3f);
-        dl->AddLine(ImVec2(cx + 3.2f, cy + 2.4f), ImVec2(cx + 1.0f, cy + 2.4f), col, 1.3f);
+        dl->AddLine(pt(-3.2f, -2.4f), pt(-3.2f, -0.2f), col, 1.3f * s);
+        dl->AddLine(pt(-3.2f, -2.4f), pt(-1.0f, -2.4f), col, 1.3f * s);
+        dl->AddLine(pt(3.2f, 2.4f), pt(3.2f, 0.2f), col, 1.3f * s);
+        dl->AddLine(pt(3.2f, 2.4f), pt(1.0f, 2.4f), col, 1.3f * s);
         break;
     }
     case ToolbarIcon::QuadView: {
         // Crisp 2x2 quad-view grid icon
-        dl->AddRect(ImVec2(cx - 5.8f, cy - 5.0f), ImVec2(cx - 0.8f, cy - 0.7f), col, 0.5f, 0, 1.3f);
-        dl->AddRect(ImVec2(cx + 0.8f, cy - 5.0f), ImVec2(cx + 5.8f, cy - 0.7f), col, 0.5f, 0, 1.3f);
-        dl->AddRect(ImVec2(cx - 5.8f, cy + 0.7f), ImVec2(cx - 0.8f, cy + 5.0f), col, 0.5f, 0, 1.3f);
-        dl->AddRect(ImVec2(cx + 0.8f, cy + 0.7f), ImVec2(cx + 5.8f, cy + 5.0f), col, 0.5f, 0, 1.3f);
+        dl->AddRect(pt(-5.8f, -5.0f), pt(-0.8f, -0.7f), col, 0.5f * s, 0, 1.3f * s);
+        dl->AddRect(pt(0.8f, -5.0f), pt(5.8f, -0.7f), col, 0.5f * s, 0, 1.3f * s);
+        dl->AddRect(pt(-5.8f, 0.7f), pt(-0.8f, 5.0f), col, 0.5f * s, 0, 1.3f * s);
+        dl->AddRect(pt(0.8f, 0.7f), pt(5.8f, 5.0f), col, 0.5f * s, 0, 1.3f * s);
         break;
     }
     case ToolbarIcon::ResetViews: {
         // Clean home/reset view icon (house silhouette — instantly reads "Reset Views")
         const std::array<ImVec2, 3> roof = {{
-            {cx - 6.0f, cy - 0.2f},
-            {cx, cy - 5.8f},
-            {cx + 6.0f, cy - 0.2f},
+            pt(-6.0f, -0.2f),
+            pt(0.0f, -5.8f),
+            pt(6.0f, -0.2f),
         }};
-        dl->AddPolyline(roof.data(), 3, col, ImDrawFlags_None, 1.6f);
+        dl->AddPolyline(roof.data(), 3, col, ImDrawFlags_None, 1.6f * s);
         const std::array<ImVec2, 4> walls = {{
-            {cx - 4.2f, cy - 1.2f},
-            {cx - 4.2f, cy + 5.2f},
-            {cx + 4.2f, cy + 5.2f},
-            {cx + 4.2f, cy - 1.2f},
+            pt(-4.2f, -1.2f),
+            pt(-4.2f, 5.2f),
+            pt(4.2f, 5.2f),
+            pt(4.2f, -1.2f),
         }};
-        dl->AddPolyline(walls.data(), 4, col, ImDrawFlags_None, 1.5f);
-        dl->AddRect(ImVec2(cx - 1.4f, cy + 1.4f), ImVec2(cx + 1.4f, cy + 5.2f), col, 0.0f, 0, 1.2f);
+        dl->AddPolyline(walls.data(), 4, col, ImDrawFlags_None, 1.5f * s);
+        dl->AddRect(pt(-1.4f, 1.4f), pt(1.4f, 5.2f), col, 0.0f, 0, 1.2f * s);
         break;
     }
     case ToolbarIcon::SidebarLeft: {
         // Crisp macOS / Xcode / Grok Build style left-sidebar toggle icon
-        const ImVec2 bMin(cx - 6.5f, cy - 5.0f);
-        const ImVec2 bMax(cx + 6.5f, cy + 5.0f);
-        const float divX = cx - 2.0f;
+        const ImVec2 bMin = pt(-6.5f, -5.0f);
+        const ImVec2 bMax = pt(6.5f, 5.0f);
+        const float divX = cx - 2.0f * s;
         if (active) {
-            dl->AddRectFilled(bMin, ImVec2(divX, bMax.y), IM_COL32(255, 255, 255, 115), 1.5f,
+            dl->AddRectFilled(bMin, ImVec2(divX, bMax.y), IM_COL32(255, 255, 255, 115), 1.5f * s,
                               ImDrawFlags_RoundCornersLeft);
         }
-        dl->AddRect(bMin, bMax, col, 1.5f, 0, 1.4f);
-        dl->AddLine(ImVec2(divX, bMin.y), ImVec2(divX, bMax.y), col, 1.3f);
+        dl->AddRect(bMin, bMax, col, 1.5f * s, 0, 1.4f * s);
+        dl->AddLine(ImVec2(divX, bMin.y), ImVec2(divX, bMax.y), col, 1.3f * s);
         break;
     }
     case ToolbarIcon::SidebarRight: {
         // Crisp macOS / Xcode / Grok Build style right-sidebar toggle icon
-        const ImVec2 bMin(cx - 6.5f, cy - 5.0f);
-        const ImVec2 bMax(cx + 6.5f, cy + 5.0f);
-        const float divX = cx + 2.0f;
+        const ImVec2 bMin = pt(-6.5f, -5.0f);
+        const ImVec2 bMax = pt(6.5f, 5.0f);
+        const float divX = cx + 2.0f * s;
         if (active) {
-            dl->AddRectFilled(ImVec2(divX, bMin.y), bMax, IM_COL32(255, 255, 255, 115), 1.5f,
+            dl->AddRectFilled(ImVec2(divX, bMin.y), bMax, IM_COL32(255, 255, 255, 115), 1.5f * s,
                               ImDrawFlags_RoundCornersRight);
         }
-        dl->AddRect(bMin, bMax, col, 1.5f, 0, 1.4f);
-        dl->AddLine(ImVec2(divX, bMin.y), ImVec2(divX, bMax.y), col, 1.3f);
+        dl->AddRect(bMin, bMax, col, 1.5f * s, 0, 1.4f * s);
+        dl->AddLine(ImVec2(divX, bMin.y), ImVec2(divX, bMax.y), col, 1.3f * s);
         break;
     }
     }
@@ -253,13 +261,17 @@ bool drawToolbarIconButton(const char* id, ToolbarIcon icon, bool active, const 
     return clicked;
 }
 
-void drawToolbarDivider() {
-    ImGui::SameLine(0.0f, 7.0f);
+void drawToolbarDivider(float uiScale) {
+    const float s = std::max(uiScale, 1.0f);
+    const float pad = std::round(7.0f * s);
+    const float btnH = std::round(24.0f * s);
+    ImGui::SameLine(0.0f, pad);
     const ImVec2 p = ImGui::GetCursorScreenPos();
-    ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, p.y + 3.0f), ImVec2(p.x, p.y + 21.0f),
-                                        IM_COL32(72, 78, 88, 180), 1.0f);
-    ImGui::Dummy(ImVec2(1.0f, 24.0f));
-    ImGui::SameLine(0.0f, 7.0f);
+    ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, p.y + 3.0f * s),
+                                        ImVec2(p.x, p.y + btnH - 3.0f * s),
+                                        IM_COL32(72, 78, 88, 180), std::max(1.0f, s));
+    ImGui::Dummy(ImVec2(std::max(1.0f, std::round(s)), btnH));
+    ImGui::SameLine(0.0f, pad);
 }
 
 [[nodiscard]] const char* gizmoToolName(GizmoTool tool) noexcept {
@@ -323,14 +335,6 @@ void drawToolbarDivider() {
     return hasExtensionInsensitive(path, ".json");
 }
 
-[[nodiscard]] bool hasPngExtension(const std::filesystem::path& path) {
-    return hasExtensionInsensitive(path, ".png");
-}
-
-[[nodiscard]] bool hasGlbExtension(const std::filesystem::path& path) {
-    return hasExtensionInsensitive(path, ".glb");
-}
-
 [[nodiscard]] std::filesystem::path projectFileBaseStem(const std::filesystem::path& path) {
     std::filesystem::path stem = path.stem();
     // Strip the ".scene" suffix from "*.scene.json" so "demo.scene.json" -> "demo".
@@ -345,11 +349,29 @@ void drawToolbarDivider() {
            hasExtensionInsensitive(path, ".glb");
 }
 
+[[nodiscard]] bool containsInsensitive(std::string_view haystack,
+                                       std::string_view needle) noexcept {
+    if (needle.empty() || needle.size() > haystack.size()) {
+        return false;
+    }
+    const auto it = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(),
+                                [](char a, char b) {
+                                    return std::tolower(static_cast<unsigned char>(a)) ==
+                                           std::tolower(static_cast<unsigned char>(b));
+                                });
+    return it != haystack.end();
+}
+
 [[nodiscard]] bool isErrorStatusMessage(std::string_view msg) noexcept {
     return msg.starts_with("Load failed") || msg.starts_with("Import failed") ||
            msg.starts_with("Save failed") || msg.starts_with("Dialog error") ||
            msg.starts_with("PNG export failed") || msg.starts_with("glTF export failed") ||
-           msg.starts_with("Texture load failed") || msg.starts_with("Environment map load failed");
+           msg.starts_with("Texture load failed") ||
+           msg.starts_with("Environment map load failed") ||
+           containsInsensitive(msg, "render failed") ||
+           containsInsensitive(msg, "no geometry found") ||
+           containsInsensitive(msg, "export failed") || containsInsensitive(msg, "dialog error") ||
+           containsInsensitive(msg, "error");
 }
 
 [[nodiscard]] std::string makeUniqueGroupCopyName(const scene::Scene& scene,
@@ -571,7 +593,7 @@ void EditorApp::renderFrame(bool isLiveResize) {
 
     // Pause rendering only when the main window is minimized AND no detached ImGui secondary
     // platform windows (Render Output, Render Settings, undocked Inspector/Hierarchy, etc.) exist
-    // (C5-029b).
+    // (C5-029b). Keep native menu state synced even while minimized (C7-012).
     bool hasDetachedPlatformWindow = m_renderPanel.hasOpenWindow();
     if (!hasDetachedPlatformWindow && ImGui::GetCurrentContext() != nullptr) {
         const ImGuiPlatformIO& platformIo = ImGui::GetPlatformIO();
@@ -579,6 +601,7 @@ void EditorApp::renderFrame(bool isLiveResize) {
     }
     if ((SDL_GetWindowFlags(m_window) & SDL_WINDOW_MINIMIZED) != 0 && !hasDetachedPlatformWindow) {
         if (!isLiveResize) {
+            syncNativeMenuState();
             SDL_Delay(16);
         }
         return;
@@ -594,6 +617,7 @@ void EditorApp::renderFrame(bool isLiveResize) {
     drawMainMenuBar();
     drawTopToolbar();
     drawDockspaceAndPanels();
+    drawConfirmationModals();
     syncFlyMouseCapture();
     drawStatusBar();
     if (!isLiveResize) {
@@ -602,6 +626,10 @@ void EditorApp::renderFrame(bool isLiveResize) {
 
     m_backend->endFrame();
     m_inFrame = false;
+
+    if (!isLiveResize) {
+        flushPendingErrorDialogs();
+    }
 }
 
 int EditorApp::run() {
@@ -615,7 +643,17 @@ int EditorApp::run() {
             handleSdlEvent(event);
         }
 
+        // Process native OS menu commands, async file dialogs, completed PNG writes, and deferred
+        // error dialogs even when the main window is minimized (C7-012).
+        processNativeMenuCommands();
         processCompletedFileDialogs();
+        processCompletedPngExports();
+        flushPendingErrorDialogs();
+
+        if (!m_running) {
+            break;
+        }
+
         renderFrame(false);
     }
 
@@ -631,6 +669,21 @@ void EditorApp::shutdown() {
         m_eventWatchRegistered = false;
     }
     m_nativeMenu.shutdown();
+    joinPngExportWorker();
+    m_pendingPngSnapshot.reset();
+    m_unsavedPromptAction = PendingUnsavedAction::None;
+    m_unsavedPromptPath.clear();
+    m_openUnsavedModalNextFrame = false;
+    m_afterSaveAction = PendingUnsavedAction::None;
+    m_afterSavePath.clear();
+    m_overwritePrompt.reset();
+    m_openOverwriteModalNextFrame = false;
+    m_pendingErrorDialogs = {};
+    if (m_fileDialogs.hasInFlightDialogs()) {
+        core::logWarn("Editor",
+                      "Shutting down while a native file dialog is still active; detached "
+                      "callback state will be safely released when the OS dialog closes.");
+    }
     // Stop and join ray-tracer worker threads before tearing down the viewport backend / GPU.
     m_quadViewport.shutdown();
     m_renderPanel.shutdown();
@@ -762,23 +815,31 @@ void EditorApp::handleSdlEvent(const SDL_Event& event) {
     }
 
     if (event.type == SDL_EVENT_QUIT) {
-        m_running = false;
+        requestOrConfirmUnsaved(PendingUnsavedAction::Quit);
     } else if (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && m_window != nullptr &&
                event.window.windowID == mainWindowId) {
-        m_running = false;
+        requestOrConfirmUnsaved(PendingUnsavedAction::Quit);
     } else if (event.type == SDL_EVENT_DROP_FILE) {
         if (event.drop.data != nullptr && event.drop.data[0] != '\0') {
+            if (hasActiveConfirmationModal() || m_fileDialogs.hasInFlightDialogs()) {
+                return;
+            }
             if (m_quadViewport.isFlyModeActive()) {
                 m_quadViewport.exitFlyMode(m_scene, m_undoStack);
                 syncFlyMouseCapture();
             }
             const std::filesystem::path droppedPath = io::RecentFiles::utf8ToPath(event.drop.data);
             if (io::hasRaySplitterArchiveExtension(droppedPath) || hasJsonExtension(droppedPath)) {
-                loadSceneFromDisk(droppedPath);
+                requestOrConfirmUnsaved(PendingUnsavedAction::DropScene, droppedPath);
             } else if (isSupportedModelExtension(droppedPath)) {
                 importModelFromDisk(droppedPath);
             } else if (hasExtensionInsensitive(droppedPath, ".hdr")) {
                 loadEnvironmentMapFromDisk(droppedPath);
+            } else {
+                m_nonRenderErrorStatus.clear();
+                m_statusMessage =
+                    "Unsupported file type: " + pathToUtf8String(droppedPath.filename()) +
+                    " (expected .raysplitter, .scene.json, .obj/.gltf/.glb, or .hdr)";
             }
         }
     } else if (event.type == SDL_EVENT_PINCH_BEGIN) {
@@ -795,22 +856,87 @@ void EditorApp::processNativeMenuCommands() {
         return;
     }
 
-    const ImGuiIO& io = ImGui::GetIO();
+    const bool wantTextInput =
+        (ImGui::GetCurrentContext() != nullptr) && ImGui::GetIO().WantTextInput;
     while (const auto menuEvent = m_nativeMenu.pollCommand()) {
+        const MenuCommand cmd = menuEvent->command;
+        if ((hasActiveConfirmationModal() || m_fileDialogs.hasInFlightDialogs()) &&
+            cmd != MenuCommand::FileQuit) {
+            continue;
+        }
+
+        const bool canDuplicateOrDelete = ((m_selection.kind == scene::SelectionKind::Object &&
+                                            m_selection.selectedObjectCount() > 0u) ||
+                                           m_selection.kind == scene::SelectionKind::Light);
+
+        // Validate menu command applicability BEFORE exiting Fly Mode or committing edits so
+        // disabled or no-op menu shortcuts never interrupt Fly Mode (C7-035).
+        bool applicable = true;
+        switch (cmd) {
+        case MenuCommand::FileOpenRecent:
+            applicable = !menuEvent->payload.empty();
+            break;
+        case MenuCommand::EditUndo:
+            applicable = m_undoStack.canUndo();
+            break;
+        case MenuCommand::EditRedo:
+            applicable = m_undoStack.canRedo();
+            break;
+        case MenuCommand::EditDuplicate:
+        case MenuCommand::EditDelete:
+            applicable = canDuplicateOrDelete && !m_quadViewport.isGizmoActive();
+            break;
+        case MenuCommand::ViewToggleMaximize:
+            applicable = !wantTextInput && !m_quadViewport.isGizmoActive();
+            break;
+        case MenuCommand::RenderCancel:
+            applicable = m_renderPanel.isRendering();
+            break;
+        case MenuCommand::RenderSavePng:
+            applicable = m_renderPanel.hasExportableImage() &&
+                         !m_pngExportRunning.load(std::memory_order_acquire);
+            break;
+        case MenuCommand::FileNew:
+        case MenuCommand::FileOpen:
+        case MenuCommand::FileClearRecent:
+        case MenuCommand::FileImportModel:
+        case MenuCommand::FileSave:
+        case MenuCommand::FileSaveAs:
+        case MenuCommand::FileExportGlb:
+        case MenuCommand::FileQuit:
+        case MenuCommand::AddSphere:
+        case MenuCommand::AddBox:
+        case MenuCommand::AddCylinder:
+        case MenuCommand::AddCone:
+        case MenuCommand::AddPlane:
+        case MenuCommand::AddPointLight:
+        case MenuCommand::AddDirectionalLight:
+        case MenuCommand::AddAreaLight:
+        case MenuCommand::ViewToggleGrids:
+        case MenuCommand::ViewFrameSelected:
+        case MenuCommand::ViewFrameAll:
+        case MenuCommand::ViewResetCameras:
+        case MenuCommand::RenderOpenSettings:
+        case MenuCommand::RenderStart:
+        case MenuCommand::RenderOpenWindow:
+            break;
+        }
+        if (!applicable) {
+            continue;
+        }
+
         if (m_quadViewport.isFlyModeActive()) {
             m_quadViewport.exitFlyMode(m_scene, m_undoStack);
             syncFlyMouseCapture();
         }
-        // Finalize any active gizmo or Render Camera drag before processing menu commands so
-        // native Cmd+D / Cmd+Z / Delete mid-drag never corrupts the drag target or undo order
-        // (C6-003).
-        if (menuEvent->command != MenuCommand::FileNew &&
-            menuEvent->command != MenuCommand::FileOpen &&
-            menuEvent->command != MenuCommand::FileOpenRecent &&
-            menuEvent->command != MenuCommand::FileQuit) {
-            m_quadViewport.commitActiveInteractions(m_scene, m_undoStack);
+        // Finalize any active gizmo, Render Camera, Inspector, or Render Options edit before
+        // processing non-document-replacing menu commands (C6-003, C7-004).
+        if (cmd != MenuCommand::FileNew && cmd != MenuCommand::FileOpen &&
+            cmd != MenuCommand::FileOpenRecent && cmd != MenuCommand::FileQuit) {
+            commitAllPendingEdits();
         }
-        switch (menuEvent->command) {
+
+        switch (cmd) {
         case MenuCommand::FileNew:
             actionNewScene();
             break;
@@ -818,9 +944,7 @@ void EditorApp::processNativeMenuCommands() {
             actionOpenSceneDialog();
             break;
         case MenuCommand::FileOpenRecent:
-            if (!menuEvent->payload.empty()) {
-                actionOpenRecentFile(io::RecentFiles::utf8ToPath(menuEvent->payload));
-            }
+            actionOpenRecentFile(io::RecentFiles::utf8ToPath(menuEvent->payload));
             break;
         case MenuCommand::FileClearRecent:
             actionClearRecentFiles();
@@ -838,27 +962,19 @@ void EditorApp::processNativeMenuCommands() {
             actionExportGlbDialog();
             break;
         case MenuCommand::FileQuit:
-            m_running = false;
+            requestOrConfirmUnsaved(PendingUnsavedAction::Quit);
             break;
         case MenuCommand::EditUndo:
-            if (!io.WantTextInput) {
-                actionUndo();
-            }
+            actionUndo();
             break;
         case MenuCommand::EditRedo:
-            if (!io.WantTextInput) {
-                actionRedo();
-            }
+            actionRedo();
             break;
         case MenuCommand::EditDuplicate:
-            if (!io.WantTextInput) {
-                actionDuplicateSelected();
-            }
+            actionDuplicateSelected();
             break;
         case MenuCommand::EditDelete:
-            if (!io.WantTextInput) {
-                actionDeleteSelected();
-            }
+            actionDeleteSelected();
             break;
         case MenuCommand::AddSphere:
             actionAddPrimitive(scene::PrimitiveType::Sphere);
@@ -885,9 +1001,7 @@ void EditorApp::processNativeMenuCommands() {
             actionAddLight(scene::LightType::Area);
             break;
         case MenuCommand::ViewToggleMaximize:
-            if (!io.WantTextInput && !m_quadViewport.isGizmoActive()) {
-                m_quadViewport.toggleMaximizeActive();
-            }
+            m_quadViewport.toggleMaximizeActive();
             break;
         case MenuCommand::ViewToggleGrids:
             m_quadViewport.toggleAllGrids();
@@ -911,15 +1025,11 @@ void EditorApp::processNativeMenuCommands() {
             m_renderPanel.open();
             break;
         case MenuCommand::RenderCancel:
-            if (m_renderPanel.isRendering()) {
-                m_renderPanel.cancelRender();
-                m_statusMessage = "Cancelling render...";
-            }
+            m_renderPanel.cancelRender();
+            m_statusMessage = "Cancelling render...";
             break;
         case MenuCommand::RenderSavePng:
-            if (m_renderPanel.hasImage()) {
-                actionSavePngDialog();
-            }
+            actionSavePngDialog();
             break;
         }
     }
@@ -940,7 +1050,11 @@ void EditorApp::syncNativeMenuState() {
                                   m_selection.kind == scene::SelectionKind::Light);
     state.isMaximized = m_quadViewport.isMaximized();
     state.isRendering = m_renderPanel.isRendering();
-    state.hasRenderImage = m_renderPanel.hasImage();
+    state.hasRenderImage = m_renderPanel.hasExportableImage();
+    state.textInputActive = (ImGui::GetCurrentContext() != nullptr) && ImGui::GetIO().WantTextInput;
+    state.modalDialogOpen = m_fileDialogs.hasInFlightDialogs() || hasActiveConfirmationModal();
+    state.flyModeActive = m_quadViewport.isFlyModeActive();
+    state.gizmoActive = m_quadViewport.isGizmoActive();
     const auto& recentEntries = m_recentFiles.entries();
     state.recentFiles.reserve(recentEntries.size());
     for (const auto& entry : recentEntries) {
@@ -953,8 +1067,46 @@ void EditorApp::syncNativeMenuState() {
 }
 
 void EditorApp::handleGlobalShortcuts() {
+    if (hasActiveConfirmationModal() || m_fileDialogs.hasInFlightDialogs()) {
+        return;
+    }
+
     const ImGuiIO& io = ImGui::GetIO();
+    // ImGui already swaps Cmd <-> Ctrl when ConfigMacOSXBehaviors is enabled, so io.KeyCtrl is
+    // Cmd on macOS and Ctrl on Windows/Linux (C6-001).
+    const bool primaryMod = io.KeyCtrl;
+    const bool noMods = !primaryMod && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt && !io.KeyShift;
+    const bool nativeOwnsMenuShortcuts = m_nativeMenu.isActive();
+
     if (io.WantTextInput) {
+        // Allow file-level Ctrl+S/O/N (Windows/Linux; macOS handles Cmd+S/O/N via NSMenu) and
+        // unmodified F9 Quick Render even while a text/numeric field is active (C7-029).
+        if (!nativeOwnsMenuShortcuts && primaryMod && !io.KeyAlt) {
+            if (!io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_N, false)) {
+                commitAllPendingEdits();
+                actionNewScene();
+                return;
+            }
+            if (!io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_O, false)) {
+                commitAllPendingEdits();
+                actionOpenSceneDialog();
+                return;
+            }
+            if (ImGui::IsKeyPressed(ImGuiKey_S, false)) {
+                commitAllPendingEdits();
+                if (io.KeyShift) {
+                    actionSaveSceneAsDialog();
+                } else {
+                    actionSaveScene();
+                }
+                return;
+            }
+        }
+        if (noMods && ImGui::IsKeyPressed(ImGuiKey_F9, false)) {
+            commitAllPendingEdits();
+            actionRenderScene();
+            return;
+        }
         return;
     }
 
@@ -968,12 +1120,6 @@ void EditorApp::handleGlobalShortcuts() {
         }
         return;
     }
-
-    // ImGui already swaps Cmd <-> Ctrl when ConfigMacOSXBehaviors is enabled, so io.KeyCtrl is
-    // Cmd on macOS and Ctrl on Windows/Linux (C6-001).
-    const bool primaryMod = io.KeyCtrl;
-    const bool noMods = !primaryMod && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt && !io.KeyShift;
-    const bool nativeOwnsMenuShortcuts = m_nativeMenu.isActive();
 
     if (m_quadViewport.isFlyModeActive()) {
         // Suppress all single-key editor shortcuts (WASD/QE/RFX/Delete/Esc) while walking/flying.
@@ -1089,7 +1235,12 @@ void EditorApp::handleGlobalShortcuts() {
         }
     } else if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) ||
                ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) {
-        actionDeleteSelected();
+        // Never delete 3D scene objects when an ImGui popup is open or a detached Render window
+        // has focus (C7-013).
+        if (!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
+            !m_renderPanel.isOutputOrSettingsFocused()) {
+            actionDeleteSelected();
+        }
     } else if (ImGui::IsKeyPressed(ImGuiKey_Q, false)) {
         m_quadViewport.setTool(GizmoTool::Select);
     } else if (ImGui::IsKeyPressed(ImGuiKey_W, false)) {
@@ -1168,7 +1319,7 @@ void EditorApp::drawMainMenuBar() {
         }
         ImGui::Separator();
         if (ImGui::MenuItem("Quit", mac ? "Cmd+Q" : "Alt+F4")) {
-            m_running = false;
+            requestOrConfirmUnsaved(PendingUnsavedAction::Quit);
         }
         ImGui::EndMenu();
     }
@@ -1286,7 +1437,9 @@ void EditorApp::drawMainMenuBar() {
             m_renderPanel.cancelRender();
             m_statusMessage = "Cancelling render...";
         }
-        if (ImGui::MenuItem("Save Render as PNG...", nullptr, false, m_renderPanel.hasImage())) {
+        if (ImGui::MenuItem("Save Render as PNG...", nullptr, false,
+                            m_renderPanel.hasExportableImage() &&
+                                !m_pngExportRunning.load(std::memory_order_acquire))) {
             actionSavePngDialog();
         }
         ImGui::EndMenu();
@@ -1297,9 +1450,13 @@ void EditorApp::drawMainMenuBar() {
 
 void EditorApp::drawTopToolbar() {
     const ImGuiViewport* mainViewport = ImGui::GetMainViewport();
+    const float uiScale = std::max(ImGui::GetFontSize() / 15.0f, 1.0f);
+    const float toolbarH = std::round(kTopToolbarHeight * uiScale);
+    const float btnW = std::round(28.0f * uiScale);
+    const float itemGap = std::round(4.0f * uiScale);
 
     ImGui::SetNextWindowPos(mainViewport->WorkPos);
-    ImGui::SetNextWindowSize(ImVec2(mainViewport->WorkSize.x, kTopToolbarHeight));
+    ImGui::SetNextWindowSize(ImVec2(mainViewport->WorkSize.x, toolbarH));
     ImGui::SetNextWindowViewport(mainViewport->ID);
 
     constexpr ImGuiWindowFlags barFlags =
@@ -1310,79 +1467,87 @@ void EditorApp::drawTopToolbar() {
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 5.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(4.0f, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(std::round(8.0f * uiScale), std::round(5.0f * uiScale)));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(itemGap, 0.0f));
 
     if (ImGui::Begin("##TopStudioToolbar", nullptr, barFlags)) {
         const GizmoTool tool = m_quadViewport.tool();
         if (drawToolbarIconButton("##ToolSelect", ToolbarIcon::Select, tool == GizmoTool::Select,
-                                  "Select (Q)")) {
+                                  "Select (Q)", uiScale)) {
             m_quadViewport.setTool(GizmoTool::Select);
         }
         ImGui::SameLine();
         if (drawToolbarIconButton("##ToolMove", ToolbarIcon::Move, tool == GizmoTool::Translate,
-                                  "Move (W)")) {
+                                  "Move (W)", uiScale)) {
             m_quadViewport.setTool(GizmoTool::Translate);
         }
         ImGui::SameLine();
         if (drawToolbarIconButton("##ToolRotate", ToolbarIcon::Rotate, tool == GizmoTool::Rotate,
-                                  "Rotate (E)")) {
+                                  "Rotate (E)", uiScale)) {
             m_quadViewport.setTool(GizmoTool::Rotate);
         }
         ImGui::SameLine();
         if (drawToolbarIconButton("##ToolScale", ToolbarIcon::Scale, tool == GizmoTool::Scale,
-                                  "Scale (R)")) {
+                                  "Scale (R)", uiScale)) {
             m_quadViewport.setTool(GizmoTool::Scale);
         }
 
-        drawToolbarDivider();
+        drawToolbarDivider(uiScale);
 
         const bool isLocal = (m_quadViewport.space() == GizmoSpace::Local);
         if (drawToolbarIconButton(
                 "##ToolSpace", isLocal ? ToolbarIcon::SpaceLocal : ToolbarIcon::SpaceWorld, isLocal,
                 isLocal ? "Transform Space: Local (X) — click for World"
-                        : "Transform Space: World (X) — click for Local")) {
+                        : "Transform Space: World (X) — click for Local",
+                uiScale)) {
             m_quadViewport.toggleSpace();
         }
         ImGui::SameLine();
         const bool snapOn = m_quadViewport.snapEnabled();
-        if (drawToolbarIconButton("##ToolSnap", ToolbarIcon::Snap, snapOn,
-                                  snapOn ? "Snap: ON — click to disable"
-                                         : "Snap: OFF — click to enable")) {
+        if (drawToolbarIconButton(
+                "##ToolSnap", ToolbarIcon::Snap, snapOn,
+                snapOn ? "Snap: ON — click to disable" : "Snap: OFF — click to enable", uiScale)) {
             m_quadViewport.setSnapEnabled(!snapOn);
         }
 
-        drawToolbarDivider();
+        drawToolbarDivider(uiScale);
 
         const bool maximized = m_quadViewport.isMaximized();
         if (drawToolbarIconButton(
                 "##ToolLayout", maximized ? ToolbarIcon::QuadView : ToolbarIcon::Maximize,
                 maximized,
-                maximized ? "Return to Quad View (Alt+W)" : "Maximize Active Viewport (Alt+W)")) {
+                maximized ? "Return to Quad View (Alt+W)" : "Maximize Active Viewport (Alt+W)",
+                uiScale)) {
             m_quadViewport.toggleMaximizeActive();
         }
         ImGui::SameLine();
         if (drawToolbarIconButton("##ToolResetViews", ToolbarIcon::ResetViews, false,
-                                  "Reset All Viewport Cameras")) {
+                                  "Reset All Viewport Cameras", uiScale)) {
             m_quadViewport.resetCameras();
         }
 
-        // Right-aligned panel visibility toggles (Scene left sidebar + Inspector right sidebar)
-        constexpr float kRightGroupW = 28.0f * 2.0f + 4.0f;
-        const float rightX = ImGui::GetWindowContentRegionMax().x - kRightGroupW;
-        if (rightX > ImGui::GetCursorPosX() + 12.0f) {
+        // Right-aligned panel visibility toggles (Scene left sidebar + Inspector right sidebar).
+        // Use the previous button's right edge rather than post-Button CursorPosX (which resets to
+        // left padding) so right-aligned buttons never overlap left buttons on narrow windows
+        // (C7-034c).
+        const float rightGroupW = btnW * 2.0f + itemGap;
+        const float rightX = ImGui::GetWindowContentRegionMax().x - rightGroupW;
+        const float leftEndX = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+        if (rightX > leftEndX + 6.0f * uiScale) {
             ImGui::SameLine(rightX);
         } else {
-            drawToolbarDivider();
+            ImGui::SameLine(0.0f, 6.0f * uiScale);
         }
         if (drawToolbarIconButton("##ToggleScenePanel", ToolbarIcon::SidebarLeft, m_showScenePanel,
-                                  m_showScenePanel ? "Hide Scene Panel" : "Show Scene Panel")) {
+                                  m_showScenePanel ? "Hide Scene Panel" : "Show Scene Panel",
+                                  uiScale)) {
             m_showScenePanel = !m_showScenePanel;
         }
         ImGui::SameLine();
         if (drawToolbarIconButton(
                 "##ToggleInspectorPanel", ToolbarIcon::SidebarRight, m_showInspectorPanel,
-                m_showInspectorPanel ? "Hide Inspector Panel" : "Show Inspector Panel")) {
+                m_showInspectorPanel ? "Hide Inspector Panel" : "Show Inspector Panel", uiScale)) {
             m_showInspectorPanel = !m_showInspectorPanel;
         }
     }
@@ -1392,11 +1557,12 @@ void EditorApp::drawTopToolbar() {
 
 void EditorApp::drawDockspaceAndPanels() {
     const ImGuiViewport* mainViewport = ImGui::GetMainViewport();
-    const float statusBarHeight = ImGui::GetFrameHeight() + 6.0f;
-    const ImVec2 dockPos(mainViewport->WorkPos.x, mainViewport->WorkPos.y + kTopToolbarHeight);
-    const ImVec2 dockSize(
-        std::max(1.0f, mainViewport->WorkSize.x),
-        std::max(1.0f, mainViewport->WorkSize.y - kTopToolbarHeight - statusBarHeight));
+    const float uiScale = std::max(ImGui::GetFontSize() / 15.0f, 1.0f);
+    const float toolbarH = std::round(kTopToolbarHeight * uiScale);
+    const float statusBarHeight = ImGui::GetFrameHeight() + std::round(6.0f * uiScale);
+    const ImVec2 dockPos(mainViewport->WorkPos.x, mainViewport->WorkPos.y + toolbarH);
+    const ImVec2 dockSize(std::max(1.0f, mainViewport->WorkSize.x),
+                          std::max(1.0f, mainViewport->WorkSize.y - toolbarH - statusBarHeight));
 
     ImGui::SetNextWindowPos(dockPos);
     ImGui::SetNextWindowSize(dockSize);
@@ -1483,15 +1649,183 @@ void EditorApp::drawDockspaceAndPanels() {
         actionSavePngDialog();
     }
 
-    if (sceneMutated && !m_dirty) {
-        m_dirty = true;
-        updateWindowTitle();
+    if (sceneMutated) {
+        m_nonRenderErrorStatus.clear();
+        if (!m_dirty) {
+            m_dirty = true;
+            updateWindowTitle();
+        }
+    }
+}
+
+void EditorApp::drawConfirmationModals() {
+    const ImGuiViewport* mainViewport = ImGui::GetMainViewport();
+    const float uiScale = std::max(ImGui::GetFontSize() / 15.0f, 1.0f);
+    const float btnW = std::round(100.0f * uiScale);
+    constexpr ImGuiWindowFlags kModalFlags =
+        ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings;
+
+    // --- Unsaved Changes confirmation modal (C7-002) ---
+    constexpr const char* kUnsavedModalId = "Unsaved Changes##ConfirmDiscard";
+    if (m_openUnsavedModalNextFrame) {
+        m_openUnsavedModalNextFrame = false;
+        if (!ImGui::IsPopupOpen(kUnsavedModalId)) {
+            ImGui::OpenPopup(kUnsavedModalId);
+        }
+    }
+    ImGui::SetNextWindowViewport(mainViewport->ID);
+    ImGui::SetNextWindowPos(mainViewport->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal(kUnsavedModalId, nullptr, kModalFlags)) {
+        const std::string docName = m_currentFilePath.has_value()
+                                        ? pathToUtf8String(m_currentFilePath->filename())
+                                        : std::string("Untitled");
+        const char* promptDetail = "Do you want to save your changes before continuing?";
+        switch (m_unsavedPromptAction) {
+        case PendingUnsavedAction::NewScene:
+            promptDetail = "Do you want to save your changes before creating a new scene?";
+            break;
+        case PendingUnsavedAction::OpenDialog:
+        case PendingUnsavedAction::OpenRecent:
+        case PendingUnsavedAction::DropScene:
+        case PendingUnsavedAction::DropModel:
+            promptDetail = "Do you want to save your changes before opening another scene?";
+            break;
+        case PendingUnsavedAction::Quit:
+            promptDetail = "Do you want to save your changes before quitting RaySplitter?";
+            break;
+        case PendingUnsavedAction::None:
+            break;
+        }
+
+        ImGui::Text("\"%s\" has unsaved changes.", docName.c_str());
+        ImGui::Spacing();
+        ImGui::TextUnformatted(promptDetail);
+        ImGui::Spacing();
+        ImGui::Separator();
+        ImGui::Spacing();
+
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.82f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.54f, 0.90f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.40f, 0.74f, 1.0f));
+        const bool saveClicked = ImGui::Button("Save", ImVec2(btnW, 0.0f));
+        ImGui::PopStyleColor(3);
+        if (saveClicked) {
+            const PendingUnsavedAction pendingAction = m_unsavedPromptAction;
+            const std::filesystem::path pendingPath = std::move(m_unsavedPromptPath);
+            m_unsavedPromptAction = PendingUnsavedAction::None;
+            m_unsavedPromptPath.clear();
+            ImGui::CloseCurrentPopup();
+
+            if (m_currentFilePath.has_value()) {
+                if (saveSceneToDisk(*m_currentFilePath)) {
+                    executePendingUnsavedAction(pendingAction, pendingPath);
+                }
+            } else {
+                m_afterSaveAction = pendingAction;
+                m_afterSavePath = pendingPath;
+                actionSaveSceneAsDialog();
+            }
+        }
+
+        ImGui::SameLine();
+        if (ImGui::Button("Don't Save", ImVec2(btnW, 0.0f))) {
+            const PendingUnsavedAction pendingAction = m_unsavedPromptAction;
+            const std::filesystem::path pendingPath = std::move(m_unsavedPromptPath);
+            m_unsavedPromptAction = PendingUnsavedAction::None;
+            m_unsavedPromptPath.clear();
+            ImGui::CloseCurrentPopup();
+            executePendingUnsavedAction(pendingAction, pendingPath);
+        }
+
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel", ImVec2(btnW, 0.0f)) ||
+            ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+            m_unsavedPromptAction = PendingUnsavedAction::None;
+            m_unsavedPromptPath.clear();
+            ImGui::CloseCurrentPopup();
+        }
+
+        ImGui::EndPopup();
+    } else if (m_unsavedPromptAction != PendingUnsavedAction::None &&
+               !m_openUnsavedModalNextFrame && !ImGui::IsPopupOpen(kUnsavedModalId)) {
+        m_unsavedPromptAction = PendingUnsavedAction::None;
+        m_unsavedPromptPath.clear();
+    }
+
+    // --- Overwrite confirmation modal for auto-appended extensions (C7-003) ---
+    constexpr const char* kOverwriteModalId = "Confirm Overwrite##ConfirmOverwrite";
+    if (m_openOverwriteModalNextFrame) {
+        m_openOverwriteModalNextFrame = false;
+        if (!ImGui::IsPopupOpen(kOverwriteModalId)) {
+            ImGui::OpenPopup(kOverwriteModalId);
+        }
+    }
+    ImGui::SetNextWindowViewport(mainViewport->ID);
+    ImGui::SetNextWindowPos(mainViewport->GetCenter(), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal(kOverwriteModalId, nullptr, kModalFlags)) {
+        if (!m_overwritePrompt.has_value()) {
+            ImGui::CloseCurrentPopup();
+        } else {
+            const std::string fileName = pathToUtf8String(m_overwritePrompt->path.filename());
+            const std::string fullPath = pathToUtf8String(m_overwritePrompt->path);
+            ImGui::Text("\"%s\" already exists.", fileName.c_str());
+            ImGui::Spacing();
+            ImGui::PushTextWrapPos(std::round(440.0f * uiScale));
+            ImGui::TextUnformatted("The file extension was added automatically. Do you want to "
+                                   "replace the existing file?");
+            ImGui::Spacing();
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextUnformatted(fullPath.c_str());
+            ImGui::PopStyleColor();
+            ImGui::PopTextWrapPos();
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.72f, 0.24f, 0.24f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.84f, 0.30f, 0.30f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.60f, 0.18f, 0.18f, 1.0f));
+            const bool overwriteClicked = ImGui::Button("Overwrite", ImVec2(btnW, 0.0f));
+            ImGui::PopStyleColor(3);
+            if (overwriteClicked) {
+                const PendingOverwritePrompt prompt = *m_overwritePrompt;
+                m_overwritePrompt.reset();
+                ImGui::CloseCurrentPopup();
+                performConfirmedWrite(prompt.action, prompt.path, prompt.documentGeneration);
+            }
+
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(btnW, 0.0f)) ||
+                ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+                const FileDialogAction canceledAction = m_overwritePrompt->action;
+                m_overwritePrompt.reset();
+                if (canceledAction == FileDialogAction::SaveScene) {
+                    m_afterSaveAction = PendingUnsavedAction::None;
+                    m_afterSavePath.clear();
+                } else if (canceledAction == FileDialogAction::SavePng) {
+                    m_pendingPngSnapshot.reset();
+                }
+                m_statusMessage = "Overwrite canceled";
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        ImGui::EndPopup();
+    } else if (m_overwritePrompt.has_value() && !m_openOverwriteModalNextFrame &&
+               !ImGui::IsPopupOpen(kOverwriteModalId)) {
+        if (m_overwritePrompt->action == FileDialogAction::SaveScene) {
+            m_afterSaveAction = PendingUnsavedAction::None;
+            m_afterSavePath.clear();
+        } else if (m_overwritePrompt->action == FileDialogAction::SavePng) {
+            m_pendingPngSnapshot.reset();
+        }
+        m_overwritePrompt.reset();
     }
 }
 
 void EditorApp::drawStatusBar() {
     const ImGuiViewport* mainViewport = ImGui::GetMainViewport();
-    const float statusBarHeight = ImGui::GetFrameHeight() + 6.0f;
+    const float uiScale = std::max(ImGui::GetFontSize() / 15.0f, 1.0f);
+    const float statusBarHeight = ImGui::GetFrameHeight() + std::round(6.0f * uiScale);
 
     ImGui::SetNextWindowPos(
         ImVec2(mainViewport->WorkPos.x,
@@ -1506,7 +1840,8 @@ void EditorApp::drawStatusBar() {
 
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 3.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(std::round(8.0f * uiScale), std::round(3.0f * uiScale)));
 
     if (ImGui::Begin("##StatusBar", nullptr, barFlags)) {
         const char* backendName = m_backend ? m_backend->name() : "None";
@@ -1522,26 +1857,35 @@ void EditorApp::drawStatusBar() {
         const bool isRendering = m_renderPanel.isRendering();
         if (!isRendering && (m_wasRendering || m_statusMessage == "Rendering scene..." ||
                              m_statusMessage == "Cancelling render...")) {
-            m_statusMessage = m_renderPanel.statusSummary();
+            if (m_nonRenderErrorStatus.empty()) {
+                m_statusMessage = m_renderPanel.statusSummary();
+            }
         }
         m_wasRendering = isRendering;
+
+        // Keep non-render errors (save/export/import/dialog failures) visible in red even while a
+        // render is running and after it finishes until a new file/edit action clears them
+        // (C7-031).
+        const bool showNonRenderError = !m_nonRenderErrorStatus.empty();
         const std::string statusDisplay =
-            isRendering ? m_renderPanel.statusSummary() : m_statusMessage;
+            showNonRenderError ? m_nonRenderErrorStatus
+                               : (isRendering ? m_renderPanel.statusSummary() : m_statusMessage);
 
         ImGui::Text("%s  |  %s  |  %s  |  Snap: %s  |  %s%s  |  ", backendName, toolName, spaceName,
                     snapText, fileDisplay.c_str(), m_dirty ? "*" : "");
         ImGui::SameLine(0.0f, 0.0f);
-        if (!isRendering && isErrorStatusMessage(statusDisplay)) {
+        if (showNonRenderError || (!isRendering && isErrorStatusMessage(statusDisplay))) {
             ImGui::TextColored(ImVec4(1.0f, 0.42f, 0.42f, 1.0f), "%s", statusDisplay.c_str());
         } else {
             ImGui::TextUnformatted(statusDisplay.c_str());
         }
 
+        const float statusEndX = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
         char fpsBuf[32]{};
         std::snprintf(fpsBuf, sizeof(fpsBuf), "%.1f FPS", ImGui::GetIO().Framerate);
         const float fpsWidth = ImGui::CalcTextSize(fpsBuf).x;
-        const float rightX = ImGui::GetWindowWidth() - fpsWidth - 10.0f;
-        if (rightX > ImGui::GetCursorPosX()) {
+        const float rightX = ImGui::GetWindowWidth() - fpsWidth - std::round(10.0f * uiScale);
+        if (rightX > statusEndX + std::round(10.0f * uiScale)) {
             ImGui::SameLine(rightX);
             ImGui::TextUnformatted(fpsBuf);
         }
@@ -1555,13 +1899,27 @@ void EditorApp::processCompletedFileDialogs() {
     while (auto dialogResult = m_fileDialogs.pollResult()) {
         if (!dialogResult->error.empty()) {
             core::logError("FileDialog", dialogResult->error);
-            m_statusMessage = "Dialog error: " + dialogResult->error;
+            setNonRenderError("Dialog error: " + dialogResult->error);
+            if (dialogResult->action == FileDialogAction::SaveScene) {
+                m_afterSaveAction = PendingUnsavedAction::None;
+                m_afterSavePath.clear();
+            } else if (dialogResult->action == FileDialogAction::SavePng) {
+                m_pendingPngSnapshot.reset();
+            }
             continue;
         }
         if (!dialogResult->accepted) {
+            if (dialogResult->action == FileDialogAction::SaveScene) {
+                m_afterSaveAction = PendingUnsavedAction::None;
+                m_afterSavePath.clear();
+            } else if (dialogResult->action == FileDialogAction::SavePng) {
+                m_pendingPngSnapshot.reset();
+            }
             m_statusMessage = "File dialog canceled";
             continue;
         }
+
+        const bool staleGeneration = (dialogResult->documentGeneration != m_documentGeneration);
 
         switch (dialogResult->action) {
         case FileDialogAction::OpenScene:
@@ -1571,58 +1929,105 @@ void EditorApp::processCompletedFileDialogs() {
                 loadSceneFromDisk(dialogResult->path);
             }
             break;
-        case FileDialogAction::SaveScene: {
-            std::filesystem::path savePath = dialogResult->path;
-            if (!io::hasRaySplitterArchiveExtension(savePath) && !hasJsonExtension(savePath)) {
-                savePath += ".raysplitter";
+        case FileDialogAction::SaveScene:
+            if (staleGeneration) {
+                m_afterSaveAction = PendingUnsavedAction::None;
+                m_afterSavePath.clear();
+                break;
             }
-            saveSceneToDisk(savePath);
+            queueOverwriteCheckOrWrite(FileDialogAction::SaveScene, dialogResult->path,
+                                       dialogResult->extensionAppended,
+                                       dialogResult->documentGeneration);
             break;
-        }
-        case FileDialogAction::ExportGlb: {
-            std::filesystem::path glbPath = dialogResult->path;
-            if (!hasGlbExtension(glbPath)) {
-                glbPath += ".glb";
+        case FileDialogAction::ExportGlb:
+            if (staleGeneration) {
+                break;
             }
-            exportGlbToDisk(glbPath);
+            queueOverwriteCheckOrWrite(FileDialogAction::ExportGlb, dialogResult->path,
+                                       dialogResult->extensionAppended,
+                                       dialogResult->documentGeneration);
             break;
-        }
-        case FileDialogAction::SavePng: {
-            std::filesystem::path pngPath = dialogResult->path;
-            if (!hasPngExtension(pngPath)) {
-                pngPath += ".png";
+        case FileDialogAction::SavePng:
+            if (staleGeneration) {
+                m_pendingPngSnapshot.reset();
+                break;
             }
-            const auto saveResult = m_renderPanel.savePngToDisk(pngPath);
-            if (saveResult.isErr()) {
-                core::logError("ImageIO", saveResult.error());
-                const std::string msg = "PNG export failed: " + saveResult.error();
-                m_statusMessage = msg;
-                m_renderPanel.setExportFeedback(msg, true);
-                showErrorDialog("Failed to Save PNG", saveResult.error());
-            } else {
-                if (!pngPath.parent_path().empty()) {
-                    m_lastExportDir = pngPath.parent_path();
-                }
-                const std::string msg = "Saved PNG: " + pathToUtf8String(pngPath);
-                m_statusMessage = "Saved PNG: " + pathToUtf8String(pngPath.filename());
-                m_renderPanel.setExportFeedback(msg, false);
-            }
+            queueOverwriteCheckOrWrite(FileDialogAction::SavePng, dialogResult->path,
+                                       dialogResult->extensionAppended,
+                                       dialogResult->documentGeneration);
             break;
-        }
         case FileDialogAction::ImportModel:
+            if (staleGeneration) {
+                break;
+            }
             importModelFromDisk(dialogResult->path);
             break;
         case FileDialogAction::OpenTextureAlbedo:
         case FileDialogAction::OpenTextureNormal:
         case FileDialogAction::OpenTextureMetallicRoughness:
         case FileDialogAction::OpenTextureEmissive:
+            if (staleGeneration) {
+                break;
+            }
             assignMaterialTextureFromDisk(core::MaterialId{dialogResult->targetId},
                                           dialogResult->action, dialogResult->path);
             break;
         case FileDialogAction::OpenEnvironmentMap:
+            if (staleGeneration) {
+                break;
+            }
             loadEnvironmentMapFromDisk(dialogResult->path);
             break;
         }
+    }
+}
+
+void EditorApp::processCompletedPngExports() {
+    if (!m_pngExportThread.joinable() || m_pngExportRunning.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    std::optional<AsyncPngExportResult> result;
+    {
+        std::scoped_lock lock(m_pngExportMutex);
+        if (m_completedPngExport.has_value()) {
+            result = std::move(m_completedPngExport);
+            m_completedPngExport.reset();
+        }
+    }
+    if (m_pngExportThread.joinable()) {
+        m_pngExportThread.join();
+    }
+    if (!result.has_value()) {
+        return;
+    }
+
+    if (!result->error.empty()) {
+        core::logError("ImageIO", result->error);
+        const std::string msg = "PNG export failed: " + result->error;
+        setNonRenderError(msg);
+        m_renderPanel.setExportFeedback(msg, true);
+        showErrorDialog("Failed to Save PNG", result->error);
+    } else {
+        if (!result->path.parent_path().empty()) {
+            m_lastExportDir = result->path.parent_path();
+        }
+        m_nonRenderErrorStatus.clear();
+        const std::string msg = "Saved PNG: " + pathToUtf8String(result->path);
+        m_statusMessage = "Saved PNG: " + pathToUtf8String(result->path.filename());
+        m_renderPanel.setExportFeedback(msg, false);
+    }
+}
+
+void EditorApp::flushPendingErrorDialogs() {
+    if (m_inFrame) {
+        return;
+    }
+    while (!m_pendingErrorDialogs.empty()) {
+        PendingErrorDialog dialog = std::move(m_pendingErrorDialogs.front());
+        m_pendingErrorDialogs.pop();
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, dialog.title.c_str(), dialog.message.c_str(),
+                                 m_window);
     }
 }
 
@@ -1669,11 +2074,232 @@ glm::uvec2 EditorApp::queryNativeDisplayResolution() const noexcept {
     return glm::uvec2{static_cast<uint32_t>(w), static_cast<uint32_t>(h)};
 }
 
+void EditorApp::commitAllPendingEdits() {
+    const size_t undoBefore = m_undoStack.undoCount();
+    const size_t bytesBefore = m_undoStack.estimatedBytes();
+    const bool hadRedoBefore = m_undoStack.canRedo();
+
+    m_quadViewport.commitActiveInteractions(m_scene, m_undoStack);
+    syncFlyMouseCapture();
+    m_inspectorPanel.commitPendingEdit(m_scene, m_undoStack);
+    m_renderPanel.commitPendingEdit(m_scene, m_undoStack);
+
+    if (m_undoStack.undoCount() != undoBefore || m_undoStack.estimatedBytes() != bytesBefore ||
+        (hadRedoBefore && !m_undoStack.canRedo())) {
+        ++m_sceneVersion;
+        if (!m_dirty) {
+            m_dirty = true;
+            updateWindowTitle();
+        }
+    }
+}
+
+bool EditorApp::hasActiveConfirmationModal() const noexcept {
+    return m_unsavedPromptAction != PendingUnsavedAction::None || m_openUnsavedModalNextFrame ||
+           m_overwritePrompt.has_value() || m_openOverwriteModalNextFrame;
+}
+
+void EditorApp::requestOrConfirmUnsaved(PendingUnsavedAction action,
+                                        std::filesystem::path payloadPath) {
+    if (action == PendingUnsavedAction::None) {
+        return;
+    }
+
+    commitAllPendingEdits();
+
+    if (!m_dirty) {
+        executePendingUnsavedAction(action, payloadPath);
+        return;
+    }
+
+    // Dismiss any pending overwrite prompt cleanly so two modals never overlap.
+    if (m_overwritePrompt.has_value()) {
+        if (m_overwritePrompt->action == FileDialogAction::SaveScene) {
+            m_afterSaveAction = PendingUnsavedAction::None;
+            m_afterSavePath.clear();
+        } else if (m_overwritePrompt->action == FileDialogAction::SavePng) {
+            m_pendingPngSnapshot.reset();
+        }
+        m_overwritePrompt.reset();
+        m_openOverwriteModalNextFrame = false;
+    }
+
+    m_unsavedPromptAction = action;
+    m_unsavedPromptPath = std::move(payloadPath);
+    m_openUnsavedModalNextFrame = true;
+
+    if (m_window != nullptr) {
+        if ((SDL_GetWindowFlags(m_window) & SDL_WINDOW_MINIMIZED) != 0) {
+            SDL_RestoreWindow(m_window);
+        }
+        SDL_RaiseWindow(m_window);
+    }
+}
+
+void EditorApp::executePendingUnsavedAction(PendingUnsavedAction action,
+                                            const std::filesystem::path& payloadPath) {
+    switch (action) {
+    case PendingUnsavedAction::None:
+        break;
+    case PendingUnsavedAction::NewScene:
+        actionNewSceneConfirmed();
+        break;
+    case PendingUnsavedAction::OpenDialog:
+        m_fileDialogs.requestOpenScene(m_window, defaultSceneDirectory(), m_documentGeneration);
+        break;
+    case PendingUnsavedAction::OpenRecent:
+        actionOpenRecentFileConfirmed(payloadPath);
+        break;
+    case PendingUnsavedAction::DropScene:
+        loadSceneFromDisk(payloadPath);
+        break;
+    case PendingUnsavedAction::DropModel:
+        openModelAsNewScene(payloadPath);
+        break;
+    case PendingUnsavedAction::Quit:
+        m_running = false;
+        break;
+    }
+}
+
+void EditorApp::queueOverwriteCheckOrWrite(FileDialogAction action,
+                                           const std::filesystem::path& path,
+                                           bool extensionAppended, uint64_t generation) {
+    if (extensionAppended) {
+        std::error_code ec;
+        if (std::filesystem::exists(path, ec) && !ec) {
+            m_overwritePrompt = PendingOverwritePrompt{action, path, generation};
+            m_openOverwriteModalNextFrame = true;
+            if (m_window != nullptr) {
+                if ((SDL_GetWindowFlags(m_window) & SDL_WINDOW_MINIMIZED) != 0) {
+                    SDL_RestoreWindow(m_window);
+                }
+                SDL_RaiseWindow(m_window);
+            }
+            return;
+        }
+    }
+    performConfirmedWrite(action, path, generation);
+}
+
+void EditorApp::performConfirmedWrite(FileDialogAction action, const std::filesystem::path& path,
+                                      uint64_t generation) {
+    switch (action) {
+    case FileDialogAction::SaveScene: {
+        const PendingUnsavedAction afterAction = m_afterSaveAction;
+        const std::filesystem::path afterPath = std::move(m_afterSavePath);
+        m_afterSaveAction = PendingUnsavedAction::None;
+        m_afterSavePath.clear();
+        if (generation != m_documentGeneration) {
+            return;
+        }
+        if (saveSceneToDisk(path) && afterAction != PendingUnsavedAction::None) {
+            executePendingUnsavedAction(afterAction, afterPath);
+        }
+        break;
+    }
+    case FileDialogAction::ExportGlb:
+        if (generation != m_documentGeneration) {
+            return;
+        }
+        exportGlbToDisk(path);
+        break;
+    case FileDialogAction::SavePng: {
+        if (generation != m_documentGeneration || !m_pendingPngSnapshot.has_value() ||
+            m_pendingPngSnapshot->documentGeneration != m_documentGeneration) {
+            m_pendingPngSnapshot.reset();
+            return;
+        }
+        PendingPngSnapshot snap = std::move(*m_pendingPngSnapshot);
+        m_pendingPngSnapshot.reset();
+        startAsyncPngWrite(path, std::move(snap));
+        break;
+    }
+    case FileDialogAction::OpenScene:
+    case FileDialogAction::ImportModel:
+    case FileDialogAction::OpenTextureAlbedo:
+    case FileDialogAction::OpenTextureNormal:
+    case FileDialogAction::OpenTextureMetallicRoughness:
+    case FileDialogAction::OpenTextureEmissive:
+    case FileDialogAction::OpenEnvironmentMap:
+        break;
+    }
+}
+
+void EditorApp::startAsyncPngWrite(const std::filesystem::path& path, PendingPngSnapshot snapshot) {
+    joinPngExportWorker();
+    {
+        std::scoped_lock lock(m_pngExportMutex);
+        m_completedPngExport.reset();
+    }
+
+    m_pngExportRunning.store(true, std::memory_order_release);
+    m_statusMessage = "Saving PNG: " + pathToUtf8String(path.filename()) + "...";
+    m_renderPanel.setExportFeedback("Saving PNG...", false);
+
+    try {
+        m_pngExportThread = std::thread([this, path, snap = std::move(snapshot)]() {
+            AsyncPngExportResult result{};
+            result.path = path;
+            try {
+                const auto saveResult =
+                    io::saveRgba8ToPng(snap.width, snap.height, snap.rgba8, path);
+                if (saveResult.isErr()) {
+                    result.error = saveResult.error();
+                }
+            } catch (const std::exception& e) {
+                result.error = e.what();
+            } catch (...) {
+                result.error = "Unknown error while encoding PNG";
+            }
+            {
+                std::scoped_lock lock(m_pngExportMutex);
+                m_completedPngExport = std::move(result);
+            }
+            m_pngExportRunning.store(false, std::memory_order_release);
+        });
+    } catch (const std::exception& e) {
+        m_pngExportRunning.store(false, std::memory_order_release);
+        const std::string err = std::string("Could not start PNG export thread: ") + e.what();
+        core::logError("ImageIO", err);
+        const std::string msg = "PNG export failed: " + err;
+        setNonRenderError(msg);
+        m_renderPanel.setExportFeedback(msg, true);
+        showErrorDialog("Failed to Save PNG", err);
+    }
+}
+
+void EditorApp::joinPngExportWorker() {
+    if (m_pngExportThread.joinable()) {
+        m_pngExportThread.join();
+    }
+    m_pngExportRunning.store(false, std::memory_order_release);
+}
+
+void EditorApp::setNonRenderError(std::string message) {
+    m_statusMessage = message;
+    m_nonRenderErrorStatus = std::move(message);
+}
+
 void EditorApp::actionNewScene() {
+    requestOrConfirmUnsaved(PendingUnsavedAction::NewScene);
+}
+
+void EditorApp::actionNewSceneConfirmed() {
     m_quadViewport.cancelActiveInteractions();
     m_quadViewport.invalidatePreview();
+    syncFlyMouseCapture();
+    m_hierarchyPanel.resetState();
     m_inspectorPanel.resetPendingEdit(true);
     m_renderPanel.resetPendingEdit();
+    m_renderPanel.clearImageForNewScene();
+    m_pendingPngSnapshot.reset();
+    m_afterSaveAction = PendingUnsavedAction::None;
+    m_afterSavePath.clear();
+    m_overwritePrompt.reset();
+    m_openOverwriteModalNextFrame = false;
+    m_nonRenderErrorStatus.clear();
+
     m_scene = scene::Scene::createDefaultScene();
     const glm::uvec2 nativeRes = queryNativeDisplayResolution();
     m_scene.renderSettings().width = nativeRes.x;
@@ -1682,6 +2308,7 @@ void EditorApp::actionNewScene() {
     m_selection = {};
     m_undoStack.clear();
     m_currentFilePath.reset();
+    ++m_documentGeneration;
     ++m_sceneVersion;
     m_dirty = false;
     m_quadViewport.resetCameras();
@@ -1707,8 +2334,13 @@ resolveWritableUserFolder(std::initializer_list<SDL_Folder> candidates) {
 
 } // namespace
 
-void EditorApp::showErrorDialog(const char* title, const std::string& message) const noexcept {
+void EditorApp::showErrorDialog(const char* title, const std::string& message) {
     if (title == nullptr || message.empty()) {
+        return;
+    }
+    // Never present a nested OS modal loop inside beginFrame()/endFrame() (C7-010).
+    if (m_inFrame) {
+        m_pendingErrorDialogs.push(PendingErrorDialog{std::string(title), message});
         return;
     }
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title, message.c_str(), m_window);
@@ -1753,11 +2385,11 @@ std::filesystem::path EditorApp::defaultAssetDirectory() const {
 }
 
 void EditorApp::actionOpenSceneDialog() {
-    m_fileDialogs.requestOpenScene(m_window, defaultSceneDirectory());
+    requestOrConfirmUnsaved(PendingUnsavedAction::OpenDialog);
 }
 
 void EditorApp::actionImportModelDialog() {
-    m_fileDialogs.requestImportModel(m_window, defaultAssetDirectory());
+    m_fileDialogs.requestImportModel(m_window, defaultAssetDirectory(), m_documentGeneration);
 }
 
 void EditorApp::actionOpenTextureDialog(const TextureBrowseRequest& request) {
@@ -1765,22 +2397,25 @@ void EditorApp::actionOpenTextureDialog(const TextureBrowseRequest& request) {
         return;
     }
     m_fileDialogs.requestOpenTexture(m_window, request.slotAction, request.materialId,
-                                     defaultAssetDirectory());
+                                     defaultAssetDirectory(), m_documentGeneration);
 }
 
 void EditorApp::actionOpenEnvironmentMapDialog() {
-    m_fileDialogs.requestOpenEnvironmentMap(m_window, defaultAssetDirectory());
+    m_fileDialogs.requestOpenEnvironmentMap(m_window, defaultAssetDirectory(),
+                                            m_documentGeneration);
 }
 
-void EditorApp::actionSaveScene() {
+bool EditorApp::actionSaveScene() {
+    commitAllPendingEdits();
     if (m_currentFilePath.has_value()) {
-        saveSceneToDisk(*m_currentFilePath);
-    } else {
-        actionSaveSceneAsDialog();
+        return saveSceneToDisk(*m_currentFilePath);
     }
+    actionSaveSceneAsDialog();
+    return false;
 }
 
 void EditorApp::actionSaveSceneAsDialog() {
+    commitAllPendingEdits();
     std::filesystem::path defaultPath;
     if (m_currentFilePath.has_value()) {
         defaultPath = *m_currentFilePath;
@@ -1789,10 +2424,14 @@ void EditorApp::actionSaveSceneAsDialog() {
         defaultPath = dir.empty() ? std::filesystem::path("untitled.raysplitter")
                                   : (dir / "untitled.raysplitter");
     }
-    m_fileDialogs.requestSaveScene(m_window, defaultPath);
+    if (!m_fileDialogs.requestSaveScene(m_window, defaultPath, m_documentGeneration)) {
+        m_afterSaveAction = PendingUnsavedAction::None;
+        m_afterSavePath.clear();
+    }
 }
 
 void EditorApp::actionExportGlbDialog() {
+    commitAllPendingEdits();
     std::filesystem::path glbName("scene.glb");
     if (m_currentFilePath.has_value()) {
         const std::filesystem::path stem = projectFileBaseStem(*m_currentFilePath);
@@ -1803,10 +2442,28 @@ void EditorApp::actionExportGlbDialog() {
     }
     const std::filesystem::path exportDir = defaultExportDirectory();
     const std::filesystem::path defaultPath = exportDir.empty() ? glbName : (exportDir / glbName);
-    m_fileDialogs.requestExportGlb(m_window, defaultPath);
+    m_fileDialogs.requestExportGlb(m_window, defaultPath, m_documentGeneration);
 }
 
 void EditorApp::actionSavePngDialog() {
+    if (!m_renderPanel.hasExportableImage()) {
+        m_statusMessage = "No completed render image available to save";
+        return;
+    }
+    if (m_pngExportRunning.load(std::memory_order_acquire)) {
+        m_statusMessage = "PNG export already in progress...";
+        return;
+    }
+
+    PendingPngSnapshot snap{};
+    snap.documentGeneration = m_documentGeneration;
+    if (!m_renderPanel.captureRgba8Snapshot(snap.rgba8, snap.width, snap.height)) {
+        const std::string msg = "PNG export failed: Rendered framebuffer is empty";
+        setNonRenderError(msg);
+        m_renderPanel.setExportFeedback(msg, true);
+        return;
+    }
+
     std::filesystem::path pngName("render.png");
     if (m_currentFilePath.has_value()) {
         const std::filesystem::path stem = projectFileBaseStem(*m_currentFilePath);
@@ -1817,10 +2474,16 @@ void EditorApp::actionSavePngDialog() {
     }
     const std::filesystem::path exportDir = defaultExportDirectory();
     const std::filesystem::path defaultPath = exportDir.empty() ? pngName : (exportDir / pngName);
-    m_fileDialogs.requestSavePng(m_window, defaultPath);
+    SDL_Window* parentWin = (m_renderPanel.renderWindowHandle() != nullptr)
+                                ? m_renderPanel.renderWindowHandle()
+                                : m_window;
+    if (m_fileDialogs.requestSavePng(parentWin, defaultPath, m_documentGeneration)) {
+        m_pendingPngSnapshot = std::move(snap);
+    }
 }
 
 void EditorApp::actionRenderScene() {
+    commitAllPendingEdits();
     // Synchronously stop any running Live Preview worker before launching Render Output so two
     // ray-tracing engines never contend on CPU/Metal GPU resources (C6-010).
     m_quadViewport.pausePreviewForFinalRender();
@@ -1836,11 +2499,13 @@ void EditorApp::actionFrameSelection(bool allPanes) {
     if (m_quadViewport.frameSelection(m_scene, m_selection, allPanes, &m_undoStack)) {
         ++m_sceneVersion;
         m_dirty = true;
+        m_nonRenderErrorStatus.clear();
         updateWindowTitle();
     }
 }
 
 void EditorApp::actionAddPrimitive(scene::PrimitiveType primitive) {
+    commitAllPendingEdits();
     const std::string_view name = scene::primitiveTypeName(primitive);
     m_undoStack.pushUndoState(m_scene, "Add " + std::string(name));
     const core::ObjectId id =
@@ -1848,11 +2513,13 @@ void EditorApp::actionAddPrimitive(scene::PrimitiveType primitive) {
     m_selection = scene::Selection{scene::SelectionKind::Object, id.value};
     ++m_sceneVersion;
     m_dirty = true;
+    m_nonRenderErrorStatus.clear();
     m_statusMessage = "Added " + std::string(name);
     updateWindowTitle();
 }
 
 void EditorApp::actionAddLight(scene::LightType type) {
+    commitAllPendingEdits();
     const std::string label = std::string(scene::lightTypeName(type)) + " Light";
     m_undoStack.pushUndoState(m_scene, "Add " + label);
     const core::LightId id = m_scene.addLight(type, {}, defaultTransformForLight(type));
@@ -1866,12 +2533,13 @@ void EditorApp::actionAddLight(scene::LightType type) {
     m_selection = scene::Selection{scene::SelectionKind::Light, id.value};
     ++m_sceneVersion;
     m_dirty = true;
+    m_nonRenderErrorStatus.clear();
     m_statusMessage = "Added " + label;
     updateWindowTitle();
 }
 
 void EditorApp::actionDuplicateSelected() {
-    m_quadViewport.commitActiveInteractions(m_scene, m_undoStack);
+    commitAllPendingEdits();
     if (m_selection.kind == scene::SelectionKind::Object) {
         // Collect selected IDs in scene order so duplicated groups preserve child ordering.
         std::vector<core::ObjectId> orderedIds;
@@ -1934,6 +2602,7 @@ void EditorApp::actionDuplicateSelected() {
             m_selection.setObjects(newIds);
             ++m_sceneVersion;
             m_dirty = true;
+            m_nonRenderErrorStatus.clear();
             m_statusMessage = (newIds.size() == 1u)
                                   ? "Duplicated object"
                                   : ("Duplicated " + std::to_string(newIds.size()) + " objects");
@@ -1947,6 +2616,7 @@ void EditorApp::actionDuplicateSelected() {
             m_selection = scene::Selection{scene::SelectionKind::Light, newId.value};
             ++m_sceneVersion;
             m_dirty = true;
+            m_nonRenderErrorStatus.clear();
             m_statusMessage = "Duplicated light";
             updateWindowTitle();
         }
@@ -1954,9 +2624,7 @@ void EditorApp::actionDuplicateSelected() {
 }
 
 void EditorApp::actionDeleteSelected() {
-    m_quadViewport.commitActiveInteractions(m_scene, m_undoStack);
-    m_inspectorPanel.resetPendingEdit(false);
-    m_renderPanel.resetPendingEdit();
+    commitAllPendingEdits();
     if (m_selection.kind == scene::SelectionKind::Object) {
         const std::vector<core::ObjectId> selectedIds = m_selection.selectedObjectIds();
         if (selectedIds.empty()) {
@@ -1977,6 +2645,7 @@ void EditorApp::actionDeleteSelected() {
             m_selection.clear();
             ++m_sceneVersion;
             m_dirty = true;
+            m_nonRenderErrorStatus.clear();
             m_statusMessage = (removedCount == 1u)
                                   ? "Deleted object"
                                   : ("Deleted " + std::to_string(removedCount) + " objects");
@@ -1989,6 +2658,7 @@ void EditorApp::actionDeleteSelected() {
             m_selection.clear();
             ++m_sceneVersion;
             m_dirty = true;
+            m_nonRenderErrorStatus.clear();
             m_statusMessage = "Deleted light";
             updateWindowTitle();
         }
@@ -2015,7 +2685,7 @@ void EditorApp::actionSelectAllObjects() {
 }
 
 void EditorApp::actionGroupSelected() {
-    m_quadViewport.commitActiveInteractions(m_scene, m_undoStack);
+    commitAllPendingEdits();
     if (m_selection.kind != scene::SelectionKind::Object) {
         return;
     }
@@ -2030,7 +2700,6 @@ void EditorApp::actionGroupSelected() {
         return;
     }
 
-    m_inspectorPanel.resetPendingEdit(false);
     const std::string groupName = generateNextGroupName(m_scene);
     m_undoStack.pushUndoState(m_scene, "Group " + std::to_string(selectedObjs.size()) + " Objects");
     for (scene::SceneObject* obj : selectedObjs) {
@@ -2038,13 +2707,14 @@ void EditorApp::actionGroupSelected() {
     }
     ++m_sceneVersion;
     m_dirty = true;
+    m_nonRenderErrorStatus.clear();
     m_statusMessage =
         "Grouped " + std::to_string(selectedObjs.size()) + " objects into '" + groupName + "'";
     updateWindowTitle();
 }
 
 void EditorApp::actionUngroupSelected() {
-    m_quadViewport.commitActiveInteractions(m_scene, m_undoStack);
+    commitAllPendingEdits();
     if (m_selection.kind != scene::SelectionKind::Object) {
         return;
     }
@@ -2059,7 +2729,6 @@ void EditorApp::actionUngroupSelected() {
         return;
     }
 
-    m_inspectorPanel.resetPendingEdit(false);
     const std::string undoLabel =
         (groupedObjs.size() == 1u) ? "Ungroup Object"
                                    : ("Ungroup " + std::to_string(groupedObjs.size()) + " Objects");
@@ -2069,6 +2738,7 @@ void EditorApp::actionUngroupSelected() {
     }
     ++m_sceneVersion;
     m_dirty = true;
+    m_nonRenderErrorStatus.clear();
     m_statusMessage = (groupedObjs.size() == 1u)
                           ? "Ungrouped 1 object"
                           : ("Ungrouped " + std::to_string(groupedObjs.size()) + " objects");
@@ -2076,9 +2746,7 @@ void EditorApp::actionUngroupSelected() {
 }
 
 void EditorApp::actionUndo() {
-    m_quadViewport.commitActiveInteractions(m_scene, m_undoStack);
-    m_inspectorPanel.resetPendingEdit(false);
-    m_renderPanel.resetPendingEdit();
+    commitAllPendingEdits();
     if (!m_undoStack.canUndo()) {
         return;
     }
@@ -2087,15 +2755,14 @@ void EditorApp::actionUndo() {
         m_selection.pruneInvalid(m_scene);
         ++m_sceneVersion;
         m_dirty = true;
+        m_nonRenderErrorStatus.clear();
         m_statusMessage = label.empty() ? "Undid change" : ("Undid " + label);
         updateWindowTitle();
     }
 }
 
 void EditorApp::actionRedo() {
-    m_quadViewport.commitActiveInteractions(m_scene, m_undoStack);
-    m_inspectorPanel.resetPendingEdit(false);
-    m_renderPanel.resetPendingEdit();
+    commitAllPendingEdits();
     if (!m_undoStack.canRedo()) {
         return;
     }
@@ -2104,6 +2771,7 @@ void EditorApp::actionRedo() {
         m_selection.pruneInvalid(m_scene);
         ++m_sceneVersion;
         m_dirty = true;
+        m_nonRenderErrorStatus.clear();
         m_statusMessage = label.empty() ? "Redid change" : ("Redid " + label);
         updateWindowTitle();
     }
@@ -2136,6 +2804,10 @@ void EditorApp::persistRecentFiles() {
 }
 
 void EditorApp::actionOpenRecentFile(const std::filesystem::path& path) {
+    requestOrConfirmUnsaved(PendingUnsavedAction::OpenRecent, path);
+}
+
+void EditorApp::actionOpenRecentFileConfirmed(const std::filesystem::path& path) {
     if (loadSceneFromDisk(path)) {
         return;
     }
@@ -2143,8 +2815,8 @@ void EditorApp::actionOpenRecentFile(const std::filesystem::path& path) {
     if (!std::filesystem::exists(path, ec) && !ec) {
         if (m_recentFiles.remove(path)) {
             persistRecentFiles();
-            m_statusMessage =
-                "Recent file not found (removed from list): " + pathToUtf8String(path.filename());
+            setNonRenderError("Recent file not found (removed from list): " +
+                              pathToUtf8String(path.filename()));
         }
     }
 }
@@ -2159,7 +2831,7 @@ bool EditorApp::loadSceneFromDisk(const std::filesystem::path& path) {
     auto loadResult = io::loadProjectFromFile(path);
     if (loadResult.isErr()) {
         core::logError("SceneIO", loadResult.error());
-        m_statusMessage = "Load failed: " + loadResult.error();
+        setNonRenderError("Load failed: " + loadResult.error());
         showErrorDialog("Failed to Load Scene", loadResult.error());
         return false;
     }
@@ -2167,10 +2839,20 @@ bool EditorApp::loadSceneFromDisk(const std::filesystem::path& path) {
     m_quadViewport.cancelActiveInteractions();
     m_quadViewport.invalidatePreview();
     syncFlyMouseCapture();
+    m_hierarchyPanel.resetState();
     m_inspectorPanel.resetPendingEdit(true);
     m_renderPanel.resetPendingEdit();
+    m_renderPanel.clearImageForNewScene();
+    m_pendingPngSnapshot.reset();
+    m_afterSaveAction = PendingUnsavedAction::None;
+    m_afterSavePath.clear();
+    m_overwritePrompt.reset();
+    m_openOverwriteModalNextFrame = false;
+    m_nonRenderErrorStatus.clear();
+
     m_scene = std::move(loadResult.value());
     m_selection = {};
+    ++m_documentGeneration;
     ++m_sceneVersion;
     m_undoStack.clear();
     m_currentFilePath = path;
@@ -2184,13 +2866,13 @@ bool EditorApp::loadSceneFromDisk(const std::filesystem::path& path) {
     return true;
 }
 
-void EditorApp::saveSceneToDisk(const std::filesystem::path& path) {
+bool EditorApp::saveSceneToDisk(const std::filesystem::path& path) {
     auto saveResult = io::saveProjectToFile(m_scene, path);
     if (saveResult.isErr()) {
         core::logError("SceneIO", saveResult.error());
-        m_statusMessage = "Save failed: " + saveResult.error();
+        setNonRenderError("Save failed: " + saveResult.error());
         showErrorDialog("Failed to Save Scene", saveResult.error());
-        return;
+        return false;
     }
 
     m_currentFilePath = path;
@@ -2198,9 +2880,11 @@ void EditorApp::saveSceneToDisk(const std::filesystem::path& path) {
         m_lastSceneDir = path.parent_path();
     }
     m_dirty = false;
+    m_nonRenderErrorStatus.clear();
     recordRecentFile(path);
     m_statusMessage = "Saved " + pathToUtf8String(path.filename());
     updateWindowTitle();
+    return true;
 }
 
 void EditorApp::exportGlbToDisk(const std::filesystem::path& path) {
@@ -2208,7 +2892,7 @@ void EditorApp::exportGlbToDisk(const std::filesystem::path& path) {
         io::exportSceneToGlbFile(m_scene, path, io::GlbExportOptions{.skipHiddenObjects = true});
     if (exportResult.isErr()) {
         core::logError("GltfExport", exportResult.error());
-        m_statusMessage = "glTF export failed: " + exportResult.error();
+        setNonRenderError("glTF export failed: " + exportResult.error());
         showErrorDialog("Failed to Export glTF (.glb)", exportResult.error());
         return;
     }
@@ -2216,6 +2900,7 @@ void EditorApp::exportGlbToDisk(const std::filesystem::path& path) {
     if (!path.parent_path().empty()) {
         m_lastExportDir = path.parent_path();
     }
+    m_nonRenderErrorStatus.clear();
     m_statusMessage = "Exported glTF: " + pathToUtf8String(path.filename());
 }
 
@@ -2268,7 +2953,7 @@ bool EditorApp::openModelAsNewScene(const std::filesystem::path& path) {
     auto importResult = io::importModelIntoScene(path, studio, opts);
     if (importResult.isErr()) {
         core::logError("MeshImport", importResult.error());
-        m_statusMessage = "Import failed: " + importResult.error();
+        setNonRenderError("Import failed: " + importResult.error());
         return false;
     }
 
@@ -2279,7 +2964,7 @@ bool EditorApp::openModelAsNewScene(const std::filesystem::path& path) {
 
     const std::string fileName = pathToUtf8String(path.filename());
     if (summary.addedObjects.empty() && summary.addedMeshes.empty()) {
-        m_statusMessage = "Import failed: No geometry found in " + fileName;
+        setNonRenderError("Import failed: No geometry found in " + fileName);
         return false;
     }
 
@@ -2297,14 +2982,23 @@ bool EditorApp::openModelAsNewScene(const std::filesystem::path& path) {
     m_quadViewport.cancelActiveInteractions();
     m_quadViewport.invalidatePreview();
     syncFlyMouseCapture();
+    m_hierarchyPanel.resetState();
     m_inspectorPanel.resetPendingEdit(true);
     m_renderPanel.resetPendingEdit();
+    m_renderPanel.clearImageForNewScene();
+    m_pendingPngSnapshot.reset();
+    m_afterSaveAction = PendingUnsavedAction::None;
+    m_afterSavePath.clear();
+    m_overwritePrompt.reset();
+    m_openOverwriteModalNextFrame = false;
+    m_nonRenderErrorStatus.clear();
 
     m_scene = std::move(studio);
     m_undoStack.clear();
     m_currentFilePath.reset();
     m_lastAssetDir = path.parent_path();
     m_selection.setObjects(summary.addedObjects);
+    ++m_documentGeneration;
     ++m_sceneVersion;
     m_dirty = true;
     m_quadViewport.resetCameras();
@@ -2321,10 +3015,7 @@ bool EditorApp::openModelAsNewScene(const std::filesystem::path& path) {
 }
 
 bool EditorApp::importModelFromDisk(const std::filesystem::path& path) {
-    m_quadViewport.commitActiveInteractions(m_scene, m_undoStack);
-    syncFlyMouseCapture();
-    m_inspectorPanel.resetPendingEdit(false);
-    m_renderPanel.resetPendingEdit();
+    commitAllPendingEdits();
 
     scene::Scene before = m_scene;
 
@@ -2337,7 +3028,7 @@ bool EditorApp::importModelFromDisk(const std::filesystem::path& path) {
     if (importResult.isErr()) {
         m_scene = std::move(before);
         core::logError("MeshImport", importResult.error());
-        m_statusMessage = "Import failed: " + importResult.error();
+        setNonRenderError("Import failed: " + importResult.error());
         return false;
     }
 
@@ -2349,7 +3040,7 @@ bool EditorApp::importModelFromDisk(const std::filesystem::path& path) {
     const std::string fileName = pathToUtf8String(path.filename());
     if (summary.addedObjects.empty() && summary.addedMeshes.empty()) {
         m_scene = std::move(before);
-        m_statusMessage = "No geometry found in " + fileName;
+        setNonRenderError("No geometry found in " + fileName);
         return false;
     }
 
@@ -2387,6 +3078,7 @@ bool EditorApp::importModelFromDisk(const std::filesystem::path& path) {
 
     ++m_sceneVersion;
     m_dirty = true;
+    m_nonRenderErrorStatus.clear();
 
     char statusBuf[256]{};
     const size_t meshCount = summary.addedMeshes.size();
@@ -2404,7 +3096,7 @@ void EditorApp::assignMaterialTextureFromDisk(core::MaterialId materialId,
                                               FileDialogAction slotAction,
                                               const std::filesystem::path& path) {
     if (m_scene.findMaterial(materialId) == nullptr) {
-        m_statusMessage = "Texture assignment skipped: target material no longer exists";
+        setNonRenderError("Texture assignment skipped: target material no longer exists");
         return;
     }
 
@@ -2439,12 +3131,11 @@ void EditorApp::assignMaterialTextureFromDisk(core::MaterialId materialId,
     auto texResult = io::loadTextureFromFile(path, colorSpace);
     if (texResult.isErr()) {
         core::logError("TextureIO", texResult.error());
-        m_statusMessage = "Texture load failed: " + texResult.error();
+        setNonRenderError("Texture load failed: " + texResult.error());
         return;
     }
 
-    m_inspectorPanel.resetPendingEdit(false);
-    m_renderPanel.resetPendingEdit();
+    commitAllPendingEdits();
     m_lastAssetDir = path.parent_path();
 
     m_undoStack.pushUndoState(m_scene, undoLabel);
@@ -2476,6 +3167,7 @@ void EditorApp::assignMaterialTextureFromDisk(core::MaterialId materialId,
 
     ++m_sceneVersion;
     m_dirty = true;
+    m_nonRenderErrorStatus.clear();
     m_statusMessage = "Loaded texture: " + pathToUtf8String(path.filename());
     updateWindowTitle();
 }
@@ -2484,7 +3176,7 @@ void EditorApp::loadEnvironmentMapFromDisk(const std::filesystem::path& path) {
     auto envResult = io::loadEnvironmentMapFromFile(path);
     if (envResult.isErr()) {
         core::logError("TextureIO", envResult.error());
-        m_statusMessage = "Environment map load failed: " + envResult.error();
+        setNonRenderError("Environment map load failed: " + envResult.error());
         return;
     }
 
@@ -2492,8 +3184,7 @@ void EditorApp::loadEnvironmentMapFromDisk(const std::filesystem::path& path) {
     const uint32_t texH = envResult.value().height;
     const bool isHdr = envResult.value().isHdr();
 
-    m_inspectorPanel.resetPendingEdit(false);
-    m_renderPanel.resetPendingEdit();
+    commitAllPendingEdits();
     m_lastAssetDir = path.parent_path();
 
     m_undoStack.pushUndoState(m_scene, "Set Environment Map");
@@ -2502,6 +3193,7 @@ void EditorApp::loadEnvironmentMapFromDisk(const std::filesystem::path& path) {
 
     ++m_sceneVersion;
     m_dirty = true;
+    m_nonRenderErrorStatus.clear();
 
     const std::string fileName = pathToUtf8String(path.filename());
     char statusBuf[256]{};

@@ -6,6 +6,7 @@
 #include "scene/scene.hpp"
 #include "scene/undo_stack.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -26,7 +27,11 @@ public:
     bool draw(scene::Scene& scene, scene::Selection& selection, scene::UndoStack& undoStack,
               std::optional<TextureBrowseRequest>* outTextureBrowse = nullptr);
 
-    /// Discards any in-progress widget edit snapshot (called on New, Open, Undo, Redo).
+    /// Commits any in-progress widget edit snapshot into `undoStack` (call before shell/menu Undo,
+    /// Redo, Delete, Duplicate, Group, Save, etc. so pending drags are never dropped or inverted).
+    void commitPendingEdit(const scene::Scene& currentScene, scene::UndoStack& undoStack);
+
+    /// Discards any in-progress widget edit snapshot (call on New, Open, OpenModel).
     void resetPendingEdit(bool clearLastEntity = false) noexcept;
 
 private:
@@ -41,13 +46,16 @@ private:
     bool drawCameraInspector(scene::Scene& scene, scene::UndoStack& undoStack);
 
     /// Lazy edit-gesture coalescing helper: captures a Scene snapshot ONLY when a widget is
-    /// activated or edited (zero per-frame Scene copies while idle).
+    /// activated or edited (zero per-frame Scene copies while idle), tagged by widget ID so
+    /// cross-widget focus transitions never clobber another widget's snapshot.
     template <typename T>
     void trackLazyFieldUndo(scene::Scene& scene, T& field, const T& prevValue, bool editedThisFrame,
                             scene::UndoStack& undoStack, const char* label);
 
     std::optional<scene::Scene> m_activeEditSnapshot;
     std::string m_activeEditLabel;
+    uint32_t m_activeEditWidgetId = 0;
+    bool m_activeEditIsColorPicker = false;
     scene::Selection m_lastDrawnSelection{};
     scene::Selection m_lastEntitySelection{};
 };

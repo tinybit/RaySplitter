@@ -13,11 +13,17 @@
 #include "scene/scene.hpp"
 #include "scene/undo_stack.hpp"
 
+#include <atomic>
+#include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <queue>
 #include <SDL3/SDL.h>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace rs::editor {
 
@@ -41,6 +47,39 @@ public:
     void shutdown();
 
 private:
+    enum class PendingUnsavedAction {
+        None,
+        NewScene,
+        OpenDialog,
+        OpenRecent,
+        DropScene,
+        DropModel,
+        Quit,
+    };
+
+    struct PendingErrorDialog {
+        std::string title;
+        std::string message;
+    };
+
+    struct PendingOverwritePrompt {
+        FileDialogAction action = FileDialogAction::SaveScene;
+        std::filesystem::path path;
+        uint64_t documentGeneration = 0;
+    };
+
+    struct PendingPngSnapshot {
+        std::vector<uint8_t> rgba8;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint64_t documentGeneration = 0;
+    };
+
+    struct AsyncPngExportResult {
+        std::filesystem::path path;
+        std::string error;
+    };
+
     static bool SDLCALL onSdlEventWatch(void* userdata, SDL_Event* event);
 
     void renderFrame(bool isLiveResize);
@@ -51,24 +90,42 @@ private:
     void drawMainMenuBar();
     void drawTopToolbar();
     void drawDockspaceAndPanels();
+    void drawConfirmationModals();
     void drawStatusBar();
     void processCompletedFileDialogs();
+    void processCompletedPngExports();
+    void flushPendingErrorDialogs();
     void updateWindowTitle();
     void syncFlyMouseCapture() noexcept;
+    void commitAllPendingEdits();
+    [[nodiscard]] bool hasActiveConfirmationModal() const noexcept;
+    void requestOrConfirmUnsaved(PendingUnsavedAction action,
+                                 std::filesystem::path payloadPath = {});
+    void executePendingUnsavedAction(PendingUnsavedAction action,
+                                     const std::filesystem::path& payloadPath);
+    void queueOverwriteCheckOrWrite(FileDialogAction action, const std::filesystem::path& path,
+                                    bool extensionAppended, uint64_t generation);
+    void performConfirmedWrite(FileDialogAction action, const std::filesystem::path& path,
+                               uint64_t generation);
+    void startAsyncPngWrite(const std::filesystem::path& path, PendingPngSnapshot snapshot);
+    void joinPngExportWorker();
+    void setNonRenderError(std::string message);
     [[nodiscard]] glm::uvec2 queryNativeDisplayResolution() const noexcept;
     [[nodiscard]] std::filesystem::path defaultAssetDirectory() const;
     [[nodiscard]] std::filesystem::path defaultSceneDirectory() const;
     [[nodiscard]] std::filesystem::path defaultExportDirectory() const;
-    void showErrorDialog(const char* title, const std::string& message) const noexcept;
+    void showErrorDialog(const char* title, const std::string& message);
 
     void actionNewScene();
+    void actionNewSceneConfirmed();
     void actionOpenSceneDialog();
     void actionOpenRecentFile(const std::filesystem::path& path);
+    void actionOpenRecentFileConfirmed(const std::filesystem::path& path);
     void actionClearRecentFiles();
     void actionImportModelDialog();
     void actionOpenTextureDialog(const TextureBrowseRequest& request);
     void actionOpenEnvironmentMapDialog();
-    void actionSaveScene();
+    bool actionSaveScene();
     void actionSaveSceneAsDialog();
     void actionExportGlbDialog();
     void actionSavePngDialog();
@@ -88,7 +145,7 @@ private:
     void persistRecentFiles();
     bool loadSceneFromDisk(const std::filesystem::path& path);
     bool openModelAsNewScene(const std::filesystem::path& path);
-    void saveSceneToDisk(const std::filesystem::path& path);
+    bool saveSceneToDisk(const std::filesystem::path& path);
     void exportGlbToDisk(const std::filesystem::path& path);
     bool importModelFromDisk(const std::filesystem::path& path);
     void assignMaterialTextureFromDisk(core::MaterialId materialId, FileDialogAction slotAction,
@@ -107,6 +164,7 @@ private:
     scene::Selection m_selection{};
     scene::UndoStack m_undoStack{};
     uint64_t m_sceneVersion = 1;
+    uint64_t m_documentGeneration = 1;
     bool m_dirty = false;
     bool m_wasRendering = false;
     bool m_showScenePanel = true;
@@ -121,6 +179,26 @@ private:
     std::filesystem::path m_recentFilesStorePath;
     io::RecentFiles m_recentFiles;
     std::string m_statusMessage = "Ready";
+    std::string m_nonRenderErrorStatus;
+
+    // Unsaved-changes confirmation, deferred post-Save-As continuation, and overwrite confirmation
+    PendingUnsavedAction m_unsavedPromptAction = PendingUnsavedAction::None;
+    std::filesystem::path m_unsavedPromptPath;
+    bool m_openUnsavedModalNextFrame = false;
+    PendingUnsavedAction m_afterSaveAction = PendingUnsavedAction::None;
+    std::filesystem::path m_afterSavePath;
+    std::optional<PendingOverwritePrompt> m_overwritePrompt;
+    bool m_openOverwriteModalNextFrame = false;
+
+    // Deferred OS error dialogs presented strictly outside beginFrame()/endFrame() (C7-010)
+    std::queue<PendingErrorDialog> m_pendingErrorDialogs;
+
+    // Async PNG export snapshot & worker thread (C7-017)
+    std::optional<PendingPngSnapshot> m_pendingPngSnapshot;
+    std::thread m_pngExportThread;
+    std::atomic<bool> m_pngExportRunning{false};
+    std::mutex m_pngExportMutex;
+    std::optional<AsyncPngExportResult> m_completedPngExport;
 
     QuadViewport m_quadViewport;
     HierarchyPanel m_hierarchyPanel;
