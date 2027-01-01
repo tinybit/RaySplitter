@@ -67,6 +67,15 @@ public:
     [[nodiscard]] bool hasExportableImage() const noexcept {
         return !isRendering() && hasImage() && m_hasValidRenderImage;
     }
+    [[nodiscard]] render::RenderState lastRenderState() const noexcept {
+        if (m_startFailed) {
+            return render::RenderState::Failed;
+        }
+        return m_engine ? m_engine->progress().state : render::RenderState::Idle;
+    }
+    [[nodiscard]] const std::string& lastRenderError() const noexcept { return m_lastError; }
+    [[nodiscard]] float currentZoom() const noexcept { return m_zoom; }
+    [[nodiscard]] bool isFitToWindow() const noexcept { return m_fitToWindow; }
     [[nodiscard]] std::string_view selectedEngineId() const noexcept {
         if (m_selectedEngineIndex < m_engines.size()) {
             return m_engines[m_selectedEngineIndex].id;

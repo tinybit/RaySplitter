@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/result.hpp"
+#include "editor/editor_lua.hpp"
 #include "editor/file_dialogs.hpp"
 #include "editor/hierarchy_panel.hpp"
 #include "editor/inspector_panel.hpp"
@@ -30,11 +31,16 @@ namespace rs::editor {
 struct AppLaunchOptions {
     gfx::BackendType gfxBackend = gfx::defaultViewportBackend();
     std::optional<std::filesystem::path> initialScenePath;
+    std::optional<std::filesystem::path> luaScriptPath;
+    int initialWindowWidth = 0;  // 0 = default (1600)
+    int initialWindowHeight = 0; // 0 = default (960)
 };
 
 /// Top-level editor application shell: SDL3 window loop, docking workspace, shortcuts,
 /// file operations, and orchestration of QuadViewport, HierarchyPanel, and InspectorPanel.
 class EditorApp {
+    friend class EditorLuaRunner;
+
 public:
     EditorApp() = default;
     ~EditorApp();
@@ -217,8 +223,14 @@ private:
     HierarchyPanel m_hierarchyPanel;
     InspectorPanel m_inspectorPanel;
     RenderPanel m_renderPanel;
+    void onLuaSceneMutated();
+    void onLuaSceneReplaced(const std::optional<std::filesystem::path>& newPath);
+
     NativeMenuBar m_nativeMenu;
     FileDialogs m_fileDialogs;
+    std::unique_ptr<EditorLuaRunner> m_luaRunner;
+    bool m_suppressModalDialogs = false;
+    int m_exitCode = 0;
 };
 
 } // namespace rs::editor

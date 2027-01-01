@@ -18,3 +18,8 @@ set(RS_DEP_IMGUIZMO_URL
 
 set(RS_DEP_CATCH2_URL
     "https://github.com/catchorg/Catch2/archive/refs/tags/v3.16.1.tar.gz")
+
+set(RS_DEP_LUA_URL
+    "https://www.lua.org/ftp/lua-5.4.7.tar.gz")
+set(RS_DEP_LUA_SHA256
+    "9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30")

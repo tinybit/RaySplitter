@@ -243,6 +243,72 @@ set_source_files_properties(third_party/miniz/miniz.c
     PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>"
 )
 
+# Embedded MIT Lua 5.4.7 library (pinned FetchContent / RS_DEPS_PREFIX; isolated target)
+if(RS_DEPS_PREFIX AND EXISTS "${RS_DEPS_PREFIX}/share/raysplitter-sources/lua/src/lua.h")
+    set(RS_LUA_SRC_DIR "${RS_DEPS_PREFIX}/share/raysplitter-sources/lua/src")
+else()
+    FetchContent_Declare(
+        lua
+        URL "${RS_DEP_LUA_URL}"
+        URL_HASH "SHA256=${RS_DEP_LUA_SHA256}"
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(lua)
+    set(RS_LUA_SRC_DIR "${lua_SOURCE_DIR}/src")
+endif()
+
+set(RS_LUA_SOURCES
+    ${RS_LUA_SRC_DIR}/lapi.c
+    ${RS_LUA_SRC_DIR}/lauxlib.c
+    ${RS_LUA_SRC_DIR}/lbaselib.c
+    ${RS_LUA_SRC_DIR}/lcode.c
+    ${RS_LUA_SRC_DIR}/lcorolib.c
+    ${RS_LUA_SRC_DIR}/lctype.c
+    ${RS_LUA_SRC_DIR}/ldblib.c
+    ${RS_LUA_SRC_DIR}/ldebug.c
+    ${RS_LUA_SRC_DIR}/ldo.c
+    ${RS_LUA_SRC_DIR}/ldump.c
+    ${RS_LUA_SRC_DIR}/lfunc.c
+    ${RS_LUA_SRC_DIR}/lgc.c
+    ${RS_LUA_SRC_DIR}/linit.c
+    ${RS_LUA_SRC_DIR}/liolib.c
+    ${RS_LUA_SRC_DIR}/llex.c
+    ${RS_LUA_SRC_DIR}/lmathlib.c
+    ${RS_LUA_SRC_DIR}/lmem.c
+    ${RS_LUA_SRC_DIR}/loadlib.c
+    ${RS_LUA_SRC_DIR}/lobject.c
+    ${RS_LUA_SRC_DIR}/lopcodes.c
+    ${RS_LUA_SRC_DIR}/loslib.c
+    ${RS_LUA_SRC_DIR}/lparser.c
+    ${RS_LUA_SRC_DIR}/lstate.c
+    ${RS_LUA_SRC_DIR}/lstring.c
+    ${RS_LUA_SRC_DIR}/lstrlib.c
+    ${RS_LUA_SRC_DIR}/ltable.c
+    ${RS_LUA_SRC_DIR}/ltablib.c
+    ${RS_LUA_SRC_DIR}/ltm.c
+    ${RS_LUA_SRC_DIR}/lundump.c
+    ${RS_LUA_SRC_DIR}/lutf8lib.c
+    ${RS_LUA_SRC_DIR}/lvm.c
+    ${RS_LUA_SRC_DIR}/lzio.c
+)
+add_library(rs_lua STATIC ${RS_LUA_SOURCES})
+target_include_directories(rs_lua SYSTEM PUBLIC
+    ${RS_LUA_SRC_DIR}
+)
+# Compile Lua 5.4.7 as C++ so Lua errors/yields unwind C++ RAII locals via C++ exceptions
+# instead of C longjmp (ldo.c LUAI_THROW), eliminating UB across C++ host callbacks.
+set_source_files_properties(${RS_LUA_SOURCES}
+    PROPERTIES
+    LANGUAGE CXX
+    COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w;/EHsc,-w>"
+)
+if(UNIX)
+    target_compile_definitions(rs_lua PRIVATE LUA_USE_POSIX)
+endif()
+if(UNIX AND NOT APPLE)
+    target_link_libraries(rs_lua PUBLIC m)
+endif()
+
 # ------------------------------------------------------------------------------
 # Layer 3: rs_io (depends strictly on rs_scene + nlohmann_json + stb/tinyobj/cgltf/miniz)
 # ------------------------------------------------------------------------------
@@ -273,6 +339,7 @@ rs_apply_warnings(rs_io)
 # ------------------------------------------------------------------------------
 add_library(rs_render_api STATIC
     src/render/scene_snapshot.cpp
+    src/render/diagnostics.cpp
 )
 target_link_libraries(rs_render_api PUBLIC rs_scene)
 rs_apply_warnings(rs_render_api)
@@ -352,6 +419,20 @@ if(APPLE)
     target_link_libraries(rs_render_whitted PRIVATE "-framework Metal" "-framework Foundation")
 endif()
 rs_apply_warnings(rs_render_whitted)
+
+# ------------------------------------------------------------------------------
+# Layer 4c: rs_script (Headless Lua 5.4 Scripting & Observability API — zero SDL/ImGui/GPU)
+# ------------------------------------------------------------------------------
+add_library(rs_script STATIC
+    src/script/lua_engine.cpp
+)
+target_link_libraries(rs_script
+    PUBLIC
+    rs_io
+    rs_render_whitted
+    rs_lua
+)
+rs_apply_warnings(rs_script)
 
 # ------------------------------------------------------------------------------
 # Layer 4a Common: rs_gfx_common (Pure C++20 viewport prep — zero SDL/ImGui/GPU)
@@ -522,6 +603,7 @@ add_library(rs_editor STATIC
     src/editor/pathtracer_settings_ui.cpp
     src/editor/render_panel.cpp
     src/editor/viewport_preview.cpp
+    src/editor/editor_lua.cpp
     src/editor/editor_app.cpp
     ${RS_EDITOR_PLATFORM_SOURCES}
 )
@@ -536,6 +618,7 @@ target_link_libraries(rs_editor PUBLIC
     rs_io
     rs_render_api
     rs_gfx_api
+    rs_script
 )
 rs_apply_warnings(rs_editor)
 
@@ -595,8 +678,7 @@ add_executable(raysplitter-cli
     src/cli/main.cpp
 )
 target_link_libraries(raysplitter-cli PRIVATE
-    rs_io
-    rs_render_whitted
+    rs_script
 )
 rs_apply_warnings(raysplitter-cli)
 
@@ -622,11 +704,11 @@ if(RS_BUILD_TESTS)
         tests/test_pathtracer.cpp
         tests/test_viewport_draw_list.cpp
         tests/test_viewport_math.cpp
+        tests/test_lua_script.cpp
     )
     target_link_libraries(rs_tests PRIVATE
-        rs_io
+        rs_script
         rs_gfx_common
-        rs_render_whitted
         rs_cgltf
         rs_miniz
         Catch2::Catch2WithMain

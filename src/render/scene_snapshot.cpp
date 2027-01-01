@@ -338,6 +338,7 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
 
     const auto& sceneObjects = scene.objects();
     snapshot->objects.reserve(sceneObjects.size());
+    snapshot->objectIds.reserve(sceneObjects.size());
     snapshot->worldAabbs.reserve(sceneObjects.size());
     for (const scene::SceneObject& obj : sceneObjects) {
         if (!obj.visible) {
@@ -353,6 +354,8 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
         }
 
         CompiledObject compiled;
+        compiled.sourceObjectId = obj.id;
+        compiled.sourceObjectName = obj.name;
         compiled.primitive = obj.primitive;
         compiled.meshIndex = meshIndex;
         compiled.modelMatrix = obj.transform.modelMatrix();
@@ -405,6 +408,7 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
             snapshot->hasTransmissiveObjects = true;
         }
         snapshot->worldAabbs.push_back(compiled.worldAabb);
+        snapshot->objectIds.push_back(obj.id);
         snapshot->objects.push_back(std::move(compiled));
     }
 

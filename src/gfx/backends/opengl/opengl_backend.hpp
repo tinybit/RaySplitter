@@ -49,6 +49,11 @@ public:
                              uint32_t dirtyX, uint32_t dirtyY, uint32_t dirtyW, uint32_t dirtyH,
                              std::span<const uint8_t> fullRgba8) override;
 
+    void requestScreenshotCapture() override;
+    void cancelScreenshotCapture() override;
+    [[nodiscard]] bool consumeCapturedScreenshot(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,
+                                                 uint32_t& outHeight) override;
+
 private:
     struct CpuImageSlot {
         GlTexture2D texture;
@@ -86,6 +91,7 @@ private:
     void drawLines(const glm::mat4& viewProj, const std::vector<LineVertex>& lines);
     void drawThickLines(const glm::mat4& viewProj, const std::vector<LineVertex>& lines,
                         uint32_t viewportWidth, uint32_t viewportHeight, float lineWidthPx);
+    void captureDefaultFramebuffer(int pixelWidth, int pixelHeight);
 
     SDL_Window* m_window = nullptr;
     SDL_GLContext m_glContext = nullptr;
@@ -115,6 +121,12 @@ private:
     std::unordered_map<uint64_t, CachedGlMesh> m_meshCache;
     std::unordered_map<uint64_t, CachedGlTexture> m_textureCache;
     ViewportDrawList m_drawList;
+
+    bool m_screenshotRequested = false;
+    bool m_hasCapturedScreenshot = false;
+    uint32_t m_capturedWidth = 0;
+    uint32_t m_capturedHeight = 0;
+    std::vector<uint8_t> m_capturedRgba8;
 };
 
 } // namespace rs::gfx::opengl

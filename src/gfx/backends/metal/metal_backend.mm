@@ -1543,6 +1543,8 @@ core::Result<void> MetalBackend::init(SDL_Window* window) {
         m_impl->metalLayer = (__bridge CAMetalLayer*)rawLayer;
         m_impl->metalLayer.device = m_impl->device;
         m_impl->metalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        // Keep TBDR lossless framebuffer compression enabled by default; requestScreenshotCapture()
+        // lazily toggles framebufferOnly = NO only when rs.ui.screenshot() is used.
         m_impl->metalLayer.framebufferOnly = YES;
         m_impl->metalLayer.displaySyncEnabled = YES;
         m_impl->metalLayer.maximumDrawableCount = kMaxFramesInFlight;
@@ -1684,6 +1686,12 @@ core::Result<void> MetalBackend::init(SDL_Window* window) {
 }
 
 void MetalBackend::shutdown() {
+    m_screenshotRequested = false;
+    m_hasCapturedScreenshot = false;
+    m_capturedWidth = 0;
+    m_capturedHeight = 0;
+    m_capturedRgba8.clear();
+
     if (!m_impl) {
         return;
     }
@@ -1898,6 +1906,12 @@ void MetalBackend::endFrame() {
 
     @autoreleasepool {
         bool mainVisible = false;
+        id<MTLBuffer> screenshotStagingBuf = nil;
+        uint32_t screenshotWidth = 0;
+        uint32_t screenshotHeight = 0;
+        size_t screenshotBytesPerRow = 0;
+        MTLPixelFormat screenshotPixelFormat = MTLPixelFormatInvalid;
+        bool screenshotEncoded = false;
 
         try {
             ImGui::Render();
@@ -1917,11 +1931,12 @@ void MetalBackend::endFrame() {
                 (SDL_GetWindowFlags(m_impl->window) & SDL_WINDOW_MINIMIZED) == 0;
             NSWindow* nsWindow = getCocoaWindow(m_impl->window);
             // Calling -[CAMetalLayer nextDrawable] while fully occluded can stall for ~1s on macOS;
-            // always render the first frame so the window appears cleanly without initial flicker.
+            // always render the first frame (to avoid initial flicker) and any frame with a pending
+            // screenshot capture request so automated scripts work even when occluded.
             const bool notOccluded =
                 (nsWindow == nil) ||
                 (([nsWindow occlusionState] & NSWindowOcclusionStateVisible) != 0) ||
-                m_impl->firstFrame;
+                m_impl->firstFrame || m_screenshotRequested;
             mainVisible = pixelWidth > 0 && pixelHeight > 0 && notMinimized && notOccluded;
 
             if (mainVisible && m_impl->metalLayer != nil) {
@@ -1951,6 +1966,7 @@ void MetalBackend::endFrame() {
                         presentRpd.colorAttachments[0].clearColor =
                             MTLClearColorMake(0.09, 0.10, 0.12, 1.0);
 
+                        bool mainPassRendered = false;
                         ScopedRenderEncoder renderEncoder{
                             [cmd renderCommandEncoderWithDescriptor:presentRpd]};
                         if (renderEncoder.encoder != nil) {
@@ -1963,7 +1979,79 @@ void MetalBackend::endFrame() {
                                 drawData->FramebufferScale = savedScale;
                             }
                             renderEncoder.end();
+                            mainPassRendered = true;
                         }
+
+                        if (mainPassRendered && m_screenshotRequested &&
+                            !drawable.texture.framebufferOnly) {
+                            const NSUInteger texW = drawable.texture.width;
+                            const NSUInteger texH = drawable.texture.height;
+                            const auto maxU32 =
+                                static_cast<NSUInteger>(std::numeric_limits<uint32_t>::max());
+                            if (texW > 0u && texH > 0u && texW <= maxU32 && texH <= maxU32) {
+                                m_screenshotRequested = false;
+                                const auto width = static_cast<uint32_t>(texW);
+                                const auto height = static_cast<uint32_t>(texH);
+                                const size_t unalignedRowBytes = static_cast<size_t>(width) * 4u;
+                                size_t bytesPerRow = 0u;
+                                if (!checkedAlignUp(unalignedRowBytes, 256u, bytesPerRow) ||
+                                    bytesPerRow > std::numeric_limits<size_t>::max() /
+                                                      static_cast<size_t>(height)) {
+                                    core::logWarn(
+                                        "Metal",
+                                        "Screenshot capture skipped: staging buffer size overflow");
+                                } else {
+                                    const size_t totalBytes =
+                                        bytesPerRow * static_cast<size_t>(height);
+                                    if (totalBytes > m_impl->maxBufferBytes()) {
+                                        core::logWarn("Metal",
+                                                      "Screenshot capture skipped: drawable "
+                                                      "exceeds Metal maxBufferLength");
+                                    } else {
+                                        id<MTLBuffer> stagingBuf = [m_impl->device
+                                            newBufferWithLength:totalBytes
+                                                        options:MTLResourceStorageModeShared];
+                                        if (stagingBuf == nil) {
+                                            core::logWarn("Metal",
+                                                          "Screenshot capture failed: could not "
+                                                          "allocate Metal staging buffer");
+                                        } else {
+                                            ScopedBlitEncoder blit{[cmd blitCommandEncoder]};
+                                            if (blit.encoder == nil) {
+                                                core::logWarn("Metal",
+                                                              "Screenshot capture failed: could "
+                                                              "not create Metal blit encoder");
+                                            } else {
+                                                const auto nsBytesPerRow =
+                                                    static_cast<NSUInteger>(bytesPerRow);
+                                                const auto nsTotalBytes =
+                                                    static_cast<NSUInteger>(totalBytes);
+                                                [blit.encoder
+                                                             copyFromTexture:drawable.texture
+                                                                 sourceSlice:0
+                                                                 sourceLevel:0
+                                                                sourceOrigin:MTLOriginMake(0, 0, 0)
+                                                                  sourceSize:MTLSizeMake(texW, texH,
+                                                                                         1)
+                                                                    toBuffer:stagingBuf
+                                                           destinationOffset:0
+                                                      destinationBytesPerRow:nsBytesPerRow
+                                                    destinationBytesPerImage:nsTotalBytes];
+                                                blit.end();
+                                                screenshotStagingBuf = stagingBuf;
+                                                screenshotWidth = width;
+                                                screenshotHeight = height;
+                                                screenshotBytesPerRow = bytesPerRow;
+                                                screenshotPixelFormat =
+                                                    drawable.texture.pixelFormat;
+                                                screenshotEncoded = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         [cmd presentDrawable:drawable];
                         m_impl->firstFrame = false;
                     }
@@ -1980,12 +2068,14 @@ void MetalBackend::endFrame() {
             core::logError("Metal", "Out of host memory during Metal endFrame");
         }
 
+        id<MTLCommandBuffer> committedCmd = nil;
         FrameSyncSlot& slot = m_impl->frames[m_impl->frameSlot];
         if (m_impl->frameCommandBuffer != nil) {
+            committedCmd = m_impl->frameCommandBuffer;
             dispatch_semaphore_t slotSem = slot.semaphore;
             const auto memorylessFlag = m_impl->memorylessFallbackFlag;
             const bool usedMemorylessDepth = m_impl->frameUsedMemorylessDepth;
-            [m_impl->frameCommandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cmd) {
+            [committedCmd addCompletedHandler:^(id<MTLCommandBuffer> cmd) {
                 @autoreleasepool {
                     if (cmd != nil && cmd.status == MTLCommandBufferStatusError) {
                         logCommandBufferErrorIfAny(cmd, "Frame");
@@ -1998,7 +2088,7 @@ void MetalBackend::endFrame() {
                     }
                 }
             }];
-            [m_impl->frameCommandBuffer commit];
+            [committedCmd commit];
             m_impl->frameCommandBuffer = nil;
             slot.hadCommittedWork = true;
             m_impl->frameSlot = (m_impl->frameSlot + 1u) % kMaxFramesInFlight;
@@ -2009,6 +2099,85 @@ void MetalBackend::endFrame() {
         }
         m_impl->frameUsedMemorylessDepth = false;
         m_impl->inFrame = false;
+
+        if (screenshotEncoded && committedCmd != nil && screenshotStagingBuf != nil) {
+            [committedCmd waitUntilCompleted];
+            if (committedCmd.status != MTLCommandBufferStatusCompleted) {
+                core::logWarn("Metal",
+                              "Screenshot capture failed: frame command buffer failed: " +
+                                  formatNsError(committedCmd.error));
+            } else if (screenshotStagingBuf.contents == nullptr) {
+                core::logWarn("Metal",
+                              "Screenshot capture failed: staging buffer contents pointer is null");
+            } else {
+                try {
+                    size_t dstBytes = 0u;
+                    if (!checkedRgba8ByteSize(screenshotWidth, screenshotHeight, dstBytes)) {
+                        core::logWarn(
+                            "Metal",
+                            "Screenshot capture failed: output RGBA8 buffer size overflow");
+                    } else {
+                        bool isBgra = false;
+                        switch (screenshotPixelFormat) {
+                        case MTLPixelFormatBGRA8Unorm:
+                        case MTLPixelFormatBGRA8Unorm_sRGB:
+                            isBgra = true;
+                            break;
+                        case MTLPixelFormatRGBA8Unorm:
+                        case MTLPixelFormatRGBA8Unorm_sRGB:
+                            isBgra = false;
+                            break;
+                        default:
+                            core::logWarn(
+                                "Metal",
+                                "Unexpected Metal drawable pixelFormat (" +
+                                    std::to_string(
+                                        static_cast<unsigned long>(screenshotPixelFormat)) +
+                                    ") during screenshot capture; unpacking as 8-bit RGBA");
+                            isBgra = false;
+                            break;
+                        }
+
+                        std::vector<uint8_t> rgba8(dstBytes);
+                        const auto* srcBase =
+                            static_cast<const uint8_t*>(screenshotStagingBuf.contents);
+                        uint8_t* dstBase = rgba8.data();
+                        const size_t dstRowBytes = static_cast<size_t>(screenshotWidth) * 4u;
+                        for (uint32_t y = 0; y < screenshotHeight; ++y) {
+                            const uint8_t* srcRow =
+                                srcBase + static_cast<size_t>(y) * screenshotBytesPerRow;
+                            uint8_t* dstRow = dstBase + static_cast<size_t>(y) * dstRowBytes;
+                            if (isBgra) {
+                                for (uint32_t x = 0; x < screenshotWidth; ++x) {
+                                    const size_t px = static_cast<size_t>(x) * 4u;
+                                    dstRow[px + 0u] = srcRow[px + 2u];
+                                    dstRow[px + 1u] = srcRow[px + 1u];
+                                    dstRow[px + 2u] = srcRow[px + 0u];
+                                    dstRow[px + 3u] = 255u;
+                                }
+                            } else {
+                                for (uint32_t x = 0; x < screenshotWidth; ++x) {
+                                    const size_t px = static_cast<size_t>(x) * 4u;
+                                    dstRow[px + 0u] = srcRow[px + 0u];
+                                    dstRow[px + 1u] = srcRow[px + 1u];
+                                    dstRow[px + 2u] = srcRow[px + 2u];
+                                    dstRow[px + 3u] = 255u;
+                                }
+                            }
+                        }
+
+                        m_capturedRgba8 = std::move(rgba8);
+                        m_capturedWidth = screenshotWidth;
+                        m_capturedHeight = screenshotHeight;
+                        m_hasCapturedScreenshot = true;
+                    }
+                } catch (const std::bad_alloc&) {
+                    core::logError("Metal",
+                                   "Out of host memory unpacking Metal screenshot pixels");
+                }
+            }
+            screenshotStagingBuf = nil;
+        }
 
         // When the main window is minimized or completely occluded, we skip nextDrawable() so
         // displaySyncEnabled does not pace the frame loop; yield briefly (~60 Hz) to avoid a hot
@@ -2524,6 +2693,40 @@ ViewportTexture MetalBackend::updateImageTextureRegion(uint32_t imageSlot, uint3
             return {};
         }
     }
+}
+
+void MetalBackend::requestScreenshotCapture() {
+    m_hasCapturedScreenshot = false;
+    m_capturedWidth = 0;
+    m_capturedHeight = 0;
+    m_capturedRgba8.clear();
+    if (m_impl && m_impl->metalLayer != nil && m_impl->metalLayer.framebufferOnly) {
+        m_impl->metalLayer.framebufferOnly = NO;
+    }
+    m_screenshotRequested = true;
+}
+
+void MetalBackend::cancelScreenshotCapture() {
+    m_screenshotRequested = false;
+    m_hasCapturedScreenshot = false;
+    m_capturedWidth = 0;
+    m_capturedHeight = 0;
+    m_capturedRgba8.clear();
+}
+
+bool MetalBackend::consumeCapturedScreenshot(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,
+                                             uint32_t& outHeight) {
+    if (!m_hasCapturedScreenshot) {
+        return false;
+    }
+    outRgba8 = std::move(m_capturedRgba8);
+    m_capturedRgba8.clear();
+    outWidth = m_capturedWidth;
+    outHeight = m_capturedHeight;
+    m_capturedWidth = 0;
+    m_capturedHeight = 0;
+    m_hasCapturedScreenshot = false;
+    return true;
 }
 
 } // namespace rs::gfx::metal

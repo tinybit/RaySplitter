@@ -2,7 +2,9 @@
 
 #include "gfx/viewport_backend.hpp"
 
+#include <cstdint>
 #include <memory>
+#include <vector>
 
 namespace rs::gfx::metal {
 
@@ -41,11 +43,21 @@ public:
                              uint32_t dirtyX, uint32_t dirtyY, uint32_t dirtyW, uint32_t dirtyH,
                              std::span<const uint8_t> fullRgba8) override;
 
+    void requestScreenshotCapture() override;
+    void cancelScreenshotCapture() override;
+    [[nodiscard]] bool consumeCapturedScreenshot(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,
+                                                 uint32_t& outHeight) override;
+
 private:
     struct Impl;
     struct Hooks;
     std::unique_ptr<Impl> m_impl;
     bool m_ownsImGuiContext = false;
+    bool m_screenshotRequested = false;
+    bool m_hasCapturedScreenshot = false;
+    uint32_t m_capturedWidth = 0;
+    uint32_t m_capturedHeight = 0;
+    std::vector<uint8_t> m_capturedRgba8;
 };
 
 } // namespace rs::gfx::metal

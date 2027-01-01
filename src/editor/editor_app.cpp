@@ -31,8 +31,8 @@ namespace rs::editor {
 
 namespace {
 
-constexpr int kDefaultWindowWidth = 1440;
-constexpr int kDefaultWindowHeight = 900;
+constexpr int kDefaultWindowWidth = 1600;
+constexpr int kDefaultWindowHeight = 960;
 constexpr int kMinWindowWidth = 960;
 constexpr int kMinWindowHeight = 600;
 constexpr float kTopToolbarHeight = 34.0f;
@@ -449,6 +449,8 @@ EditorApp::~EditorApp() {
 }
 
 core::Result<void> EditorApp::init(const AppLaunchOptions& options) {
+    m_exitCode = 0;
+
     if (!SDL_Init(SDL_INIT_VIDEO)) {
         return core::Result<void>::err(std::string("SDL_Init(SDL_INIT_VIDEO) failed: ") +
                                        SDL_GetError());
@@ -468,14 +470,19 @@ core::Result<void> EditorApp::init(const AppLaunchOptions& options) {
 
     const SDL_WindowFlags windowFlags =
         SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | m_backend->requiredWindowFlags();
+    const int initialWindowWidth =
+        (options.initialWindowWidth > 0) ? options.initialWindowWidth : kDefaultWindowWidth;
+    const int initialWindowHeight =
+        (options.initialWindowHeight > 0) ? options.initialWindowHeight : kDefaultWindowHeight;
     m_window =
-        SDL_CreateWindow("RaySplitter", kDefaultWindowWidth, kDefaultWindowHeight, windowFlags);
+        SDL_CreateWindow("RaySplitter", initialWindowWidth, initialWindowHeight, windowFlags);
     if (m_window == nullptr) {
         const std::string err = std::string("SDL_CreateWindow failed: ") + SDL_GetError();
         shutdown();
         return core::Result<void>::err(err);
     }
-    SDL_SetWindowMinimumSize(m_window, kMinWindowWidth, kMinWindowHeight);
+    SDL_SetWindowMinimumSize(m_window, std::min(initialWindowWidth, kMinWindowWidth),
+                             std::min(initialWindowHeight, kMinWindowHeight));
 
     const glm::uvec2 nativeRes = queryNativeDisplayResolution();
     m_renderPanel.setNativeDisplaySize(nativeRes.x, nativeRes.y);
@@ -496,11 +503,21 @@ core::Result<void> EditorApp::init(const AppLaunchOptions& options) {
     m_quadViewport.resetCameras();
     initRecentFiles();
 
+    m_suppressModalDialogs = options.luaScriptPath.has_value();
+
     if (options.initialScenePath.has_value()) {
         const bool opened = isSupportedModelExtension(*options.initialScenePath)
                                 ? openModelAsNewScene(*options.initialScenePath)
                                 : loadSceneFromDisk(*options.initialScenePath);
         if (!opened) {
+            if (options.luaScriptPath.has_value()) {
+                const std::string err = "Failed to open startup scene/model '" +
+                                        pathToUtf8String(*options.initialScenePath) + "'";
+                core::logError("Editor", err);
+                m_exitCode = 1;
+                shutdown();
+                return core::Result<void>::err(err);
+            }
             m_scene = scene::Scene::createDefaultScene();
             m_scene.renderSettings().width = nativeRes.x;
             m_scene.renderSettings().height = nativeRes.y;
@@ -530,6 +547,21 @@ core::Result<void> EditorApp::init(const AppLaunchOptions& options) {
     // Install synchronous event watch so live OS window resizing on macOS/Windows renders frames
     // continuously while SDL_PollEvent() is blocked in AppKit/Win32's modal resize loop.
     m_eventWatchRegistered = SDL_AddEventWatch(&EditorApp::onSdlEventWatch, this);
+
+    if (options.luaScriptPath.has_value()) {
+        core::setLogCaptureEnabled(true);
+        m_luaRunner = std::make_unique<EditorLuaRunner>(*this);
+        const auto luaRes = m_luaRunner->startFile(*options.luaScriptPath);
+        if (luaRes.isErr()) {
+            const std::string err = luaRes.error();
+            core::logError("Editor", "Failed to start Lua automation script: " + err);
+            m_exitCode = 1;
+            shutdown();
+            return core::Result<void>::err(err);
+        }
+        core::logInfo("Editor",
+                      "Started Lua automation script: " + pathToUtf8String(*options.luaScriptPath));
+    }
 
     core::logInfo("Editor",
                   std::string("Initialized RaySplitter with backend: ") + m_backend->name());
@@ -655,13 +687,25 @@ int EditorApp::run() {
         }
 
         renderFrame(false);
+        if (m_luaRunner) {
+            m_luaRunner->tickFrame();
+        }
     }
 
-    return 0;
+    if (m_luaRunner) {
+        if (!m_luaRunner->hasFinished()) {
+            core::logError("Lua", "Lua automation script was interrupted before completion");
+            m_exitCode = 1;
+        } else {
+            m_exitCode = m_luaRunner->exitCode();
+        }
+    }
+    return m_exitCode;
 }
 
 void EditorApp::shutdown() {
     m_running = false;
+    m_luaRunner.reset();
     m_quadViewport.cancelActiveInteractions();
     syncFlyMouseCapture();
     if (m_eventWatchRegistered) {
@@ -847,13 +891,25 @@ void EditorApp::handleSdlEvent(const SDL_Event& event) {
             }
         }
     } else if (event.type == SDL_EVENT_PINCH_BEGIN) {
-        m_quadViewport.onPinchBegin();
+        const bool finalEmbedded = (m_workspaceMode == WorkspaceMode::Render &&
+                                    m_showingFinalRenderInPlace && !m_renderPanel.isDetached());
+        if (!finalEmbedded) {
+            m_quadViewport.onPinchBegin();
+        }
         m_renderPanel.onPinchBegin();
     } else if (event.type == SDL_EVENT_PINCH_UPDATE) {
-        m_quadViewport.onPinchUpdate(event.pinch.scale);
+        const bool finalEmbedded = (m_workspaceMode == WorkspaceMode::Render &&
+                                    m_showingFinalRenderInPlace && !m_renderPanel.isDetached());
+        if (!finalEmbedded) {
+            m_quadViewport.onPinchUpdate(event.pinch.scale);
+        }
         m_renderPanel.onPinchUpdate(event.pinch.scale);
     } else if (event.type == SDL_EVENT_PINCH_END) {
-        m_quadViewport.onPinchEnd();
+        const bool finalEmbedded = (m_workspaceMode == WorkspaceMode::Render &&
+                                    m_showingFinalRenderInPlace && !m_renderPanel.isDetached());
+        if (!finalEmbedded) {
+            m_quadViewport.onPinchEnd();
+        }
         m_renderPanel.onPinchEnd();
     }
 }
@@ -2605,6 +2661,10 @@ void EditorApp::showErrorDialog(const char* title, const std::string& message) {
     if (title == nullptr || message.empty()) {
         return;
     }
+    if (m_suppressModalDialogs) {
+        core::logError("Editor", std::string(title) + ": " + message);
+        return;
+    }
     // Never present a nested OS modal loop inside beginFrame()/endFrame() (C7-010).
     if (m_inFrame) {
         m_pendingErrorDialogs.push(PendingErrorDialog{std::string(title), message});
@@ -3173,6 +3233,48 @@ bool EditorApp::loadSceneFromDisk(const std::filesystem::path& path) {
     m_statusMessage = "Loaded " + pathToUtf8String(path.filename());
     updateWindowTitle();
     return true;
+}
+
+void EditorApp::onLuaSceneMutated() {
+    m_selection.pruneInvalid(m_scene);
+    ++m_sceneVersion;
+    m_dirty = true;
+    updateWindowTitle();
+}
+
+void EditorApp::onLuaSceneReplaced(const std::optional<std::filesystem::path>& newPath) {
+    m_quadViewport.cancelActiveInteractions();
+    m_quadViewport.clearPendingGestures();
+    m_quadViewport.invalidatePreview();
+    syncFlyMouseCapture();
+    m_hierarchyPanel.resetState();
+    m_inspectorPanel.resetPendingEdit(true);
+    m_renderPanel.resetPendingEdit();
+    m_renderPanel.clearImageForNewScene();
+    m_showingFinalRenderInPlace = false;
+    m_pendingPngSnapshot.reset();
+    m_afterSaveAction = PendingUnsavedAction::None;
+    m_afterSavePath.clear();
+    m_overwritePrompt.reset();
+    m_openOverwriteModalNextFrame = false;
+    m_nonRenderErrorStatus.clear();
+
+    m_selection = {};
+    ++m_documentGeneration;
+    ++m_sceneVersion;
+    m_undoStack.clear();
+    if (newPath.has_value() && !newPath->empty()) {
+        m_currentFilePath = *newPath;
+        if (!newPath->parent_path().empty()) {
+            m_lastSceneDir = newPath->parent_path();
+        }
+        m_statusMessage = "Loaded " + pathToUtf8String(newPath->filename());
+    } else {
+        m_currentFilePath.reset();
+        m_statusMessage = "Scene replaced via Lua";
+    }
+    m_dirty = false;
+    updateWindowTitle();
 }
 
 bool EditorApp::saveSceneToDisk(const std::filesystem::path& path) {

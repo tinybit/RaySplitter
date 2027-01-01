@@ -94,9 +94,14 @@ struct ViewportPreviewStatus {
     bool isRendering = false;
     bool isDraft = false;
     bool isPaused = false;
+    bool isUpToDate = false;
     bool hasError = false;
     float progress = 0.0f;
     double lastRenderMs = 0.0;
+    uint64_t launchCount = 0;
+    uint64_t cancelCount = 0;
+    uint64_t completedCount = 0;
+    uint64_t failedCount = 0;
     std::string engineShortName;
     std::string lastError;
 };
@@ -220,6 +225,12 @@ private:
     std::chrono::steady_clock::time_point m_lastSizeChangeTime{};
     uint32_t m_lastSeenTargetW = 0;
     uint32_t m_lastSeenTargetH = 0;
+
+    // Monotonic IPR lifecycle counters for Lua `rs.ui.state()` & infinite-loop regression detection
+    uint64_t m_launchCount = 0;
+    uint64_t m_cancelCount = 0;
+    uint64_t m_completedCount = 0;
+    uint64_t m_failedCount = 0;
 };
 
 } // namespace rs::editor

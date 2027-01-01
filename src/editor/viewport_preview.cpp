@@ -89,6 +89,7 @@ void ViewportPreview::recordFailure(std::string reason, uint64_t sceneVersion,
     m_failedTargetH = targetH;
     m_failedEngineId = m_activeEngineId;
     m_lastError = std::move(reason);
+    ++m_failedCount;
     if (m_consecutiveFailures < kMaxConsecutiveFailures) {
         ++m_consecutiveFailures;
     }
@@ -154,6 +155,10 @@ ViewportPreviewStatus ViewportPreview::buildStatus(bool paused) const {
         status.lastRenderMs = m_lastRenderMs;
     }
     status.progress = status.isRendering ? m_engine->progress().fraction() : 1.0f;
+    status.launchCount = m_launchCount;
+    status.cancelCount = m_cancelCount;
+    status.completedCount = m_completedCount;
+    status.failedCount = m_failedCount;
     return status;
 }
 
@@ -205,6 +210,7 @@ void ViewportPreview::ensureEngine(std::string_view preferredEngineId) {
         m_failedEngineCreateError = errMsg;
         m_hasFailedPass = true;
         m_lastError = errMsg;
+        ++m_failedCount;
         m_lastRenderMs = 0.0;
         core::logError("ViewportPreview", m_failedEngineCreateError);
         return;
@@ -266,6 +272,7 @@ void ViewportPreview::syncCompletedOrProgressiveTexture(gfx::IViewportBackend& b
                         m_completedTargetH = m_inFlightTargetH;
                         m_lastRenderMs = prog.elapsedMs;
                         m_lastUploadTime = std::chrono::steady_clock::now();
+                        ++m_completedCount;
                         m_consecutiveFailures = 0;
                         m_lastFailureTime = {};
                         clearFailure();
@@ -288,6 +295,8 @@ void ViewportPreview::syncCompletedOrProgressiveTexture(gfx::IViewportBackend& b
                               m_inFlightSettings, m_inFlightTargetW, m_inFlightTargetH,
                               m_inFlightIsDraft);
             }
+        } else if (prog.state == render::RenderState::Cancelled) {
+            ++m_cancelCount;
         } else if (prog.state == render::RenderState::Failed) {
             recordFailure(prog.errorMessage.empty() ? "Preview render engine failed"
                                                     : prog.errorMessage,
@@ -461,6 +470,7 @@ void ViewportPreview::launchRender(const scene::Scene& scene, uint64_t sceneVers
     }
 
     m_inFlight = true;
+    ++m_launchCount;
     m_inFlightIsDraft = draft;
     m_inFlightSceneVersion = sceneVersion;
     m_inFlightSettings = previewSettings;
@@ -641,7 +651,30 @@ ViewportPreviewStatus ViewportPreview::update(const scene::Scene& scene, uint64_
         }
     }
 
-    return buildStatus(false);
+    bool upToDate = false;
+    if (m_engine && !m_inFlight && !m_engine->isRunning() && !interacting) {
+        const bool engineMismatch =
+            !preferredEngineId.empty() && m_activeEngineId != preferredEngineId;
+        const bool sceneMatches = m_hasCompletedPass && (m_completedSceneVersion == sceneVersion);
+        const bool settingsMatch = m_hasCompletedPass && (m_completedSettings == previewSettings);
+        const bool sizeMatches =
+            m_hasCompletedPass &&
+            !dimsDifferSignificantly(m_completedTargetW, m_completedTargetH, safeW, safeH);
+        const int64_t msSinceResize =
+            (m_lastSizeChangeTime == std::chrono::steady_clock::time_point{})
+                ? kResizeSettleDelayMs
+                : std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastSizeChangeTime)
+                      .count();
+        const bool activelyResizing =
+            (m_lastSizeChangeTime != std::chrono::steady_clock::time_point{}) &&
+            (msSinceResize < kResizeSettleDelayMs);
+        upToDate = !engineMismatch && m_displayTexture.valid() && sceneMatches && settingsMatch &&
+                   sizeMatches && !m_completedIsDraft && !activelyResizing;
+    }
+
+    ViewportPreviewStatus st = buildStatus(false);
+    st.isUpToDate = upToDate;
+    return st;
 }
 
 void ViewportPreview::deactivate() noexcept {
@@ -696,9 +729,13 @@ void ViewportPreview::invalidateTexture() noexcept {
 }
 
 void ViewportPreview::cancelAndWait() {
+    const bool hadInFlight = m_inFlight && m_engine && m_engine->isRunning();
     if (m_engine) {
         m_engine->cancel();
         m_engine->wait();
+    }
+    if (hadInFlight) {
+        ++m_cancelCount;
     }
     m_inFlight = false;
 }

@@ -137,3 +137,21 @@ ExternalProject_Add(dep_imguizmo
         "<SOURCE_DIR>"
         "${RS_INSTALL_PREFIX}/share/raysplitter-sources/imguizmo"
 )
+
+# ------------------------------------------------------------------------------
+# 6. Lua 5.4.7 (source-installed into prefix; compiled as C++ inside root rs_lua)
+# ------------------------------------------------------------------------------
+ExternalProject_Add(dep_lua
+    URL "${RS_DEP_LUA_URL}"
+    URL_HASH "SHA256=${RS_DEP_LUA_SHA256}"
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    CONFIGURE_COMMAND ""
+    BUILD_COMMAND ""
+    INSTALL_COMMAND
+        "${CMAKE_COMMAND}" -E remove_directory
+        "${RS_INSTALL_PREFIX}/share/raysplitter-sources/lua"
+    COMMAND
+        "${CMAKE_COMMAND}" -E copy_directory
+        "<SOURCE_DIR>"
+        "${RS_INSTALL_PREFIX}/share/raysplitter-sources/lua"
+)
