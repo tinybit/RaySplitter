@@ -43,7 +43,9 @@ public:
 
 private:
     struct Impl;
+    struct Hooks;
     std::unique_ptr<Impl> m_impl;
+    bool m_ownsImGuiContext = false;
 };
 
 } // namespace rs::gfx::metal

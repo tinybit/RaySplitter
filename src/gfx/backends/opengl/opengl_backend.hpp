@@ -6,6 +6,7 @@
 #include "gfx/viewport_draw_list.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -62,12 +63,15 @@ private:
         GLsizei indexCount = 0;
         const scene::TriangleMesh* sourcePtr = nullptr;
         std::weak_ptr<const scene::TriangleMesh> sourceWeak;
+        bool uploadFailed = false;
     };
 
     struct CachedGlTexture {
         GlTexture2D texture;
         const scene::Texture* sourcePtr = nullptr;
         std::weak_ptr<const scene::Texture> sourceWeak;
+        bool isSrgb = false;
+        bool uploadFailed = false;
     };
 
     [[nodiscard]] const CachedGlMesh*
@@ -77,14 +81,24 @@ private:
     void pruneMeshCache(const scene::Scene& scene);
     void pruneTextureCache(const scene::Scene& scene);
 
+    [[nodiscard]] bool uploadLineVertices(const std::vector<LineVertex>& lines,
+                                          GLsizei& outVertexCount);
     void drawLines(const glm::mat4& viewProj, const std::vector<LineVertex>& lines);
     void drawThickLines(const glm::mat4& viewProj, const std::vector<LineVertex>& lines,
                         uint32_t viewportWidth, uint32_t viewportHeight, float lineWidthPx);
 
     SDL_Window* m_window = nullptr;
     SDL_GLContext m_glContext = nullptr;
+    ImGuiContext* m_imguiContext = nullptr;
     bool m_initialized = false;
+    bool m_ownsImGuiContext = false;
+    bool m_imguiSdlInitialized = false;
+    bool m_imguiGl3Initialized = false;
+    bool m_platformHooksInstalled = false;
+    bool m_vsyncActive = false;
+    std::chrono::steady_clock::time_point m_lastFrameTime{};
     GLint m_maxTextureSize = 8192;
+    GLint m_maxRenderbufferSize = 8192;
 
     GlShaderProgram m_meshShader;
     GlShaderProgram m_lineShader;

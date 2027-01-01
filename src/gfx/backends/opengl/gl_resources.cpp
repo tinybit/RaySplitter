@@ -3,6 +3,7 @@
 #include "core/log.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -76,7 +77,9 @@ private:
                                             " shader compilation failed: " + infoLog);
 }
 
-[[nodiscard]] const char* glErrorToString(GLenum error) noexcept {
+} // namespace
+
+const char* glErrorToString(GLenum error) noexcept {
     switch (error) {
     case GL_INVALID_ENUM:
         return "GL_INVALID_ENUM";
@@ -93,7 +96,35 @@ private:
     }
 }
 
-} // namespace
+void drainGlErrors() noexcept {
+    if (glad_glGetError == nullptr) {
+        return;
+    }
+    for (int i = 0; i < 64; ++i) {
+        if (glGetError() == GL_NO_ERROR) {
+            break;
+        }
+    }
+}
+
+GLenum consumeGlError() noexcept {
+    if (glad_glGetError == nullptr) {
+        return GL_NO_ERROR;
+    }
+    GLenum result = GL_NO_ERROR;
+    for (int i = 0; i < 64; ++i) {
+        const GLenum err = glGetError();
+        if (err == GL_NO_ERROR) {
+            break;
+        }
+        if (err == GL_OUT_OF_MEMORY) {
+            result = GL_OUT_OF_MEMORY;
+        } else if (result == GL_NO_ERROR) {
+            result = err;
+        }
+    }
+    return result;
+}
 
 // -----------------------------------------------------------------------------
 // GlBuffer
@@ -273,6 +304,28 @@ void GlShaderProgram::reset() noexcept {
 }
 
 // -----------------------------------------------------------------------------
+// ScopedTextureUploadState
+// -----------------------------------------------------------------------------
+
+ScopedTextureUploadState::ScopedTextureUploadState(GLint rowLength) noexcept {
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &m_prevActiveTexture);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &m_prevTexture2D);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &m_prevUnpackAlignment);
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &m_prevUnpackRowLength);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, rowLength);
+}
+
+ScopedTextureUploadState::~ScopedTextureUploadState() {
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(m_prevTexture2D));
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, m_prevUnpackRowLength);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, m_prevUnpackAlignment);
+    glActiveTexture(static_cast<GLenum>(m_prevActiveTexture));
+}
+
+// -----------------------------------------------------------------------------
 // GlOffscreenTarget
 // -----------------------------------------------------------------------------
 
@@ -301,33 +354,57 @@ core::Result<void> GlOffscreenTarget::ensureSize(uint32_t pixelWidth, uint32_t p
     pixelWidth = std::max<uint32_t>(pixelWidth, 1);
     pixelHeight = std::max<uint32_t>(pixelHeight, 1);
 
-    if (m_fbo != 0 && m_width == pixelWidth && m_height == pixelHeight) {
+    if (pixelWidth > static_cast<uint32_t>(std::numeric_limits<GLsizei>::max()) ||
+        pixelHeight > static_cast<uint32_t>(std::numeric_limits<GLsizei>::max())) {
+        return core::Result<void>::err("Offscreen target dimensions exceed GLsizei limit");
+    }
+
+    if (m_fbo != 0 && m_depthRbo != 0 && m_colorTexture.valid() && m_width == pixelWidth &&
+        m_height == pixelHeight) {
         return core::Result<void>::ok();
     }
 
-    if (m_fbo == 0) {
-        glGenFramebuffers(1, &m_fbo);
-    }
-    if (!m_colorTexture.valid()) {
-        m_colorTexture.create();
-    }
-    if (m_depthRbo == 0) {
-        glGenRenderbuffers(1, &m_depthRbo);
+    // Release prior attachments first so m_width/m_height remain 0 until reallocation and
+    // framebuffer completeness both succeed (and resizing up does not spike 2x VRAM).
+    reset();
+    drainGlErrors();
+
+    glGenFramebuffers(1, &m_fbo);
+    m_colorTexture.create();
+    glGenRenderbuffers(1, &m_depthRbo);
+    if (m_fbo == 0 || !m_colorTexture.valid() || m_depthRbo == 0) {
+        reset();
+        return core::Result<void>::err("Failed to allocate OpenGL offscreen framebuffer objects");
     }
 
-    glBindTexture(GL_TEXTURE_2D, m_colorTexture.id());
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(pixelWidth),
-                 static_cast<GLsizei>(pixelHeight), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glBindTexture(GL_TEXTURE_2D, 0);
+    {
+        ScopedTextureUploadState uploadState(0);
+        glBindTexture(GL_TEXTURE_2D, m_colorTexture.id());
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, static_cast<GLsizei>(pixelWidth),
+                     static_cast<GLsizei>(pixelHeight), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+
+    if (const GLenum texErr = consumeGlError(); texErr != GL_NO_ERROR) {
+        reset();
+        return core::Result<void>::err(std::string("Offscreen color texture allocation failed: ") +
+                                       glErrorToString(texErr));
+    }
 
     glBindRenderbuffer(GL_RENDERBUFFER, m_depthRbo);
     glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, static_cast<GLsizei>(pixelWidth),
                           static_cast<GLsizei>(pixelHeight));
     glBindRenderbuffer(GL_RENDERBUFFER, 0);
+
+    if (const GLenum rboErr = consumeGlError(); rboErr != GL_NO_ERROR) {
+        reset();
+        return core::Result<void>::err(
+            std::string("Offscreen depth-stencil renderbuffer allocation failed: ") +
+            glErrorToString(rboErr));
+    }
 
     glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_colorTexture.id(),
@@ -338,10 +415,12 @@ core::Result<void> GlOffscreenTarget::ensureSize(uint32_t pixelWidth, uint32_t p
     const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
-    if (status != GL_FRAMEBUFFER_COMPLETE) {
+    const GLenum fboErr = consumeGlError();
+    if (status != GL_FRAMEBUFFER_COMPLETE || fboErr != GL_NO_ERROR) {
         reset();
         std::ostringstream oss;
-        oss << "Offscreen framebuffer incomplete (status 0x" << std::hex << status << ")";
+        oss << "Offscreen framebuffer incomplete (status 0x" << std::hex << status << ", glError "
+            << glErrorToString(fboErr) << ")";
         return core::Result<void>::err(oss.str());
     }
 
@@ -361,6 +440,14 @@ void GlOffscreenTarget::reset() noexcept {
         m_depthRbo = 0;
     }
     m_colorTexture.reset();
+    m_width = 0;
+    m_height = 0;
+}
+
+void GlOffscreenTarget::abandon() noexcept {
+    m_fbo = 0;
+    m_depthRbo = 0;
+    m_colorTexture.abandon();
     m_width = 0;
     m_height = 0;
 }

@@ -9,10 +9,17 @@ namespace rs::gfx::opengl {
 class GlMesh {
 public:
     GlMesh() = default;
+    ~GlMesh() = default;
+
+    GlMesh(const GlMesh&) = delete;
+    GlMesh& operator=(const GlMesh&) = delete;
+    GlMesh(GlMesh&& other) noexcept;
+    GlMesh& operator=(GlMesh&& other) noexcept;
 
     void upload(const rs::gfx::CpuMeshData& data);
     void draw() const noexcept;
     void reset() noexcept;
+    void abandon() noexcept;
 
     [[nodiscard]] bool valid() const noexcept { return m_vao.valid() && m_indexCount > 0; }
 

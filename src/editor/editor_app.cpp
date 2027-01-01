@@ -1,6 +1,7 @@
 #include "editor/editor_app.hpp"
 
 #include "core/log.hpp"
+#include "gfx/imgui_setup.hpp"
 #include "io/gltf_export.hpp"
 #include "io/mesh_import.hpp"
 #include "io/scene_archive.hpp"
@@ -509,9 +510,12 @@ core::Result<void> EditorApp::init(const AppLaunchOptions& options) {
 }
 
 bool SDLCALL EditorApp::onSdlEventWatch(void* userdata, SDL_Event* event) {
+    // Check SDL_IsMainThread() BEFORE touching any non-atomic member of EditorApp (C5-007).
+    if (userdata == nullptr || event == nullptr || !SDL_IsMainThread()) {
+        return true;
+    }
     auto* self = static_cast<EditorApp*>(userdata);
-    if (self == nullptr || event == nullptr || !self->m_running || self->m_inFrame ||
-        !SDL_IsMainThread()) {
+    if (!self->m_running || self->m_inFrame) {
         return true;
     }
 
@@ -520,6 +524,16 @@ bool SDLCALL EditorApp::onSdlEventWatch(void* userdata, SDL_Event* event) {
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
         if (self->m_backend) {
             self->m_backend->processEvent(*event);
+        }
+        break;
+
+    case SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED:
+        if (self->m_backend) {
+            self->m_backend->processEvent(*event);
+        }
+        if (self->m_window != nullptr &&
+            event->window.windowID == SDL_GetWindowID(self->m_window)) {
+            gfx::updateStudioImGuiScale(self->m_window);
         }
         break;
 
@@ -550,10 +564,15 @@ void EditorApp::renderFrame(bool isLiveResize) {
         return;
     }
 
-    // Pause rendering only when the main window is minimized and no detached Render windows
-    // are open (so minimizing the editor never freezes Render Output or Render Settings).
-    if ((SDL_GetWindowFlags(m_window) & SDL_WINDOW_MINIMIZED) != 0 &&
-        !m_renderPanel.hasOpenWindow()) {
+    // Pause rendering only when the main window is minimized AND no detached ImGui secondary
+    // platform windows (Render Output, Render Settings, undocked Inspector/Hierarchy, etc.) exist
+    // (C5-029b).
+    bool hasDetachedPlatformWindow = m_renderPanel.hasOpenWindow();
+    if (!hasDetachedPlatformWindow && ImGui::GetCurrentContext() != nullptr) {
+        const ImGuiPlatformIO& platformIo = ImGui::GetPlatformIO();
+        hasDetachedPlatformWindow = (platformIo.Viewports.Size > 1);
+    }
+    if ((SDL_GetWindowFlags(m_window) & SDL_WINDOW_MINIMIZED) != 0 && !hasDetachedPlatformWindow) {
         if (!isLiveResize) {
             SDL_Delay(16);
         }
