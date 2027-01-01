@@ -897,8 +897,7 @@ struct SkyLut {
     const float transmission =
         std::isfinite(mat.transmission) ? std::clamp(mat.transmission, 0.0f, 1.0f) : 0.0f;
     float metallic = std::isfinite(mat.metallic) ? std::clamp(mat.metallic, 0.0f, 1.0f) : 0.0f;
-    const float baseRoughness =
-        std::isfinite(mat.roughness) ? std::clamp(mat.roughness, 0.0f, 1.0f) : 0.5f;
+    float roughness = std::isfinite(mat.roughness) ? std::clamp(mat.roughness, 0.0f, 1.0f) : 0.5f;
     const float normalStrength =
         std::isfinite(mat.normalStrength) ? std::clamp(mat.normalStrength, 0.0f, 4.0f) : 1.0f;
     const float ambientStrength = std::isfinite(config.ambientStrength)
@@ -927,12 +926,13 @@ struct SkyLut {
                     ->sampleBilinear(hit.texCoord);
             const float mrG = std::isfinite(mr.g) ? mr.g : 1.0f;
             const float mrB = std::isfinite(mr.b) ? mr.b : 1.0f;
-            const float effRoughness = std::clamp(baseRoughness * mrG, 0.04f, 1.0f);
+            const float effRoughness = std::clamp(roughness * mrG, 0.04f, 1.0f);
             const float effMetallic = std::clamp(metallic * mrB, 0.0f, 1.0f);
             const float r2 = effRoughness * effRoughness;
             const float r4 = r2 * r2;
             shininess = std::clamp(2.0f / std::max(r4, 0.004f) - 2.0f, 4.0f, 512.0f);
             intShininess = 0u;
+            roughness = effRoughness;
             metallic = effMetallic;
             reflectivity = std::max(reflectivity, effMetallic * (1.0f - effRoughness) * 0.85f);
         }
@@ -993,15 +993,24 @@ struct SkyLut {
     const bool isDielectric = config.enableRefractions && transmission > 1e-4f;
     const bool isInternalDielectricExit = isDielectric && !hit.frontFace;
     const float effectiveTransmission = isDielectric ? transmission : 0.0f;
+    const float diffuseScale = (1.0f - metallic) * (1.0f - effectiveTransmission);
 
     glm::vec3 direct{0.0f};
     if (!isInternalDielectricExit) {
         if (snapshot.environmentTexIndex >= 0 &&
             static_cast<size_t>(snapshot.environmentTexIndex) < snapshot.textures.size()) {
             const glm::vec3 envAmbient = sampleEnvironmentRadiance(snapshot, config, N);
-            direct = albedo * envAmbient * ambientStrength * (1.0f - effectiveTransmission);
+            direct = albedo * envAmbient * (ambientStrength * diffuseScale);
+        } else if (skyLut.useGradient) {
+            // Approximate cosine-weighted hemisphere sky irradiance so Whitted's ambient tint &
+            // exposure match the Path Tracer's indirect sky bounce while scaling linearly with
+            // `ambientStrength` (zero when ambientStrength == 0).
+            const glm::vec3 skyHemisphere = skyLut.evaluate(N.y * 0.5f);
+            constexpr float kDefaultAmbientScale = 1.0f / 0.12f;
+            direct =
+                albedo * skyHemisphere * (ambientStrength * kDefaultAmbientScale * diffuseScale);
         } else {
-            direct = albedo * ambientStrength * (1.0f - effectiveTransmission);
+            direct = albedo * (ambientStrength * diffuseScale);
         }
 
         for (const CompiledLight& light : snapshot.compiledLights) {
@@ -1011,7 +1020,20 @@ struct SkyLut {
 
             bool validLight = true;
             switch (light.type) {
-            case scene::LightType::Point:
+            case scene::LightType::Point: {
+                const glm::vec3 toLight = light.position - hit.position;
+                const float distSq = glm::dot(toLight, toLight);
+                if (!std::isfinite(distSq) || distSq < 1e-10f) {
+                    validLight = false;
+                    break;
+                }
+                const float dist = std::sqrt(distSq);
+                L = toLight / dist;
+                // Physical inverse-square attenuation matching Path Tracer CPU/Metal.
+                atten = 1.0f / std::max(distSq, 1e-4f);
+                shadowMaxT = dist - rayBias;
+                break;
+            }
             case scene::LightType::Area: {
                 const glm::vec3 toLight = light.position - hit.position;
                 const float distSq = glm::dot(toLight, toLight);
@@ -1021,14 +1043,18 @@ struct SkyLut {
                 }
                 const float dist = std::sqrt(distSq);
                 L = toLight / dist;
-                if (light.type == scene::LightType::Area && !light.doubleSided) {
-                    // One-sided Area lights only emit into the +emitNormal half-space (toHit = -L).
-                    if (!(glm::dot(-L, light.emitNormal) > 0.0f)) {
-                        validLight = false;
-                        break;
-                    }
+                const float cosLightRaw = glm::dot(light.emitNormal, -L);
+                if (!light.doubleSided && !(cosLightRaw > 1e-6f)) {
+                    validLight = false;
+                    break;
                 }
-                atten = 1.0f / (1.0f + 0.09f * dist + 0.032f * distSq);
+                const float cosLight = light.doubleSided ? std::abs(cosLightRaw) : cosLightRaw;
+                if (!(cosLight > 1e-6f)) {
+                    validLight = false;
+                    break;
+                }
+                const float safeArea = std::max(light.area, light.width * light.height);
+                atten = (safeArea * cosLight) / std::max(distSq, 1e-4f);
                 shadowMaxT = dist - rayBias;
                 break;
             }
@@ -1062,10 +1088,12 @@ struct SkyLut {
             }
 
             const glm::vec3 lightRadiance = sanitizeNonNegVec3(light.radiance);
-            const glm::vec3 radiance = lightRadiance * (atten * shadow);
-            const glm::vec3 diffuse =
-                albedo * ndotl * (1.0f - effectiveTransmission) * (1.0f - 0.5f * metallic);
+            const glm::vec3 irradiance = lightRadiance * (atten * ndotl) * shadow;
+            constexpr float kInvPi = 1.0f / core::kPi;
+            // Physically normalized Lambertian diffuse: (albedo / pi) * (1 - metallic) * (1 - T).
+            const glm::vec3 diffuse = albedo * (kInvPi * diffuseScale);
 
+            // Energy-conserving Blinn-Phong specular with Schlick Fresnel & metallic albedo tint.
             glm::vec3 specular{0.0f};
             const glm::vec3 H = safeNormalize(L + V, glm::vec3{0.0f});
             if (glm::dot(H, H) > 0.5f) {
@@ -1078,22 +1106,43 @@ struct SkyLut {
                                                  : core::simd::fastPowUnit(ndoth, shininess);
                     const float specPow =
                         std::isfinite(rawSpecPow) ? std::clamp(rawSpecPow, 0.0f, 1.0f) : 0.0f;
-                    specular = specularColor * specPow;
+                    const float vDotH = std::clamp(glm::dot(V, H), 0.0f, 1.0f);
+                    const float omv = 1.0f - vDotH;
+                    const float omv2 = omv * omv;
+                    const float omv5 = omv2 * omv2 * omv;
+                    const glm::vec3 f0 = glm::mix(0.04f * specularColor, albedo, metallic);
+                    const glm::vec3 fresnel = f0 + (glm::vec3{1.0f} - f0) * omv5;
+                    const float specNorm = (shininess + 8.0f) * (kInvPi * 0.125f);
+                    specular = fresnel * (specNorm * specPow);
                 }
             }
 
-            direct += (diffuse + specular) * radiance;
+            direct += (diffuse + specular) * irradiance;
         }
     }
 
     glm::vec3 color = direct;
 
     if (depth < effectiveMaxDepth) {
-        const float mirrorWeight =
-            (!isInternalDielectricExit) ? (reflectivity * (1.0f - effectiveTransmission)) : 0.0f;
+        const float cosV = std::clamp(glm::dot(V, N), 0.0f, 1.0f);
+        const float omv = 1.0f - cosV;
+        const float omv2 = omv * omv;
+        const float omv5 = omv2 * omv2 * omv;
+        const float dielectricBase =
+            reflectivity * std::clamp(0.14f + 0.86f * reflectivity * reflectivity, 0.0f, 1.0f);
+        const float dielectricReflectivity =
+            dielectricBase + (reflectivity - dielectricBase) * omv5;
+        const float metalReflectivity =
+            std::max(reflectivity, metallic * (1.0f - 0.5f * roughness));
+        const float effectiveReflectivity =
+            glm::mix(dielectricReflectivity, metalReflectivity, metallic);
+        const float mirrorWeight = (!isInternalDielectricExit)
+                                       ? (effectiveReflectivity * (1.0f - effectiveTransmission))
+                                       : 0.0f;
         const bool hasMirror =
             config.enableReflections && !isInternalDielectricExit && mirrorWeight > 1e-4f;
         const float mirrorScale = hasMirror ? (1.0f - mirrorWeight) : 1.0f;
+        const glm::vec3 mirrorTint = glm::mix(glm::vec3{1.0f}, albedo, metallic);
         const float glassMixWeight =
             isInternalDielectricExit ? 1.0f : (effectiveTransmission * mirrorScale);
 
@@ -1175,7 +1224,7 @@ struct SkyLut {
 
         if (hasMirror) {
             const glm::vec3 reflected = evaluateReflection(mirrorWeight);
-            color = glm::mix(color, reflected, mirrorWeight);
+            color = color * mirrorScale + (reflected * mirrorTint) * mirrorWeight;
         }
     }
 
