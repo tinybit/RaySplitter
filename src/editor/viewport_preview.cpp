@@ -440,13 +440,16 @@ ViewportPreviewStatus ViewportPreview::update(const scene::Scene& scene, uint64_
         return buildStatus(true);
     }
 
-    // 3. Ensure the engine matches Render Settings' currently selected engine.
-    ensureEngine(preferredEngineId);
+    // 3. Ensure the engine matches Live Preview's selected engine (falling back to preferred).
+    const std::string_view effectiveEngineId = !previewSettings.engineId.empty()
+                                                   ? std::string_view{previewSettings.engineId}
+                                                   : preferredEngineId;
+    ensureEngine(effectiveEngineId);
 
     // 4. Decide whether to cancel an outdated refined render or start a new Draft / Refined pass.
     if (m_engine) {
         const bool engineMismatch =
-            !preferredEngineId.empty() && m_activeEngineId != preferredEngineId;
+            !effectiveEngineId.empty() && m_activeEngineId != effectiveEngineId;
 
         if (m_inFlight && m_engine->isRunning()) {
             const bool sceneOutdated = (m_inFlightSceneVersion != sceneVersion);

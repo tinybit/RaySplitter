@@ -3,6 +3,7 @@
 #include "editor/transform_gizmo.hpp"
 #include "editor/viewport_preview.hpp"
 #include "gfx/viewport_backend.hpp"
+#include "render/registry.hpp"
 #include "scene/camera.hpp"
 #include "scene/picking.hpp"
 #include "scene/scene.hpp"
@@ -13,6 +14,7 @@
 #include <glm/glm.hpp>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 namespace rs::editor {
 
@@ -138,6 +140,7 @@ private:
     TransformGizmo m_gizmo{};
 
     // Live in-viewport ray-traced Render Preview (IPR) shared across Render Camera panes
+    std::vector<render::RenderEngineInfo> m_previewEngines;
     ViewportPreview m_viewportPreview{};
     ViewportPreviewSettings m_previewSettings{};
     ViewportPreviewStatus m_previewStatus{};

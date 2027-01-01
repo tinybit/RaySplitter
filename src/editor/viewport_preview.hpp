@@ -22,52 +22,68 @@ enum class PreviewQualityPreset {
     Custom,
 };
 
-/// Detached compute budget for interactive Viewport Live Preview (IPR).
-/// Completely independent of Final Render Settings (samples, bounces, resolution, denoise) while
-/// sharing scene look settings (lighting, HDRI, exposure, ACES, DoF, fog) for WYSIWYG look-dev.
+/// Detached compute budget & engine choice for interactive Viewport Live Preview (IPR).
+/// Shares scene look settings (lighting, HDRI, exposure, ACES, DoF, fog) for WYSIWYG look-dev.
 struct ViewportPreviewSettings {
+    std::string engineId;
     uint32_t samplesPerPixel = 16u;
     uint32_t maxBounces = 5u;
     float resolutionScale = 0.75f; // [0.25, 1.00] fraction of viewport frame pixels
     bool enableDenoise = true;
 
-    [[nodiscard]] static constexpr ViewportPreviewSettings
-    fromPreset(PreviewQualityPreset preset) noexcept {
+    void applyPreset(PreviewQualityPreset preset) noexcept {
         switch (preset) {
         case PreviewQualityPreset::Fast:
-            return ViewportPreviewSettings{8u, 4u, 0.50f, false};
+            samplesPerPixel = 8u;
+            maxBounces = 4u;
+            resolutionScale = 0.50f;
+            enableDenoise = false;
+            return;
         case PreviewQualityPreset::Balanced:
-            return ViewportPreviewSettings{16u, 5u, 0.75f, true};
+            samplesPerPixel = 16u;
+            maxBounces = 5u;
+            resolutionScale = 0.75f;
+            enableDenoise = true;
+            return;
         case PreviewQualityPreset::High:
-            return ViewportPreviewSettings{48u, 6u, 1.00f, true};
+            samplesPerPixel = 48u;
+            maxBounces = 6u;
+            resolutionScale = 1.00f;
+            enableDenoise = true;
+            return;
         case PreviewQualityPreset::Custom:
-            break;
+            return;
         }
-        return ViewportPreviewSettings{16u, 5u, 0.75f, true};
+    }
+
+    [[nodiscard]] static ViewportPreviewSettings fromPreset(PreviewQualityPreset preset) {
+        ViewportPreviewSettings s{};
+        s.applyPreset(preset);
+        return s;
     }
 
     [[nodiscard]] PreviewQualityPreset matchingPreset() const noexcept {
-        auto matches = [&](PreviewQualityPreset p) noexcept {
-            const ViewportPreviewSettings ref = fromPreset(p);
-            return samplesPerPixel == ref.samplesPerPixel && maxBounces == ref.maxBounces &&
-                   enableDenoise == ref.enableDenoise &&
-                   std::abs(resolutionScale - ref.resolutionScale) < 0.01f;
+        const bool checkDenoise = engineId.starts_with("pathtracer_");
+        auto matches = [&](uint32_t spp, uint32_t bounces, float resScale, bool denoise) noexcept {
+            return samplesPerPixel == spp && maxBounces == bounces &&
+                   (!checkDenoise || enableDenoise == denoise) &&
+                   std::abs(resolutionScale - resScale) < 0.01f;
         };
-        if (matches(PreviewQualityPreset::Fast)) {
+        if (matches(8u, 4u, 0.50f, false)) {
             return PreviewQualityPreset::Fast;
         }
-        if (matches(PreviewQualityPreset::Balanced)) {
+        if (matches(16u, 5u, 0.75f, true)) {
             return PreviewQualityPreset::Balanced;
         }
-        if (matches(PreviewQualityPreset::High)) {
+        if (matches(48u, 6u, 1.00f, true)) {
             return PreviewQualityPreset::High;
         }
         return PreviewQualityPreset::Custom;
     }
 
     [[nodiscard]] bool operator==(const ViewportPreviewSettings& other) const noexcept {
-        return samplesPerPixel == other.samplesPerPixel && maxBounces == other.maxBounces &&
-               enableDenoise == other.enableDenoise &&
+        return engineId == other.engineId && samplesPerPixel == other.samplesPerPixel &&
+               maxBounces == other.maxBounces && enableDenoise == other.enableDenoise &&
                std::abs(resolutionScale - other.resolutionScale) < 1e-4f;
     }
 };
