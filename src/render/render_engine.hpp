@@ -20,6 +20,7 @@
 #include <glm/glm.hpp>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace rs::render {
@@ -91,7 +92,8 @@ struct RenderConfig {
     float denoiseStrength = 1.0f;
     uint32_t denoisePasses = 3u;
 
-    [[nodiscard]] static RenderConfig fromSceneSettings(const scene::RenderSettings& s) noexcept {
+    [[nodiscard]] static RenderConfig fromSceneSettings(const scene::RenderSettings& s,
+                                                        std::string_view engineId = {}) noexcept {
         auto safeClamp = [](float v, float lo, float hi, float fallback) noexcept -> float {
             return std::isfinite(v) ? std::clamp(v, lo, hi) : fallback;
         };
@@ -106,19 +108,15 @@ struct RenderConfig {
             };
         };
 
+        const bool isPathTracer = engineId.starts_with("pathtracer_");
+        const scene::WhittedSettings& w = s.whitted;
+        const scene::PathTracerSettings& pt = s.pathTracer;
+
         RenderConfig cfg{};
+        // Shared output, lens, environment, fog, tone mapping & CPU thread cap
         cfg.width = s.width;
         cfg.height = s.height;
-        cfg.samplesPerPixel = s.samplesPerPixel;
-        cfg.maxDepth = s.maxDepth;
         cfg.threadCount = s.threadCount;
-        cfg.samplePattern = s.samplePattern;
-        cfg.reconstructionFilter = s.reconstructionFilter;
-        cfg.filterRadius = safeClamp(s.filterRadius, 0.5f, 3.0f, 1.5f);
-        cfg.adaptiveSampling = s.adaptiveSampling;
-        cfg.minAdaptiveSamples = s.minAdaptiveSamples;
-        cfg.adaptiveThreshold = safeClamp(s.adaptiveThreshold, 1e-5f, 1.0f, 0.015f);
-        cfg.showSampleHeatmap = s.showSampleHeatmap;
         cfg.enableDof = s.enableDof;
         cfg.aperture = safeClamp(s.aperture, 0.0f, 10.0f, 0.08f);
         cfg.focusDistance = safeClamp(s.focusDistance, 0.05f, 1e6f, 7.5f);
@@ -127,33 +125,48 @@ struct RenderConfig {
         cfg.environmentIntensity = safeClamp(s.environmentIntensity, 0.0f, 1e4f, 1.0f);
         cfg.environmentRotationDeg =
             std::isfinite(s.environmentRotationDeg) ? s.environmentRotationDeg : 0.0f;
-        cfg.ambientStrength = safeClamp(s.ambientStrength, 0.0f, 10.0f, 0.12f);
-        cfg.enableShadows = s.enableShadows;
-        cfg.enableReflections = s.enableReflections;
-        cfg.enableRefractions = s.enableRefractions;
         cfg.enableFog = s.enableFog;
         cfg.fogDensity = safeClamp(s.fogDensity, 0.0f, 10.0f, 0.04f);
         cfg.fogColor = safeColor(s.fogColor, glm::vec3{0.10f, 0.12f, 0.16f});
-        cfg.enableSoftShadows = s.enableSoftShadows;
-        cfg.enableGlossyReflRefr = s.enableGlossyReflRefr;
-        cfg.enableAmbientOcclusion = s.enableAmbientOcclusion;
-        cfg.aoRadius = safeClamp(s.aoRadius, 0.05f, 50.0f, 1.5f);
-        cfg.aoStrength = safeClamp(s.aoStrength, 0.0f, 1.0f, 0.65f);
-        cfg.aoSamples = std::clamp(s.aoSamples, 1u, 16u);
-        cfg.enableVolumetricFog = s.enableVolumetricFog;
-        cfg.fogAnisotropy = safeClamp(s.fogAnisotropy, -0.9f, 0.9f, 0.55f);
-        cfg.fogScatterStrength = safeClamp(s.fogScatterStrength, 0.0f, 10.0f, 1.0f);
-        cfg.fogSteps = std::clamp(s.fogSteps, 4u, 128u);
         cfg.exposure = (std::isfinite(s.exposure) && s.exposure > 0.0f) ? s.exposure : 1.0f;
         cfg.acesToneMap = s.acesToneMap;
-        cfg.pathTracerBounces = s.pathTracerBounces;
-        cfg.russianRouletteDepth = s.russianRouletteDepth;
-        cfg.fireflyClamp = safeNonNeg(s.fireflyClamp, 4.0f);
-        cfg.enableNextEventEstimation = s.enableNextEventEstimation;
-        cfg.enableHdriImportanceSampling = s.enableHdriImportanceSampling;
-        cfg.enableDenoise = s.enableDenoise;
-        cfg.denoiseStrength = safeClamp(s.denoiseStrength, 0.25f, 3.0f, 1.0f);
-        cfg.denoisePasses = std::clamp(s.denoisePasses, 1u, 5u);
+
+        // Engine-selected sampling & transport toggles
+        cfg.samplesPerPixel = isPathTracer ? pt.samplesPerPixel : w.samplesPerPixel;
+        cfg.samplePattern = isPathTracer ? pt.samplePattern : w.samplePattern;
+        cfg.enableShadows = isPathTracer ? pt.enableShadows : w.enableShadows;
+        cfg.enableReflections = isPathTracer ? pt.enableReflections : w.enableReflections;
+        cfg.enableRefractions = isPathTracer ? pt.enableRefractions : w.enableRefractions;
+
+        // Whitted & Distributed (1984) settings
+        cfg.maxDepth = w.maxDepth;
+        cfg.reconstructionFilter = w.reconstructionFilter;
+        cfg.filterRadius = safeClamp(w.filterRadius, 0.5f, 3.0f, 1.5f);
+        cfg.adaptiveSampling = w.adaptiveSampling;
+        cfg.minAdaptiveSamples = w.minAdaptiveSamples;
+        cfg.adaptiveThreshold = safeClamp(w.adaptiveThreshold, 1e-5f, 1.0f, 0.015f);
+        cfg.showSampleHeatmap = w.showSampleHeatmap;
+        cfg.ambientStrength = safeClamp(w.ambientStrength, 0.0f, 10.0f, 0.12f);
+        cfg.enableSoftShadows = w.enableSoftShadows;
+        cfg.enableGlossyReflRefr = w.enableGlossyReflRefr;
+        cfg.enableAmbientOcclusion = w.enableAmbientOcclusion;
+        cfg.aoRadius = safeClamp(w.aoRadius, 0.05f, 50.0f, 1.5f);
+        cfg.aoStrength = safeClamp(w.aoStrength, 0.0f, 1.0f, 0.65f);
+        cfg.aoSamples = std::clamp(w.aoSamples, 1u, 16u);
+        cfg.enableVolumetricFog = w.enableVolumetricFog;
+        cfg.fogAnisotropy = safeClamp(w.fogAnisotropy, -0.9f, 0.9f, 0.55f);
+        cfg.fogScatterStrength = safeClamp(w.fogScatterStrength, 0.0f, 10.0f, 1.0f);
+        cfg.fogSteps = std::clamp(w.fogSteps, 4u, 128u);
+
+        // Path Tracer (Monte Carlo PBR GI) settings
+        cfg.pathTracerBounces = pt.maxBounces;
+        cfg.russianRouletteDepth = pt.russianRouletteDepth;
+        cfg.fireflyClamp = safeNonNeg(pt.fireflyClamp, 4.0f);
+        cfg.enableNextEventEstimation = pt.enableNextEventEstimation;
+        cfg.enableHdriImportanceSampling = pt.enableHdriImportanceSampling;
+        cfg.enableDenoise = pt.enableDenoise;
+        cfg.denoiseStrength = safeClamp(pt.denoiseStrength, 0.25f, 3.0f, 1.0f);
+        cfg.denoisePasses = std::clamp(pt.denoisePasses, 1u, 5u);
         return cfg;
     }
 };

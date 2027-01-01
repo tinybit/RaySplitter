@@ -1,6 +1,7 @@
 #include "io/image_io.hpp"
 #include "io/io_utils.hpp"
 #include "io/scene_json.hpp"
+#include "render/render_engine.hpp"
 
 #include <array>
 #include <atomic>
@@ -36,56 +37,75 @@ void requireTransformNear(const rs::core::Transform& actual, const rs::core::Tra
 }
 
 void requireSceneEquivalent(const rs::scene::Scene& actual, const rs::scene::Scene& expected) {
-    // Render settings
+    // Render settings (shared)
     const auto& actualSettings = actual.renderSettings();
     const auto& expectedSettings = expected.renderSettings();
     REQUIRE(actualSettings.width == expectedSettings.width);
     REQUIRE(actualSettings.height == expectedSettings.height);
-    REQUIRE(actualSettings.samplesPerPixel == expectedSettings.samplesPerPixel);
-    REQUIRE(actualSettings.maxDepth == expectedSettings.maxDepth);
     requireVec3Near(actualSettings.backgroundColor, expectedSettings.backgroundColor);
-    REQUIRE(actualSettings.samplePattern == expectedSettings.samplePattern);
-    REQUIRE(actualSettings.reconstructionFilter == expectedSettings.reconstructionFilter);
-    REQUIRE(actualSettings.filterRadius ==
-            Catch::Approx(expectedSettings.filterRadius).margin(kFloatMargin));
-    REQUIRE(actualSettings.adaptiveSampling == expectedSettings.adaptiveSampling);
-    REQUIRE(actualSettings.minAdaptiveSamples == expectedSettings.minAdaptiveSamples);
-    REQUIRE(actualSettings.adaptiveThreshold ==
-            Catch::Approx(expectedSettings.adaptiveThreshold).margin(kFloatMargin));
-    REQUIRE(actualSettings.showSampleHeatmap == expectedSettings.showSampleHeatmap);
     REQUIRE(actualSettings.enableDof == expectedSettings.enableDof);
     REQUIRE(actualSettings.aperture ==
             Catch::Approx(expectedSettings.aperture).margin(kFloatMargin));
     REQUIRE(actualSettings.focusDistance ==
             Catch::Approx(expectedSettings.focusDistance).margin(kFloatMargin));
     REQUIRE(actualSettings.useSkyGradient == expectedSettings.useSkyGradient);
-    REQUIRE(actualSettings.ambientStrength ==
-            Catch::Approx(expectedSettings.ambientStrength).margin(kFloatMargin));
-    REQUIRE(actualSettings.enableShadows == expectedSettings.enableShadows);
-    REQUIRE(actualSettings.enableReflections == expectedSettings.enableReflections);
-    REQUIRE(actualSettings.enableRefractions == expectedSettings.enableRefractions);
+    REQUIRE(actualSettings.environmentTextureId == expectedSettings.environmentTextureId);
+    REQUIRE(actualSettings.environmentIntensity ==
+            Catch::Approx(expectedSettings.environmentIntensity).margin(kFloatMargin));
+    REQUIRE(actualSettings.environmentRotationDeg ==
+            Catch::Approx(expectedSettings.environmentRotationDeg).margin(kFloatMargin));
     REQUIRE(actualSettings.enableFog == expectedSettings.enableFog);
     REQUIRE(actualSettings.fogDensity ==
             Catch::Approx(expectedSettings.fogDensity).margin(kFloatMargin));
     requireVec3Near(actualSettings.fogColor, expectedSettings.fogColor);
-    REQUIRE(actualSettings.enableSoftShadows == expectedSettings.enableSoftShadows);
-    REQUIRE(actualSettings.enableGlossyReflRefr == expectedSettings.enableGlossyReflRefr);
-    REQUIRE(actualSettings.enableAmbientOcclusion == expectedSettings.enableAmbientOcclusion);
-    REQUIRE(actualSettings.aoRadius ==
-            Catch::Approx(expectedSettings.aoRadius).margin(kFloatMargin));
-    REQUIRE(actualSettings.aoStrength ==
-            Catch::Approx(expectedSettings.aoStrength).margin(kFloatMargin));
-    REQUIRE(actualSettings.aoSamples == expectedSettings.aoSamples);
-    REQUIRE(actualSettings.enableVolumetricFog == expectedSettings.enableVolumetricFog);
-    REQUIRE(actualSettings.fogAnisotropy ==
-            Catch::Approx(expectedSettings.fogAnisotropy).margin(kFloatMargin));
-    REQUIRE(actualSettings.fogScatterStrength ==
-            Catch::Approx(expectedSettings.fogScatterStrength).margin(kFloatMargin));
-    REQUIRE(actualSettings.fogSteps == expectedSettings.fogSteps);
     REQUIRE(actualSettings.exposure ==
             Catch::Approx(expectedSettings.exposure).margin(kFloatMargin));
     REQUIRE(actualSettings.acesToneMap == expectedSettings.acesToneMap);
     REQUIRE(actualSettings.threadCount == expectedSettings.threadCount);
+
+    // Whitted & Distributed settings
+    const auto& aw = actualSettings.whitted;
+    const auto& ew = expectedSettings.whitted;
+    REQUIRE(aw.samplesPerPixel == ew.samplesPerPixel);
+    REQUIRE(aw.maxDepth == ew.maxDepth);
+    REQUIRE(aw.samplePattern == ew.samplePattern);
+    REQUIRE(aw.reconstructionFilter == ew.reconstructionFilter);
+    REQUIRE(aw.filterRadius == Catch::Approx(ew.filterRadius).margin(kFloatMargin));
+    REQUIRE(aw.adaptiveSampling == ew.adaptiveSampling);
+    REQUIRE(aw.minAdaptiveSamples == ew.minAdaptiveSamples);
+    REQUIRE(aw.adaptiveThreshold == Catch::Approx(ew.adaptiveThreshold).margin(kFloatMargin));
+    REQUIRE(aw.showSampleHeatmap == ew.showSampleHeatmap);
+    REQUIRE(aw.ambientStrength == Catch::Approx(ew.ambientStrength).margin(kFloatMargin));
+    REQUIRE(aw.enableShadows == ew.enableShadows);
+    REQUIRE(aw.enableReflections == ew.enableReflections);
+    REQUIRE(aw.enableRefractions == ew.enableRefractions);
+    REQUIRE(aw.enableSoftShadows == ew.enableSoftShadows);
+    REQUIRE(aw.enableGlossyReflRefr == ew.enableGlossyReflRefr);
+    REQUIRE(aw.enableAmbientOcclusion == ew.enableAmbientOcclusion);
+    REQUIRE(aw.aoRadius == Catch::Approx(ew.aoRadius).margin(kFloatMargin));
+    REQUIRE(aw.aoStrength == Catch::Approx(ew.aoStrength).margin(kFloatMargin));
+    REQUIRE(aw.aoSamples == ew.aoSamples);
+    REQUIRE(aw.enableVolumetricFog == ew.enableVolumetricFog);
+    REQUIRE(aw.fogAnisotropy == Catch::Approx(ew.fogAnisotropy).margin(kFloatMargin));
+    REQUIRE(aw.fogScatterStrength == Catch::Approx(ew.fogScatterStrength).margin(kFloatMargin));
+    REQUIRE(aw.fogSteps == ew.fogSteps);
+
+    // Path Tracer settings
+    const auto& apt = actualSettings.pathTracer;
+    const auto& ept = expectedSettings.pathTracer;
+    REQUIRE(apt.samplesPerPixel == ept.samplesPerPixel);
+    REQUIRE(apt.samplePattern == ept.samplePattern);
+    REQUIRE(apt.maxBounces == ept.maxBounces);
+    REQUIRE(apt.russianRouletteDepth == ept.russianRouletteDepth);
+    REQUIRE(apt.fireflyClamp == Catch::Approx(ept.fireflyClamp).margin(kFloatMargin));
+    REQUIRE(apt.enableShadows == ept.enableShadows);
+    REQUIRE(apt.enableReflections == ept.enableReflections);
+    REQUIRE(apt.enableRefractions == ept.enableRefractions);
+    REQUIRE(apt.enableNextEventEstimation == ept.enableNextEventEstimation);
+    REQUIRE(apt.enableHdriImportanceSampling == ept.enableHdriImportanceSampling);
+    REQUIRE(apt.enableDenoise == ept.enableDenoise);
+    REQUIRE(apt.denoiseStrength == Catch::Approx(ept.denoiseStrength).margin(kFloatMargin));
+    REQUIRE(apt.denoisePasses == ept.denoisePasses);
 
     // Render camera
     const auto& actualCam = actual.renderCamera();
@@ -199,30 +219,43 @@ TEST_CASE("Scene JSON round-trips all primitives, lights, and orthographic camer
     auto& settings = scene.renderSettings();
     settings.width = 1920;
     settings.height = 1080;
-    settings.samplesPerPixel = 16;
-    settings.maxDepth = 8;
     settings.backgroundColor = {0.15f, 0.25f, 0.35f};
-    settings.samplePattern = rs::scene::SamplePattern::Stratified;
-    settings.reconstructionFilter = rs::scene::ReconstructionFilter::BlackmanHarris;
-    settings.filterRadius = 2.25f;
-    settings.adaptiveSampling = false;
-    settings.minAdaptiveSamples = 8;
-    settings.adaptiveThreshold = 0.004f;
-    settings.showSampleHeatmap = true;
     settings.enableDof = true;
     settings.aperture = 0.22f;
     settings.focusDistance = 11.25f;
     settings.useSkyGradient = false;
-    settings.ambientStrength = 0.25f;
-    settings.enableShadows = false;
-    settings.enableReflections = false;
-    settings.enableRefractions = false;
     settings.enableFog = true;
     settings.fogDensity = 0.085f;
     settings.fogColor = {0.42f, 0.53f, 0.64f};
     settings.exposure = 1.75f;
     settings.acesToneMap = false;
     settings.threadCount = 6;
+    settings.whitted.samplesPerPixel = 16;
+    settings.whitted.maxDepth = 8;
+    settings.whitted.samplePattern = rs::scene::SamplePattern::Stratified;
+    settings.whitted.reconstructionFilter = rs::scene::ReconstructionFilter::BlackmanHarris;
+    settings.whitted.filterRadius = 2.25f;
+    settings.whitted.adaptiveSampling = false;
+    settings.whitted.minAdaptiveSamples = 8;
+    settings.whitted.adaptiveThreshold = 0.004f;
+    settings.whitted.showSampleHeatmap = true;
+    settings.whitted.ambientStrength = 0.25f;
+    settings.whitted.enableShadows = false;
+    settings.whitted.enableReflections = false;
+    settings.whitted.enableRefractions = false;
+    settings.pathTracer.samplesPerPixel = 128;
+    settings.pathTracer.samplePattern = rs::scene::SamplePattern::Random;
+    settings.pathTracer.maxBounces = 10;
+    settings.pathTracer.russianRouletteDepth = 4;
+    settings.pathTracer.fireflyClamp = 7.5f;
+    settings.pathTracer.enableShadows = true;
+    settings.pathTracer.enableReflections = true;
+    settings.pathTracer.enableRefractions = false;
+    settings.pathTracer.enableNextEventEstimation = false;
+    settings.pathTracer.enableHdriImportanceSampling = false;
+    settings.pathTracer.enableDenoise = true;
+    settings.pathTracer.denoiseStrength = 1.4f;
+    settings.pathTracer.denoisePasses = 4u;
 
     auto& cam = scene.renderCamera();
     cam.projection = rs::scene::ProjectionType::Orthographic;
@@ -593,27 +626,35 @@ TEST_CASE("Legacy v1 renderSettings JSON loads cleanly with Epic 2 defaults", "[
     const auto& loaded = res.value().renderSettings();
     REQUIRE(loaded.width == 640);
     REQUIRE(loaded.height == 480);
-    REQUIRE(loaded.samplesPerPixel == 2);
-    REQUIRE(loaded.maxDepth == 4);
+    REQUIRE(loaded.whitted.samplesPerPixel == 2);
+    REQUIRE(loaded.pathTracer.samplesPerPixel == 2);
+    REQUIRE(loaded.whitted.maxDepth == 4);
     requireVec3Near(loaded.backgroundColor, glm::vec3{0.1f, 0.2f, 0.3f});
 
-    REQUIRE(loaded.samplePattern == rs::scene::SamplePattern::R2QuasiRandom);
-    REQUIRE(loaded.reconstructionFilter == rs::scene::ReconstructionFilter::Mitchell);
-    REQUIRE(loaded.filterRadius == Catch::Approx(defaults.filterRadius).margin(kFloatMargin));
-    REQUIRE(loaded.adaptiveSampling == true);
-    REQUIRE(loaded.minAdaptiveSamples == defaults.minAdaptiveSamples);
-    REQUIRE(loaded.adaptiveThreshold ==
-            Catch::Approx(defaults.adaptiveThreshold).margin(kFloatMargin));
-    REQUIRE(loaded.showSampleHeatmap == false);
+    REQUIRE(loaded.whitted.samplePattern == rs::scene::SamplePattern::R2QuasiRandom);
+    REQUIRE(loaded.pathTracer.samplePattern == rs::scene::SamplePattern::R2QuasiRandom);
+    REQUIRE(loaded.whitted.reconstructionFilter == rs::scene::ReconstructionFilter::Mitchell);
+    REQUIRE(loaded.whitted.filterRadius ==
+            Catch::Approx(defaults.whitted.filterRadius).margin(kFloatMargin));
+    REQUIRE(loaded.whitted.adaptiveSampling == true);
+    REQUIRE(loaded.whitted.minAdaptiveSamples == defaults.whitted.minAdaptiveSamples);
+    REQUIRE(loaded.whitted.adaptiveThreshold ==
+            Catch::Approx(defaults.whitted.adaptiveThreshold).margin(kFloatMargin));
+    REQUIRE(loaded.whitted.showSampleHeatmap == false);
     REQUIRE(loaded.enableDof == false);
     REQUIRE(loaded.aperture == Catch::Approx(defaults.aperture).margin(kFloatMargin));
     REQUIRE(loaded.focusDistance == Catch::Approx(defaults.focusDistance).margin(kFloatMargin));
 
     REQUIRE(loaded.useSkyGradient == defaults.useSkyGradient);
-    REQUIRE(loaded.ambientStrength == Catch::Approx(defaults.ambientStrength).margin(kFloatMargin));
-    REQUIRE(loaded.enableShadows == defaults.enableShadows);
-    REQUIRE(loaded.enableReflections == defaults.enableReflections);
-    REQUIRE(loaded.enableRefractions == defaults.enableRefractions);
+    REQUIRE(loaded.whitted.ambientStrength ==
+            Catch::Approx(defaults.whitted.ambientStrength).margin(kFloatMargin));
+    REQUIRE(loaded.whitted.enableShadows == defaults.whitted.enableShadows);
+    REQUIRE(loaded.whitted.enableReflections == defaults.whitted.enableReflections);
+    REQUIRE(loaded.whitted.enableRefractions == defaults.whitted.enableRefractions);
+    REQUIRE(loaded.pathTracer.enableShadows == defaults.pathTracer.enableShadows);
+    REQUIRE(loaded.pathTracer.enableReflections == defaults.pathTracer.enableReflections);
+    REQUIRE(loaded.pathTracer.enableRefractions == defaults.pathTracer.enableRefractions);
+    REQUIRE(loaded.pathTracer.maxBounces == defaults.pathTracer.maxBounces);
     REQUIRE(loaded.enableFog == defaults.enableFog);
     REQUIRE(loaded.fogDensity == Catch::Approx(defaults.fogDensity).margin(kFloatMargin));
     requireVec3Near(loaded.fogColor, defaults.fogColor);
@@ -687,16 +728,18 @@ TEST_CASE("SamplePattern and ReconstructionFilter enums round-trip and parse cas
     for (const auto pattern : kPatterns) {
         for (const auto filter : kFilters) {
             rs::scene::Scene scene;
-            scene.renderSettings().samplePattern = pattern;
-            scene.renderSettings().reconstructionFilter = filter;
+            scene.renderSettings().whitted.samplePattern = pattern;
+            scene.renderSettings().whitted.reconstructionFilter = filter;
+            scene.renderSettings().pathTracer.samplePattern = pattern;
 
             const auto serialized = rs::io::serializeSceneToJson(scene);
             REQUIRE(serialized.isOk());
 
             const auto loaded = rs::io::deserializeSceneFromJson(serialized.value());
             REQUIRE(loaded.isOk());
-            REQUIRE(loaded.value().renderSettings().samplePattern == pattern);
-            REQUIRE(loaded.value().renderSettings().reconstructionFilter == filter);
+            REQUIRE(loaded.value().renderSettings().whitted.samplePattern == pattern);
+            REQUIRE(loaded.value().renderSettings().whitted.reconstructionFilter == filter);
+            REQUIRE(loaded.value().renderSettings().pathTracer.samplePattern == pattern);
         }
     }
 
@@ -709,8 +752,11 @@ TEST_CASE("SamplePattern and ReconstructionFilter enums round-trip and parse cas
     })";
     const auto parsed = rs::io::deserializeSceneFromJson(kCaseInsensitiveJson);
     REQUIRE(parsed.isOk());
-    REQUIRE(parsed.value().renderSettings().samplePattern == rs::scene::SamplePattern::UniformGrid);
-    REQUIRE(parsed.value().renderSettings().reconstructionFilter ==
+    REQUIRE(parsed.value().renderSettings().whitted.samplePattern ==
+            rs::scene::SamplePattern::UniformGrid);
+    REQUIRE(parsed.value().renderSettings().pathTracer.samplePattern ==
+            rs::scene::SamplePattern::UniformGrid);
+    REQUIRE(parsed.value().renderSettings().whitted.reconstructionFilter ==
             rs::scene::ReconstructionFilter::BlackmanHarris);
 }
 
@@ -1253,20 +1299,21 @@ TEST_CASE("Distributed Whitted (1984) renderSettings round-trip, legacy defaults
           "[io][scene_json][whitted]") {
     SECTION("All 10 Distributed Whitted fields round-trip accurately with non-default values") {
         rs::scene::Scene scene;
-        auto& rs = scene.renderSettings();
-        rs.enableSoftShadows = false;
-        rs.enableGlossyReflRefr = true;
-        rs.enableAmbientOcclusion = true;
-        rs.aoRadius = 4.25f;
-        rs.aoStrength = 0.85f;
-        rs.aoSamples = 8u;
-        rs.enableVolumetricFog = true;
-        rs.fogAnisotropy = -0.35f;
-        rs.fogScatterStrength = 2.75f;
-        rs.fogSteps = 64u;
+        auto& wh = scene.renderSettings().whitted;
+        wh.enableSoftShadows = false;
+        wh.enableGlossyReflRefr = true;
+        wh.enableAmbientOcclusion = true;
+        wh.aoRadius = 4.25f;
+        wh.aoStrength = 0.85f;
+        wh.aoSamples = 8u;
+        wh.enableVolumetricFog = true;
+        wh.fogAnisotropy = -0.35f;
+        wh.fogScatterStrength = 2.75f;
+        wh.fogSteps = 64u;
 
         const auto serialized = rs::io::serializeSceneToJson(scene);
         REQUIRE(serialized.isOk());
+        REQUIRE(serialized.value().find("\"whitted\"") != std::string::npos);
         REQUIRE(serialized.value().find("\"enableSoftShadows\"") != std::string::npos);
         REQUIRE(serialized.value().find("\"enableGlossyReflRefr\"") != std::string::npos);
         REQUIRE(serialized.value().find("\"enableAmbientOcclusion\"") != std::string::npos);
@@ -1280,7 +1327,7 @@ TEST_CASE("Distributed Whitted (1984) renderSettings round-trip, legacy defaults
 
         const auto loadedRes = rs::io::deserializeSceneFromJson(serialized.value());
         REQUIRE(loadedRes.isOk());
-        const auto& loaded = loadedRes.value().renderSettings();
+        const auto& loaded = loadedRes.value().renderSettings().whitted;
         REQUIRE(loaded.enableSoftShadows == false);
         REQUIRE(loaded.enableGlossyReflRefr == true);
         REQUIRE(loaded.enableAmbientOcclusion == true);
@@ -1309,18 +1356,22 @@ TEST_CASE("Distributed Whitted (1984) renderSettings round-trip, legacy defaults
         REQUIRE(loadedRes.isOk());
 
         const rs::scene::RenderSettings defaults{};
-        const auto& loaded = loadedRes.value().renderSettings();
+        const auto& loaded = loadedRes.value().renderSettings().whitted;
+        REQUIRE(loaded.samplesPerPixel == 8u);
+        REQUIRE(loadedRes.value().renderSettings().pathTracer.samplesPerPixel == 8u);
         REQUIRE(loaded.enableSoftShadows == true);
         REQUIRE(loaded.enableGlossyReflRefr == false);
         REQUIRE(loaded.enableAmbientOcclusion == false);
-        REQUIRE(loaded.aoRadius == Catch::Approx(defaults.aoRadius).margin(kFloatMargin));
-        REQUIRE(loaded.aoStrength == Catch::Approx(defaults.aoStrength).margin(kFloatMargin));
-        REQUIRE(loaded.aoSamples == defaults.aoSamples);
+        REQUIRE(loaded.aoRadius == Catch::Approx(defaults.whitted.aoRadius).margin(kFloatMargin));
+        REQUIRE(loaded.aoStrength ==
+                Catch::Approx(defaults.whitted.aoStrength).margin(kFloatMargin));
+        REQUIRE(loaded.aoSamples == defaults.whitted.aoSamples);
         REQUIRE(loaded.enableVolumetricFog == false);
-        REQUIRE(loaded.fogAnisotropy == Catch::Approx(defaults.fogAnisotropy).margin(kFloatMargin));
+        REQUIRE(loaded.fogAnisotropy ==
+                Catch::Approx(defaults.whitted.fogAnisotropy).margin(kFloatMargin));
         REQUIRE(loaded.fogScatterStrength ==
-                Catch::Approx(defaults.fogScatterStrength).margin(kFloatMargin));
-        REQUIRE(loaded.fogSteps == defaults.fogSteps);
+                Catch::Approx(defaults.whitted.fogScatterStrength).margin(kFloatMargin));
+        REQUIRE(loaded.fogSteps == defaults.whitted.fogSteps);
     }
 
     SECTION("Out-of-range numeric Distributed Whitted fields clamp safely and bad types fail") {
@@ -1337,7 +1388,7 @@ TEST_CASE("Distributed Whitted (1984) renderSettings round-trip, legacy defaults
         })";
         const auto lowRes = rs::io::deserializeSceneFromJson(kOutOfRangeLow);
         REQUIRE(lowRes.isOk());
-        const auto& low = lowRes.value().renderSettings();
+        const auto& low = lowRes.value().renderSettings().whitted;
         REQUIRE(low.aoRadius == Catch::Approx(0.05f).margin(kFloatMargin));
         REQUIRE(low.aoStrength == Catch::Approx(0.0f).margin(kFloatMargin));
         REQUIRE(low.aoSamples == 1u);
@@ -1358,7 +1409,7 @@ TEST_CASE("Distributed Whitted (1984) renderSettings round-trip, legacy defaults
         })";
         const auto highRes = rs::io::deserializeSceneFromJson(kOutOfRangeHigh);
         REQUIRE(highRes.isOk());
-        const auto& high = highRes.value().renderSettings();
+        const auto& high = highRes.value().renderSettings().whitted;
         REQUIRE(high.aoRadius == Catch::Approx(50.0f).margin(kFloatMargin));
         REQUIRE(high.aoStrength == Catch::Approx(1.0f).margin(kFloatMargin));
         REQUIRE(high.aoSamples == 16u);
@@ -1377,6 +1428,248 @@ TEST_CASE("Distributed Whitted (1984) renderSettings round-trip, legacy defaults
                     .isErr());
         REQUIRE(rs::io::deserializeSceneFromJson(
                     R"({"schemaVersion": 1, "renderSettings": {"fogSteps": "24"}})")
+                    .isErr());
+    }
+}
+
+TEST_CASE("Modular whitted and pathTracer settings round-trip independently and preserve legacy "
+          "flat JSON compatibility",
+          "[io][scene_json][modular]") {
+    SECTION("Independent whitted and pathTracer settings round-trip through JSON and "
+            "RenderConfig::fromSceneSettings") {
+        rs::scene::Scene scene;
+        auto& rs = scene.renderSettings();
+        rs.width = 1600u;
+        rs.height = 900u;
+        rs.exposure = 1.25f;
+
+        rs.whitted.samplesPerPixel = 12u;
+        rs.whitted.maxDepth = 7u;
+        rs.whitted.samplePattern = rs::scene::SamplePattern::Stratified;
+        rs.whitted.reconstructionFilter = rs::scene::ReconstructionFilter::Gaussian;
+        rs.whitted.enableShadows = false;
+        rs.whitted.enableReflections = false;
+        rs.whitted.enableRefractions = true;
+        rs.whitted.enableAmbientOcclusion = true;
+        rs.whitted.aoRadius = 3.5f;
+        rs.whitted.aoSamples = 6u;
+
+        rs.pathTracer.samplesPerPixel = 256u;
+        rs.pathTracer.samplePattern = rs::scene::SamplePattern::R2QuasiRandom;
+        rs.pathTracer.maxBounces = 12u;
+        rs.pathTracer.russianRouletteDepth = 5u;
+        rs.pathTracer.fireflyClamp = 8.5f;
+        rs.pathTracer.enableShadows = true;
+        rs.pathTracer.enableReflections = true;
+        rs.pathTracer.enableRefractions = false;
+        rs.pathTracer.enableNextEventEstimation = false;
+        rs.pathTracer.enableHdriImportanceSampling = false;
+        rs.pathTracer.enableDenoise = true;
+        rs.pathTracer.denoiseStrength = 1.75f;
+        rs.pathTracer.denoisePasses = 4u;
+
+        const auto serialized = rs::io::serializeSceneToJson(scene);
+        REQUIRE(serialized.isOk());
+        REQUIRE(serialized.value().find("\"whitted\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"pathTracer\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"maxBounces\"") != std::string::npos);
+
+        const auto loadedRes = rs::io::deserializeSceneFromJson(serialized.value());
+        REQUIRE(loadedRes.isOk());
+        const auto& loadedRs = loadedRes.value().renderSettings();
+
+        REQUIRE(loadedRs.whitted.samplesPerPixel == 12u);
+        REQUIRE(loadedRs.whitted.maxDepth == 7u);
+        REQUIRE(loadedRs.whitted.samplePattern == rs::scene::SamplePattern::Stratified);
+        REQUIRE(loadedRs.whitted.reconstructionFilter == rs::scene::ReconstructionFilter::Gaussian);
+        REQUIRE(loadedRs.whitted.enableShadows == false);
+        REQUIRE(loadedRs.whitted.enableReflections == false);
+        REQUIRE(loadedRs.whitted.enableRefractions == true);
+        REQUIRE(loadedRs.whitted.enableAmbientOcclusion == true);
+        REQUIRE(loadedRs.whitted.aoRadius == Catch::Approx(3.5f).margin(kFloatMargin));
+        REQUIRE(loadedRs.whitted.aoSamples == 6u);
+
+        REQUIRE(loadedRs.pathTracer.samplesPerPixel == 256u);
+        REQUIRE(loadedRs.pathTracer.samplePattern == rs::scene::SamplePattern::R2QuasiRandom);
+        REQUIRE(loadedRs.pathTracer.maxBounces == 12u);
+        REQUIRE(loadedRs.pathTracer.russianRouletteDepth == 5u);
+        REQUIRE(loadedRs.pathTracer.fireflyClamp == Catch::Approx(8.5f).margin(kFloatMargin));
+        REQUIRE(loadedRs.pathTracer.enableShadows == true);
+        REQUIRE(loadedRs.pathTracer.enableReflections == true);
+        REQUIRE(loadedRs.pathTracer.enableRefractions == false);
+        REQUIRE(loadedRs.pathTracer.enableNextEventEstimation == false);
+        REQUIRE(loadedRs.pathTracer.enableHdriImportanceSampling == false);
+        REQUIRE(loadedRs.pathTracer.enableDenoise == true);
+        REQUIRE(loadedRs.pathTracer.denoiseStrength == Catch::Approx(1.75f).margin(kFloatMargin));
+        REQUIRE(loadedRs.pathTracer.denoisePasses == 4u);
+
+        const auto whittedCfg =
+            rs::render::RenderConfig::fromSceneSettings(loadedRs, "whitted_cpu");
+        REQUIRE(whittedCfg.width == 1600u);
+        REQUIRE(whittedCfg.height == 900u);
+        REQUIRE(whittedCfg.samplesPerPixel == 12u);
+        REQUIRE(whittedCfg.enableShadows == false);
+        REQUIRE(whittedCfg.enableReflections == false);
+        REQUIRE(whittedCfg.enableRefractions == true);
+        REQUIRE(whittedCfg.samplePattern == rs::scene::SamplePattern::Stratified);
+        REQUIRE(whittedCfg.maxDepth == 7u);
+        REQUIRE(whittedCfg.reconstructionFilter == rs::scene::ReconstructionFilter::Gaussian);
+
+        const auto ptCfg = rs::render::RenderConfig::fromSceneSettings(loadedRs, "pathtracer_cpu");
+        REQUIRE(ptCfg.width == 1600u);
+        REQUIRE(ptCfg.height == 900u);
+        REQUIRE(ptCfg.samplesPerPixel == 256u);
+        REQUIRE(ptCfg.enableShadows == true);
+        REQUIRE(ptCfg.enableReflections == true);
+        REQUIRE(ptCfg.enableRefractions == false);
+        REQUIRE(ptCfg.samplePattern == rs::scene::SamplePattern::R2QuasiRandom);
+        REQUIRE(ptCfg.pathTracerBounces == 12u);
+        REQUIRE(ptCfg.russianRouletteDepth == 5u);
+        REQUIRE(ptCfg.fireflyClamp == Catch::Approx(8.5f).margin(kFloatMargin));
+        REQUIRE(ptCfg.enableNextEventEstimation == false);
+        REQUIRE(ptCfg.enableHdriImportanceSampling == false);
+        REQUIRE(ptCfg.enableDenoise == true);
+        REQUIRE(ptCfg.denoiseStrength == Catch::Approx(1.75f).margin(kFloatMargin));
+        REQUIRE(ptCfg.denoisePasses == 4u);
+    }
+
+    SECTION("Legacy flat v1-v4 JSON without whitted/pathTracer sub-objects deserializes cleanly") {
+        constexpr std::string_view kLegacyV4Json = R"({
+            "schemaVersion": 1,
+            "app": "RaySplitter",
+            "renderSettings": {
+                "width": 1280,
+                "height": 720,
+                "samplesPerPixel": 24,
+                "maxDepth": 6,
+                "samplePattern": "stratified",
+                "reconstructionFilter": "blackman_harris",
+                "filterRadius": 2.0,
+                "adaptiveSampling": false,
+                "minAdaptiveSamples": 6,
+                "adaptiveThreshold": 0.01,
+                "showSampleHeatmap": true,
+                "ambientStrength": 0.18,
+                "enableShadows": false,
+                "enableReflections": true,
+                "enableRefractions": false,
+                "enableSoftShadows": false,
+                "enableGlossyReflRefr": true,
+                "enableAmbientOcclusion": true,
+                "aoRadius": 2.5,
+                "aoStrength": 0.75,
+                "aoSamples": 5,
+                "enableVolumetricFog": true,
+                "fogAnisotropy": 0.35,
+                "fogScatterStrength": 1.8,
+                "fogSteps": 32,
+                "pathTracerBounces": 10,
+                "russianRouletteDepth": 4,
+                "fireflyClamp": 6.0,
+                "enableNextEventEstimation": false,
+                "enableHdriImportanceSampling": false,
+                "enableDenoise": true,
+                "denoiseStrength": 2.25,
+                "denoisePasses": 5,
+                "exposure": 1.5,
+                "acesToneMap": false,
+                "threadCount": 8
+            }
+        })";
+
+        const auto loadedRes = rs::io::deserializeSceneFromJson(kLegacyV4Json);
+        REQUIRE(loadedRes.isOk());
+        const auto& rs = loadedRes.value().renderSettings();
+
+        // Shared top-level settings
+        REQUIRE(rs.width == 1280u);
+        REQUIRE(rs.height == 720u);
+        REQUIRE(rs.exposure == Catch::Approx(1.5f).margin(kFloatMargin));
+        REQUIRE(rs.acesToneMap == false);
+        REQUIRE(rs.threadCount == 8u);
+
+        // Shared legacy keys applied to BOTH engines
+        REQUIRE(rs.whitted.samplesPerPixel == 24u);
+        REQUIRE(rs.pathTracer.samplesPerPixel == 24u);
+        REQUIRE(rs.whitted.samplePattern == rs::scene::SamplePattern::Stratified);
+        REQUIRE(rs.pathTracer.samplePattern == rs::scene::SamplePattern::Stratified);
+        REQUIRE(rs.whitted.enableShadows == false);
+        REQUIRE(rs.pathTracer.enableShadows == false);
+        REQUIRE(rs.whitted.enableReflections == true);
+        REQUIRE(rs.pathTracer.enableReflections == true);
+        REQUIRE(rs.whitted.enableRefractions == false);
+        REQUIRE(rs.pathTracer.enableRefractions == false);
+
+        // Whitted-only legacy fields
+        REQUIRE(rs.whitted.maxDepth == 6u);
+        REQUIRE(rs.whitted.reconstructionFilter == rs::scene::ReconstructionFilter::BlackmanHarris);
+        REQUIRE(rs.whitted.filterRadius == Catch::Approx(2.0f).margin(kFloatMargin));
+        REQUIRE(rs.whitted.adaptiveSampling == false);
+        REQUIRE(rs.whitted.minAdaptiveSamples == 6u);
+        REQUIRE(rs.whitted.adaptiveThreshold == Catch::Approx(0.01f).margin(kFloatMargin));
+        REQUIRE(rs.whitted.showSampleHeatmap == true);
+        REQUIRE(rs.whitted.ambientStrength == Catch::Approx(0.18f).margin(kFloatMargin));
+        REQUIRE(rs.whitted.enableSoftShadows == false);
+        REQUIRE(rs.whitted.enableGlossyReflRefr == true);
+        REQUIRE(rs.whitted.enableAmbientOcclusion == true);
+        REQUIRE(rs.whitted.aoRadius == Catch::Approx(2.5f).margin(kFloatMargin));
+        REQUIRE(rs.whitted.aoStrength == Catch::Approx(0.75f).margin(kFloatMargin));
+        REQUIRE(rs.whitted.aoSamples == 5u);
+        REQUIRE(rs.whitted.enableVolumetricFog == true);
+        REQUIRE(rs.whitted.fogAnisotropy == Catch::Approx(0.35f).margin(kFloatMargin));
+        REQUIRE(rs.whitted.fogScatterStrength == Catch::Approx(1.8f).margin(kFloatMargin));
+        REQUIRE(rs.whitted.fogSteps == 32u);
+
+        // PathTracer-only legacy fields
+        REQUIRE(rs.pathTracer.maxBounces == 10u);
+        REQUIRE(rs.pathTracer.russianRouletteDepth == 4u);
+        REQUIRE(rs.pathTracer.fireflyClamp == Catch::Approx(6.0f).margin(kFloatMargin));
+        REQUIRE(rs.pathTracer.enableNextEventEstimation == false);
+        REQUIRE(rs.pathTracer.enableHdriImportanceSampling == false);
+        REQUIRE(rs.pathTracer.enableDenoise == true);
+        REQUIRE(rs.pathTracer.denoiseStrength == Catch::Approx(2.25f).margin(kFloatMargin));
+        REQUIRE(rs.pathTracer.denoisePasses == 5u);
+    }
+
+    SECTION("Nested objects override legacy fallback, support pathTracerBounces alias, clamp "
+            "ranges, and reject non-object types") {
+        constexpr std::string_view kHybridJson = R"({
+            "schemaVersion": 1,
+            "renderSettings": {
+                "samplesPerPixel": 10,
+                "enableShadows": false,
+                "whitted": {
+                    "samplesPerPixel": 18,
+                    "aoRadius": 0.001,
+                    "fogSteps": 999
+                },
+                "pathTracer": {
+                    "samplesPerPixel": 192,
+                    "enableShadows": true,
+                    "pathTracerBounces": 14,
+                    "denoiseStrength": 9.5,
+                    "denoisePasses": 0
+                }
+            }
+        })";
+        const auto hybridRes = rs::io::deserializeSceneFromJson(kHybridJson);
+        REQUIRE(hybridRes.isOk());
+        const auto& rs = hybridRes.value().renderSettings();
+        REQUIRE(rs.whitted.samplesPerPixel == 18u);
+        REQUIRE(rs.whitted.enableShadows == false); // Inherited from legacy fallback
+        REQUIRE(rs.whitted.aoRadius == Catch::Approx(0.05f).margin(kFloatMargin));
+        REQUIRE(rs.whitted.fogSteps == 128u);
+        REQUIRE(rs.pathTracer.samplesPerPixel == 192u);
+        REQUIRE(rs.pathTracer.enableShadows == true); // Overridden by nested pathTracer
+        REQUIRE(rs.pathTracer.maxBounces == 14u);     // Legacy alias inside pathTracer
+        REQUIRE(rs.pathTracer.denoiseStrength == Catch::Approx(3.0f).margin(kFloatMargin));
+        REQUIRE(rs.pathTracer.denoisePasses == 1u);
+
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "renderSettings": {"whitted": 42}})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "renderSettings": {"pathTracer": []}})")
                     .isErr());
     }
 }

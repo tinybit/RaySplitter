@@ -381,7 +381,8 @@ void ViewportPreview::launchRender(const scene::Scene& scene, uint64_t sceneVers
     // Start from shared scene look settings (exposure, ACES, HDRI, DoF, fog, shading toggles),
     // then strictly override compute-budget fields (samples, bounces, resolution, denoise) from
     // `previewSettings` so ultra-high Final Render settings NEVER bog down live preview!
-    render::RenderConfig cfg = render::RenderConfig::fromSceneSettings(scene.renderSettings());
+    render::RenderConfig cfg =
+        render::RenderConfig::fromSceneSettings(scene.renderSettings(), m_activeEngineId);
     const float targetAspect = scene.renderSettings().aspectRatio();
     const bool gpu = isGpuEngine();
     const bool pathTracer = isPathTracerEngine(m_activeEngineId);

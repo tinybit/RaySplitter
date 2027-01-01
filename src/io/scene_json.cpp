@@ -793,21 +793,105 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
     return core::Result<Json>::ok(std::move(out));
 }
 
+[[nodiscard]] core::Result<Json> whittedSettingsToJson(const scene::WhittedSettings& whitted,
+                                                       std::string_view ctx) {
+    auto filterRadiusRes =
+        finiteFloatToJson(whitted.filterRadius, joinContext(ctx, "filterRadius"));
+    if (!filterRadiusRes) {
+        return core::Result<Json>::err(filterRadiusRes.error());
+    }
+    auto adaptiveThresholdRes =
+        finiteFloatToJson(whitted.adaptiveThreshold, joinContext(ctx, "adaptiveThreshold"));
+    if (!adaptiveThresholdRes) {
+        return core::Result<Json>::err(adaptiveThresholdRes.error());
+    }
+    auto ambientRes =
+        finiteFloatToJson(whitted.ambientStrength, joinContext(ctx, "ambientStrength"));
+    if (!ambientRes) {
+        return core::Result<Json>::err(ambientRes.error());
+    }
+    auto aoRadiusRes = finiteFloatToJson(whitted.aoRadius, joinContext(ctx, "aoRadius"));
+    if (!aoRadiusRes) {
+        return core::Result<Json>::err(aoRadiusRes.error());
+    }
+    auto aoStrengthRes = finiteFloatToJson(whitted.aoStrength, joinContext(ctx, "aoStrength"));
+    if (!aoStrengthRes) {
+        return core::Result<Json>::err(aoStrengthRes.error());
+    }
+    auto fogAnisotropyRes =
+        finiteFloatToJson(whitted.fogAnisotropy, joinContext(ctx, "fogAnisotropy"));
+    if (!fogAnisotropyRes) {
+        return core::Result<Json>::err(fogAnisotropyRes.error());
+    }
+    auto fogScatterRes =
+        finiteFloatToJson(whitted.fogScatterStrength, joinContext(ctx, "fogScatterStrength"));
+    if (!fogScatterRes) {
+        return core::Result<Json>::err(fogScatterRes.error());
+    }
+
+    Json out = Json::object();
+    out["samplesPerPixel"] = whitted.samplesPerPixel;
+    out["maxDepth"] = whitted.maxDepth;
+    out["samplePattern"] = samplePatternToString(whitted.samplePattern);
+    out["reconstructionFilter"] = reconstructionFilterToString(whitted.reconstructionFilter);
+    out["filterRadius"] = filterRadiusRes.value();
+    out["adaptiveSampling"] = whitted.adaptiveSampling;
+    out["minAdaptiveSamples"] = whitted.minAdaptiveSamples;
+    out["adaptiveThreshold"] = adaptiveThresholdRes.value();
+    out["showSampleHeatmap"] = whitted.showSampleHeatmap;
+    out["ambientStrength"] = ambientRes.value();
+    out["enableShadows"] = whitted.enableShadows;
+    out["enableReflections"] = whitted.enableReflections;
+    out["enableRefractions"] = whitted.enableRefractions;
+    out["enableSoftShadows"] = whitted.enableSoftShadows;
+    out["enableGlossyReflRefr"] = whitted.enableGlossyReflRefr;
+    out["enableAmbientOcclusion"] = whitted.enableAmbientOcclusion;
+    out["aoRadius"] = aoRadiusRes.value();
+    out["aoStrength"] = aoStrengthRes.value();
+    out["aoSamples"] = whitted.aoSamples;
+    out["enableVolumetricFog"] = whitted.enableVolumetricFog;
+    out["fogAnisotropy"] = fogAnisotropyRes.value();
+    out["fogScatterStrength"] = fogScatterRes.value();
+    out["fogSteps"] = whitted.fogSteps;
+    return core::Result<Json>::ok(std::move(out));
+}
+
+[[nodiscard]] core::Result<Json>
+pathTracerSettingsToJson(const scene::PathTracerSettings& pathTracer, std::string_view ctx) {
+    auto fireflyClampRes =
+        finiteFloatToJson(pathTracer.fireflyClamp, joinContext(ctx, "fireflyClamp"));
+    if (!fireflyClampRes) {
+        return core::Result<Json>::err(fireflyClampRes.error());
+    }
+    auto denoiseStrengthRes =
+        finiteFloatToJson(pathTracer.denoiseStrength, joinContext(ctx, "denoiseStrength"));
+    if (!denoiseStrengthRes) {
+        return core::Result<Json>::err(denoiseStrengthRes.error());
+    }
+
+    Json out = Json::object();
+    out["samplesPerPixel"] = pathTracer.samplesPerPixel;
+    out["samplePattern"] = samplePatternToString(pathTracer.samplePattern);
+    out["maxBounces"] = pathTracer.maxBounces;
+    out["russianRouletteDepth"] = pathTracer.russianRouletteDepth;
+    out["fireflyClamp"] = fireflyClampRes.value();
+    out["enableShadows"] = pathTracer.enableShadows;
+    out["enableReflections"] = pathTracer.enableReflections;
+    out["enableRefractions"] = pathTracer.enableRefractions;
+    out["enableNextEventEstimation"] = pathTracer.enableNextEventEstimation;
+    out["enableHdriImportanceSampling"] = pathTracer.enableHdriImportanceSampling;
+    out["enableDenoise"] = pathTracer.enableDenoise;
+    out["denoiseStrength"] = denoiseStrengthRes.value();
+    out["denoisePasses"] = pathTracer.denoisePasses;
+    return core::Result<Json>::ok(std::move(out));
+}
+
 [[nodiscard]] core::Result<Json>
 renderSettingsToJson(const scene::RenderSettings& settings,
                      const std::unordered_set<uint64_t>& validTextureIds) {
     auto bgRes = vec3ToJson(settings.backgroundColor, "renderSettings.backgroundColor");
     if (!bgRes) {
         return bgRes;
-    }
-    auto filterRadiusRes = finiteFloatToJson(settings.filterRadius, "renderSettings.filterRadius");
-    if (!filterRadiusRes) {
-        return core::Result<Json>::err(filterRadiusRes.error());
-    }
-    auto adaptiveThresholdRes =
-        finiteFloatToJson(settings.adaptiveThreshold, "renderSettings.adaptiveThreshold");
-    if (!adaptiveThresholdRes) {
-        return core::Result<Json>::err(adaptiveThresholdRes.error());
     }
     auto apertureRes = finiteFloatToJson(settings.aperture, "renderSettings.aperture");
     if (!apertureRes) {
@@ -817,10 +901,6 @@ renderSettingsToJson(const scene::RenderSettings& settings,
         finiteFloatToJson(settings.focusDistance, "renderSettings.focusDistance");
     if (!focusDistanceRes) {
         return core::Result<Json>::err(focusDistanceRes.error());
-    }
-    auto ambientRes = finiteFloatToJson(settings.ambientStrength, "renderSettings.ambientStrength");
-    if (!ambientRes) {
-        return core::Result<Json>::err(ambientRes.error());
     }
     auto envIntensityRes =
         finiteFloatToJson(settings.environmentIntensity, "renderSettings.environmentIntensity");
@@ -844,9 +924,13 @@ renderSettingsToJson(const scene::RenderSettings& settings,
     if (!exposureRes) {
         return core::Result<Json>::err(exposureRes.error());
     }
-    auto fireflyClampRes = finiteFloatToJson(settings.fireflyClamp, "renderSettings.fireflyClamp");
-    if (!fireflyClampRes) {
-        return core::Result<Json>::err(fireflyClampRes.error());
+    auto whittedRes = whittedSettingsToJson(settings.whitted, "renderSettings.whitted");
+    if (!whittedRes) {
+        return whittedRes;
+    }
+    auto pathTracerRes = pathTracerSettingsToJson(settings.pathTracer, "renderSettings.pathTracer");
+    if (!pathTracerRes) {
+        return pathTracerRes;
     }
 
     const uint64_t envTexIdValue = (settings.environmentTextureId.valid() &&
@@ -857,16 +941,7 @@ renderSettingsToJson(const scene::RenderSettings& settings,
     Json out = Json::object();
     out["width"] = settings.width;
     out["height"] = settings.height;
-    out["samplesPerPixel"] = settings.samplesPerPixel;
-    out["maxDepth"] = settings.maxDepth;
     out["backgroundColor"] = std::move(bgRes).value();
-    out["samplePattern"] = samplePatternToString(settings.samplePattern);
-    out["reconstructionFilter"] = reconstructionFilterToString(settings.reconstructionFilter);
-    out["filterRadius"] = filterRadiusRes.value();
-    out["adaptiveSampling"] = settings.adaptiveSampling;
-    out["minAdaptiveSamples"] = settings.minAdaptiveSamples;
-    out["adaptiveThreshold"] = adaptiveThresholdRes.value();
-    out["showSampleHeatmap"] = settings.showSampleHeatmap;
     out["enableDof"] = settings.enableDof;
     out["aperture"] = apertureRes.value();
     out["focusDistance"] = focusDistanceRes.value();
@@ -874,57 +949,14 @@ renderSettingsToJson(const scene::RenderSettings& settings,
     out["environmentTextureId"] = envTexIdValue;
     out["environmentIntensity"] = envIntensityRes.value();
     out["environmentRotationDeg"] = envRotationRes.value();
-    out["ambientStrength"] = ambientRes.value();
-    out["enableShadows"] = settings.enableShadows;
-    out["enableReflections"] = settings.enableReflections;
-    out["enableRefractions"] = settings.enableRefractions;
     out["enableFog"] = settings.enableFog;
     out["fogDensity"] = fogDensityRes.value();
     out["fogColor"] = std::move(fogColorRes).value();
-    auto aoRadiusRes = finiteFloatToJson(settings.aoRadius, "renderSettings.aoRadius");
-    if (!aoRadiusRes) {
-        return core::Result<Json>::err(aoRadiusRes.error());
-    }
-    auto aoStrengthRes = finiteFloatToJson(settings.aoStrength, "renderSettings.aoStrength");
-    if (!aoStrengthRes) {
-        return core::Result<Json>::err(aoStrengthRes.error());
-    }
-    auto fogAnisotropyRes =
-        finiteFloatToJson(settings.fogAnisotropy, "renderSettings.fogAnisotropy");
-    if (!fogAnisotropyRes) {
-        return core::Result<Json>::err(fogAnisotropyRes.error());
-    }
-    auto fogScatterRes =
-        finiteFloatToJson(settings.fogScatterStrength, "renderSettings.fogScatterStrength");
-    if (!fogScatterRes) {
-        return core::Result<Json>::err(fogScatterRes.error());
-    }
-    out["enableSoftShadows"] = settings.enableSoftShadows;
-    out["enableGlossyReflRefr"] = settings.enableGlossyReflRefr;
-    out["enableAmbientOcclusion"] = settings.enableAmbientOcclusion;
-    out["aoRadius"] = aoRadiusRes.value();
-    out["aoStrength"] = aoStrengthRes.value();
-    out["aoSamples"] = settings.aoSamples;
-    out["enableVolumetricFog"] = settings.enableVolumetricFog;
-    out["fogAnisotropy"] = fogAnisotropyRes.value();
-    out["fogScatterStrength"] = fogScatterRes.value();
-    out["fogSteps"] = settings.fogSteps;
     out["exposure"] = exposureRes.value();
     out["acesToneMap"] = settings.acesToneMap;
     out["threadCount"] = settings.threadCount;
-    out["pathTracerBounces"] = settings.pathTracerBounces;
-    out["russianRouletteDepth"] = settings.russianRouletteDepth;
-    out["fireflyClamp"] = fireflyClampRes.value();
-    out["enableNextEventEstimation"] = settings.enableNextEventEstimation;
-    out["enableHdriImportanceSampling"] = settings.enableHdriImportanceSampling;
-    auto denoiseStrengthRes =
-        finiteFloatToJson(settings.denoiseStrength, "renderSettings.denoiseStrength");
-    if (!denoiseStrengthRes) {
-        return core::Result<Json>::err(denoiseStrengthRes.error());
-    }
-    out["enableDenoise"] = settings.enableDenoise;
-    out["denoiseStrength"] = denoiseStrengthRes.value();
-    out["denoisePasses"] = settings.denoisePasses;
+    out["whitted"] = std::move(whittedRes).value();
+    out["pathTracer"] = std::move(pathTracerRes).value();
     return core::Result<Json>::ok(std::move(out));
 }
 
@@ -1688,6 +1720,187 @@ materialToJson(const scene::Material& material, size_t index,
     return core::Result<core::Transform>::ok(transform);
 }
 
+[[nodiscard]] core::Result<void>
+parseWhittedSettings(const Json& obj, scene::WhittedSettings& whitted, std::string_view ctx) {
+    if (auto res = readOptionalUInt32(obj, "samplesPerPixel", whitted.samplesPerPixel, ctx); !res) {
+        return res;
+    }
+    if (auto res = readOptionalUInt32(obj, "maxDepth", whitted.maxDepth, ctx); !res) {
+        return res;
+    }
+    if (obj.contains("samplePattern")) {
+        const std::string fieldCtx = joinContext(ctx, "samplePattern");
+        auto strRes = parseString(obj.at("samplePattern"), fieldCtx);
+        if (!strRes) {
+            return core::Result<void>::err(strRes.error());
+        }
+        auto patternRes = samplePatternFromString(strRes.value(), fieldCtx);
+        if (!patternRes) {
+            return core::Result<void>::err(patternRes.error());
+        }
+        whitted.samplePattern = patternRes.value();
+    }
+    if (obj.contains("reconstructionFilter")) {
+        const std::string fieldCtx = joinContext(ctx, "reconstructionFilter");
+        auto strRes = parseString(obj.at("reconstructionFilter"), fieldCtx);
+        if (!strRes) {
+            return core::Result<void>::err(strRes.error());
+        }
+        auto filterRes = reconstructionFilterFromString(strRes.value(), fieldCtx);
+        if (!filterRes) {
+            return core::Result<void>::err(filterRes.error());
+        }
+        whitted.reconstructionFilter = filterRes.value();
+    }
+    if (auto res = readOptionalFloat(obj, "filterRadius", whitted.filterRadius, ctx); !res) {
+        return res;
+    }
+    if (auto res = readOptionalBool(obj, "adaptiveSampling", whitted.adaptiveSampling, ctx); !res) {
+        return res;
+    }
+    if (auto res = readOptionalUInt32(obj, "minAdaptiveSamples", whitted.minAdaptiveSamples, ctx);
+        !res) {
+        return res;
+    }
+    if (auto res = readOptionalFloat(obj, "adaptiveThreshold", whitted.adaptiveThreshold, ctx);
+        !res) {
+        return res;
+    }
+    if (auto res = readOptionalBool(obj, "showSampleHeatmap", whitted.showSampleHeatmap, ctx);
+        !res) {
+        return res;
+    }
+    if (auto res = readOptionalFloat(obj, "ambientStrength", whitted.ambientStrength, ctx); !res) {
+        return res;
+    }
+    if (auto res = readOptionalBool(obj, "enableShadows", whitted.enableShadows, ctx); !res) {
+        return res;
+    }
+    if (auto res = readOptionalBool(obj, "enableReflections", whitted.enableReflections, ctx);
+        !res) {
+        return res;
+    }
+    if (auto res = readOptionalBool(obj, "enableRefractions", whitted.enableRefractions, ctx);
+        !res) {
+        return res;
+    }
+    if (auto res = readOptionalBool(obj, "enableSoftShadows", whitted.enableSoftShadows, ctx);
+        !res) {
+        return res;
+    }
+    if (auto res = readOptionalBool(obj, "enableGlossyReflRefr", whitted.enableGlossyReflRefr, ctx);
+        !res) {
+        return res;
+    }
+    if (auto res =
+            readOptionalBool(obj, "enableAmbientOcclusion", whitted.enableAmbientOcclusion, ctx);
+        !res) {
+        return res;
+    }
+    if (auto res = readOptionalFloat(obj, "aoRadius", whitted.aoRadius, ctx); !res) {
+        return res;
+    }
+    whitted.aoRadius = std::clamp(whitted.aoRadius, 0.05f, 50.0f);
+    if (auto res = readOptionalFloat(obj, "aoStrength", whitted.aoStrength, ctx); !res) {
+        return res;
+    }
+    whitted.aoStrength = std::clamp(whitted.aoStrength, 0.0f, 1.0f);
+    if (auto res = readOptionalUInt32(obj, "aoSamples", whitted.aoSamples, ctx); !res) {
+        return res;
+    }
+    whitted.aoSamples = std::clamp(whitted.aoSamples, 1u, 16u);
+    if (auto res = readOptionalBool(obj, "enableVolumetricFog", whitted.enableVolumetricFog, ctx);
+        !res) {
+        return res;
+    }
+    if (auto res = readOptionalFloat(obj, "fogAnisotropy", whitted.fogAnisotropy, ctx); !res) {
+        return res;
+    }
+    whitted.fogAnisotropy = std::clamp(whitted.fogAnisotropy, -0.9f, 0.9f);
+    if (auto res = readOptionalFloat(obj, "fogScatterStrength", whitted.fogScatterStrength, ctx);
+        !res) {
+        return res;
+    }
+    whitted.fogScatterStrength = std::clamp(whitted.fogScatterStrength, 0.0f, 10.0f);
+    if (auto res = readOptionalUInt32(obj, "fogSteps", whitted.fogSteps, ctx); !res) {
+        return res;
+    }
+    whitted.fogSteps = std::clamp(whitted.fogSteps, 4u, 128u);
+    return core::Result<void>::ok();
+}
+
+[[nodiscard]] core::Result<void> parsePathTracerSettings(const Json& obj,
+                                                         scene::PathTracerSettings& pathTracer,
+                                                         std::string_view ctx,
+                                                         bool acceptMaxBounces) {
+    if (auto res = readOptionalUInt32(obj, "samplesPerPixel", pathTracer.samplesPerPixel, ctx);
+        !res) {
+        return res;
+    }
+    if (obj.contains("samplePattern")) {
+        const std::string fieldCtx = joinContext(ctx, "samplePattern");
+        auto strRes = parseString(obj.at("samplePattern"), fieldCtx);
+        if (!strRes) {
+            return core::Result<void>::err(strRes.error());
+        }
+        auto patternRes = samplePatternFromString(strRes.value(), fieldCtx);
+        if (!patternRes) {
+            return core::Result<void>::err(patternRes.error());
+        }
+        pathTracer.samplePattern = patternRes.value();
+    }
+    if (auto res = readOptionalUInt32(obj, "pathTracerBounces", pathTracer.maxBounces, ctx); !res) {
+        return res;
+    }
+    if (acceptMaxBounces) {
+        if (auto res = readOptionalUInt32(obj, "maxBounces", pathTracer.maxBounces, ctx); !res) {
+            return res;
+        }
+    }
+    if (auto res =
+            readOptionalUInt32(obj, "russianRouletteDepth", pathTracer.russianRouletteDepth, ctx);
+        !res) {
+        return res;
+    }
+    if (auto res = readOptionalFloat(obj, "fireflyClamp", pathTracer.fireflyClamp, ctx); !res) {
+        return res;
+    }
+    if (auto res = readOptionalBool(obj, "enableShadows", pathTracer.enableShadows, ctx); !res) {
+        return res;
+    }
+    if (auto res = readOptionalBool(obj, "enableReflections", pathTracer.enableReflections, ctx);
+        !res) {
+        return res;
+    }
+    if (auto res = readOptionalBool(obj, "enableRefractions", pathTracer.enableRefractions, ctx);
+        !res) {
+        return res;
+    }
+    if (auto res = readOptionalBool(obj, "enableNextEventEstimation",
+                                    pathTracer.enableNextEventEstimation, ctx);
+        !res) {
+        return res;
+    }
+    if (auto res = readOptionalBool(obj, "enableHdriImportanceSampling",
+                                    pathTracer.enableHdriImportanceSampling, ctx);
+        !res) {
+        return res;
+    }
+    if (auto res = readOptionalBool(obj, "enableDenoise", pathTracer.enableDenoise, ctx); !res) {
+        return res;
+    }
+    if (auto res = readOptionalFloat(obj, "denoiseStrength", pathTracer.denoiseStrength, ctx);
+        !res) {
+        return res;
+    }
+    pathTracer.denoiseStrength = std::clamp(pathTracer.denoiseStrength, 0.25f, 3.0f);
+    if (auto res = readOptionalUInt32(obj, "denoisePasses", pathTracer.denoisePasses, ctx); !res) {
+        return res;
+    }
+    pathTracer.denoisePasses = std::clamp(pathTracer.denoisePasses, 1u, 5u);
+    return core::Result<void>::ok();
+}
+
 [[nodiscard]] core::Result<scene::RenderSettings> parseRenderSettings(const Json& obj) {
     constexpr std::string_view kCtx = "renderSettings";
     if (!obj.is_object()) {
@@ -1695,63 +1908,15 @@ materialToJson(const scene::Material& material, size_t index,
     }
 
     scene::RenderSettings settings{};
+
+    // Shared output, lens DoF, environment, distance fog, tone mapping & CPU thread cap.
     if (auto res = readOptionalUInt32(obj, "width", settings.width, kCtx); !res) {
         return core::Result<scene::RenderSettings>::err(res.error());
     }
     if (auto res = readOptionalUInt32(obj, "height", settings.height, kCtx); !res) {
         return core::Result<scene::RenderSettings>::err(res.error());
     }
-    if (auto res = readOptionalUInt32(obj, "samplesPerPixel", settings.samplesPerPixel, kCtx);
-        !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    if (auto res = readOptionalUInt32(obj, "maxDepth", settings.maxDepth, kCtx); !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
     if (auto res = readOptionalVec3(obj, "backgroundColor", settings.backgroundColor, kCtx); !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    if (obj.contains("samplePattern")) {
-        auto strRes = parseString(obj.at("samplePattern"), "renderSettings.samplePattern");
-        if (!strRes) {
-            return core::Result<scene::RenderSettings>::err(strRes.error());
-        }
-        auto patternRes = samplePatternFromString(strRes.value(), "renderSettings.samplePattern");
-        if (!patternRes) {
-            return core::Result<scene::RenderSettings>::err(patternRes.error());
-        }
-        settings.samplePattern = patternRes.value();
-    }
-    if (obj.contains("reconstructionFilter")) {
-        auto strRes =
-            parseString(obj.at("reconstructionFilter"), "renderSettings.reconstructionFilter");
-        if (!strRes) {
-            return core::Result<scene::RenderSettings>::err(strRes.error());
-        }
-        auto filterRes =
-            reconstructionFilterFromString(strRes.value(), "renderSettings.reconstructionFilter");
-        if (!filterRes) {
-            return core::Result<scene::RenderSettings>::err(filterRes.error());
-        }
-        settings.reconstructionFilter = filterRes.value();
-    }
-    if (auto res = readOptionalFloat(obj, "filterRadius", settings.filterRadius, kCtx); !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    if (auto res = readOptionalBool(obj, "adaptiveSampling", settings.adaptiveSampling, kCtx);
-        !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    if (auto res = readOptionalUInt32(obj, "minAdaptiveSamples", settings.minAdaptiveSamples, kCtx);
-        !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    if (auto res = readOptionalFloat(obj, "adaptiveThreshold", settings.adaptiveThreshold, kCtx);
-        !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    if (auto res = readOptionalBool(obj, "showSampleHeatmap", settings.showSampleHeatmap, kCtx);
-        !res) {
         return core::Result<scene::RenderSettings>::err(res.error());
     }
     if (auto res = readOptionalBool(obj, "enableDof", settings.enableDof, kCtx); !res) {
@@ -1781,21 +1946,6 @@ materialToJson(const scene::Material& material, size_t index,
         !res) {
         return core::Result<scene::RenderSettings>::err(res.error());
     }
-    if (auto res = readOptionalFloat(obj, "ambientStrength", settings.ambientStrength, kCtx);
-        !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    if (auto res = readOptionalBool(obj, "enableShadows", settings.enableShadows, kCtx); !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    if (auto res = readOptionalBool(obj, "enableReflections", settings.enableReflections, kCtx);
-        !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    if (auto res = readOptionalBool(obj, "enableRefractions", settings.enableRefractions, kCtx);
-        !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
     if (auto res = readOptionalBool(obj, "enableFog", settings.enableFog, kCtx); !res) {
         return core::Result<scene::RenderSettings>::err(res.error());
     }
@@ -1805,49 +1955,6 @@ materialToJson(const scene::Material& material, size_t index,
     if (auto res = readOptionalVec3(obj, "fogColor", settings.fogColor, kCtx); !res) {
         return core::Result<scene::RenderSettings>::err(res.error());
     }
-    if (auto res = readOptionalBool(obj, "enableSoftShadows", settings.enableSoftShadows, kCtx);
-        !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    if (auto res =
-            readOptionalBool(obj, "enableGlossyReflRefr", settings.enableGlossyReflRefr, kCtx);
-        !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    if (auto res =
-            readOptionalBool(obj, "enableAmbientOcclusion", settings.enableAmbientOcclusion, kCtx);
-        !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    if (auto res = readOptionalFloat(obj, "aoRadius", settings.aoRadius, kCtx); !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    settings.aoRadius = std::clamp(settings.aoRadius, 0.05f, 50.0f);
-    if (auto res = readOptionalFloat(obj, "aoStrength", settings.aoStrength, kCtx); !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    settings.aoStrength = std::clamp(settings.aoStrength, 0.0f, 1.0f);
-    if (auto res = readOptionalUInt32(obj, "aoSamples", settings.aoSamples, kCtx); !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    settings.aoSamples = std::clamp(settings.aoSamples, 1u, 16u);
-    if (auto res = readOptionalBool(obj, "enableVolumetricFog", settings.enableVolumetricFog, kCtx);
-        !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    if (auto res = readOptionalFloat(obj, "fogAnisotropy", settings.fogAnisotropy, kCtx); !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    settings.fogAnisotropy = std::clamp(settings.fogAnisotropy, -0.9f, 0.9f);
-    if (auto res = readOptionalFloat(obj, "fogScatterStrength", settings.fogScatterStrength, kCtx);
-        !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    settings.fogScatterStrength = std::clamp(settings.fogScatterStrength, 0.0f, 10.0f);
-    if (auto res = readOptionalUInt32(obj, "fogSteps", settings.fogSteps, kCtx); !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    settings.fogSteps = std::clamp(settings.fogSteps, 4u, 128u);
     if (auto res = readOptionalFloat(obj, "exposure", settings.exposure, kCtx); !res) {
         return core::Result<scene::RenderSettings>::err(res.error());
     }
@@ -1858,40 +1965,40 @@ materialToJson(const scene::Material& material, size_t index,
         return core::Result<scene::RenderSettings>::err(res.error());
     }
     settings.threadCount = std::min(settings.threadCount, kMaxRenderThreadCount);
-    if (auto res = readOptionalUInt32(obj, "pathTracerBounces", settings.pathTracerBounces, kCtx);
-        !res) {
+
+    // Backward-compatible legacy flat v1-v4 fallback (shared legacy keys apply to both engines).
+    if (auto res = parseWhittedSettings(obj, settings.whitted, kCtx); !res) {
         return core::Result<scene::RenderSettings>::err(res.error());
     }
-    if (auto res =
-            readOptionalUInt32(obj, "russianRouletteDepth", settings.russianRouletteDepth, kCtx);
-        !res) {
+    if (auto res = parsePathTracerSettings(obj, settings.pathTracer, kCtx, false); !res) {
         return core::Result<scene::RenderSettings>::err(res.error());
     }
-    if (auto res = readOptionalFloat(obj, "fireflyClamp", settings.fireflyClamp, kCtx); !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
+
+    // Modular nested engine objects override any legacy top-level fallback.
+    if (obj.contains("whitted")) {
+        const Json& whittedObj = obj.at("whitted");
+        if (!whittedObj.is_object()) {
+            return core::Result<scene::RenderSettings>::err(
+                "renderSettings.whitted: expected a JSON object");
+        }
+        if (auto res = parseWhittedSettings(whittedObj, settings.whitted, "renderSettings.whitted");
+            !res) {
+            return core::Result<scene::RenderSettings>::err(res.error());
+        }
     }
-    if (auto res = readOptionalBool(obj, "enableNextEventEstimation",
-                                    settings.enableNextEventEstimation, kCtx);
-        !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
+    if (obj.contains("pathTracer")) {
+        const Json& ptObj = obj.at("pathTracer");
+        if (!ptObj.is_object()) {
+            return core::Result<scene::RenderSettings>::err(
+                "renderSettings.pathTracer: expected a JSON object");
+        }
+        if (auto res = parsePathTracerSettings(ptObj, settings.pathTracer,
+                                               "renderSettings.pathTracer", true);
+            !res) {
+            return core::Result<scene::RenderSettings>::err(res.error());
+        }
     }
-    if (auto res = readOptionalBool(obj, "enableHdriImportanceSampling",
-                                    settings.enableHdriImportanceSampling, kCtx);
-        !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    if (auto res = readOptionalBool(obj, "enableDenoise", settings.enableDenoise, kCtx); !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    if (auto res = readOptionalFloat(obj, "denoiseStrength", settings.denoiseStrength, kCtx);
-        !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    settings.denoiseStrength = std::clamp(settings.denoiseStrength, 0.25f, 3.0f);
-    if (auto res = readOptionalUInt32(obj, "denoisePasses", settings.denoisePasses, kCtx); !res) {
-        return core::Result<scene::RenderSettings>::err(res.error());
-    }
-    settings.denoisePasses = std::clamp(settings.denoisePasses, 1u, 5u);
+
     return core::Result<scene::RenderSettings>::ok(settings);
 }
 

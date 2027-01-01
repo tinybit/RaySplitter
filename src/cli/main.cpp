@@ -1601,7 +1601,7 @@ int runCli(const std::vector<std::string>& args) {
         }
 
         rs::render::RenderConfig config =
-            rs::render::RenderConfig::fromSceneSettings(scene.renderSettings());
+            rs::render::RenderConfig::fromSceneSettings(scene.renderSettings(), opts.engineId);
         if (opts.width.has_value()) {
             config.width = *opts.width;
         }
