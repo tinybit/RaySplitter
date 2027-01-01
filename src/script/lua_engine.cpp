@@ -17,8 +17,10 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <lauxlib.h>
 #include <limits>
-#include <lua.hpp>
+#include <lua.h>
+#include <lualib.h>
 #include <new>
 #include <optional>
 #include <span>

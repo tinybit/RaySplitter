@@ -243,44 +243,57 @@ set_source_files_properties(third_party/miniz/miniz.c
     PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>"
 )
 
-# Vendored MIT Lua 5.4.7 library (isolated target with warnings suppressed cleanly)
+# Embedded MIT Lua 5.4.7 library (pinned FetchContent / RS_DEPS_PREFIX; isolated target)
+if(RS_DEPS_PREFIX AND EXISTS "${RS_DEPS_PREFIX}/share/raysplitter-sources/lua/src/lua.h")
+    set(RS_LUA_SRC_DIR "${RS_DEPS_PREFIX}/share/raysplitter-sources/lua/src")
+else()
+    FetchContent_Declare(
+        lua
+        URL "${RS_DEP_LUA_URL}"
+        URL_HASH "SHA256=${RS_DEP_LUA_SHA256}"
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_MakeAvailable(lua)
+    set(RS_LUA_SRC_DIR "${lua_SOURCE_DIR}/src")
+endif()
+
 set(RS_LUA_SOURCES
-    third_party/lua/lapi.c
-    third_party/lua/lauxlib.c
-    third_party/lua/lbaselib.c
-    third_party/lua/lcode.c
-    third_party/lua/lcorolib.c
-    third_party/lua/lctype.c
-    third_party/lua/ldblib.c
-    third_party/lua/ldebug.c
-    third_party/lua/ldo.c
-    third_party/lua/ldump.c
-    third_party/lua/lfunc.c
-    third_party/lua/lgc.c
-    third_party/lua/linit.c
-    third_party/lua/liolib.c
-    third_party/lua/llex.c
-    third_party/lua/lmathlib.c
-    third_party/lua/lmem.c
-    third_party/lua/loadlib.c
-    third_party/lua/lobject.c
-    third_party/lua/lopcodes.c
-    third_party/lua/loslib.c
-    third_party/lua/lparser.c
-    third_party/lua/lstate.c
-    third_party/lua/lstring.c
-    third_party/lua/lstrlib.c
-    third_party/lua/ltable.c
-    third_party/lua/ltablib.c
-    third_party/lua/ltm.c
-    third_party/lua/lundump.c
-    third_party/lua/lutf8lib.c
-    third_party/lua/lvm.c
-    third_party/lua/lzio.c
+    ${RS_LUA_SRC_DIR}/lapi.c
+    ${RS_LUA_SRC_DIR}/lauxlib.c
+    ${RS_LUA_SRC_DIR}/lbaselib.c
+    ${RS_LUA_SRC_DIR}/lcode.c
+    ${RS_LUA_SRC_DIR}/lcorolib.c
+    ${RS_LUA_SRC_DIR}/lctype.c
+    ${RS_LUA_SRC_DIR}/ldblib.c
+    ${RS_LUA_SRC_DIR}/ldebug.c
+    ${RS_LUA_SRC_DIR}/ldo.c
+    ${RS_LUA_SRC_DIR}/ldump.c
+    ${RS_LUA_SRC_DIR}/lfunc.c
+    ${RS_LUA_SRC_DIR}/lgc.c
+    ${RS_LUA_SRC_DIR}/linit.c
+    ${RS_LUA_SRC_DIR}/liolib.c
+    ${RS_LUA_SRC_DIR}/llex.c
+    ${RS_LUA_SRC_DIR}/lmathlib.c
+    ${RS_LUA_SRC_DIR}/lmem.c
+    ${RS_LUA_SRC_DIR}/loadlib.c
+    ${RS_LUA_SRC_DIR}/lobject.c
+    ${RS_LUA_SRC_DIR}/lopcodes.c
+    ${RS_LUA_SRC_DIR}/loslib.c
+    ${RS_LUA_SRC_DIR}/lparser.c
+    ${RS_LUA_SRC_DIR}/lstate.c
+    ${RS_LUA_SRC_DIR}/lstring.c
+    ${RS_LUA_SRC_DIR}/lstrlib.c
+    ${RS_LUA_SRC_DIR}/ltable.c
+    ${RS_LUA_SRC_DIR}/ltablib.c
+    ${RS_LUA_SRC_DIR}/ltm.c
+    ${RS_LUA_SRC_DIR}/lundump.c
+    ${RS_LUA_SRC_DIR}/lutf8lib.c
+    ${RS_LUA_SRC_DIR}/lvm.c
+    ${RS_LUA_SRC_DIR}/lzio.c
 )
 add_library(rs_lua STATIC ${RS_LUA_SOURCES})
 target_include_directories(rs_lua SYSTEM PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/lua
+    ${RS_LUA_SRC_DIR}
 )
 # Compile Lua 5.4.7 as C++ so Lua errors/yields unwind C++ RAII locals via C++ exceptions
 # instead of C longjmp (ldo.c LUAI_THROW), eliminating UB across C++ host callbacks.

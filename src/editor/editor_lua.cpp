@@ -14,8 +14,10 @@
 #include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <lauxlib.h>
 #include <limits>
-#include <lua.hpp>
+#include <lua.h>
+#include <lualib.h>
 #include <SDL3/SDL.h>
 #include <string>
 #include <string_view>

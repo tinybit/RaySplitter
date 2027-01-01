@@ -1,6 +1,6 @@
 # RaySplitter — Embedded Lua 5.4 Scripting & Observability API
 
-RaySplitter embeds **Lua 5.4** (`third_party/lua`, MIT) directly inside both the headless CLI (`raysplitter-cli`) and the desktop GUI (`RaySplitter.app` / `raysplitter`) for procedural scene construction, deterministic rendering diagnostics, visual regression verification, and non-blocking GUI automation.
+RaySplitter embeds **Lua 5.4.7** (pinned via `cmake/deps_versions.cmake`, MIT) directly inside both the headless CLI (`raysplitter-cli`) and the desktop GUI (`RaySplitter.app` / `raysplitter`) for procedural scene construction, deterministic rendering diagnostics, visual regression verification, and non-blocking GUI automation.
 
 ---
 
