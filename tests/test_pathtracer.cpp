@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -997,6 +998,508 @@ TEST_CASE("PathTracerMetalEngine matches PathTracerCpuEngine on GI, PBR material
         for (size_t c = 0; c < 3u; ++c) {
             totalAbsDiff += std::abs(static_cast<double>(rgbaCpu[i * 4u + c]) -
                                      static_cast<double>(rgbaGpu[i * 4u + c]));
+        }
+    }
+    const double mae = totalAbsDiff / static_cast<double>(pixelCount * 3u);
+    CHECK(mae < 8.0);
+}
+#endif
+
+TEST_CASE("Framebuffer G-Buffer joint-bilateral denoiser preserves sharp albedo & normal seams "
+          "while smoothing noise",
+          "[render][pathtracer][denoise][gbuffer]") {
+    using rs::scene::Framebuffer;
+
+    constexpr uint32_t kWidth = 64u;
+    constexpr uint32_t kHeight = 64u;
+
+    auto signedHashNoise = [](uint32_t x, uint32_t y, float amplitude) noexcept -> float {
+        const uint32_t h = (x * 73856093u) ^ (y * 19349663u) ^ 0x9e3779b9u;
+        const uint32_t m = ((h ^ (h >> 16u)) * 0x45d9f3bu);
+        const float u = static_cast<float>((m ^ (m >> 16u)) & 0xFFFFu) / 65535.0f;
+        return (u * 2.0f - 1.0f) * amplitude;
+    };
+
+    SECTION("Test A: sharp albedo step with uniform normal") {
+        Framebuffer fb(kWidth, kHeight);
+        CHECK_FALSE(fb.hasAuxBuffers());
+
+        for (uint32_t y = 0u; y < kHeight; ++y) {
+            for (uint32_t x = 0u; x < kWidth; ++x) {
+                const float base = (x < kWidth / 2u) ? 0.85f : 0.15f;
+                const float c = std::max(0.0f, base + signedHashNoise(x, y, 0.12f));
+                fb.setPixelLinear(x, y, glm::vec3{c, c, c});
+            }
+        }
+
+        // Populate G-Buffer guides in 32x32 tiles via writeAuxTile().
+        constexpr uint32_t kTile = 32u;
+        for (uint32_t ty = 0u; ty < kHeight; ty += kTile) {
+            for (uint32_t tx = 0u; tx < kWidth; tx += kTile) {
+                std::vector<glm::vec3> albedoTile(kTile * kTile);
+                std::vector<glm::vec3> normalTile(kTile * kTile, glm::vec3{0.0f, 1.0f, 0.0f});
+                for (uint32_t ly = 0u; ly < kTile; ++ly) {
+                    for (uint32_t lx = 0u; lx < kTile; ++lx) {
+                        const uint32_t gx = tx + lx;
+                        const float a = (gx < kWidth / 2u) ? 0.85f : 0.15f;
+                        albedoTile[ly * kTile + lx] = glm::vec3{a, a, a};
+                    }
+                }
+                fb.writeAuxTile(tx, ty, kTile, kTile, albedoTile, normalTile);
+            }
+        }
+        REQUIRE(fb.hasAuxBuffers());
+        REQUIRE(fb.auxAlbedoPixels().size() == kWidth * kHeight);
+        REQUIRE(fb.auxNormalPixels().size() == kWidth * kHeight);
+
+        const float leftStdBefore = std::sqrt(regionLuminanceVariance(fb, 4u, 4u, 27u, 59u));
+        const float rightStdBefore = std::sqrt(regionLuminanceVariance(fb, 36u, 4u, 59u, 59u));
+        REQUIRE(leftStdBefore > 0.05f);
+        REQUIRE(rightStdBefore > 0.05f);
+
+        fb.applyEdgePreservingDenoise(1.0f, true, 4u, 1.2f);
+
+        // Interior noise std dev drops by > 4x on each side.
+        const float leftStdAfter = std::sqrt(regionLuminanceVariance(fb, 4u, 4u, 27u, 59u));
+        const float rightStdAfter = std::sqrt(regionLuminanceVariance(fb, 36u, 4u, 59u, 59u));
+        CHECK(leftStdAfter < leftStdBefore * 0.25f);
+        CHECK(rightStdAfter < rightStdBefore * 0.25f);
+
+        // Step contrast right across x = 31 | x = 32 stays crisp (> 0.60).
+        const float leftEdgeMean = luminance(averageRegion(fb, 31u, 6u, 31u, 57u));
+        const float rightEdgeMean = luminance(averageRegion(fb, 32u, 6u, 32u, 57u));
+        CHECK((leftEdgeMean - rightEdgeMean) > 0.60f);
+
+        for (const glm::vec3& px : fb.linearPixels()) {
+            REQUIRE(std::isfinite(px.r));
+            REQUIRE(std::isfinite(px.g));
+            REQUIRE(std::isfinite(px.b));
+            CHECK(px.r >= 0.0f);
+            CHECK(px.g >= 0.0f);
+            CHECK(px.b >= 0.0f);
+        }
+
+        fb.clearAuxBuffers();
+        CHECK_FALSE(fb.hasAuxBuffers());
+        CHECK(fb.auxAlbedoPixels().empty());
+        CHECK(fb.auxNormalPixels().empty());
+    }
+
+    SECTION("Test B: 90-degree normal crease and sky silhouette with uniform albedo") {
+        Framebuffer fb(kWidth, kHeight);
+
+        std::vector<glm::vec3> albedo(kWidth * kHeight, glm::vec3{0.6f, 0.6f, 0.6f});
+        std::vector<glm::vec3> normal(kWidth * kHeight, glm::vec3{0.0f});
+
+        for (uint32_t y = 0u; y < kHeight; ++y) {
+            for (uint32_t x = 0u; x < kWidth; ++x) {
+                const size_t idx = static_cast<size_t>(y) * kWidth + x;
+                float c = 0.0f;
+                if (x < kWidth / 2u) {
+                    c = std::max(0.0f, 0.80f + signedHashNoise(x, y, 0.08f));
+                    normal[idx] = glm::vec3{0.0f, 0.0f, 1.0f};
+                } else if (y < kHeight / 2u) {
+                    // Upper-right quadrant: sky sentinel normal (0, 0, 0).
+                    c = std::max(0.0f, 0.05f + signedHashNoise(x, y, 0.03f));
+                    normal[idx] = glm::vec3{0.0f, 0.0f, 0.0f};
+                } else {
+                    // Lower-right quadrant: 90-degree normal crease against left half.
+                    c = std::max(0.0f, 0.20f + signedHashNoise(x, y, 0.08f));
+                    normal[idx] = glm::vec3{1.0f, 0.0f, 0.0f};
+                }
+                fb.setPixelLinear(x, y, glm::vec3{c, c, c});
+            }
+        }
+
+        // Commit G-Buffer guides in two horizontal strips via writeAuxStrip().
+        constexpr uint32_t kStripRows = kHeight / 2u;
+        const size_t stripPixels = static_cast<size_t>(kStripRows) * kWidth;
+        fb.writeAuxStrip(0u, kStripRows, std::span<const glm::vec3>{albedo.data(), stripPixels},
+                         std::span<const glm::vec3>{normal.data(), stripPixels});
+        fb.writeAuxStrip(kStripRows, kStripRows,
+                         std::span<const glm::vec3>{albedo.data() + stripPixels, stripPixels},
+                         std::span<const glm::vec3>{normal.data() + stripPixels, stripPixels});
+        REQUIRE(fb.hasAuxBuffers());
+
+        const float leftStdBefore = std::sqrt(regionLuminanceVariance(fb, 4u, 36u, 27u, 59u));
+        const float rightStdBefore = std::sqrt(regionLuminanceVariance(fb, 36u, 36u, 59u, 59u));
+        REQUIRE(leftStdBefore > 0.03f);
+        REQUIRE(rightStdBefore > 0.03f);
+
+        fb.applyEdgePreservingDenoise(1.0f, true, 4u, 1.2f);
+
+        const float leftStdAfter = std::sqrt(regionLuminanceVariance(fb, 4u, 36u, 27u, 59u));
+        const float rightStdAfter = std::sqrt(regionLuminanceVariance(fb, 36u, 36u, 59u, 59u));
+        CHECK(leftStdAfter < leftStdBefore * 0.25f);
+        CHECK(rightStdAfter < rightStdBefore * 0.25f);
+
+        // Virtually zero cross-seam bleed across the 90-degree normal corner (x = 31 | 32).
+        const float leftNormalEdge = luminance(averageRegion(fb, 31u, 36u, 31u, 59u));
+        const float rightNormalEdge = luminance(averageRegion(fb, 32u, 36u, 32u, 59u));
+        CHECK(leftNormalEdge == Catch::Approx(0.80f).margin(0.03f));
+        CHECK(rightNormalEdge == Catch::Approx(0.20f).margin(0.03f));
+        CHECK((leftNormalEdge - rightNormalEdge) > 0.55f);
+
+        // Virtually zero cross-seam bleed across the sky silhouette (both vertical and horizontal).
+        const float leftGeomNearSky = luminance(averageRegion(fb, 31u, 4u, 31u, 27u));
+        const float skyNearLeftGeom = luminance(averageRegion(fb, 32u, 4u, 32u, 27u));
+        const float skyNearRightGeom = luminance(averageRegion(fb, 36u, 31u, 59u, 31u));
+        const float rightGeomNearSky = luminance(averageRegion(fb, 36u, 32u, 59u, 32u));
+        CHECK(leftGeomNearSky == Catch::Approx(0.80f).margin(0.03f));
+        CHECK(skyNearLeftGeom == Catch::Approx(0.05f).margin(0.02f));
+        CHECK(skyNearRightGeom == Catch::Approx(0.05f).margin(0.02f));
+        CHECK(rightGeomNearSky == Catch::Approx(0.20f).margin(0.03f));
+
+        // clear() and resizeAndClear() must both reset aux state cleanly.
+        fb.clear();
+        CHECK_FALSE(fb.hasAuxBuffers());
+
+        fb.writeAuxStrip(0u, kStripRows, std::span<const glm::vec3>{albedo.data(), stripPixels},
+                         std::span<const glm::vec3>{normal.data(), stripPixels});
+        REQUIRE(fb.hasAuxBuffers());
+        fb.resizeAndClear(32u, 32u);
+        CHECK_FALSE(fb.hasAuxBuffers());
+        CHECK(fb.auxAlbedoPixels().empty());
+        CHECK(fb.auxNormalPixels().empty());
+    }
+}
+
+TEST_CASE("PathTracerCpuEngine populates G-Buffer AOVs when denoise is enabled and skips them "
+          "when disabled",
+          "[render][pathtracer][gbuffer]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+
+    Scene scene;
+
+    Material sphereMat;
+    sphereMat.name = "Terracotta Matte";
+    sphereMat.albedo = glm::vec3{0.75f, 0.35f, 0.25f};
+    sphereMat.metallic = 0.0f;
+    sphereMat.roughness = 0.85f;
+    const auto matId = scene.addMaterial(sphereMat);
+
+    scene.addObject(PrimitiveType::Sphere, "Center Sphere",
+                    Transform{glm::vec3{0.0f}, glm::vec3{0.0f}, glm::vec3{1.5f}}, matId);
+
+    const auto sunId = scene.addLight(
+        LightType::Directional, "Key Sun",
+        Transform{glm::vec3{0.0f, 5.0f, 3.0f}, glm::vec3{-35.0f, 25.0f, 0.0f}, glm::vec3{1.0f}});
+    if (auto* sun = scene.findLight(sunId)) {
+        sun->intensity = 3.0f;
+    }
+
+    scene.renderCamera().position = glm::vec3{0.0f, 0.0f, 4.0f};
+    scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+    scene.renderCamera().fovYDeg = 45.0f;
+
+    RenderConfig cfg;
+    cfg.width = 64u;
+    cfg.height = 48u;
+    cfg.samplesPerPixel = 4u;
+    cfg.pathTracerBounces = 2u;
+    cfg.useSkyGradient = true;
+    cfg.threadCount = 2u;
+
+    // Denoise disabled -> no aux G-Buffer allocation or writes.
+    cfg.enableDenoise = false;
+    Framebuffer fbNoDenoise;
+    REQUIRE(renderPathTraced(scene, cfg, fbNoDenoise).state == RenderState::Completed);
+    CHECK_FALSE(fbNoDenoise.hasAuxBuffers());
+    CHECK(fbNoDenoise.auxAlbedoPixels().empty());
+    CHECK(fbNoDenoise.auxNormalPixels().empty());
+
+    // Denoise enabled -> aux G-Buffer AOVs populated with unit geometry normals and zero sky
+    // normals.
+    cfg.enableDenoise = true;
+    Framebuffer fbDenoise;
+    REQUIRE(renderPathTraced(scene, cfg, fbDenoise).state == RenderState::Completed);
+    REQUIRE(fbDenoise.hasAuxBuffers());
+
+    const auto auxAlbedo = fbDenoise.auxAlbedoPixels();
+    const auto auxNormal = fbDenoise.auxNormalPixels();
+    REQUIRE(auxAlbedo.size() == static_cast<size_t>(cfg.width) * cfg.height);
+    REQUIRE(auxNormal.size() == static_cast<size_t>(cfg.width) * cfg.height);
+
+    for (size_t i = 0; i < auxAlbedo.size(); ++i) {
+        REQUIRE(std::isfinite(auxAlbedo[i].r));
+        REQUIRE(std::isfinite(auxAlbedo[i].g));
+        REQUIRE(std::isfinite(auxAlbedo[i].b));
+        REQUIRE(std::isfinite(auxNormal[i].x));
+        REQUIRE(std::isfinite(auxNormal[i].y));
+        REQUIRE(std::isfinite(auxNormal[i].z));
+    }
+
+    // Center pixels hit the sphere front face: unit-length +Z world normal and positive albedo.
+    for (uint32_t y = 22u; y <= 25u; ++y) {
+        for (uint32_t x = 30u; x <= 33u; ++x) {
+            const size_t idx = static_cast<size_t>(y) * cfg.width + x;
+            const glm::vec3 n = auxNormal[idx];
+            const glm::vec3 a = auxAlbedo[idx];
+            CHECK(glm::length(n) == Catch::Approx(1.0f).margin(0.05f));
+            CHECK(n.z > 0.85f);
+            CHECK(a.r > 0.55f);
+            CHECK(a.g > 0.20f);
+            CHECK(a.b > 0.10f);
+            CHECK(a.r > a.g);
+        }
+    }
+
+    // Far-corner sky pixels must carry the zero-length sky normal sentinel.
+    constexpr std::pair<uint32_t, uint32_t> kSkyCoords[] = {
+        {2u, 2u},
+        {61u, 2u},
+        {2u, 45u},
+        {61u, 45u},
+    };
+    for (const auto& [sx, sy] : kSkyCoords) {
+        const size_t idx = static_cast<size_t>(sy) * cfg.width + sx;
+        CHECK(glm::length(auxNormal[idx]) < 1e-4f);
+    }
+}
+
+#if defined(RS_HAS_METAL_ENGINE) || defined(__APPLE__)
+TEST_CASE("PathTracerMetalEngine Hardware RT instanced meshes (positive & negative scale) and "
+          "G-Buffer AOVs match CPU oracle",
+          "[render][pathtracer][metal][gbuffer][hwrt]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+    using rs::scene::Texture;
+    using rs::scene::TextureColorSpace;
+    using rs::scene::TriangleMesh;
+
+    const auto engines = rs::render::availableRenderEngines();
+    bool hasMetalPt = false;
+    for (const auto& info : engines) {
+        if (info.id == "pathtracer_metal_gpu") {
+            hasMetalPt = true;
+            break;
+        }
+    }
+    if (!hasMetalPt) {
+        SUCCEED("No Metal GPU available on this host; skipping Metal Hardware RT & G-Buffer test");
+        return;
+    }
+
+    Scene scene;
+
+    // Smooth studio HDRI so all surfaces and reflections converge cleanly at 32 spp.
+    Texture hdri;
+    hdri.name = "HWRT Parity HDRI";
+    hdri.colorSpace = TextureColorSpace::HdrFloat;
+    hdri.width = 16u;
+    hdri.height = 8u;
+    hdri.rgbFloat.resize(static_cast<size_t>(hdri.width) * hdri.height * 3u);
+    for (uint32_t y = 0u; y < hdri.height; ++y) {
+        const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(hdri.height);
+        for (uint32_t x = 0u; x < hdri.width; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * hdri.width + x) * 3u;
+            hdri.rgbFloat[idx + 0u] = 0.25f + 0.55f * (1.0f - v);
+            hdri.rgbFloat[idx + 1u] = 0.28f + 0.52f * (1.0f - v);
+            hdri.rgbFloat[idx + 2u] = 0.34f + 0.60f * (1.0f - v);
+        }
+    }
+    const auto hdriId = scene.addTexture(std::move(hdri));
+    scene.renderSettings().environmentTextureId = hdriId;
+    scene.renderSettings().environmentIntensity = 1.0f;
+
+    const auto checkerTexId = scene.addTexture(Texture::makeCheckerboard(64u, 64u, 8u));
+
+    Material floorMat;
+    floorMat.name = "Floor";
+    floorMat.albedo = glm::vec3{0.72f, 0.72f, 0.70f};
+    floorMat.roughness = 0.85f;
+    const auto floorMatId = scene.addMaterial(floorMat);
+
+    Material sphereMat;
+    sphereMat.name = "Center Sphere";
+    sphereMat.albedo = glm::vec3{0.78f, 0.30f, 0.22f};
+    sphereMat.roughness = 0.75f;
+    const auto sphereMatId = scene.addMaterial(sphereMat);
+
+    Material posCubeMat;
+    posCubeMat.name = "Positive Cube";
+    posCubeMat.albedo = glm::vec3{0.76f, 0.62f, 0.24f};
+    posCubeMat.roughness = 0.50f;
+    const auto posCubeMatId = scene.addMaterial(posCubeMat);
+
+    Material negCubeMat;
+    negCubeMat.name = "Negative Cube";
+    negCubeMat.albedo = glm::vec3{0.20f, 0.65f, 0.72f};
+    negCubeMat.roughness = 0.50f;
+    const auto negCubeMatId = scene.addMaterial(negCubeMat);
+
+    Material texturedMeshMat;
+    texturedMeshMat.name = "Textured Icosphere";
+    texturedMeshMat.albedo = glm::vec3{1.0f, 1.0f, 1.0f};
+    texturedMeshMat.roughness = 0.65f;
+    texturedMeshMat.albedoTextureId = checkerTexId;
+    const auto texturedMeshMatId = scene.addMaterial(texturedMeshMat);
+
+    // Shared TriangleMesh asset instanced twice (positive scale & odd negative scale).
+    const auto cubeMeshId = scene.addMesh(TriangleMesh::makeUnitCube());
+    const auto icoMeshId = scene.addMesh(TriangleMesh::makeIcosphere(2));
+
+    // Hybrid scene: analytic floor plane + analytic sphere + 2 instanced cubes + textured mesh.
+    scene.addObject(PrimitiveType::Plane, "Floor",
+                    Transform{glm::vec3{0.0f}, glm::vec3{0.0f}, glm::vec3{12.0f, 1.0f, 12.0f}},
+                    floorMatId);
+    scene.addObject(PrimitiveType::Sphere, "Center Sphere",
+                    Transform{glm::vec3{0.0f, 0.65f, 0.0f}, glm::vec3{0.0f}, glm::vec3{1.2f}},
+                    sphereMatId);
+    scene.addMeshObject(cubeMeshId, "Positive Scale Cube",
+                        Transform{glm::vec3{-1.65f, 0.50f, 0.20f}, glm::vec3{0.0f, 25.0f, 0.0f},
+                                  glm::vec3{1.0f, 1.0f, 1.0f}},
+                        posCubeMatId);
+    scene.addMeshObject(cubeMeshId, "Negative Scale Cube",
+                        Transform{glm::vec3{1.65f, 0.50f, 0.20f}, glm::vec3{0.0f, -25.0f, 0.0f},
+                                  glm::vec3{-1.0f, 1.0f, 1.0f}},
+                        negCubeMatId);
+    scene.addMeshObject(
+        icoMeshId, "Textured Mesh",
+        Transform{glm::vec3{-0.85f, 0.55f, -1.40f}, glm::vec3{0.0f}, glm::vec3{1.1f}},
+        texturedMeshMatId);
+
+    const auto areaId = scene.addLight(
+        LightType::Area, "Softbox",
+        Transform{glm::vec3{0.0f, 4.2f, 1.5f}, glm::vec3{15.0f, 0.0f, 0.0f}, glm::vec3{1.0f}});
+    if (auto* l = scene.findLight(areaId)) {
+        l->color = glm::vec3{1.0f, 0.96f, 0.90f};
+        l->intensity = 12.0f;
+        l->width = 2.4f;
+        l->height = 2.0f;
+    }
+
+    scene.renderCamera().position = glm::vec3{0.0f, 2.0f, 5.0f};
+    scene.renderCamera().target = glm::vec3{0.0f, 0.65f, 0.0f};
+    scene.renderCamera().fovYDeg = 42.0f;
+
+    const auto snapshot = SceneSnapshot::buildFromScene(scene);
+    REQUIRE(snapshot != nullptr);
+
+    RenderConfig cfg = RenderConfig::fromSceneSettings(scene.renderSettings());
+    cfg.width = 96u;
+    cfg.height = 64u;
+    cfg.samplesPerPixel = 32u;
+    cfg.pathTracerBounces = 4u;
+    cfg.russianRouletteDepth = 3u;
+    cfg.fireflyClamp = 10.0f;
+    cfg.enableNextEventEstimation = true;
+    cfg.enableHdriImportanceSampling = true;
+    cfg.enableDenoise = true;
+    cfg.denoisePasses = 3u;
+    cfg.denoiseStrength = 1.0f;
+    cfg.threadCount = 4u;
+
+    Framebuffer cpuFb;
+    Framebuffer metalFb;
+    {
+        auto cpuRes = rs::render::createRenderEngine("pathtracer_cpu");
+        REQUIRE(cpuRes.isOk());
+        REQUIRE(cpuRes.value()->startRender(snapshot, cfg, cpuFb).isOk());
+        cpuRes.value()->wait();
+        REQUIRE(cpuRes.value()->progress().state == RenderState::Completed);
+    }
+    {
+        auto gpuRes = rs::render::createRenderEngine("pathtracer_metal_gpu");
+        REQUIRE(gpuRes.isOk());
+        REQUIRE(gpuRes.value()->startRender(snapshot, cfg, metalFb).isOk());
+        gpuRes.value()->wait();
+        const auto prog = gpuRes.value()->progress();
+        REQUIRE(prog.state == RenderState::Completed);
+        CHECK(prog.raysCast > 0u);
+    }
+
+    // Verify G-Buffer AOVs are populated on both engines and agree closely on center, cubes & sky.
+    const size_t pixelCount = static_cast<size_t>(cfg.width) * cfg.height;
+    REQUIRE(cpuFb.hasAuxBuffers());
+    REQUIRE(metalFb.hasAuxBuffers());
+
+    const auto cpuAlbedo = cpuFb.auxAlbedoPixels();
+    const auto cpuNormal = cpuFb.auxNormalPixels();
+    const auto metalAlbedo = metalFb.auxAlbedoPixels();
+    const auto metalNormal = metalFb.auxNormalPixels();
+    REQUIRE(cpuAlbedo.size() == pixelCount);
+    REQUIRE(cpuNormal.size() == pixelCount);
+    REQUIRE(metalAlbedo.size() == pixelCount);
+    REQUIRE(metalNormal.size() == pixelCount);
+
+    // Center pixel (analytic sphere): normal and albedo match CPU oracle closely.
+    const size_t centerIdx = static_cast<size_t>(32u) * cfg.width + 48u;
+    const glm::vec3 cpuCenterN = cpuNormal[centerIdx];
+    const glm::vec3 metalCenterN = metalNormal[centerIdx];
+    CHECK(glm::length(cpuCenterN) == Catch::Approx(1.0f).margin(0.05f));
+    CHECK(glm::length(metalCenterN) == Catch::Approx(1.0f).margin(0.05f));
+    CHECK(glm::dot(glm::normalize(cpuCenterN), glm::normalize(metalCenterN)) > 0.98f);
+    CHECK(metalAlbedo[centerIdx].r == Catch::Approx(cpuAlbedo[centerIdx].r).margin(0.05f));
+    CHECK(metalAlbedo[centerIdx].g == Catch::Approx(cpuAlbedo[centerIdx].g).margin(0.05f));
+    CHECK(metalAlbedo[centerIdx].b == Catch::Approx(cpuAlbedo[centerIdx].b).margin(0.05f));
+
+    // Positive-scale and odd negative-scale instanced cube front-face normals match CPU oracle.
+    const size_t posCubeIdx = static_cast<size_t>(35u) * cfg.width + 20u;
+    const size_t negCubeIdx = static_cast<size_t>(35u) * cfg.width + 75u;
+    CHECK(glm::length(metalNormal[posCubeIdx]) == Catch::Approx(1.0f).margin(0.05f));
+    CHECK(glm::length(metalNormal[negCubeIdx]) == Catch::Approx(1.0f).margin(0.05f));
+    CHECK(glm::dot(glm::normalize(cpuNormal[posCubeIdx]), glm::normalize(metalNormal[posCubeIdx])) >
+          0.95f);
+    CHECK(glm::dot(glm::normalize(cpuNormal[negCubeIdx]), glm::normalize(metalNormal[negCubeIdx])) >
+          0.95f);
+    CHECK(metalAlbedo[negCubeIdx].r == Catch::Approx(cpuAlbedo[negCubeIdx].r).margin(0.05f));
+    CHECK(metalAlbedo[negCubeIdx].g == Catch::Approx(cpuAlbedo[negCubeIdx].g).margin(0.05f));
+    CHECK(metalAlbedo[negCubeIdx].b == Catch::Approx(cpuAlbedo[negCubeIdx].b).margin(0.05f));
+
+    // Sky pixel carries zero normal on both CPU and Metal.
+    const size_t skyIdx = static_cast<size_t>(2u) * cfg.width + 4u;
+    CHECK(glm::length(cpuNormal[skyIdx]) < 1e-4f);
+    CHECK(glm::length(metalNormal[skyIdx]) < 1e-4f);
+
+    // Radiance parity across full frame and both positive/negative-scale instanced cube regions.
+    const glm::vec3 meanCpu = averageRegion(cpuFb, 0u, 0u, cfg.width - 1u, cfg.height - 1u);
+    const glm::vec3 meanMetal = averageRegion(metalFb, 0u, 0u, cfg.width - 1u, cfg.height - 1u);
+    CHECK(meanCpu.r == Catch::Approx(meanMetal.r).margin(0.06f));
+    CHECK(meanCpu.g == Catch::Approx(meanMetal.g).margin(0.06f));
+    CHECK(meanCpu.b == Catch::Approx(meanMetal.b).margin(0.06f));
+
+    const glm::vec3 posCubeCpu = averageRegion(cpuFb, 16u, 32u, 24u, 39u);
+    const glm::vec3 posCubeMetal = averageRegion(metalFb, 16u, 32u, 24u, 39u);
+    CHECK(luminance(posCubeMetal) > 0.08f);
+    CHECK(posCubeCpu.r == Catch::Approx(posCubeMetal.r).margin(0.08f));
+    CHECK(posCubeCpu.g == Catch::Approx(posCubeMetal.g).margin(0.08f));
+    CHECK(posCubeCpu.b == Catch::Approx(posCubeMetal.b).margin(0.08f));
+
+    const glm::vec3 negCubeCpu = averageRegion(cpuFb, 71u, 32u, 79u, 39u);
+    const glm::vec3 negCubeMetal = averageRegion(metalFb, 71u, 32u, 79u, 39u);
+    CHECK(luminance(negCubeMetal) > 0.08f);
+    CHECK(negCubeCpu.r == Catch::Approx(negCubeMetal.r).margin(0.08f));
+    CHECK(negCubeCpu.g == Catch::Approx(negCubeMetal.g).margin(0.08f));
+    CHECK(negCubeCpu.b == Catch::Approx(negCubeMetal.b).margin(0.08f));
+
+    std::vector<uint8_t> rgbaCpu;
+    std::vector<uint8_t> rgbaMetal;
+    uint32_t w1 = 0u, h1 = 0u, w2 = 0u, h2 = 0u;
+    REQUIRE(cpuFb.copyRgba8(rgbaCpu, w1, h1));
+    REQUIRE(metalFb.copyRgba8(rgbaMetal, w2, h2));
+    REQUIRE(w1 == w2);
+    REQUIRE(h1 == h2);
+
+    double totalAbsDiff = 0.0;
+    for (size_t i = 0; i < pixelCount; ++i) {
+        for (size_t c = 0; c < 3u; ++c) {
+            totalAbsDiff += std::abs(static_cast<double>(rgbaCpu[i * 4u + c]) -
+                                     static_cast<double>(rgbaMetal[i * 4u + c]));
         }
     }
     const double mae = totalAbsDiff / static_cast<double>(pixelCount * 3u);

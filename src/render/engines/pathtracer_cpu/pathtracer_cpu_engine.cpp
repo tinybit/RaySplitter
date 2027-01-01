@@ -17,6 +17,7 @@
 #include <numbers>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -86,6 +87,11 @@ struct AreaLightHit {
     float t = std::numeric_limits<float>::infinity();
     float cosLight = 0.0f;
     const CompiledLight* light = nullptr;
+};
+
+struct PrimaryAov {
+    glm::vec3 albedo{0.0f};
+    glm::vec3 normal{0.0f}; // Unit world-space shading normal, or {0,0,0} on sky miss
 };
 
 /// Fast deterministic 32-bit PCG hash (bit-exact across runs and thread counts).
@@ -1499,7 +1505,12 @@ struct PathRenderContext {
 
 /// Traces a single Monte Carlo path starting from `primaryRay` and returns linear HDR radiance.
 [[nodiscard]] glm::vec3 tracePath(const PathRenderContext& ctx, const core::Ray& primaryRay,
-                                  Pcg32Rng& rng, uint64_t& rayCount) noexcept {
+                                  Pcg32Rng& rng, uint64_t& rayCount,
+                                  PrimaryAov* outPrimaryAov = nullptr) noexcept {
+    if (outPrimaryAov != nullptr) {
+        *outPrimaryAov = PrimaryAov{};
+    }
+
     const SceneSnapshot& snapshot = *ctx.snapshot;
     const RenderConfig& config = *ctx.config;
     const SkyLut& skyLut = *ctx.skyLut;
@@ -1540,6 +1551,15 @@ struct PathRenderContext {
             const AreaLightHit lightHit =
                 intersectAreaLights(snapshot, areaLights, ray, kBaseRayBias, maxLightT);
             if (lightHit.hit && lightHit.light != nullptr) {
+                if (bounce == 0u && outPrimaryAov != nullptr) {
+                    const glm::vec3 safeRad = isFiniteRgb(lightHit.light->radiance)
+                                                  ? lightHit.light->radiance
+                                                  : glm::vec3{0.0f};
+                    outPrimaryAov->albedo = glm::clamp(safeRad, glm::vec3{0.0f}, glm::vec3{1.0f});
+                    outPrimaryAov->normal = (glm::dot(lightHit.light->emitNormal, ray.dir) < 0.0f)
+                                                ? lightHit.light->emitNormal
+                                                : -lightHit.light->emitNormal;
+                }
                 float misW = 1.0f;
                 if (bounce > 0u && !prevWasDelta && ctx.neeLightsActive) {
                     const float safeArea = std::max(lightHit.light->area,
@@ -1555,6 +1575,10 @@ struct PathRenderContext {
         }
 
         if (!hit.hit) {
+            if (bounce == 0u && outPrimaryAov != nullptr) {
+                outPrimaryAov->albedo = glm::vec3{0.0f};
+                outPrimaryAov->normal = glm::vec3{0.0f};
+            }
             const glm::vec3 envRad = sampleBackground(snapshot, config, skyLut, ray.dir);
             float misW = 1.0f;
             if (bounce > 0u && !prevWasDelta && ctx.neeHdriActive) {
@@ -1662,6 +1686,19 @@ struct PathRenderContext {
                     }
                 }
             }
+        }
+
+        if (bounce == 0u && outPrimaryAov != nullptr) {
+            glm::vec3 aovAlbedo = isFiniteRgb(baseColor)
+                                      ? glm::clamp(baseColor, glm::vec3{0.0f}, glm::vec3{1.0f})
+                                      : glm::vec3{0.0f};
+            const glm::vec3 safeEmission = isFiniteRgb(emission) ? emission : glm::vec3{0.0f};
+            if (std::max({safeEmission.r, safeEmission.g, safeEmission.b}) > 0.0f) {
+                aovAlbedo =
+                    glm::max(aovAlbedo, glm::clamp(safeEmission, glm::vec3{0.0f}, glm::vec3{1.0f}));
+            }
+            outPrimaryAov->albedo = aovAlbedo;
+            outPrimaryAov->normal = N;
         }
 
         // Build orthonormal shading tangent frame (T, B, N) and rotate by anisotropyRotationDeg.
@@ -1896,7 +1933,10 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
     const uint64_t pixelCount64 =
         static_cast<uint64_t>(config.width) * static_cast<uint64_t>(config.height);
     // Estimate Framebuffer (16 B/px) + float3 accumulation buffer (12 B/px) = 28 B/px.
-    if (pixelCount64 * 28ULL > kMaxRenderMemoryBytes) {
+    // When denoising is enabled, add engine AOV accumulators (24 B/px) + Framebuffer AOV storage
+    // (24 B/px) = +48 B/px (76 B/px total).
+    const uint64_t estimatedBytesPerPixel = config.enableDenoise ? 76ULL : 28ULL;
+    if (pixelCount64 * estimatedBytesPerPixel > kMaxRenderMemoryBytes) {
         return core::Result<void>::err(
             "Cannot start render: resolution exceeds 8 GiB memory budget.");
     }
@@ -1927,6 +1967,7 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
 
         targetFramebuffer.resizeAndClear(config.width, config.height, config.backgroundColor,
                                          config.exposure, config.acesToneMap);
+        targetFramebuffer.clearAuxBuffers();
 
         const uint32_t clampedTileSize = std::clamp(config.tileSize, kMinTileSize, kMaxTileSize);
         const uint32_t tilesX = 1u + (config.width - 1u) / clampedTileSize;
@@ -2115,6 +2156,12 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                 const size_t totalPixels =
                     static_cast<size_t>(cfg.width) * static_cast<size_t>(cfg.height);
                 std::vector<glm::vec3> accum(totalPixels, glm::vec3{0.0f});
+                std::vector<glm::vec3> accAlbedo;
+                std::vector<glm::vec3> accNormal;
+                if (cfg.enableDenoise) {
+                    accAlbedo.assign(totalPixels, glm::vec3{0.0f});
+                    accNormal.assign(totalPixels, glm::vec3{0.0f});
+                }
 
                 const uint32_t tileCount = static_cast<uint32_t>(tileList.size());
                 const uint32_t hwThreads = std::max(1u, std::thread::hardware_concurrency());
@@ -2125,8 +2172,16 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
 
                 std::atomic<uint32_t> nextTile{0u};
 
-                auto runPassTiles = [&](const PassBatch& batch) {
+                auto runPassTilesImpl = [&](const PassBatch& batch, auto captureAovTag,
+                                            auto writeAuxTag) {
+                    constexpr bool kCaptureAov = decltype(captureAovTag)::value;
+                    constexpr bool kWriteAux = decltype(writeAuxTag)::value;
+                    (void)captureAovTag;
+                    (void)writeAuxTag;
+
                     std::vector<glm::vec3> tileLinear;
+                    [[maybe_unused]] std::vector<glm::vec3> tileAlbedo;
+                    [[maybe_unused]] std::vector<glm::vec3> tileNormal;
                     const float invSamplesSoFar = 1.0f / static_cast<float>(batch.sampleEnd);
                     const bool singleCenterRay = (ctx.spp == 1u && !ctx.dofActive);
 
@@ -2137,8 +2192,13 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                         }
 
                         const TileRect& tile = tileList[tileIdx];
-                        tileLinear.resize(static_cast<size_t>(tile.width) *
-                                          static_cast<size_t>(tile.height));
+                        const size_t tilePixelCount =
+                            static_cast<size_t>(tile.width) * static_cast<size_t>(tile.height);
+                        tileLinear.resize(tilePixelCount);
+                        if constexpr (kWriteAux) {
+                            tileAlbedo.resize(tilePixelCount);
+                            tileNormal.resize(tilePixelCount);
+                        }
 
                         uint64_t tileRays = 0u;
                         uint64_t tileSamples = 0u;
@@ -2167,7 +2227,8 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                                                     : makePerPixelSampleState(
                                                           px, py, ctx.samplerGrid, ctx.dofActive);
 
-                                glm::vec3& accPixel = accum[accumRow + px];
+                                const size_t fbIdx = accumRow + px;
+                                glm::vec3& accPixel = accum[fbIdx];
                                 for (uint32_t s = batch.sampleStart; s < batch.sampleEnd; ++s) {
                                     const glm::vec2 sub =
                                         singleCenterRay
@@ -2187,11 +2248,28 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                                     }
 
                                     Pcg32Rng rng{px, py, s};
-                                    accPixel += tracePath(ctx, primary, rng, tileRays);
+                                    if constexpr (kCaptureAov) {
+                                        PrimaryAov sampleAov{};
+                                        accPixel +=
+                                            tracePath(ctx, primary, rng, tileRays, &sampleAov);
+                                        accAlbedo[fbIdx] += sampleAov.albedo;
+                                        accNormal[fbIdx] += sampleAov.normal;
+                                    } else {
+                                        accPixel += tracePath(ctx, primary, rng, tileRays, nullptr);
+                                    }
                                     ++tileSamples;
                                 }
 
                                 tileLinear[tileRow + tx] = accPixel * invSamplesSoFar;
+                                if constexpr (kWriteAux) {
+                                    tileAlbedo[tileRow + tx] = accAlbedo[fbIdx] * invSamplesSoFar;
+                                    const glm::vec3 avgN = accNormal[fbIdx] * invSamplesSoFar;
+                                    const float nLenSq = glm::dot(avgN, avgN);
+                                    tileNormal[tileRow + tx] =
+                                        (nLenSq > 1e-6f && std::isfinite(nLenSq))
+                                            ? (avgN * core::simd::fastInvSqrt(nLenSq))
+                                            : glm::vec3{0.0f};
+                                }
                                 if (batch.isFirstPass) {
                                     ++tilePixels;
                                 }
@@ -2212,7 +2290,23 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
 
                         framebufferPtr->writeTile(tile.x0, tile.y0, tile.width, tile.height,
                                                   tileLinear, cfg.exposure, cfg.acesToneMap);
+                        if constexpr (kWriteAux) {
+                            framebufferPtr->writeAuxTile(tile.x0, tile.y0, tile.width, tile.height,
+                                                         tileAlbedo, tileNormal);
+                        }
                         m_tilesCompleted.fetch_add(batch.progressWeight, std::memory_order_release);
+                    }
+                };
+
+                auto runPassTiles = [&](const PassBatch& batch) {
+                    const bool writeAuxThisPass =
+                        cfg.enableDenoise && (batch.sampleEnd == clampedSpp);
+                    if (!cfg.enableDenoise) {
+                        runPassTilesImpl(batch, std::false_type{}, std::false_type{});
+                    } else if (writeAuxThisPass) {
+                        runPassTilesImpl(batch, std::true_type{}, std::true_type{});
+                    } else {
+                        runPassTilesImpl(batch, std::true_type{}, std::false_type{});
                     }
                 };
 
@@ -2348,6 +2442,11 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                         m_progress.elapsedMs = elapsed;
                     }
                 }
+
+                // Release path accumulation buffers before denoising so peak RAM stays minimal.
+                accum = {};
+                accAlbedo = {};
+                accNormal = {};
 
                 // Optional edge-preserving À-Trous / bilateral denoise pass on completion.
                 if (!m_cancelRequested.load(std::memory_order_acquire) && cfg.enableDenoise) {

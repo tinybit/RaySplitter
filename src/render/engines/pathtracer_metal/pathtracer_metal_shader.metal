@@ -1,6 +1,16 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#if defined(RS_METAL_HAS_HW_RT) && RS_METAL_HAS_HW_RT
+#include <metal_raytracing>
+using namespace metal::raytracing;
+#define RS_HWRT_PARAMS , instance_acceleration_structure hwTlas, const device uint* hwInstanceToObj
+#define RS_HWRT_ARGS , hwTlas, hwInstanceToObj
+#else
+#define RS_HWRT_PARAMS
+#define RS_HWRT_ARGS
+#endif
+
 // -----------------------------------------------------------------------------
 // Shared Host <-> GPU Packed Structures (strictly 16-byte aligned, verified parity)
 // -----------------------------------------------------------------------------
@@ -118,7 +128,12 @@ struct GpuPtRenderParams {
     uint hdriCdfHeight;
     uint hdriCdfValid;
     uint hasTransmissiveObjects;
-    uint pad0;
+    uint bvhNodeCount;
+
+    uint enableAuxAov;
+    uint useHwRt;
+    uint hwInstanceCount;
+    uint padHw;
 
     float4 backgroundColor;
     float4 fogColor;
@@ -130,8 +145,9 @@ struct GpuPtRenderParams {
     float4 camStepU;
     float4 camStepV;
 };
-static_assert(sizeof(GpuPtRenderParams) == 304,
-              "GpuPtRenderParams must match C++ layout (304 bytes)");
+static_assert(sizeof(GpuPtRenderParams) == 320,
+              "GpuPtRenderParams must match C++ layout (320 bytes)");
+static_assert(sizeof(GpuPtRenderParams) % 16 == 0, "GpuPtRenderParams must be 16-byte aligned");
 
 struct GpuPtCounters {
     atomic_uint passRays;
@@ -713,6 +729,73 @@ static inline bool intersectTriangle(Ray ray, float3 v0, float3 v1, float3 v2, f
     return true;
 }
 
+static inline void fillMeshLocalHit(const device GpuMeshDesc& desc, MeshBuffers meshes,
+                                    uint triIdx, float bestT, float bestU, float bestV,
+                                    float3 localRayDir, thread LocalHitInfo& outHit) {
+    uint idxBase = desc.indexOffset + triIdx * 3u;
+    uint i0 = desc.vertexOffset + meshes.indices[idxBase + 0u];
+    uint i1 = desc.vertexOffset + meshes.indices[idxBase + 1u];
+    uint i2 = desc.vertexOffset + meshes.indices[idxBase + 2u];
+
+    const device GpuMeshVertex& mv0 = meshes.vertices[i0];
+    const device GpuMeshVertex& mv1 = meshes.vertices[i1];
+    const device GpuMeshVertex& mv2 = meshes.vertices[i2];
+
+    float u = clamp(bestU, 0.0f, 1.0f);
+    float v = clamp(bestV, 0.0f, 1.0f - u);
+    float w = 1.0f - u - v;
+
+    float3 p0 = mv0.posAndU.xyz;
+    float3 p1 = mv1.posAndU.xyz;
+    float3 p2 = mv2.posAndU.xyz;
+
+    float3 geomN = safeNormalize(cross(p1 - p0, p2 - p0), float3(0.0f, 1.0f, 0.0f));
+    bool frontFace = dot(localRayDir, geomN) < 0.0f;
+    if (!frontFace) {
+        geomN = -geomN;
+    }
+
+    float3 interpN = mv0.normAndV.xyz * w + mv1.normAndV.xyz * u + mv2.normAndV.xyz * v;
+    float3 shadeN = geomN;
+    float shadeLenSq = dot(interpN, interpN);
+    if (shadeLenSq > 1e-20f && isFiniteFloat(shadeLenSq)) {
+        shadeN = interpN * rsqrt(shadeLenSq);
+        if (!frontFace) {
+            shadeN = -shadeN;
+        }
+        if (dot(shadeN, localRayDir) > 0.0f) {
+            shadeN = -shadeN;
+        }
+    }
+
+    float2 uv0 = float2(mv0.posAndU.w, mv0.normAndV.w);
+    float2 uv1 = float2(mv1.posAndU.w, mv1.normAndV.w);
+    float2 uv2 = float2(mv2.posAndU.w, mv2.normAndV.w);
+    float2 texCoord = uv0 * w + uv1 * u + uv2 * v;
+
+    float3 interpT = mv0.tangent.xyz * w + mv1.tangent.xyz * u + mv2.tangent.xyz * v;
+    float3 orthoT = interpT - shadeN * dot(shadeN, interpT);
+    float orthoLenSq = dot(orthoT, orthoT);
+    float handedness =
+        ((mv0.tangent.w * w + mv1.tangent.w * u + mv2.tangent.w * v) < 0.0f) ? -1.0f : 1.0f;
+    float4 tangent;
+    if (orthoLenSq > 1e-16f && isFiniteFloat(orthoLenSq)) {
+        tangent = float4(orthoT * rsqrt(orthoLenSq), handedness);
+    } else {
+        tangent = float4(makeFallbackTangent(shadeN), handedness);
+    }
+
+    outHit.t = bestT;
+    outHit.shadingNormal = shadeN;
+    outHit.geometricNormal = geomN;
+    outHit.texCoord = texCoord;
+    outHit.tangent = tangent;
+    outHit.frontFace = frontFace;
+    outHit.isMesh = true;
+    outHit.hasTexCoords = (desc.flags & kMeshFlagHasTexCoords) != 0u;
+    outHit.hasTangents = (desc.flags & kMeshFlagHasTangents) != 0u;
+}
+
 static inline bool intersectMeshClosest(const device GpuMeshDesc& desc, MeshBuffers meshes,
                                         Ray localRay, float tMin, float tMax,
                                         thread LocalHitInfo& outHit) {
@@ -829,68 +912,7 @@ static inline bool intersectMeshClosest(const device GpuMeshDesc& desc, MeshBuff
         return false;
     }
 
-    uint idxBase = desc.indexOffset + bestTri * 3u;
-    uint i0 = desc.vertexOffset + meshes.indices[idxBase + 0u];
-    uint i1 = desc.vertexOffset + meshes.indices[idxBase + 1u];
-    uint i2 = desc.vertexOffset + meshes.indices[idxBase + 2u];
-
-    const device GpuMeshVertex& mv0 = meshes.vertices[i0];
-    const device GpuMeshVertex& mv1 = meshes.vertices[i1];
-    const device GpuMeshVertex& mv2 = meshes.vertices[i2];
-
-    float u = clamp(bestU, 0.0f, 1.0f);
-    float v = clamp(bestV, 0.0f, 1.0f - u);
-    float w = 1.0f - u - v;
-
-    float3 p0 = mv0.posAndU.xyz;
-    float3 p1 = mv1.posAndU.xyz;
-    float3 p2 = mv2.posAndU.xyz;
-
-    float3 geomN = safeNormalize(cross(p1 - p0, p2 - p0), float3(0.0f, 1.0f, 0.0f));
-    bool frontFace = dot(localRay.dir, geomN) < 0.0f;
-    if (!frontFace) {
-        geomN = -geomN;
-    }
-
-    float3 interpN = mv0.normAndV.xyz * w + mv1.normAndV.xyz * u + mv2.normAndV.xyz * v;
-    float3 shadeN = geomN;
-    float shadeLenSq = dot(interpN, interpN);
-    if (shadeLenSq > 1e-20f && isFiniteFloat(shadeLenSq)) {
-        shadeN = interpN * rsqrt(shadeLenSq);
-        if (!frontFace) {
-            shadeN = -shadeN;
-        }
-        if (dot(shadeN, localRay.dir) > 0.0f) {
-            shadeN = -shadeN;
-        }
-    }
-
-    float2 uv0 = float2(mv0.posAndU.w, mv0.normAndV.w);
-    float2 uv1 = float2(mv1.posAndU.w, mv1.normAndV.w);
-    float2 uv2 = float2(mv2.posAndU.w, mv2.normAndV.w);
-    float2 texCoord = uv0 * w + uv1 * u + uv2 * v;
-
-    float3 interpT = mv0.tangent.xyz * w + mv1.tangent.xyz * u + mv2.tangent.xyz * v;
-    float3 orthoT = interpT - shadeN * dot(shadeN, interpT);
-    float orthoLenSq = dot(orthoT, orthoT);
-    float handedness =
-        ((mv0.tangent.w * w + mv1.tangent.w * u + mv2.tangent.w * v) < 0.0f) ? -1.0f : 1.0f;
-    float4 tangent;
-    if (orthoLenSq > 1e-16f && isFiniteFloat(orthoLenSq)) {
-        tangent = float4(orthoT * rsqrt(orthoLenSq), handedness);
-    } else {
-        tangent = float4(makeFallbackTangent(shadeN), handedness);
-    }
-
-    outHit.t = bestT;
-    outHit.shadingNormal = shadeN;
-    outHit.geometricNormal = geomN;
-    outHit.texCoord = texCoord;
-    outHit.tangent = tangent;
-    outHit.frontFace = frontFace;
-    outHit.isMesh = true;
-    outHit.hasTexCoords = (desc.flags & kMeshFlagHasTexCoords) != 0u;
-    outHit.hasTangents = (desc.flags & kMeshFlagHasTangents) != 0u;
+    fillMeshLocalHit(desc, meshes, bestTri, bestT, bestU, bestV, localRay.dir, outHit);
     return true;
 }
 
@@ -1313,8 +1335,79 @@ static inline float3 evaluateSky(float3 rayDir, constant GpuPtRenderParams& para
 }
 
 // -----------------------------------------------------------------------------
-// Scene Traversal (Two-Level TLAS + Per-Mesh BLAS + Area Light Direct Hit)
+// Scene Traversal (Hardware RT TLAS + Hybrid Analytic BVH + Area Light Direct Hit)
 // -----------------------------------------------------------------------------
+
+#if defined(RS_METAL_HAS_HW_RT) && RS_METAL_HAS_HW_RT
+static inline bool intersectHwMeshClosest(instance_acceleration_structure hwTlas,
+                                          const device uint* hwInstanceToObj,
+                                          const device GpuPtObject* objects, MeshBuffers meshes,
+                                          constant GpuPtRenderParams& params, Ray worldRay,
+                                          float tMin, float tMax, thread uint& outObjIndex,
+                                          thread LocalHitInfo& outLocal) {
+    if (params.hwInstanceCount == 0u || tMin > tMax) {
+        return false;
+    }
+
+    intersector<triangle_data, instancing> inter;
+    inter.assume_geometry_type(geometry_type::triangle);
+    inter.force_opacity(forced_opacity::opaque);
+    inter.accept_any_intersection(false);
+
+    metal::raytracing::ray r(worldRay.origin, worldRay.dir, tMin, tMax);
+    auto res = inter.intersect(r, hwTlas, 0xFFu);
+    if (res.type != intersection_type::triangle) {
+        return false;
+    }
+
+    uint instId = res.instance_id;
+    if (instId >= params.hwInstanceCount) {
+        return false;
+    }
+    uint objIdx = hwInstanceToObj[instId];
+    if (objIdx >= params.objectCount) {
+        return false;
+    }
+
+    const device GpuPtObject& obj = objects[objIdx];
+    int meshIdx = obj.meshAndTex0.x;
+    if (meshIdx < 0 || uint(meshIdx) >= params.meshCount) {
+        return false;
+    }
+
+    const device GpuMeshDesc& desc = meshes.descs[meshIdx];
+    uint bestTri = res.primitive_id;
+    if (bestTri >= desc.triangleCount || !isFiniteFloat(res.distance) || res.distance < tMin ||
+        res.distance > tMax) {
+        return false;
+    }
+
+    float3 localRayDir = float3(dot(obj.invRow0.xyz, worldRay.dir),
+                                dot(obj.invRow1.xyz, worldRay.dir),
+                                dot(obj.invRow2.xyz, worldRay.dir));
+    fillMeshLocalHit(desc, meshes, bestTri, res.distance, res.triangle_barycentric_coord.x,
+                     res.triangle_barycentric_coord.y, localRayDir, outLocal);
+    outObjIndex = objIdx;
+    return true;
+}
+
+static inline bool intersectHwMeshAnyHit(instance_acceleration_structure hwTlas,
+                                         constant GpuPtRenderParams& params, Ray worldRay,
+                                         float tMin, float tMax) {
+    if (params.hwInstanceCount == 0u || tMin > tMax) {
+        return false;
+    }
+
+    intersector<triangle_data, instancing> inter;
+    inter.assume_geometry_type(geometry_type::triangle);
+    inter.force_opacity(forced_opacity::opaque);
+    inter.accept_any_intersection(true);
+
+    metal::raytracing::ray r(worldRay.origin, worldRay.dir, tMin, tMax);
+    auto res = inter.intersect(r, hwTlas, 0xFFu);
+    return (res.type != intersection_type::none);
+}
+#endif
 
 struct SceneHit {
     bool hit;
@@ -1334,7 +1427,7 @@ static inline SceneHit traceClosest(const device GpuPtObject* objects,
                                     const device GpuBvhNode* bvhNodes,
                                     const device uint* bvhPrims, MeshBuffers meshes,
                                     constant GpuPtRenderParams& params, Ray worldRay, float tMin,
-                                    float tMax, thread uint& rayCount) {
+                                    float tMax, thread uint& rayCount RS_HWRT_PARAMS) {
     ++rayCount;
 
     SceneHit result;
@@ -1355,9 +1448,22 @@ static inline SceneHit traceClosest(const device GpuPtObject* objects,
     bestLocal.hasTexCoords = false;
     bestLocal.hasTangents = false;
 
-    RaySlabData slab = makeRaySlabData(worldRay);
+#if defined(RS_METAL_HAS_HW_RT) && RS_METAL_HAS_HW_RT
+    if (params.useHwRt != 0u) {
+        uint hwObjIdx = 0xFFFFFFFFu;
+        LocalHitInfo hwLocal;
+        if (intersectHwMeshClosest(hwTlas, hwInstanceToObj, objects, meshes, params, worldRay, tMin,
+                                   result.t, hwObjIdx, hwLocal)) {
+            result.hit = true;
+            result.t = hwLocal.t;
+            result.objIndex = hwObjIdx;
+            bestLocal = hwLocal;
+        }
+    }
+#endif
 
-    if (params.useBvh != 0u) {
+    if (params.useBvh != 0u && params.bvhNodeCount > 0u) {
+        RaySlabData slab = makeRaySlabData(worldRay);
         uint stackNode[48];
         float stackT[48];
         int stackTop = 0;
@@ -1443,7 +1549,8 @@ static inline SceneHit traceClosest(const device GpuPtObject* objects,
                 }
             }
         }
-    } else {
+    } else if (params.useHwRt == 0u) {
+        RaySlabData slab = makeRaySlabData(worldRay);
         for (uint i = 0u; i < params.objectCount; ++i) {
             float tNear = 0.0f;
             if (!intersectAabb(slab, objects[i].aabbMin.xyz, objects[i].aabbMax.xyz, tMin, result.t,
@@ -1536,15 +1643,21 @@ static inline bool traceOccluded(const device GpuPtObject* objects,
                                  const device GpuBvhNode* bvhNodes,
                                  const device uint* bvhPrims, MeshBuffers meshes,
                                  constant GpuPtRenderParams& params, Ray shadowRay, float maxT,
-                                 thread uint& rayCount) {
+                                 thread uint& rayCount RS_HWRT_PARAMS) {
     ++rayCount;
     if (maxT <= kBaseRayBias) {
         return false;
     }
 
-    RaySlabData slab = makeRaySlabData(shadowRay);
+#if defined(RS_METAL_HAS_HW_RT) && RS_METAL_HAS_HW_RT
+    if (params.useHwRt != 0u &&
+        intersectHwMeshAnyHit(hwTlas, params, shadowRay, kBaseRayBias, maxT)) {
+        return true;
+    }
+#endif
 
-    if (params.useBvh != 0u) {
+    if (params.useBvh != 0u && params.bvhNodeCount > 0u) {
+        RaySlabData slab = makeRaySlabData(shadowRay);
         uint stackNode[48];
         int stackTop = 0;
         float rootTNear = 0.0f;
@@ -1601,6 +1714,11 @@ static inline bool traceOccluded(const device GpuPtObject* objects,
         return false;
     }
 
+    if (params.useHwRt != 0u) {
+        return false;
+    }
+
+    RaySlabData slab = makeRaySlabData(shadowRay);
     for (uint i = 0u; i < params.objectCount; ++i) {
         float tNear = 0.0f;
         if (!intersectAabb(slab, objects[i].aabbMin.xyz, objects[i].aabbMax.xyz, kBaseRayBias, maxT,
@@ -2111,7 +2229,7 @@ static inline float3 evaluateSingleLightNee(const device GpuPtLight& light, floa
                                             const device GpuBvhNode* bvhNodes,
                                             const device uint* bvhPrims, MeshBuffers meshes,
                                             constant GpuPtRenderParams& params, thread PcgRng& rng,
-                                            thread uint& rayCount) {
+                                            thread uint& rayCount RS_HWRT_PARAMS) {
     uint ltype = uint(light.posAndType.w + 0.5f);
     float3 lightRadiance = light.radianceAndFlags.rgb;
     if (max(lightRadiance.r, max(lightRadiance.g, lightRadiance.b)) <= 1e-9f) {
@@ -2215,7 +2333,7 @@ static inline float3 evaluateSingleLightNee(const device GpuPtLight& light, floa
     if (params.enableShadows != 0u) {
         float3 shadowOrigin = offsetOriginForDir(hitPos, geomN, rayBias, L, true);
         if (traceOccluded(objects, bvhNodes, bvhPrims, meshes, params, Ray{shadowOrigin, L},
-                          shadowMaxT, rayCount)) {
+                          shadowMaxT, rayCount RS_HWRT_ARGS)) {
             return float3(0.0f);
         }
     }
@@ -2229,7 +2347,7 @@ static inline float3 evaluateDirectLighting(
     float rayBias, const device GpuPtObject* objects, const device GpuPtLight* lights,
     const device GpuBvhNode* bvhNodes, const device uint* bvhPrims, MeshBuffers meshes,
     TextureBuffers textures, HdriCdfBuffers hdri, constant GpuPtRenderParams& params,
-    bool hdriNeeActive, thread PcgRng& rng, thread uint& rayCount) {
+    bool hdriNeeActive, thread PcgRng& rng, thread uint& rayCount RS_HWRT_PARAMS) {
 
     float3 direct = float3(0.0f);
 
@@ -2239,7 +2357,7 @@ static inline float3 evaluateDirectLighting(
             for (uint li = 0u; li < params.lightCount; ++li) {
                 direct += evaluateSingleLightNee(lights[li], 1.0f, hitPos, geomN, T, B, N, woLocal,
                                                  mat, rayBias, objects, bvhNodes, bvhPrims, meshes,
-                                                 params, rng, rayCount);
+                                                 params, rng, rayCount RS_HWRT_ARGS);
             }
         } else {
             uint li = min(uint(rngNextFloat(rng) * float(params.lightCount)),
@@ -2247,7 +2365,7 @@ static inline float3 evaluateDirectLighting(
             float pSelect = 1.0f / float(params.lightCount);
             direct += evaluateSingleLightNee(lights[li], pSelect, hitPos, geomN, T, B, N, woLocal,
                                              mat, rayBias, objects, bvhNodes, bvhPrims, meshes,
-                                             params, rng, rayCount);
+                                             params, rng, rayCount RS_HWRT_ARGS);
         }
     }
 
@@ -2271,7 +2389,8 @@ static inline float3 evaluateDirectLighting(
                         float3 shadowOrigin =
                             offsetOriginForDir(hitPos, geomN, rayBias, envDir, true);
                         blocked = traceOccluded(objects, bvhNodes, bvhPrims, meshes, params,
-                                                Ray{shadowOrigin, envDir}, INFINITY, rayCount);
+                                                Ray{shadowOrigin, envDir}, INFINITY,
+                                                rayCount RS_HWRT_ARGS);
                         if (!blocked && params.hasAreaLights != 0u) {
                             AreaLightHit ah = intersectAreaLights(
                                 lights, params.lightCount, Ray{shadowOrigin, envDir}, kBaseRayBias,
@@ -2295,13 +2414,20 @@ static inline float3 evaluateDirectLighting(
 // Unidirectional Monte Carlo Path Integrator (Full PBR + MIS + Volume + RR)
 // -----------------------------------------------------------------------------
 
+struct PrimaryAov {
+    float3 albedo;
+    float3 normal;
+};
+
 static inline float3 tracePath(const device GpuPtObject* objects, const device GpuPtLight* lights,
                                const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
                                MeshBuffers meshes, TextureBuffers textures, HdriCdfBuffers hdri,
                                constant GpuPtRenderParams& params, Ray ray, thread PcgRng& rng,
-                               thread uint& rayCount) {
+                               thread uint& rayCount, thread PrimaryAov& outAov RS_HWRT_PARAMS) {
     float3 radiance = float3(0.0f);
     float3 throughput = float3(1.0f);
+    outAov.albedo = float3(0.0f);
+    outAov.normal = float3(0.0f);
 
     bool prevWasDelta = true;
     float prevBsdfPdf = 0.0f;
@@ -2319,7 +2445,7 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
 
     for (uint bounce = 0u; bounce <= params.maxBounces; ++bounce) {
         SceneHit hit = traceClosest(objects, bvhNodes, bvhPrims, meshes, params, ray, kBaseRayBias,
-                                    INFINITY, rayCount);
+                                    INFINITY, rayCount RS_HWRT_ARGS);
 
         // Check direct intersection against rectangular Area lights in front of closest geometry
         if (params.hasAreaLights != 0u) {
@@ -2328,6 +2454,11 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
                 intersectAreaLights(lights, params.lightCount, ray, kBaseRayBias, areaMaxT);
             if (areaHit.hit) {
                 const device GpuPtLight& light = lights[areaHit.lightIndex];
+                if (bounce == 0u && params.enableAuxAov != 0u) {
+                    outAov.albedo = clamp(light.radianceAndFlags.rgb, float3(0.0f), float3(1.0f));
+                    float3 emitN = safeNormalize(light.dirAndRadius.xyz, -ray.dir);
+                    outAov.normal = (dot(emitN, ray.dir) < 0.0f) ? emitN : -emitN;
+                }
                 float3 emitRad = light.radianceAndFlags.rgb;
                 if (fogActive) {
                     float fogFactor =
@@ -2356,6 +2487,10 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
 
         // Missed all geometry & area lights -> evaluate sky / HDRI environment with MIS
         if (!hit.hit) {
+            if (bounce == 0u && params.enableAuxAov != 0u) {
+                outAov.albedo = float3(0.0f);
+                outAov.normal = float3(0.0f);
+            }
             float3 envRad = evaluateSky(ray.dir, params, textures);
             float misW = 1.0f;
             if (bounce > 0u && !prevWasDelta && hdriNeeActive) {
@@ -2477,6 +2612,17 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
             }
         }
 
+        // Capture first-hit G-Buffer Albedo & World-Normal AOVs right after texture & normal maps
+        if (bounce == 0u && params.enableAuxAov != 0u) {
+            float3 aovAlb = clamp(albedo, float3(0.0f), float3(1.0f));
+            float3 surfEm = emission * emissiveStrength;
+            if (max(surfEm.r, max(surfEm.g, surfEm.b)) > 0.0f) {
+                aovAlb = max(aovAlb, clamp(surfEm, float3(0.0f), float3(1.0f)));
+            }
+            outAov.albedo = aovAlb;
+            outAov.normal = N;
+        }
+
         // Emissive surface contribution
         if (!isInternalExit) {
             float3 surfEmission = emission * emissiveStrength;
@@ -2540,7 +2686,8 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
         if (!isInternalExit && params.enableNee != 0u) {
             float3 direct = evaluateDirectLighting(
                 hit.position, geomN, T, B, N, woLocal, mat, rayBias, objects, lights, bvhNodes,
-                bvhPrims, meshes, textures, hdri, params, hdriNeeActive, rng, rayCount);
+                bvhPrims, meshes, textures, hdri, params, hdriNeeActive, rng,
+                rayCount RS_HWRT_ARGS);
             float3 directContrib = throughput * direct;
             if (bounce > 0u) {
                 directContrib = clampIndirectRadiance(directContrib, params.fireflyClamp);
@@ -2632,7 +2779,7 @@ static inline uchar4 encodeRgba8(float3 linearRgb, float exposure, uint aces) {
 }
 
 // -----------------------------------------------------------------------------
-// Main Progressive Path-Tracing + Inline Resolve Kernel (20 Buffer Bindings)
+// Main Progressive Path-Tracing + Inline Resolve Kernel (22..24 Buffer Bindings)
 // -----------------------------------------------------------------------------
 
 kernel void pathtracePassKernel(
@@ -2656,6 +2803,12 @@ kernel void pathtracePassKernel(
     const device float* hdriMarginalCdf [[buffer(17)]],
     const device float* hdriConditionalCdf [[buffer(18)]],
     const device float* hdriPixelPdf [[buffer(19)]],
+    device float4* auxAlbedoAccumBuf [[buffer(20)]],
+    device float4* auxNormalAccumBuf [[buffer(21)]],
+#if defined(RS_METAL_HAS_HW_RT) && RS_METAL_HAS_HW_RT
+    instance_acceleration_structure hwTlas [[buffer(22)]],
+    const device uint* hwInstanceToObj [[buffer(23)]],
+#endif
     uint2 gid [[thread_position_in_grid]],
     uint simdLane [[thread_index_in_simdgroup]]) {
 
@@ -2681,6 +2834,9 @@ kernel void pathtracePassKernel(
 
         float3 passSum = float3(0.0f);
         float passValid = 0.0f;
+        float3 passAlbedoSum = float3(0.0f);
+        float3 passNormalSum = float3(0.0f);
+        float passAovValid = 0.0f;
 
         uint batchCount = params.samplesPerPass;
         for (uint s = 0u; s < batchCount; ++s) {
@@ -2718,13 +2874,21 @@ kernel void pathtracePassKernel(
                 primary.dir = normalize(focalPoint - dofOrigin);
             }
 
+            PrimaryAov sampleAov{float3(0.0f), float3(0.0f)};
             float3 sampleColor = tracePath(objects, lights, bvhNodes, bvhPrims, meshes, textures,
-                                           hdri, params, primary, rng, localRays);
+                                           hdri, params, primary, rng, localRays,
+                                           sampleAov RS_HWRT_ARGS);
             ++localSamples;
 
             if (isFiniteVec3(sampleColor)) {
                 passSum += clamp(sampleColor, float3(0.0f), float3(kMaxSampleRadiance));
                 passValid += 1.0f;
+            }
+            if (params.enableAuxAov != 0u && isFiniteVec3(sampleAov.albedo) &&
+                isFiniteVec3(sampleAov.normal)) {
+                passAlbedoSum += sampleAov.albedo;
+                passNormalSum += sampleAov.normal;
+                passAovValid += 1.0f;
             }
         }
 
@@ -2733,6 +2897,17 @@ kernel void pathtracePassKernel(
         float3 newSum = prev.rgb + passSum;
         float newCount = prev.w + passValid;
         accumBuf[fullIdx] = float4(newSum, newCount);
+
+        if (params.enableAuxAov != 0u) {
+            float4 prevAlb =
+                (params.sampleOffset == 0u) ? float4(0.0f) : auxAlbedoAccumBuf[fullIdx];
+            float4 prevNrm =
+                (params.sampleOffset == 0u) ? float4(0.0f) : auxNormalAccumBuf[fullIdx];
+            auxAlbedoAccumBuf[fullIdx] = float4(prevAlb.rgb + passAlbedoSum,
+                                                prevAlb.w + passAovValid);
+            auxNormalAccumBuf[fullIdx] = float4(prevNrm.rgb + passNormalSum,
+                                                prevNrm.w + passAovValid);
+        }
 
         float3 avgLinear = (newCount > 0.0f) ? (newSum / newCount) : float3(0.0f);
         uint stripIdx = gid.y * params.width + px;

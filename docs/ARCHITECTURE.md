@@ -104,7 +104,8 @@ Locking these conventions from Day 1 prevents mismatches between the 4 editor vi
 | **Epic 4** | Monte Carlo PBR Path Tracer (CPU + Apple Metal GPU) | **Completed** — `PathTracerCpuEngine` & `PathTracerMetalEngine` behind `IRenderEngine`: Heitz VNDF anisotropic GGX (`KHR_materials_anisotropy`), clearcoat (`KHR_materials_clearcoat`), dielectric glass/volume (`KHR_materials_transmission`/`ior`/`volume`), NEE + Power-Heuristic MIS, diffuse/glossy GI, Area Lights + soft Point/Sun emitters, 2D-CDF HDRI importance sampling, Russian Roulette, progressive accumulation, edge-preserving denoiser (`docs/EPIC-04-PATH-TRACER.md`) |
 | **Epic 5A** | Self-Contained `.raysplitter` Archive Format & `.glb` Export | **Completed** — Native `.raysplitter` ZIP container (`scene.glb` + `environment.hdr` + `studio.json` via vendored MIT `miniz`), standards-compliant glTF 2.0 `.glb` export (`KHR_materials_*` + `KHR_lights_punctual`), zero-reencode 4K texture caching, drag-and-drop (`SDL_EVENT_DROP_FILE`), macOS `Info.plist` document association (`docs/EPIC-05-RAYSPLITTER-ARCHIVE.md`) |
 | **Epic 5B** | `ViewportDrawList` & Native macOS Metal Viewport (`gfx_metal`) | **Completed** — Headless `rs_gfx_common` (`ViewportDrawList`, unit primitive geometry, RGBA8 downsampling), shared `imgui_setup`, refactored thin `rs_gfx_opengl`, native macOS `rs_gfx_metal` (`CAMetalLayer`, MSL shaders, instanced vertex-pulled thick cages, `imgui_impl_metal` multi-viewport, default on macOS via `--gfx=metal\|opengl`) (`docs/EPIC-05B-METAL-VIEWPORT.md`) |
-| **Epic 6** | Path Tracer v2, Look-Dev Studio & Native Vulkan Viewport | **Next** — G-Buffer albedo/normal denoiser, Apple Silicon Hardware RT (`MTLAccelerationStructure`), physical Nishita sun/sky, studio material presets, native `gfx_vulkan` (Windows/Linux) |
+| **Epic 6A** | Path Tracer v2: G-Buffer Albedo/Normal Denoiser & Apple Silicon Hardware RT | **Completed** — First-hit Albedo & World-Normal AOVs in `Framebuffer` + Joint-Bilateral À-Trous denoiser (CPU & Metal parity), plus Apple Silicon Hardware Ray Tracing (`MTLAccelerationStructure` + cached mesh BLASes + `metal::raytracing::intersector`, **`1.68 GRays/s`** on 27k-tri 4K glTF camera on M5 Max) (`docs/EPIC-06A-PATHTRACER-V2.md`) |
+| **Epic 6B** | Look-Dev Studio & Native Vulkan Viewport | **Next** — Physical Nishita sun/sky, studio material presets, Denoise A/B wipe & `.hdr` export, native `gfx_vulkan` (Windows/Linux) |
 
 ---
 
@@ -125,7 +126,8 @@ RaySplitter/
 │   ├── EPIC-03-MESHES-AND-ASSETS.md # Epic 3 triangle meshes, BLAS, OBJ/glTF, textures & HDRI
 │   ├── EPIC-04-PATH-TRACER.md     # Epic 4 Monte Carlo PBR Path Tracer (CPU + Metal GPU)
 │   ├── EPIC-05-RAYSPLITTER-ARCHIVE.md # Epic 5A .raysplitter ZIP+GLB archive & .glb export
-│   └── EPIC-05B-METAL-VIEWPORT.md # Epic 5B ViewportDrawList & native macOS Metal viewport
+│   ├── EPIC-05B-METAL-VIEWPORT.md # Epic 5B ViewportDrawList & native macOS Metal viewport
+│   └── EPIC-06A-PATHTRACER-V2.md  # Epic 6A G-Buffer denoiser & Apple Silicon Hardware RT
 ├── third_party/
 │   ├── glad/                      # Pre-generated OpenGL 4.1 Core C loader (no Python at build time)
 │   ├── stb/                       # Single-header stb_image.h & stb_image_write.h
