@@ -84,6 +84,41 @@ sanitizeNonNegVec3(const glm::vec3& v, const glm::vec3& fallback = glm::vec3{0.0
     return fallback;
 }
 
+/// Ensures an interpolated or normal-mapped shading normal `N` produces a valid reflection above
+/// the geometric triangle plane `Ng` for viewer direction `V = -ray.dir` (Blender Cycles /
+/// Keller-Estevez `ensure_valid_reflection`). Eliminates pitch-black grazing rim bands on
+/// smooth-shaded beveled glass & glossy meshes without altering valid surface normals.
+[[nodiscard]] inline glm::vec3 ensureValidShadingNormal(const glm::vec3& Ng, const glm::vec3& V,
+                                                        const glm::vec3& N) noexcept {
+    const float iDotNg = glm::dot(V, Ng);
+    if (!(iDotNg > 1e-6f) || !std::isfinite(iDotNg)) {
+        return Ng;
+    }
+    const float threshold = std::min(0.9f * iDotNg, 0.01f);
+    const float iDotN = glm::dot(V, N);
+    const glm::vec3 R = 2.0f * iDotN * N - V;
+    if (iDotN > 1e-4f && glm::dot(R, Ng) >= threshold) {
+        return N;
+    }
+
+    float lo = 0.0f;
+    float hi = 1.0f;
+    glm::vec3 bestN = Ng;
+    for (int iter = 0; iter < 8; ++iter) {
+        const float mid = 0.5f * (lo + hi);
+        const glm::vec3 cand = safeNormalize(glm::mix(N, Ng, mid), Ng);
+        const float cDotI = glm::dot(V, cand);
+        const glm::vec3 cR = 2.0f * cDotI * cand - V;
+        if (cDotI > 1e-4f && glm::dot(cR, Ng) >= threshold) {
+            bestN = cand;
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    return bestN;
+}
+
 [[nodiscard]] inline uint64_t addSatU64(uint64_t a, uint64_t b) noexcept {
     constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
     return (a > kMax - b) ? kMax : (a + b);
@@ -1926,6 +1961,10 @@ struct PathRenderContext {
             }
         }
 
+        // Ensure shading normal produces valid grazing reflections above the geometric triangle
+        // plane (eliminates pitch-black rim bands on smooth-shaded beveled glass/glossy meshes).
+        N = ensureValidShadingNormal(hit.geometricNormal, -ray.dir, N);
+
         auto captureHitAov = [&]() noexcept {
             if (!aovCaptured) {
                 glm::vec3 aovAlbedo = sanitizeClamp01(baseColor);
@@ -2105,18 +2144,18 @@ struct PathRenderContext {
             break;
         }
 
-        const glm::vec3 wiWorld =
+        glm::vec3 wiWorld =
             safeNormalize(T * sample.wiLocal.x + B * sample.wiLocal.y + N * sample.wiLocal.z, N);
         const float dotGeom = glm::dot(wiWorld, hit.geometricNormal);
         if (sample.isTransmission) {
-            if (dotGeom >= 0.0f) {
-                captureHitAov();
-                break;
+            if (dotGeom >= -1e-5f) {
+                wiWorld = safeNormalize(wiWorld - (dotGeom + 1e-3f) * hit.geometricNormal,
+                                        -hit.geometricNormal);
             }
         } else {
-            if (dotGeom <= 0.0f) {
-                captureHitAov();
-                break;
+            if (dotGeom <= 1e-6f) {
+                wiWorld = safeNormalize(wiWorld + (1e-3f - dotGeom) * hit.geometricNormal,
+                                        hit.geometricNormal);
             }
         }
 

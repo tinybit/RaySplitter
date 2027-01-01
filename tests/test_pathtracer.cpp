@@ -1915,3 +1915,81 @@ TEST_CASE("Audit Wave 4: Path Tracer CPU+Metal parity for Box rooms, Point light
         }
     }
 }
+
+TEST_CASE("PathTracer CPU & Metal eliminate black grazing rims on smooth-shaded beveled glass",
+          "[render][pathtracer][glass]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::Material;
+    using rs::scene::Scene;
+    using rs::scene::TriangleMesh;
+
+    // Reproduce a low-poly beveled glass top cap: flat horizontal quad (`geomN = +Y`) whose
+    // interpolated smooth vertex normals tilt 50 deg backward (`-Z`) away from a low grazing camera
+    // on `+Z`. Without valid shading-normal clamping (`ensureValidShadingNormal`), `reflect(-V, N)`
+    // dives beneath `geomN` and terminates the path to a pitch-black band.
+    Scene scene;
+    Material glassMat;
+    glassMat.name = "Green Liquid";
+    glassMat.albedo = glm::vec3{0.30f, 0.80f, 0.28f};
+    glassMat.transmission = 0.80f;
+    glassMat.ior = 1.45f;
+    glassMat.roughness = 0.04f;
+    const auto glassId = scene.addMaterial(glassMat);
+
+    TriangleMesh mesh;
+    mesh.name = "TiltedNormalGlassCap";
+    const glm::vec3 tiltedN = glm::normalize(glm::vec3{0.0f, 0.64f, -0.77f});
+    mesh.positions = {
+        glm::vec3{-2.0f, 0.0f, -2.0f},
+        glm::vec3{2.0f, 0.0f, -2.0f},
+        glm::vec3{2.0f, 0.0f, 2.0f},
+        glm::vec3{-2.0f, 0.0f, 2.0f},
+    };
+    mesh.normals = {tiltedN, tiltedN, tiltedN, tiltedN};
+    mesh.indices = {0u, 2u, 1u, 0u, 3u, 2u};
+    mesh.finalize();
+    const auto meshId = scene.addMesh(std::move(mesh));
+
+    scene.addMeshObject(meshId, "GrazingGlass", Transform{}, glassId);
+
+    // Low grazing camera looking across the top cap toward -Z against a bright uniform sky.
+    scene.renderCamera().position = glm::vec3{0.0f, 0.35f, 3.2f};
+    scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+    scene.renderCamera().fovYDeg = 30.0f;
+
+    const auto snap = SceneSnapshot::buildFromScene(scene);
+
+    RenderConfig cfg{};
+    cfg.width = 32;
+    cfg.height = 32;
+    cfg.samplesPerPixel = 16;
+    cfg.pathTracerBounces = 4;
+    cfg.useSkyGradient = false;
+    cfg.backgroundColor = glm::vec3{0.8f, 0.85f, 0.95f};
+    cfg.acesToneMap = false;
+
+    std::vector<std::string> engines = {"pathtracer_cpu"};
+    if (rs::render::createRenderEngine("pathtracer_metal_gpu").isOk()) {
+        engines.emplace_back("pathtracer_metal_gpu");
+    }
+
+    for (const std::string& engId : engines) {
+        auto engRes = rs::render::createRenderEngine(engId);
+        REQUIRE(engRes.isOk());
+        Framebuffer fb;
+        REQUIRE(engRes.value()->startRender(snap, cfg, fb).isOk());
+        engRes.value()->wait();
+        REQUIRE(engRes.value()->progress().state == RenderState::Completed);
+
+        const auto px = fb.sampleLinearPixel(16, 16);
+        REQUIRE(px.has_value());
+        INFO("Engine: " << engId);
+        // Grazing Fresnel reflection of the bright sky must stay luminous (never pitch-black 0).
+        const float lum = 0.2126f * px->r + 0.7152f * px->g + 0.0722f * px->b;
+        CHECK(lum > 0.35f);
+    }
+}
