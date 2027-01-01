@@ -4,20 +4,20 @@ A cross-platform (**macOS**, **Windows**, **Linux**) C++20 3D scene editor and r
 
 ## Highlights
 
-- **Interactive 4-Viewport 3D Editor:** Dedicated top studio icon toolbar + collapsible `Scene` & `Inspector` sidebars (with Photoshop-style eye visibility icons, semantic vector entity glyphs, collapsible model groups, and double-click/`F2` inline rename), per-pane 8-mode view dropdowns (`Perspective`, `Render Camera`, `Top`, `Bottom`, `Front`, `Back`, `Right`, `Left`), Left-drag marquee box selection + multi-object rigid group **Move (`W`) / Rotate (`E`) / Scale (`R`)** gizmos, unified `Option+Left-drag` pan & `Right-drag` 3D orbit, Maya-style parametric selection cages, first-person **Fly Mode** (`WASD` + 1-finger trackpad/mouse free-look), live in-viewport ray-traced **Render Preview (IPR)**, persistent **`File → Open Recent`**, Undo/Redo, and native macOS AppKit menu bar.
-- **Triangle Meshes, Two-Level BVH & External Asset Pipeline:** Import `.obj`/`.mtl` and glTF 2.0 `.gltf`/`.glb` scenes (`Cmd+I` / `Ctrl+I`) with multi-material splitting, node hierarchy flattening, zero-copy instancing, per-mesh Binned-SAH `Bvh`/`Bvh4` BLAS + **4-wide SIMD Möller–Trumbore** (`NEON`/`SSE2`), 2D surface textures (albedo, tangent-space normal maps, metallic-roughness, emissive), and **Radiance `.hdr` equirectangular HDRI environment maps** — rendered live in OpenGL viewports and ray-traced on both CPU and Metal GPU.
-- **Monte Carlo PBR Path Tracer v2 (`Path Tracer (CPU)` & `Path Tracer (Metal GPU)`):** Full physically-based Global Illumination behind `IRenderEngine` with progressive multi-pass accumulation, Heitz (2018) VNDF **anisotropic GGX** brushed metals (`KHR_materials_anisotropy`), **clearcoat** (`KHR_materials_clearcoat`), smooth & rough dielectric glass with **Beer-Lambert volume absorption** (`KHR_materials_volume`), **Area Lights** + soft spherical Point & solar-disk Directional lights, **2D-CDF HDRI importance sampling** with Power-Heuristic MIS, Russian Roulette, firefly clamping, **first-hit G-Buffer Albedo & World-Normal Joint-Bilateral À-Trous denoising**, and **Apple Silicon Hardware Ray Tracing (`MTLAccelerationStructure` + cached per-mesh BLASes)** — up to **`1.68 GRays/s`** (`1280×720` @ **256 SPP** on 27k-triangle 4K glTF camera in **`380 ms`** on Apple M5 Max).
+- **Interactive 4-Viewport 3D Editor (Native Apple Metal & OpenGL 4.1):** Dedicated top studio icon toolbar + collapsible `Scene` & `Inspector` sidebars (with Photoshop-style eye visibility icons, semantic vector entity glyphs, collapsible model groups, and double-click/`F2` inline rename), per-pane 8-mode view dropdowns (`Perspective`, `Render Camera`, `Top`, `Bottom`, `Front`, `Back`, `Right`, `Left`), Left-drag marquee box selection + multi-object rigid group **Move (`W`) / Rotate (`E`) / Scale (`R`)** gizmos, unified `Option+Left-drag` pan & `Right-drag` 3D orbit, Maya-style parametric selection cages, first-person **Fly Mode** (`WASD` + 1-finger trackpad/mouse free-look), live in-viewport ray-traced **Live Preview (IPR)** with independent Engine & quality popover, drag-and-drop file loading, persistent **`File → Open Recent`**, Undo/Redo, and native macOS AppKit menu bar.
+- **Portable `.raysplitter` Archives, glTF `.glb` Export & External Asset Pipeline:** Native self-contained **`.raysplitter`** ZIP+GLB project archives (`scene.glb` + `environment.hdr` + `studio.json`) and standalone Khronos glTF 2.0 `.glb` export, plus `.obj`/`.mtl` and `.gltf`/`.glb` import (`Cmd+I` / `Ctrl+I`) with multi-material splitting, node hierarchy flattening, zero-copy instancing, per-mesh Binned-SAH `Bvh`/`Bvh4` BLAS + **4-wide SIMD Möller–Trumbore** (`NEON`/`SSE2`), 2D PBR surface textures (albedo, tangent-space normal maps, metallic-roughness, emissive), and **Radiance `.hdr` equirectangular HDRI environment maps** — rendered live in native Apple Metal (macOS) & OpenGL 4.1 (Windows/Linux) viewports and ray-traced on both CPU and Metal GPU.
+- **Monte Carlo PBR Path Tracer v2 (`Path Tracer (CPU)` & `Path Tracer (Metal GPU)`):** Full physically-based Global Illumination behind `IRenderEngine` with progressive multi-pass accumulation, Heitz (2018) VNDF **anisotropic GGX** brushed metals (`KHR_materials_anisotropy`), **clearcoat** (`KHR_materials_clearcoat`), smooth & rough dielectric glass with **Beer-Lambert volume absorption** (`KHR_materials_volume`), **Area Lights** + soft spherical Point & solar-disk Directional lights, **2D-CDF HDRI importance sampling** with Power-Heuristic MIS, Russian Roulette, firefly clamping, **SVGF per-pixel variance-guided G-Buffer Albedo & World-Normal Joint-Bilateral À-Trous denoising** (zero blur on converged high-SPP lens glass & leather normal maps), and **Apple Silicon Hardware Ray Tracing (`MTLAccelerationStructure` + cached per-mesh BLASes)** — up to **`2.11 GRays/s`** (`512 SPP` in `604 ms`) and **`1.68 GRays/s`** (`256 SPP` + SVGF denoise in `380 ms`) on 27k-triangle 4K glTF camera at `1280×720` on Apple M5 Max.
 - **High-Performance Whitted Engines (`Whitted (CPU)` & `Whitted (Metal GPU)`):** Multithreaded two-level TLAS + per-mesh BLAS **4-wide SIMD `Bvh4`** + `Tri4Block` Möller–Trumbore (`460.6 MRays/s` CPU) and native Apple Metal compute (`6.47 GRays/s` Metal GPU, **3–4 ms** interactive IPR/Fly Mode preview), PBRT-style film-tile splatting, `R2`/adaptive AA, 5 reconstruction filters, thin-lens DoF, distance fog, and ACES filmic tone mapping.
-- **Standalone Multi-Window Render Workflow & Headless CLI:** `Cmd+R` / `Ctrl+R` opens standalone `Render Settings`, `F9` runs Quick Render into a dedicated native OS `Render Output` window (Retina `1:1` zoom, double-click to Fit, live pixel HDR/sRGB inspector, atomic PNG export), plus `raysplitter-cli` (`--import`, `--hdri`, `--benchmark-objects`) for zero-GUI batch renders and benchmarks.
+- **Standalone Multi-Window Render Workflow & Headless CLI:** `Cmd+R` / `Ctrl+R` opens standalone `Render Settings`, `F9` runs Quick Render into a dedicated native OS `Render Output` window (Retina `1:1` zoom, double-click to Fit, live pixel HDR/sRGB inspector, atomic PNG export), plus `raysplitter-cli` (`.raysplitter` / `.scene.json` / `--import` / `--hdri` / `--benchmark-objects`) for zero-GUI batch renders and benchmarks.
 
 ## Architecture
 
 Every major subsystem is an isolated CMake static library with strict one-way dependencies:
 
-- `rs_core` — Math, transforms, portable 4-wide SIMD (`NEON`/`SSE2`, `intersect4Aabbs`, `intersect4Triangles`), typed IDs, `Result<T>`, logging (`glm` + C++20 stdlib only)
-- `rs_scene` — Scene graph, analytic primitives, immutable shared `TriangleMesh` (SAH BLAS + 4-wide SIMD BLAS4/`Tri4Block`) & `Texture` (LDR RGBA8 + HDR float32), camera math, BLAS-accelerated CPU ray picking, lock-free striped `Framebuffer`, undo stack
+- `rs_core` — Math, transforms, portable 4-wide SIMD (`NEON`/`SSE2`, `intersect4Aabbs`, `intersect4Triangles`), typed IDs (`ObjectId`, `MaterialId`, `LightId`, `MeshId`, `TextureId`), `Result<T>`, logging (`glm` + C++20 stdlib only)
+- `rs_scene` — Scene graph, analytic primitives, immutable shared `TriangleMesh` (SAH BLAS + 4-wide SIMD BLAS4/`Tri4Block`) & `Texture` (LDR RGBA8 + HDR float32 + zero-reencode byte cache), camera math, BLAS-accelerated CPU ray picking, lock-free striped `Framebuffer` with lazy G-Buffer AOVs & SVGF variance-guided À-Trous denoiser, undo stack
 - `rs_io` — Self-contained `.raysplitter` ZIP+GLB project archives (`miniz`), Khronos glTF 2.0 binary `.glb` export, `.scene.json` atomic persistence (`nlohmann/json`), `.obj`/`.mtl` (`tinyobjloader`) & `.gltf`/`.glb` (`cgltf`) model importers, image/HDRI decoding & atomic PNG export (`stb_image` / `stb_image_write`), persistent `RecentFiles` MRU store
-- `rs_render_api` / `rs_render_whitted` — Swappable `IRenderEngine` seam + `WhittedCpuEngine` (all platforms) + `WhittedMetalEngine` (macOS Metal compute)
+- `rs_render_api` / `rs_render_whitted` — Swappable `IRenderEngine` seam + `WhittedCpuEngine` & `PathTracerCpuEngine` (all platforms) + `WhittedMetalEngine` & `PathTracerMetalEngine` with Apple Silicon Hardware RT `MTLAccelerationStructure` (macOS Metal compute)
 - `rs_gfx_common` — Pure C++20 headless viewport prep (`ViewportDrawList`, canonical unit primitive geometry, area-weighted RGBA8 box downsampling; zero SDL/ImGui/GPU deps)
 - `rs_gfx_api` / `rs_gfx_opengl` / `rs_gfx_metal` / `rs_gfx_factory` — Swappable `IViewportBackend` seam with native **Apple Metal** (`--gfx=metal`, default on macOS) and **OpenGL 4.1 Core** (`--gfx=opengl`, default on Linux/Windows) interactive viewport backends with dynamic Mesh & Texture GPU caches
 - `rs_editor` — Dear ImGui multi-viewport docking workspace, top studio icon toolbar, 8-mode quad viewport, live `ViewportPreview` (IPR), first-person Fly Mode, unified native `TransformGizmo`, standalone `Render Settings` & `Render Output` windows, scene hierarchy, inspector, native OS file dialogs & macOS menu bar
@@ -77,23 +77,25 @@ build\windows-release\raysplitter.exe
 | Zoom (cursor-anchored in Ortho views) | 2-finger trackpad pinch or Scroll wheel |
 | Select All / Group / Ungroup | `Cmd+A` / `Cmd+G` / `Shift+Cmd+G` (`Ctrl+A` / `Ctrl+G` / `Ctrl+Shift+G` on Win/Linux) |
 | Inline rename (Object, Light, Camera, Group) | Double-click row in `Scene` or press `F2` (`Enter` confirms, `Esc` cancels) |
-| Live in-viewport ray-traced preview (IPR) | Click green **`Render Preview`** beside `Render Camera` dropdown |
+| Live in-viewport ray-traced preview (IPR) | Click green **`Render Preview`** beside `Render Camera` dropdown; click the gear icon to pick `Engine`, `Fast`/`Balanced`/`High`, `Samples`, `Max Bounces`, `Resolution`, and `Denoise` |
+| Drag-and-drop project / model / HDRI | Drop `.raysplitter`, `.scene.json`, `.obj`/`.gltf`/`.glb`, or `.hdr` onto the RaySplitter window |
+| Switch viewport backend (CLI) | `--gfx=metal` (default on macOS) or `--gfx=opengl` (default on Linux/Windows) |
 | First-person **Fly Mode** (Render Camera & Perspective) | Click **`Fly Mode`** → `WASD` walk, `E`/`Space` up, `Q`/`C` down, `Shift` sprint, `Alt` slow, Scroll speed, 1-finger Trackpad/Mouse look, `Esc` exit |
 | Fit rendered image in `Render Output` | Double-click image or click `Fit` |
 | Undo / Redo | `Cmd+Z` / `Cmd+Shift+Z` (`Ctrl+Z` / `Ctrl+Y` on Windows/Linux) |
 | Duplicate / Delete selected | `Cmd+D` / `Delete` or `Backspace` |
-| New / Open / Import Model / Save / Save As | `Cmd+N` / `Cmd+O` / `Cmd+I` / `Cmd+S` / `Cmd+Shift+S` |
+| New / Open / Import Model / Save / Save As / Export `.glb` | `Cmd+N` / `Cmd+O` / `Cmd+I` / `Cmd+S` / `Cmd+Shift+S` / `File → Export glTF (.glb)...` |
 | Open Render Settings / Quick Render / Cancel | `Cmd+R` (`Ctrl+R`) / `F9` / `Esc` |
 
 ### Headless CLI Rendering & Benchmarking
 ```bash
-# Render default starter scene or a saved .scene.json on CPU (or Metal GPU on macOS)
-./build/macos-release/raysplitter-cli [scene.scene.json] -o out.png \
-  --engine whitted_metal_gpu --width 3456 --height 2234 --spp 16 --adaptive --filter mitchell
+# Render default starter scene or a saved .raysplitter / .scene.json on CPU or Metal GPU
+./build/macos-release/raysplitter-cli [project.raysplitter] -o out.png \
+  --engine pathtracer_metal_gpu --width 1920 --height 1080 --spp 64 --bounces 8 --denoise
 
-# Import a .obj / .gltf / .glb model with a Radiance .hdr environment map
+# Import a .obj / .gltf / .glb model with a Radiance .hdr environment map (Hardware RT on Apple Silicon)
 ./build/macos-release/raysplitter-cli --import model.glb --hdri studio.hdr \
-  --env-intensity 1.2 --env-rotation 25 --engine whitted_metal_gpu -o showcase.png
+  --env-intensity 1.2 --env-rotation 25 --engine pathtracer_metal_gpu --spp 128 --denoise -o showcase.png
 
 # Run deterministic procedural N-object BVH stress benchmark
 ./build/macos-release/raysplitter-cli --benchmark-objects 2500 --width 1920 --height 1080 --spp 4 -o bench.png

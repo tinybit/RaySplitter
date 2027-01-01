@@ -17,5 +17,5 @@ Canonical docs: `docs/ARCHITECTURE.md` and `docs/ENGINEERING-STANDARDS.md`.
 
 ## C++20 & Architectural Guardrails
 - `camelCase` functions/variables, `m_` private member prefixes, `PascalCase` types, `kPascalCase` constants, 100-col `.clang-format`.
-- Strict module boundaries: `rs_core`, `rs_scene`, `rs_io` have zero SDL/ImGui/GPU deps; OpenGL/`glad` stays strictly inside `src/gfx/backends/opengl/`.
+- Strict module boundaries: `rs_core`, `rs_scene`, `rs_io`, and `rs_gfx_common` have zero SDL/ImGui/GPU deps; OpenGL/`glad` stays strictly inside `src/gfx/backends/opengl/`, and Metal/ObjC++ stays isolated in `.mm` files (zero ObjC leaks in `.hpp`).
 - Strict RAII for GPU/OS handles; `rs::core::Result<T>` at fallible boundaries (no escaping exceptions); zero warnings under `-Wall -Wextra -Wpedantic` and MSVC `/W4`.

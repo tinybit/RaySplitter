@@ -41,7 +41,7 @@ RaySplitter is built using a **Team Lead (orchestrator) + specialized sub-agents
   - Every OpenGL object (`VAO`, `VBO`, `EBO`, `FBO`, `RBO`, `Texture`, `ShaderProgram`) and SDL object (`SDL_Window`, `SDL_GLContext`) is wrapped in a small, move-only RAII type (copy deleted, move constructor and self-safe move assignment implemented).
   - Prefer stack allocation and value semantics (`std::vector`, `std::array`, `std::unique_ptr`).
 - **Type Safety & Modern Idioms:**
-  - Strongly typed ID wrappers (`ObjectId`, `MaterialId`, `LightId`, `MeshId`) — never pass raw `uint64_t` where a typed ID belongs.
+  - Strongly typed ID wrappers (`ObjectId`, `MaterialId`, `LightId`, `MeshId`, `TextureId`) — never pass raw `uint64_t` where a typed ID belongs.
   - Use `enum class`, `std::span<const T>`, `std::string_view`, `std::optional<T>`, `std::filesystem::path`, and `<numbers>` (`std::numbers::pi_v<float>` — never POSIX `M_PI`).
   - Mark pure math, intersection, and error-returning functions `[[nodiscard]]`.
   - Never put `using namespace` in header files.
@@ -57,9 +57,10 @@ RaySplitter is built using a **Team Lead (orchestrator) + specialized sub-agents
 ## 3. Architectural & Stack-Specific Hygiene
 
 - **Compiler-Enforced Module Boundaries:**
-  - `rs_core`, `rs_scene`, and `rs_io` must **never** include SDL, ImGui, OpenGL, Metal, or Vulkan headers.
+  - `rs_core`, `rs_scene`, `rs_io`, and `rs_gfx_common` must **never** include SDL, ImGui, OpenGL, Metal, or Vulkan headers.
   - OpenGL / `glad` headers live **exclusively** inside `src/gfx/backends/opengl/`.
-  - `SDL3` headers live **exclusively** inside `src/gfx/`, `src/editor/file_dialogs.*`, and `src/app/`.
+  - Apple Metal / Cocoa Objective-C++ headers live **exclusively** inside `src/gfx/backends/metal/`, `src/render/engines/*_metal/`, `src/gfx/backends/opengl/macos_gl_resize.mm`, and `src/editor/platform/macos_menu.mm` — never leaked into public `.hpp` headers.
+  - `SDL3` headers live **exclusively** inside `src/gfx/` (excluding `rs_gfx_common`), `src/editor/`, and `src/app/`.
 - **HiDPI / Retina Discipline:**
   - Always distinguish `logicalWidth`/`logicalHeight` (UI points) from `pixelWidth`/`pixelHeight` (physical framebuffer pixels) in variable names and function signatures.
 - **OpenGL State Discipline (`rs_gfx_opengl`):**
@@ -87,10 +88,12 @@ RaySplitter is built using a **Team Lead (orchestrator) + specialized sub-agents
 
 Every milestone must pass **all** applicable gates before closing:
 
-1. **Headless Unit Tests (`rs_tests` via Catch2 / `ctest`):**
-   - `rs_core`: `Transform` composition/decomposition round-trips, `safeScale()` zero-guard, `normalMatrix` orthogonality under non-uniform scale, `Aabb` bounds.
-   - `rs_scene`: Perspective & Orthographic `Camera::screenPointToRay` (center, corners, parallel ortho rays, frustum symmetry); all 5 analytic primitives (`Sphere`, `Box`, `Cylinder`, `Cone`, `Plane`) covering hits, misses, interior origins, behind-origin rejection, cap vs. wall hits, and non-uniformly scaled + rotated world normals; `pickScene` occlusion & visibility filtering; `UndoStack` undo/redo/branch-truncation/cap.
-   - `rs_io`: `.scene.json` full round-trip equality (including ID high-water mark restoration), plus error paths (missing file, malformed JSON, unsupported `schemaVersion`, zero-scale sanitization).
-2. **Clean Build Gate:** Zero warnings in all `rs_*` targets; clean headless build of `rs_core + rs_scene + rs_io + rs_tests`.
-3. **Interactive Verification:** Launch `raysplitter` on macOS and confirm crisp Retina rendering, zero GL/SDL runtime errors, smooth 4-viewport navigation, accurate picking, gizmo manipulation, and save/load round-trip.
-4. **Cross-Platform CI:** GitHub Actions green on `macos-latest`, `windows-latest`, and `ubuntu-latest`.
+1. **Headless Unit Tests (`rs_tests` via Catch2 / `ctest` — 108 test cases):**
+   - `rs_core`: `Transform` composition/decomposition round-trips, `safeScale()` zero-guard, `normalMatrix` orthogonality under non-uniform scale, `Aabb` bounds, 4-wide SIMD `intersect4Aabbs` / `intersect4Triangles`.
+   - `rs_scene`: Perspective & Orthographic `Camera::screenPointToRay` and `projectionMatrixZO`; all 5 analytic primitives + `TriangleMesh` BLAS4/`Tri4Block`; `Bvh` & `Bvh4` vs brute-force oracle; `pickScene` & `pickObjectsInScreenRect`; `Framebuffer` lock-free writes, dirty rects, G-Buffer AOVs & SVGF variance-guided denoiser; `UndoStack`.
+   - `rs_io`: `.scene.json` round-trip, `.raysplitter` ZIP+GLB archive round-trip (surviving source deletion), `cgltf_validate` checks on exported `.glb`, `.obj`/`.mtl` + `.gltf`/`.glb` import, PNG export, and `RecentFiles`.
+   - `rs_gfx_common`: `generateUnitPrimitiveMesh`, `computeClampedTextureSize`, `downsampleRgba8Area`, and `buildViewportDrawList` (zero SDL/ImGui/GPU dependency).
+   - `rs_render_*`: `WhittedCpuEngine`, `WhittedMetalEngine`, `PathTracerCpuEngine`, and `PathTracerMetalEngine` (including Hardware RT instanced meshes + G-Buffer AOV parity vs CPU oracle).
+2. **Clean Build Gate:** Zero warnings in all `rs_*` targets; clean headless build of `rs_core + rs_scene + rs_io + rs_gfx_common + rs_tests`.
+3. **Interactive Verification:** Launch `RaySplitter.app` on macOS and confirm crisp Retina rendering on both native Apple Metal (`--gfx=metal`) and OpenGL (`--gfx=opengl`), zero runtime/Metal-validation errors, smooth 4-viewport navigation, accurate picking, gizmo manipulation, Live Preview, and `.raysplitter` save/load round-trip.
+4. **Cross-Platform CI:** GitHub Actions green on `macos-latest`, `windows-latest`, and `ubuntu-latest` (Debug + Release LTO).

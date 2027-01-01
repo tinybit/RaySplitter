@@ -1,6 +1,6 @@
 # Epic 5B — `ViewportDrawList` & Native macOS Metal Viewport (`gfx_metal`)
 
-> **Status: Completed** (branch `epic-05/metal-viewport`)
+> **Status: Completed** (merged in [PR #43](https://github.com/tinybit/RaySplitter/pull/43))
 
 ## Overview
 Proves RaySplitter's **Seam A (`rs::gfx::IViewportBackend`)** end-to-end by extracting all graphics-API-agnostic CPU viewport preparation into a pure headless `rs_gfx_common` library (`ViewportDrawList`, canonical unit primitive geometry, and area-weighted RGBA8 downsampling) and implementing a native Apple Silicon **Metal** interactive viewport backend (`rs_gfx_metal`) alongside the existing OpenGL 4.1 Core backend (`rs_gfx_opengl`).

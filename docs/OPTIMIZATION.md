@@ -1,6 +1,6 @@
 # RaySplitter — Ray-Tracing & Systems Optimization Guide
 
-This document records the architectural, algorithmic, SIMD, lock-free concurrency, and GPU compute optimizations implemented across **RaySplitter** (PRs [#16](https://github.com/tinybit/RaySplitter/pull/16)–[#22](https://github.com/tinybit/RaySplitter/pull/22)) prior to **Epic 3**. It serves both as a technical reference and as a performance guardrail so future Epics (Triangle Meshes, BLAS, PBR Path Tracing) preserve these invariants.
+This document records the architectural, algorithmic, SIMD, lock-free concurrency, Metal GPU compute, and Apple Silicon Hardware Ray Tracing optimizations implemented across **RaySplitter** (Epics 2–6A, PRs [#16](https://github.com/tinybit/RaySplitter/pull/16)–[#45](https://github.com/tinybit/RaySplitter/pull/45)). It serves both as a technical reference and as a performance guardrail so future work preserves these invariants.
 
 ---
 
@@ -134,11 +134,32 @@ Implemented in `src/render/engines/whitted_metal/` behind the exact same `IRende
 
 ---
 
-## 8. Next Optimization Frontier (Epic 3 & Epic 4)
+## 8. Shipped Mesh, Path Tracing & Apple Silicon Hardware RT Optimizations (Epics 3–6A)
 
-The analytic CPU & Metal GPU engines have now captured all high-ROI micro-optimizations. The next major performance levers unlock naturally when **Triangle Meshes** arrive in **Epic 3**:
+Building directly on the analytic CPU/GPU foundation above, Epics 3, 4, and 6A shipped four major performance breakthroughs:
 
-1. **Two-Level TLAS → Per-Mesh BLAS:** Share one bottom-level BVH per unique `MeshAsset` across all scene instances.
-2. **4-Wide SIMD Triangle Intersection (SoA Möller–Trumbore):** Homogeneous 4-triangle BLAS leaves fit cleanly into our existing `rs::core::simd::Float4` (`3–4×` CPU mesh intersection speedup).
-3. **Apple Silicon Hardware Ray-Tracing Cores (`MTLAccelerationStructure`):** Hook `whitted_metal_gpu` (and Epic 4's GPU path tracer) into Metal's dedicated RT hardware (`metal::raytracing::intersector`) for multi-million-triangle scenes.
-4. **Optional x86-64 AVX2 / `Bvh8`:** Runtime-dispatched 8-wide SIMD for Linux/Windows x86-64 desktops once mesh workloads benefit from wider triangle leaves.
+1. **Two-Level TLAS → Per-Mesh SIMD BLAS (`Epic 3`, PR [#33](https://github.com/tinybit/RaySplitter/pull/33)):**
+   - Every unique `TriangleMesh` builds one shared binary SAH `Bvh blas` (Metal GPU) plus one 4-wide SIMD `Bvh4 blas4` with leaf-contiguous 4-wide SoA `Tri4Block` packets (`intersect4Triangles` in `src/core/simd.hpp` across ARM64 NEON / x86-64 SSE2). Duplicated instances share the exact same BLAS and GPU buffers at zero memory cost.
+2. **Progressive Monte Carlo PBR Path Tracer (`Epic 4`, PR [#37](https://github.com/tinybit/RaySplitter/pull/37)):**
+   - Watchdog-safe Metal GPU chunked strip dispatch (`kTargetPathsPerDispatch = 8M`, PR [#39](https://github.com/tinybit/RaySplitter/pull/39)), precomputed 2D-CDF HDRI importance sampling (`HdriImportanceTable`), Heitz VNDF GGX sampling, and path-space roughness regularization (`Filter Glossy`).
+3. **Apple Silicon Hardware Ray Tracing (`Epic 6A`, PR [#45](https://github.com/tinybit/RaySplitter/pull/45)):**
+   - `PathTracerMetalEngine` automatically engages **`MTLAccelerationStructure` + `metal::raytracing::intersector<triangle_data, instancing>`** whenever `[MTLDevice supportsRaytracing]` is true (with zero-error software BVH fallback on unsupported Macs/VMs).
+   - **Cached per-mesh Hardware BLASes** keyed by `(MeshId, weak_ptr<TriangleMesh>)` inside `SharedPathTracerMetalRuntime` cut subsequent Live Preview / Fly Mode mesh BLAS rebuild time to **0 ms**.
+   - **Hybrid Analytic + HW-RT Mesh TLAS:** Software BVH contains only non-mesh analytic primitives (`0` analytic traversal in pure-mesh scenes), while mesh instances run natively on dedicated Apple Silicon RT hardware.
+   - **Measured Apple M5 Max Speedup (`Camera_01_4k.gltf`, 26,987 triangles, 9×4K PBR textures, `1280×720`, 6–10 bounces):**
+     - `64 SPP` + SVGF denoise (cold CLI): `293.54 ms` (`542.7 MRays/s`, software BVH) → **`219.36 ms`** (**`726.2 MRays/s`**)
+     - `256 SPP` + SVGF denoise (637.2M rays): **`380.34 ms`** (**`1.68 GRays/s`**)
+     - `512 SPP` raw (1.275B rays, 10 bounces): **`604.16 ms`** (**`2.11 GRays/s`**)
+     - `3456×2234` native Retina @ `2048 SPP` (65.3B rays, 16 bounces): **`72.88 s`** (`896.3 MRays/s` sustained)
+4. **Zero-Overhead Lazy G-Buffer AOVs & SVGF Variance-Guided Denoiser (`Epic 6A`, PR [#45](https://github.com/tinybit/RaySplitter/pull/45)):**
+   - First-hit Albedo, World-Normal, and Per-Pixel Perceptual Variance (`Var(Y) / N`) buffers allocate strictly when `enableDenoise == true` (`0` bytes and `if constexpr` zero branches when off).
+   - `Framebuffer::applyEdgePreservingDenoise` uses 5-multiply `nDot^32` normal stopping (zero `std::pow`), 3×3 Gaussian variance prefiltering, exact per-pass variance propagation, and a fast zero-blur identity exit on converged pixels (`stdErr < 1e-4`).
+
+---
+
+## 9. Next Optimization Frontier
+
+1. **Hardware RT for `WhittedMetalEngine`:** Reuse the cached `MTLAccelerationStructure` mesh BLAS pattern for multi-million-triangle Whitted renders.
+2. **Metal Compute SVGF Denoiser Pass:** Move the multithreaded CPU 5×5 À-Trous filter directly onto Metal compute for sub-2 ms 4K/Retina live denoising without CPU round-trips.
+3. **Wavefront Path Tracing & Stream Compaction:** Separate ray generation, intersection, material evaluation, and shadow rays into sorted GPU queues for mega-scene coherence.
+4. **Optional x86-64 AVX2 / `Bvh8` & Vulkan GPU Ray Tracing (`VK_KHR_ray_tracing_pipeline`):** Hardware RT parity on Linux and Windows desktops.
