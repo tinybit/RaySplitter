@@ -1,0 +1,2 @@
+# Mark vendored third-party loaders/headers so GitHub collapses diffs and excludes them from repo language stats.
+third_party/** linguist-vendored
