@@ -2645,6 +2645,36 @@ static inline BsdfSample sampleInternalDielectric(BsdfMaterial mat, float3 wo, t
 // Next-Event Estimation (Point, Directional, Area + MIS, 2D-CDF HDRI + MIS)
 // -----------------------------------------------------------------------------
 
+static inline float3 ensureValidShadingNormal(float3 Ng, float3 V, float3 N) {
+    float iDotNg = dot(V, Ng);
+    if (!(iDotNg > 1e-6f) || !isFiniteFloat(iDotNg)) {
+        return Ng;
+    }
+    float threshold = min(0.9f * iDotNg, 0.01f);
+    float iDotN = dot(V, N);
+    float3 R = 2.0f * iDotN * N - V;
+    if (iDotN > 1e-4f && dot(R, Ng) >= threshold) {
+        return N;
+    }
+
+    float lo = 0.0f;
+    float hi = 1.0f;
+    float3 bestN = Ng;
+    for (int iter = 0; iter < 8; ++iter) {
+        float mid = 0.5f * (lo + hi);
+        float3 cand = safeNormalize(mix(N, Ng, mid), Ng);
+        float cDotI = dot(V, cand);
+        float3 cR = 2.0f * cDotI * cand - V;
+        if (cDotI > 1e-4f && dot(cR, Ng) >= threshold) {
+            bestN = cand;
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    return bestN;
+}
+
 static inline float3 offsetOriginForDir(float3 pos, float3 geomN, float rayBias, float3 dir,
                                         bool preferPositive) {
     float d = dot(dir, geomN);
@@ -3091,6 +3121,10 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
             }
         }
 
+        // Ensure shading normal produces valid grazing reflections above the geometric triangle
+        // plane (eliminates pitch-black rim bands on smooth-shaded beveled glass/glossy meshes).
+        N = ensureValidShadingNormal(geomN, V, N);
+
         // Determine dielectric exit AFTER MR texture modulation (C4-021).
         bool isDielectric = ((1.0f - metallic) * transmission > 1e-4f);
         bool isInternalExit = isDielectric && !hit.frontFace;
@@ -3214,9 +3248,14 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
 
         float3 nextDir = safeNormalize(bsdf.wi.x * T + bsdf.wi.y * B + bsdf.wi.z * N, N);
         float geomDot = dot(nextDir, geomN);
-        bool validGeomHemisphere = bsdf.isTransmission ? (geomDot < -1e-6f) : (geomDot > 1e-6f);
-        if (!validGeomHemisphere) {
-            break;
+        if (bsdf.isTransmission) {
+            if (geomDot >= -1e-5f) {
+                nextDir = safeNormalize(nextDir - (geomDot + 1e-3f) * geomN, -geomN);
+            }
+        } else {
+            if (geomDot <= 1e-6f) {
+                nextDir = safeNormalize(nextDir + (1e-3f - geomDot) * geomN, geomN);
+            }
         }
 
         throughput *= max(bsdf.weight, float3(0.0f));
