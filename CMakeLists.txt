@@ -247,6 +247,7 @@ set_source_files_properties(third_party/miniz/miniz.c
 # Layer 3: rs_io (depends strictly on rs_scene + nlohmann_json + stb/tinyobj/cgltf/miniz)
 # ------------------------------------------------------------------------------
 add_library(rs_io STATIC
+    src/io/io_utils.cpp
     src/io/scene_json.cpp
     src/io/image_io.cpp
     src/io/texture_io.cpp

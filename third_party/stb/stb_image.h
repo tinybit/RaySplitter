@@ -7219,7 +7219,7 @@ static float *stbi__hdr_load(stbi__context *s, int *x, int *y, int *comp, int re
          for (i=0; i < width; ++i) {
             stbi_uc rgbe[4];
            main_decode_loop:
-            stbi__getn(s, rgbe, 4);
+            if (!stbi__getn(s, rgbe, 4)) { STBI_FREE(hdr_data); return stbi__errpf("truncated", "corrupt HDR"); }
             stbi__hdr_convert(hdr_data + j * width * req_comp + i * req_comp, rgbe, req_comp);
          }
       }
@@ -7228,10 +7228,12 @@ static float *stbi__hdr_load(stbi__context *s, int *x, int *y, int *comp, int re
       scanline = NULL;
 
       for (j = 0; j < height; ++j) {
+         if (stbi__at_eof(s)) { STBI_FREE(hdr_data); STBI_FREE(scanline); return stbi__errpf("truncated", "corrupt HDR"); }
          c1 = stbi__get8(s);
          c2 = stbi__get8(s);
          len = stbi__get8(s);
          if (c1 != 2 || c2 != 2 || (len & 0x80)) {
+            if (j > 0 || stbi__at_eof(s)) { STBI_FREE(hdr_data); STBI_FREE(scanline); return stbi__errpf("truncated", "corrupt HDR"); }
             // not run-length encoded, so we have to actually use THIS data as a decoded
             // pixel (note this can't be a valid pixel--one of RGB must be >= 128)
             stbi_uc rgbe[4];
@@ -7245,6 +7247,7 @@ static float *stbi__hdr_load(stbi__context *s, int *x, int *y, int *comp, int re
             STBI_FREE(scanline);
             goto main_decode_loop; // yes, this makes no sense
          }
+         if (stbi__at_eof(s)) { STBI_FREE(hdr_data); STBI_FREE(scanline); return stbi__errpf("truncated", "corrupt HDR"); }
          len <<= 8;
          len |= stbi__get8(s);
          if (len != width) { STBI_FREE(hdr_data); STBI_FREE(scanline); return stbi__errpf("invalid decoded scanline length", "corrupt HDR"); }

@@ -2,13 +2,13 @@
 
 #include "core/math.hpp"
 #include "io/gltf_export.hpp"
-#include "io/recent_files.hpp"
+#include "io/io_utils.hpp"
 #include "io/scene_json.hpp"
 #include "io/texture_io.hpp"
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +28,13 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#ifndef STBI_NO_STDIO
+#define STBI_NO_STDIO
+#endif
+#ifndef STBI_WRITE_NO_STDIO
+#define STBI_WRITE_NO_STDIO
+#endif
 
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -49,6 +56,7 @@
 
 #include <cgltf.h>
 #include <miniz.h>
+#include <stb_image.h>
 #include <stb_image_write.h>
 
 #if defined(__clang__)
@@ -64,11 +72,15 @@ namespace {
 
 using Json = nlohmann::json;
 
+static_assert(sizeof(float) == sizeof(uint32_t), "IEEE-754 32-bit float required for .rsf32");
+
 constexpr int kArchiveVersion = 1;
 constexpr const char* kGlbEntryName = "scene.glb";
 constexpr const char* kStudioJsonEntryName = "studio.json";
-constexpr uint32_t kMaxPngDimension = 16384u;
 constexpr uint32_t kRgbaChannels = 4u;
+constexpr uint32_t kMaxThreadCount = 256u;
+constexpr std::array<uint8_t, 8> kRsf32Magic = {'R', 'S', 'F', '3', '2', 'R', 'G', 'B'};
+constexpr size_t kRsf32HeaderBytes = 16u;
 
 // -----------------------------------------------------------------------------
 // RAII Guards for miniz & cgltf
@@ -256,49 +268,152 @@ using CgltfDataPtr = std::unique_ptr<cgltf_data, CgltfDeleter>;
     return mat;
 }
 
-[[nodiscard]] std::string detectImageMimeType(std::span<const uint8_t> bytes,
-                                              std::string_view hintMime = {},
-                                              std::string_view filenameHint = {}) {
-    if (!hintMime.empty()) {
-        const std::string lower = toLowerAscii(hintMime);
-        if (lower == "image/vnd.radiance" || lower == "image/x-hdr" || lower == "image/radiance") {
-            return "image/vnd.radiance";
-        }
-        if (lower == "image/jpeg" || lower == "image/jpg") {
-            return "image/jpeg";
-        }
-        if (lower == "image/png") {
-            return "image/png";
-        }
-        return lower;
+/// Validates `tex.encodedBytes` strictly from magic bytes and image header dimensions matching
+/// `tex.width x tex.height` and `tex.isHdr()`, ignoring caller MIME hints when inconsistent.
+[[nodiscard]] std::string_view validateConsistentEncodedBytes(const scene::Texture& tex) noexcept {
+    if (tex.encodedBytes.empty() ||
+        tex.encodedBytes.size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        return {};
+    }
+    const std::string_view magicMime = detectImageMimeFromMagic(tex.encodedBytes);
+    if (magicMime.empty()) {
+        return {};
+    }
+    const bool isRadiance = (magicMime == "image/vnd.radiance");
+    if (tex.isHdr() != isRadiance) {
+        return {};
+    }
+    int probeW = 0;
+    int probeH = 0;
+    int probeComp = 0;
+    if (stbi_info_from_memory(tex.encodedBytes.data(), static_cast<int>(tex.encodedBytes.size()),
+                              &probeW, &probeH, &probeComp) == 0) {
+        return {};
+    }
+    if (probeW <= 0 || probeH <= 0 || static_cast<uint32_t>(probeW) != tex.width ||
+        static_cast<uint32_t>(probeH) != tex.height) {
+        return {};
+    }
+    return magicMime;
+}
+
+[[nodiscard]] std::string_view textureColorSpaceToString(scene::TextureColorSpace cs) noexcept {
+    switch (cs) {
+    case scene::TextureColorSpace::Srgb:
+        return "srgb";
+    case scene::TextureColorSpace::Linear:
+        return "linear";
+    case scene::TextureColorSpace::HdrFloat:
+        return "hdr_float";
+    }
+    return "srgb";
+}
+
+[[nodiscard]] core::Result<scene::TextureColorSpace>
+textureColorSpaceFromString(std::string_view text, std::string_view context) {
+    const std::string lower = toLowerAscii(text);
+    if (lower == "srgb") {
+        return core::Result<scene::TextureColorSpace>::ok(scene::TextureColorSpace::Srgb);
+    }
+    if (lower == "linear") {
+        return core::Result<scene::TextureColorSpace>::ok(scene::TextureColorSpace::Linear);
+    }
+    if (lower == "hdr_float") {
+        return core::Result<scene::TextureColorSpace>::ok(scene::TextureColorSpace::HdrFloat);
+    }
+    return core::Result<scene::TextureColorSpace>::err(
+        std::string(context) + ": unknown texture color space '" + sanitizeUtf8(text) + "'");
+}
+
+void appendU32Le(std::vector<uint8_t>& out, uint32_t value) {
+    out.push_back(static_cast<uint8_t>(value & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 8u) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 16u) & 0xFFu));
+    out.push_back(static_cast<uint8_t>((value >> 24u) & 0xFFu));
+}
+
+[[nodiscard]] uint32_t readU32Le(const uint8_t* ptr) noexcept {
+    return static_cast<uint32_t>(ptr[0]) | (static_cast<uint32_t>(ptr[1]) << 8u) |
+           (static_cast<uint32_t>(ptr[2]) << 16u) | (static_cast<uint32_t>(ptr[3]) << 24u);
+}
+
+[[nodiscard]] core::Result<std::vector<uint8_t>>
+encodeHdrFloatToRsf32(const scene::Texture& texture) {
+    if (texture.width == 0u || texture.height == 0u || texture.width > kMaxImageDimension ||
+        texture.height > kMaxImageDimension) {
+        return core::Result<std::vector<uint8_t>>::err(
+            "HDR float32 texture dimensions out of range");
     }
 
-    if (bytes.size() >= 8u && bytes[0] == 0x89u && bytes[1] == 'P' && bytes[2] == 'N' &&
-        bytes[3] == 'G' && bytes[4] == 0x0Du && bytes[5] == 0x0Au && bytes[6] == 0x1Au &&
-        bytes[7] == 0x0Au) {
-        return "image/png";
+    const uint64_t pixelCount =
+        static_cast<uint64_t>(texture.width) * static_cast<uint64_t>(texture.height);
+    const uint64_t floatCount = pixelCount * 3u;
+    const uint64_t payloadBytes = floatCount * sizeof(float);
+    const uint64_t totalBytes = static_cast<uint64_t>(kRsf32HeaderBytes) + payloadBytes;
+    if (totalBytes > static_cast<uint64_t>(kMaxZipEntryBytes) ||
+        totalBytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return core::Result<std::vector<uint8_t>>::err(
+            "HDR float32 raw payload exceeds archive entry size limit");
     }
-    if (bytes.size() >= 3u && bytes[0] == 0xFFu && bytes[1] == 0xD8u && bytes[2] == 0xFFu) {
-        return "image/jpeg";
-    }
-    if (bytes.size() >= 10u && std::memcmp(bytes.data(), "#?RADIANCE", 10u) == 0) {
-        return "image/vnd.radiance";
-    }
-    if (bytes.size() >= 6u && std::memcmp(bytes.data(), "#?RGBE", 6u) == 0) {
-        return "image/vnd.radiance";
+    if (texture.rgbFloat.size() < static_cast<size_t>(floatCount)) {
+        return core::Result<std::vector<uint8_t>>::err(
+            "HDR float32 texture rgbFloat buffer is undersized");
     }
 
-    const std::string lowerName = toLowerAscii(filenameHint);
-    if (lowerName.ends_with(".hdr")) {
-        return "image/vnd.radiance";
+    std::vector<uint8_t> out;
+    out.reserve(static_cast<size_t>(totalBytes));
+    out.insert(out.end(), kRsf32Magic.begin(), kRsf32Magic.end());
+    appendU32Le(out, texture.width);
+    appendU32Le(out, texture.height);
+
+    const float* src = texture.rgbFloat.data();
+    for (uint64_t i = 0; i < floatCount; ++i) {
+        const float v = std::isfinite(src[i]) ? std::max(0.0f, src[i]) : 0.0f;
+        appendU32Le(out, std::bit_cast<uint32_t>(v));
     }
-    if (lowerName.ends_with(".jpg") || lowerName.ends_with(".jpeg")) {
-        return "image/jpeg";
+
+    return core::Result<std::vector<uint8_t>>::ok(std::move(out));
+}
+
+[[nodiscard]] core::Result<scene::Texture> decodeRsf32Texture(std::span<const uint8_t> bytes,
+                                                              std::string_view displayName) {
+    if (bytes.size() < kRsf32HeaderBytes ||
+        std::memcmp(bytes.data(), kRsf32Magic.data(), kRsf32Magic.size()) != 0) {
+        return core::Result<scene::Texture>::err("Invalid .rsf32 float32 HDR texture header");
     }
-    if (lowerName.ends_with(".png")) {
-        return "image/png";
+
+    const uint32_t width = readU32Le(bytes.data() + 8u);
+    const uint32_t height = readU32Le(bytes.data() + 12u);
+    if (width == 0u || height == 0u || width > kMaxImageDimension || height > kMaxImageDimension) {
+        return core::Result<scene::Texture>::err("Invalid .rsf32 float32 HDR texture dimensions (" +
+                                                 std::to_string(width) + "x" +
+                                                 std::to_string(height) + ")");
     }
-    return {};
+
+    const uint64_t pixelCount = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    const uint64_t floatCount = pixelCount * 3u;
+    const uint64_t expectedBytes =
+        static_cast<uint64_t>(kRsf32HeaderBytes) + floatCount * sizeof(float);
+    if (static_cast<uint64_t>(bytes.size()) != expectedBytes) {
+        return core::Result<scene::Texture>::err(
+            "Truncated or oversized .rsf32 float32 HDR texture payload");
+    }
+
+    scene::Texture tex{};
+    tex.name = displayName.empty() ? std::string("Texture") : sanitizeUtf8(displayName);
+    tex.sourcePath.clear();
+    tex.colorSpace = scene::TextureColorSpace::HdrFloat;
+    tex.width = width;
+    tex.height = height;
+    tex.rgbFloat.resize(static_cast<size_t>(floatCount));
+
+    const uint8_t* ptr = bytes.data() + kRsf32HeaderBytes;
+    for (uint64_t i = 0; i < floatCount; ++i) {
+        const float v = std::bit_cast<float>(readU32Le(ptr + static_cast<size_t>(i) * 4u));
+        tex.rgbFloat[static_cast<size_t>(i)] = std::isfinite(v) ? std::max(0.0f, v) : 0.0f;
+    }
+
+    return core::Result<scene::Texture>::ok(std::move(tex));
 }
 
 // -----------------------------------------------------------------------------
@@ -587,27 +702,24 @@ void writePngToVectorCallback(void* context, void* data, int size) {
 encodeRgba8TextureToPng(const scene::Texture& texture) {
     if (texture.width == 0u || texture.height == 0u) {
         return core::Result<std::vector<uint8_t>>::err(
-            "Cannot encode LDR environment texture with zero dimensions");
+            "Cannot encode LDR texture with zero dimensions");
     }
 
-    constexpr uint64_t kMaxFilteredBytes =
-        static_cast<uint64_t>(std::numeric_limits<int>::max()) / 2u;
     const uint64_t stride64 =
         static_cast<uint64_t>(texture.width) * static_cast<uint64_t>(kRgbaChannels);
     const uint64_t filteredBytes = (stride64 + 1u) * static_cast<uint64_t>(texture.height);
-    if (texture.width > kMaxPngDimension || texture.height > kMaxPngDimension ||
-        filteredBytes > kMaxFilteredBytes) {
+    if (texture.width > kMaxImageDimension || texture.height > kMaxImageDimension ||
+        filteredBytes > kMaxPngFilteredBytes) {
         return core::Result<std::vector<uint8_t>>::err(
-            "Environment texture dimensions exceed safe PNG encoder limits");
+            "Texture dimensions exceed safe PNG encoder limits");
     }
 
     const uint64_t pixelCount =
         static_cast<uint64_t>(texture.width) * static_cast<uint64_t>(texture.height);
-    const size_t requiredBytes =
-        static_cast<size_t>(pixelCount * static_cast<uint64_t>(kRgbaChannels));
-    if (texture.rgba8.size() < requiredBytes) {
-        return core::Result<std::vector<uint8_t>>::err(
-            "Environment texture rgba8 buffer is undersized");
+    const uint64_t requiredBytes64 = pixelCount * static_cast<uint64_t>(kRgbaChannels);
+    if (requiredBytes64 > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+        texture.rgba8.size() < static_cast<size_t>(requiredBytes64)) {
+        return core::Result<std::vector<uint8_t>>::err("Texture rgba8 buffer is undersized");
     }
 
     std::vector<uint8_t> pngBytes;
@@ -617,18 +729,40 @@ encodeRgba8TextureToPng(const scene::Texture& texture) {
                                static_cast<int>(texture.height), static_cast<int>(kRgbaChannels),
                                texture.rgba8.data(), static_cast<int>(stride64));
     if (encodedOk == 0 || ctx.failed || pngBytes.empty()) {
-        return core::Result<std::vector<uint8_t>>::err(
-            "Failed to encode environment texture to PNG");
+        return core::Result<std::vector<uint8_t>>::err("Failed to encode texture to PNG");
     }
 
     return core::Result<std::vector<uint8_t>>::ok(std::move(pngBytes));
 }
 
-struct PreparedEnvironmentEntry {
+struct PreparedZipPayload {
     std::string archiveFile;
+    std::vector<uint8_t> bytes;
+    mz_uint compressionLevel = MZ_NO_COMPRESSION;
+};
+
+struct PreparedEnvironmentEntry {
+    core::TextureId textureId{};
+    std::string archiveFile;
+    std::string rawFile;
     std::string displayName;
     std::vector<uint8_t> bytes;
     mz_uint compressionLevel = MZ_NO_COMPRESSION;
+    std::vector<uint8_t> rawBytes;
+};
+
+struct PreparedTextureCatalogItem {
+    core::TextureId id{};
+    std::string name;
+    scene::TextureColorSpace colorSpace = scene::TextureColorSpace::Srgb;
+    std::optional<uint32_t> gltfImageIndex;
+    std::string archiveFile;
+    std::string rawFile;
+};
+
+struct PreparedTextureAssets {
+    std::vector<PreparedTextureCatalogItem> catalog;
+    std::vector<PreparedZipPayload> extraEntries;
 };
 
 [[nodiscard]] core::Result<std::optional<PreparedEnvironmentEntry>>
@@ -644,23 +778,25 @@ prepareEnvironmentEntry(const scene::Scene& scene) {
     }
 
     PreparedEnvironmentEntry entry;
-    entry.displayName = envTex->name;
+    entry.textureId = envTex->id;
+    entry.displayName = sanitizeUtf8(envTex->name);
 
-    if (!envTex->encodedBytes.empty()) {
-        const std::string mime = detectImageMimeType(envTex->encodedBytes, envTex->encodedMimeType);
-        if (mime == "image/vnd.radiance") {
+    // Strictly validate original encoded bytes via magic header + matching dimensions before reuse.
+    const std::string_view validMime = validateConsistentEncodedBytes(*envTex);
+    if (!validMime.empty()) {
+        if (validMime == "image/vnd.radiance") {
             entry.archiveFile = "environment.hdr";
             entry.bytes = envTex->encodedBytes;
             entry.compressionLevel = static_cast<mz_uint>(MZ_DEFAULT_LEVEL);
             return core::Result<std::optional<PreparedEnvironmentEntry>>::ok(std::move(entry));
         }
-        if (mime == "image/jpeg") {
+        if (validMime == "image/jpeg") {
             entry.archiveFile = "environment.jpg";
             entry.bytes = envTex->encodedBytes;
             entry.compressionLevel = static_cast<mz_uint>(MZ_NO_COMPRESSION);
             return core::Result<std::optional<PreparedEnvironmentEntry>>::ok(std::move(entry));
         }
-        if (!envTex->isHdr()) {
+        if (validMime == "image/png") {
             entry.archiveFile = "environment.png";
             entry.bytes = envTex->encodedBytes;
             entry.compressionLevel = static_cast<mz_uint>(MZ_NO_COMPRESSION);
@@ -676,6 +812,14 @@ prepareEnvironmentEntry(const scene::Scene& scene) {
         entry.archiveFile = "environment.hdr";
         entry.bytes = std::move(hdrRes).value();
         entry.compressionLevel = static_cast<mz_uint>(MZ_DEFAULT_LEVEL);
+
+        // Also store lossless float32 raw payload alongside environment.hdr so procedural HDRIs
+        // with small channels (< 1e-5) round-trip bit-exact while keeping .hdr compatibility.
+        auto rsfRes = encodeHdrFloatToRsf32(*envTex);
+        if (rsfRes) {
+            entry.rawFile = "environment.rsf32";
+            entry.rawBytes = std::move(rsfRes).value();
+        }
         return core::Result<std::optional<PreparedEnvironmentEntry>>::ok(std::move(entry));
     }
 
@@ -687,6 +831,126 @@ prepareEnvironmentEntry(const scene::Scene& scene) {
     entry.bytes = std::move(pngRes).value();
     entry.compressionLevel = static_cast<mz_uint>(MZ_NO_COMPRESSION);
     return core::Result<std::optional<PreparedEnvironmentEntry>>::ok(std::move(entry));
+}
+
+[[nodiscard]] core::Result<PreparedTextureAssets>
+prepareTextureAssets(const scene::Scene& scene, const GlbExportResult& glbRes,
+                     const std::optional<PreparedEnvironmentEntry>& envEntry) {
+    PreparedTextureAssets assets;
+    std::unordered_map<core::TextureId, uint32_t> gltfImageByTexId;
+    gltfImageByTexId.reserve(glbRes.textures.size());
+    for (const GlbTextureMapping& tm : glbRes.textures) {
+        gltfImageByTexId.emplace(tm.textureId, tm.gltfImageIndex);
+    }
+
+    std::unordered_set<uint64_t> seenIds;
+    seenIds.reserve(scene.textures().size());
+
+    for (const auto& tex : scene.textures()) {
+        if (!tex || !tex->id.valid() || !tex->valid()) {
+            continue;
+        }
+        if (!seenIds.insert(tex->id.value).second) {
+            continue;
+        }
+
+        PreparedTextureCatalogItem item{};
+        item.id = tex->id;
+        item.name = sanitizeUtf8(tex->name);
+        item.colorSpace = tex->colorSpace;
+
+        // 1. Reuse environment entry when this texture IS the embedded environment map.
+        if (envEntry.has_value() && envEntry->textureId == tex->id) {
+            item.archiveFile = envEntry->archiveFile;
+            item.rawFile = envEntry->rawFile;
+            assets.catalog.push_back(std::move(item));
+            continue;
+        }
+
+        // 2. Reuse embedded GLB image when already serialized inside scene.glb (zero duplication).
+        if (const auto it = gltfImageByTexId.find(tex->id); it != gltfImageByTexId.end()) {
+            item.gltfImageIndex = it->second;
+            assets.catalog.push_back(std::move(item));
+            continue;
+        }
+
+        // 3. HDR surface texture or unreferenced HDR texture -> store as ZIP entry.
+        if (tex->isHdr()) {
+            const std::string_view validMime = validateConsistentEncodedBytes(*tex);
+            if (validMime == "image/vnd.radiance") {
+                const std::string entryName =
+                    "textures/hdr_" + std::to_string(tex->id.value) + ".hdr";
+                item.archiveFile = entryName;
+                assets.extraEntries.push_back(PreparedZipPayload{
+                    .archiveFile = entryName,
+                    .bytes = tex->encodedBytes,
+                    .compressionLevel = static_cast<mz_uint>(MZ_DEFAULT_LEVEL),
+                });
+            } else {
+                auto rsfRes = encodeHdrFloatToRsf32(*tex);
+                if (rsfRes) {
+                    const std::string rawName =
+                        "textures/hdr_" + std::to_string(tex->id.value) + ".rsf32";
+                    item.rawFile = rawName;
+                    assets.extraEntries.push_back(PreparedZipPayload{
+                        .archiveFile = rawName,
+                        .bytes = std::move(rsfRes).value(),
+                        .compressionLevel = static_cast<mz_uint>(MZ_DEFAULT_LEVEL),
+                    });
+                } else {
+                    auto hdrRes = encodeHdrFloatToRadianceRgbe(*tex);
+                    if (!hdrRes) {
+                        return core::Result<PreparedTextureAssets>::err(hdrRes.error());
+                    }
+                    const std::string entryName =
+                        "textures/hdr_" + std::to_string(tex->id.value) + ".hdr";
+                    item.archiveFile = entryName;
+                    assets.extraEntries.push_back(PreparedZipPayload{
+                        .archiveFile = entryName,
+                        .bytes = std::move(hdrRes).value(),
+                        .compressionLevel = static_cast<mz_uint>(MZ_DEFAULT_LEVEL),
+                    });
+                }
+            }
+            assets.catalog.push_back(std::move(item));
+            continue;
+        }
+
+        // 4. Unreferenced LDR texture -> preserve in ZIP so scene texture library stays intact.
+        const std::string_view validMime = validateConsistentEncodedBytes(*tex);
+        if (validMime == "image/jpeg") {
+            const std::string entryName = "textures/tex_" + std::to_string(tex->id.value) + ".jpg";
+            item.archiveFile = entryName;
+            assets.extraEntries.push_back(PreparedZipPayload{
+                .archiveFile = entryName,
+                .bytes = tex->encodedBytes,
+                .compressionLevel = static_cast<mz_uint>(MZ_NO_COMPRESSION),
+            });
+        } else if (validMime == "image/png") {
+            const std::string entryName = "textures/tex_" + std::to_string(tex->id.value) + ".png";
+            item.archiveFile = entryName;
+            assets.extraEntries.push_back(PreparedZipPayload{
+                .archiveFile = entryName,
+                .bytes = tex->encodedBytes,
+                .compressionLevel = static_cast<mz_uint>(MZ_NO_COMPRESSION),
+            });
+        } else {
+            auto pngRes = encodeRgba8TextureToPng(*tex);
+            if (!pngRes) {
+                return core::Result<PreparedTextureAssets>::err(pngRes.error());
+            }
+            const std::string entryName = "textures/tex_" + std::to_string(tex->id.value) + ".png";
+            item.archiveFile = entryName;
+            assets.extraEntries.push_back(PreparedZipPayload{
+                .archiveFile = entryName,
+                .bytes = std::move(pngRes).value(),
+                .compressionLevel = static_cast<mz_uint>(MZ_NO_COMPRESSION),
+            });
+        }
+        assets.catalog.push_back(std::move(item));
+    }
+
+    return core::Result<PreparedTextureAssets>::ok(std::move(assets));
 }
 
 // -----------------------------------------------------------------------------
@@ -737,7 +1001,9 @@ prepareEnvironmentEntry(const scene::Scene& scene) {
 
 [[nodiscard]] core::Result<Json> renderSettingsToStudioJson(const scene::RenderSettings& settings,
                                                             std::string_view environmentFile,
-                                                            std::string_view environmentName) {
+                                                            std::string_view environmentRawFile,
+                                                            std::string_view environmentName,
+                                                            core::TextureId environmentTextureId) {
     auto bgRes = vec3ToJson(settings.backgroundColor, "renderSettings.backgroundColor");
     if (!bgRes) {
         return bgRes;
@@ -813,8 +1079,14 @@ prepareEnvironmentEntry(const scene::Scene& scene) {
     out["aperture"] = apertureRes.value();
     out["focusDistance"] = focusDistanceRes.value();
     out["useSkyGradient"] = settings.useSkyGradient;
-    out["environmentFile"] = std::string(environmentFile);
-    out["environmentName"] = std::string(environmentName);
+    out["environmentFile"] = sanitizeUtf8(environmentFile);
+    if (!environmentRawFile.empty()) {
+        out["environmentRawFile"] = sanitizeUtf8(environmentRawFile);
+    }
+    out["environmentName"] = sanitizeUtf8(environmentName);
+    if (environmentTextureId.valid()) {
+        out["environmentTextureId"] = environmentTextureId.value;
+    }
     out["environmentIntensity"] = envIntensityRes.value();
     out["environmentRotationDeg"] = envRotationRes.value();
     out["ambientStrength"] = ambientRes.value();
@@ -878,7 +1150,7 @@ prepareEnvironmentEntry(const scene::Scene& scene) {
     }
 
     Json out = Json::object();
-    out["name"] = cameraName;
+    out["name"] = sanitizeUtf8(cameraName);
     out["projection"] = projectionToString(camera.projection);
     out["position"] = std::move(posRes).value();
     out["target"] = std::move(targetRes).value();
@@ -892,12 +1164,20 @@ prepareEnvironmentEntry(const scene::Scene& scene) {
     return core::Result<Json>::ok(std::move(out));
 }
 
-[[nodiscard]] core::Result<std::string> buildStudioJson(const scene::Scene& scene,
-                                                        const GlbExportResult& glbRes,
-                                                        std::string_view environmentFile,
-                                                        std::string_view environmentName) {
+[[nodiscard]] core::Result<std::string>
+buildStudioJson(const scene::Scene& scene, const GlbExportResult& glbRes,
+                const std::optional<PreparedEnvironmentEntry>& envEntry,
+                const PreparedTextureAssets& texAssets) {
+    const std::string_view envFile =
+        envEntry.has_value() ? std::string_view(envEntry->archiveFile) : std::string_view{};
+    const std::string_view envRawFile =
+        envEntry.has_value() ? std::string_view(envEntry->rawFile) : std::string_view{};
+    const std::string_view envName =
+        envEntry.has_value() ? std::string_view(envEntry->displayName) : std::string_view{};
+    const core::TextureId envTexId = envEntry.has_value() ? envEntry->textureId : core::TextureId{};
+
     auto settingsRes =
-        renderSettingsToStudioJson(scene.renderSettings(), environmentFile, environmentName);
+        renderSettingsToStudioJson(scene.renderSettings(), envFile, envRawFile, envName, envTexId);
     if (!settingsRes) {
         return core::Result<std::string>::err(settingsRes.error());
     }
@@ -907,42 +1187,185 @@ prepareEnvironmentEntry(const scene::Scene& scene) {
         return core::Result<std::string>::err(cameraRes.error());
     }
 
+    std::unordered_set<uint64_t> catalogTexIds;
+    catalogTexIds.reserve(texAssets.catalog.size());
+    Json texturesJson = Json::array();
+    for (const PreparedTextureCatalogItem& t : texAssets.catalog) {
+        catalogTexIds.insert(t.id.value);
+        Json item = Json::object();
+        item["id"] = t.id.value;
+        item["name"] = sanitizeUtf8(t.name);
+        item["colorSpace"] = textureColorSpaceToString(t.colorSpace);
+        if (t.gltfImageIndex.has_value()) {
+            item["gltfImageIndex"] = *t.gltfImageIndex;
+        }
+        if (!t.archiveFile.empty()) {
+            item["archiveFile"] = t.archiveFile;
+        }
+        if (!t.rawFile.empty()) {
+            item["rawFile"] = t.rawFile;
+        }
+        texturesJson.push_back(std::move(item));
+    }
+
+    const auto resolveValidCatalogTexId = [&](core::TextureId id) -> uint64_t {
+        return (id.valid() && catalogTexIds.contains(id.value)) ? id.value : 0u;
+    };
+
     Json materialsJson = Json::array();
     for (size_t i = 0; i < glbRes.materials.size(); ++i) {
         const GlbMaterialMapping& m = glbRes.materials[i];
         const std::string ctx = indexedContext("materials", i);
-        auto specRes = vec3ToJson(m.specular, joinContext(ctx, "specular"));
+        const scene::Material* srcMat = scene.findMaterial(m.materialId);
+
+        const glm::vec3 albedo = srcMat ? srcMat->albedo : glm::vec3{0.78f, 0.78f, 0.80f};
+        const glm::vec3 specular = srcMat ? srcMat->specular : m.specular;
+        const float shininess = srcMat ? srcMat->shininess : m.shininess;
+        const float reflectivity = srcMat ? srcMat->reflectivity : m.reflectivity;
+        const float transmission = srcMat ? srcMat->transmission : 0.0f;
+        const float ior = srcMat ? srcMat->ior : 1.5f;
+        const glm::vec3 emission = srcMat ? srcMat->emission : glm::vec3{0.0f};
+        const float emissiveStrength = srcMat ? srcMat->emissiveStrength : 1.0f;
+        const float metallic = srcMat ? srcMat->metallic : 0.0f;
+        const float roughness = srcMat ? srcMat->roughness : 0.5f;
+        const float anisotropy = srcMat ? srcMat->anisotropy : 0.0f;
+        const float anisotropyRotationDeg = srcMat ? srcMat->anisotropyRotationDeg : 0.0f;
+        const float clearcoat = srcMat ? srcMat->clearcoat : 0.0f;
+        const float clearcoatRoughness = srcMat ? srcMat->clearcoatRoughness : 0.05f;
+        const glm::vec3 volumeAttColor =
+            srcMat ? srcMat->volumeAttenuationColor : glm::vec3{1.0f, 1.0f, 1.0f};
+        const float volumeAttDist = srcMat ? srcMat->volumeAttenuationDistance : 0.0f;
+        const float normalStrength = srcMat ? srcMat->normalStrength : 1.0f;
+
+        auto albedoRes = vec3ToJson(albedo, joinContext(ctx, "albedo"));
+        if (!albedoRes) {
+            return core::Result<std::string>::err(albedoRes.error());
+        }
+        auto specRes = vec3ToJson(specular, joinContext(ctx, "specular"));
         if (!specRes) {
             return core::Result<std::string>::err(specRes.error());
         }
-        auto shininessRes = finiteFloatToJson(m.shininess, joinContext(ctx, "shininess"));
+        auto shininessRes = finiteFloatToJson(shininess, joinContext(ctx, "shininess"));
         if (!shininessRes) {
             return core::Result<std::string>::err(shininessRes.error());
         }
-        auto reflRes = finiteFloatToJson(m.reflectivity, joinContext(ctx, "reflectivity"));
+        auto reflRes = finiteFloatToJson(reflectivity, joinContext(ctx, "reflectivity"));
         if (!reflRes) {
             return core::Result<std::string>::err(reflRes.error());
+        }
+        auto transRes = finiteFloatToJson(transmission, joinContext(ctx, "transmission"));
+        if (!transRes) {
+            return core::Result<std::string>::err(transRes.error());
+        }
+        auto iorRes = finiteFloatToJson(ior, joinContext(ctx, "ior"));
+        if (!iorRes) {
+            return core::Result<std::string>::err(iorRes.error());
+        }
+        auto emissionRes = vec3ToJson(emission, joinContext(ctx, "emission"));
+        if (!emissionRes) {
+            return core::Result<std::string>::err(emissionRes.error());
+        }
+        auto emissiveStrRes =
+            finiteFloatToJson(emissiveStrength, joinContext(ctx, "emissiveStrength"));
+        if (!emissiveStrRes) {
+            return core::Result<std::string>::err(emissiveStrRes.error());
+        }
+        auto metallicRes = finiteFloatToJson(metallic, joinContext(ctx, "metallic"));
+        if (!metallicRes) {
+            return core::Result<std::string>::err(metallicRes.error());
+        }
+        auto roughnessRes = finiteFloatToJson(roughness, joinContext(ctx, "roughness"));
+        if (!roughnessRes) {
+            return core::Result<std::string>::err(roughnessRes.error());
+        }
+        auto anisoRes = finiteFloatToJson(anisotropy, joinContext(ctx, "anisotropy"));
+        if (!anisoRes) {
+            return core::Result<std::string>::err(anisoRes.error());
+        }
+        auto anisoRotRes =
+            finiteFloatToJson(anisotropyRotationDeg, joinContext(ctx, "anisotropyRotationDeg"));
+        if (!anisoRotRes) {
+            return core::Result<std::string>::err(anisoRotRes.error());
+        }
+        auto clearcoatRes = finiteFloatToJson(clearcoat, joinContext(ctx, "clearcoat"));
+        if (!clearcoatRes) {
+            return core::Result<std::string>::err(clearcoatRes.error());
+        }
+        auto clearcoatRoughRes =
+            finiteFloatToJson(clearcoatRoughness, joinContext(ctx, "clearcoatRoughness"));
+        if (!clearcoatRoughRes) {
+            return core::Result<std::string>::err(clearcoatRoughRes.error());
+        }
+        auto volColorRes = vec3ToJson(volumeAttColor, joinContext(ctx, "volumeAttenuationColor"));
+        if (!volColorRes) {
+            return core::Result<std::string>::err(volColorRes.error());
+        }
+        auto volDistRes =
+            finiteFloatToJson(volumeAttDist, joinContext(ctx, "volumeAttenuationDistance"));
+        if (!volDistRes) {
+            return core::Result<std::string>::err(volDistRes.error());
+        }
+        auto normStrRes = finiteFloatToJson(normalStrength, joinContext(ctx, "normalStrength"));
+        if (!normStrRes) {
+            return core::Result<std::string>::err(normStrRes.error());
         }
 
         Json item = Json::object();
         item["gltfMaterialIndex"] = m.gltfMaterialIndex;
         item["id"] = m.materialId.value;
+        item["albedo"] = std::move(albedoRes).value();
         item["specular"] = std::move(specRes).value();
         item["shininess"] = shininessRes.value();
         item["reflectivity"] = reflRes.value();
+        item["transmission"] = transRes.value();
+        item["ior"] = iorRes.value();
+        item["emission"] = std::move(emissionRes).value();
+        item["emissiveStrength"] = emissiveStrRes.value();
+        item["metallic"] = metallicRes.value();
+        item["roughness"] = roughnessRes.value();
+        item["anisotropy"] = anisoRes.value();
+        item["anisotropyRotationDeg"] = anisoRotRes.value();
+        item["clearcoat"] = clearcoatRes.value();
+        item["clearcoatRoughness"] = clearcoatRoughRes.value();
+        item["volumeAttenuationColor"] = std::move(volColorRes).value();
+        item["volumeAttenuationDistance"] = volDistRes.value();
+        item["normalStrength"] = normStrRes.value();
+        if (srcMat != nullptr) {
+            item["albedoTextureId"] = resolveValidCatalogTexId(srcMat->albedoTextureId);
+            item["normalTextureId"] = resolveValidCatalogTexId(srcMat->normalTextureId);
+            item["metallicRoughnessTextureId"] =
+                resolveValidCatalogTexId(srcMat->metallicRoughnessTextureId);
+            item["emissiveTextureId"] = resolveValidCatalogTexId(srcMat->emissiveTextureId);
+        }
         materialsJson.push_back(std::move(item));
     }
 
     Json objectsJson = Json::array();
-    for (const GlbObjectMapping& o : glbRes.objects) {
+    for (size_t i = 0; i < glbRes.objects.size(); ++i) {
+        const GlbObjectMapping& o = glbRes.objects[i];
+        const std::string ctx = indexedContext("objects", i);
+        const scene::SceneObject* srcObj = scene.findObject(o.objectId);
+
         Json item = Json::object();
         item["gltfNodeIndex"] = o.gltfNodeIndex;
         item["id"] = o.objectId.value;
         item["primitive"] = primitiveToString(o.primitive);
-        item["meshId"] = o.meshId.value;
+        if (o.primitive == scene::PrimitiveType::Mesh && !o.hasMeshGeometry) {
+            item["meshId"] = 0u;
+            item["hasMeshGeometry"] = false;
+        } else {
+            item["meshId"] = o.meshId.value;
+        }
         item["materialId"] = o.materialId.value;
-        item["groupName"] = o.groupName;
+        item["groupName"] = sanitizeUtf8(o.groupName);
         item["visible"] = o.visible;
+        if (srcObj != nullptr) {
+            auto transformRes = transformToJson(srcObj->transform, joinContext(ctx, "transform"));
+            if (!transformRes) {
+                return core::Result<std::string>::err(transformRes.error());
+            }
+            item["transform"] = std::move(transformRes).value();
+        }
         objectsJson.push_back(std::move(item));
     }
 
@@ -968,10 +1391,8 @@ prepareEnvironmentEntry(const scene::Scene& scene) {
             return core::Result<std::string>::err(heightRes.error());
         }
 
-        core::Transform lightTransform{};
-        if (const scene::Light* srcLight = scene.findLight(l.lightId)) {
-            lightTransform = srcLight->transform;
-        }
+        const scene::Light* srcLight = scene.findLight(l.lightId);
+        const core::Transform lightTransform = srcLight ? srcLight->transform : core::Transform{};
         auto transformRes = transformToJson(lightTransform, joinContext(ctx, "transform"));
         if (!transformRes) {
             return core::Result<std::string>::err(transformRes.error());
@@ -981,6 +1402,19 @@ prepareEnvironmentEntry(const scene::Scene& scene) {
         item["gltfLightIndex"] = l.gltfLightIndex;
         item["id"] = l.lightId.value;
         item["type"] = lightTypeToString(l.type);
+        if (srcLight != nullptr) {
+            auto colorRes = vec3ToJson(srcLight->color, joinContext(ctx, "color"));
+            if (!colorRes) {
+                return core::Result<std::string>::err(colorRes.error());
+            }
+            auto intensityRes =
+                finiteFloatToJson(srcLight->intensity, joinContext(ctx, "intensity"));
+            if (!intensityRes) {
+                return core::Result<std::string>::err(intensityRes.error());
+            }
+            item["color"] = std::move(colorRes).value();
+            item["intensity"] = intensityRes.value();
+        }
         item["radius"] = radiusRes.value();
         item["angularRadiusDeg"] = angRes.value();
         item["width"] = widthRes.value();
@@ -995,11 +1429,22 @@ prepareEnvironmentEntry(const scene::Scene& scene) {
     root["archiveVersion"] = kArchiveVersion;
     root["renderSettings"] = std::move(settingsRes).value();
     root["renderCamera"] = std::move(cameraRes).value();
+    root["textures"] = std::move(texturesJson);
+    if (!glbRes.unreferencedMeshes.empty()) {
+        Json meshesJson = Json::array();
+        for (const GlbMeshMapping& um : glbRes.unreferencedMeshes) {
+            Json item = Json::object();
+            item["id"] = um.meshId.value;
+            item["gltfMeshIndex"] = um.gltfMeshIndex;
+            meshesJson.push_back(std::move(item));
+        }
+        root["meshes"] = std::move(meshesJson);
+    }
     root["materials"] = std::move(materialsJson);
     root["objects"] = std::move(objectsJson);
     root["lights"] = std::move(lightsJson);
 
-    return core::Result<std::string>::ok(root.dump(2));
+    return core::Result<std::string>::ok(dumpJsonSafe(root, 2));
 }
 
 // -----------------------------------------------------------------------------
@@ -1071,6 +1516,18 @@ prepareEnvironmentEntry(const scene::Scene& scene) {
     return core::Result<uint64_t>::ok(static_cast<uint64_t>(raw));
 }
 
+[[nodiscard]] core::Result<uint64_t> parseEntityId(const Json& value, std::string_view context) {
+    auto res = parseUInt64(value, context);
+    if (!res) {
+        return res;
+    }
+    if (res.value() == std::numeric_limits<uint64_t>::max()) {
+        return core::Result<uint64_t>::err(std::string(context) +
+                                           ": entity id UINT64_MAX is reserved and cannot be used");
+    }
+    return res;
+}
+
 [[nodiscard]] core::Result<bool> parseBool(const Json& value, std::string_view context) {
     if (!value.is_boolean()) {
         return core::Result<bool>::err(std::string(context) + ": expected a boolean");
@@ -1082,11 +1539,25 @@ prepareEnvironmentEntry(const scene::Scene& scene) {
     if (!value.is_string()) {
         return core::Result<std::string>::err(std::string(context) + ": expected a string");
     }
-    return core::Result<std::string>::ok(value.get<std::string>());
+    return core::Result<std::string>::ok(sanitizeUtf8(value.get<std::string>()));
 }
 
 [[nodiscard]] core::Result<void> readOptionalFloat(const Json& obj, const char* key, float& out,
                                                    std::string_view parent) {
+    if (!obj.contains(key)) {
+        return core::Result<void>::ok();
+    }
+    auto res = parseFiniteFloat(obj.at(key), joinContext(parent, key));
+    if (!res) {
+        return core::Result<void>::err(res.error());
+    }
+    out = res.value();
+    return core::Result<void>::ok();
+}
+
+[[nodiscard]] core::Result<void> readOptionalOptFloat(const Json& obj, const char* key,
+                                                      std::optional<float>& out,
+                                                      std::string_view parent) {
     if (!obj.contains(key)) {
         return core::Result<void>::ok();
     }
@@ -1108,6 +1579,34 @@ prepareEnvironmentEntry(const scene::Scene& scene) {
         return core::Result<void>::err(res.error());
     }
     out = res.value();
+    return core::Result<void>::ok();
+}
+
+[[nodiscard]] core::Result<void> readOptionalOptVec3(const Json& obj, const char* key,
+                                                     std::optional<glm::vec3>& out,
+                                                     std::string_view parent) {
+    if (!obj.contains(key)) {
+        return core::Result<void>::ok();
+    }
+    auto res = parseVec3(obj.at(key), joinContext(parent, key));
+    if (!res) {
+        return core::Result<void>::err(res.error());
+    }
+    out = res.value();
+    return core::Result<void>::ok();
+}
+
+[[nodiscard]] core::Result<void> readOptionalOptTexId(const Json& obj, const char* key,
+                                                      std::optional<core::TextureId>& out,
+                                                      std::string_view parent) {
+    if (!obj.contains(key)) {
+        return core::Result<void>::ok();
+    }
+    auto res = parseEntityId(obj.at(key), joinContext(parent, key));
+    if (!res) {
+        return core::Result<void>::err(res.error());
+    }
+    out = core::TextureId{res.value()};
     return core::Result<void>::ok();
 }
 
@@ -1200,7 +1699,9 @@ prepareEnvironmentEntry(const scene::Scene& scene) {
 struct ParsedStudioRenderSettings {
     scene::RenderSettings settings{};
     std::string environmentFile;
+    std::string environmentRawFile;
     std::string environmentName;
+    core::TextureId environmentTextureId{};
 };
 
 [[nodiscard]] core::Result<ParsedStudioRenderSettings> parseStudioRenderSettings(const Json& obj) {
@@ -1283,8 +1784,20 @@ struct ParsedStudioRenderSettings {
     if (auto res = readOptionalString(obj, "environmentFile", parsed.environmentFile, kCtx); !res) {
         return core::Result<ParsedStudioRenderSettings>::err(res.error());
     }
+    if (auto res = readOptionalString(obj, "environmentRawFile", parsed.environmentRawFile, kCtx);
+        !res) {
+        return core::Result<ParsedStudioRenderSettings>::err(res.error());
+    }
     if (auto res = readOptionalString(obj, "environmentName", parsed.environmentName, kCtx); !res) {
         return core::Result<ParsedStudioRenderSettings>::err(res.error());
+    }
+    if (obj.contains("environmentTextureId")) {
+        auto idRes =
+            parseEntityId(obj.at("environmentTextureId"), "renderSettings.environmentTextureId");
+        if (!idRes) {
+            return core::Result<ParsedStudioRenderSettings>::err(idRes.error());
+        }
+        parsed.environmentTextureId = core::TextureId{idRes.value()};
     }
     if (auto res = readOptionalFloat(obj, "environmentIntensity", s.environmentIntensity, kCtx);
         !res) {
@@ -1324,6 +1837,7 @@ struct ParsedStudioRenderSettings {
     if (auto res = readOptionalUInt32(obj, "threadCount", s.threadCount, kCtx); !res) {
         return core::Result<ParsedStudioRenderSettings>::err(res.error());
     }
+    s.threadCount = std::min(s.threadCount, kMaxThreadCount);
     if (auto res = readOptionalUInt32(obj, "pathTracerBounces", s.pathTracerBounces, kCtx); !res) {
         return core::Result<ParsedStudioRenderSettings>::err(res.error());
     }
@@ -1421,12 +1935,45 @@ struct ParsedStudioCamera {
     return core::Result<ParsedStudioCamera>::ok(std::move(parsed));
 }
 
+struct TextureCatalogOverride {
+    core::TextureId id{};
+    std::string name;
+    scene::TextureColorSpace colorSpace = scene::TextureColorSpace::Srgb;
+    std::optional<uint32_t> gltfImageIndex;
+    std::string archiveFile;
+    std::string rawFile;
+};
+
+struct UnreferencedMeshOverride {
+    core::MeshId id{};
+    uint32_t gltfMeshIndex = 0u;
+};
+
 struct MaterialOverride {
     uint32_t gltfMaterialIndex = 0u;
     core::MaterialId id{};
     glm::vec3 specular{1.0f, 1.0f, 1.0f};
     float shininess = 32.0f;
     float reflectivity = 0.0f;
+
+    std::optional<glm::vec3> albedo;
+    std::optional<float> transmission;
+    std::optional<float> ior;
+    std::optional<glm::vec3> emission;
+    std::optional<float> emissiveStrength;
+    std::optional<float> metallic;
+    std::optional<float> roughness;
+    std::optional<float> anisotropy;
+    std::optional<float> anisotropyRotationDeg;
+    std::optional<float> clearcoat;
+    std::optional<float> clearcoatRoughness;
+    std::optional<glm::vec3> volumeAttenuationColor;
+    std::optional<float> volumeAttenuationDistance;
+    std::optional<float> normalStrength;
+    std::optional<core::TextureId> albedoTextureId;
+    std::optional<core::TextureId> normalTextureId;
+    std::optional<core::TextureId> metallicRoughnessTextureId;
+    std::optional<core::TextureId> emissiveTextureId;
 };
 
 struct ObjectOverride {
@@ -1437,12 +1984,16 @@ struct ObjectOverride {
     core::MaterialId materialId{};
     std::string groupName;
     bool visible = true;
+    bool hasMeshGeometry = true;
+    std::optional<core::Transform> transform;
 };
 
 struct LightOverride {
     uint32_t gltfLightIndex = 0u;
     core::LightId id{};
     scene::LightType type = scene::LightType::Point;
+    std::optional<glm::vec3> color;
+    std::optional<float> intensity;
     float radius = 0.0f;
     float angularRadiusDeg = 0.0f;
     float width = 2.0f;
@@ -1451,6 +2002,100 @@ struct LightOverride {
     bool enabled = true;
     core::Transform transform{};
 };
+
+[[nodiscard]] core::Result<TextureCatalogOverride> parseTextureCatalogOverride(const Json& obj,
+                                                                               size_t index) {
+    const std::string ctx = indexedContext("textures", index);
+    if (!obj.is_object()) {
+        return core::Result<TextureCatalogOverride>::err(ctx + ": expected a JSON object");
+    }
+    if (!obj.contains("id")) {
+        return core::Result<TextureCatalogOverride>::err(joinContext(ctx, "id") +
+                                                         ": missing required field");
+    }
+    if (!obj.contains("colorSpace")) {
+        return core::Result<TextureCatalogOverride>::err(joinContext(ctx, "colorSpace") +
+                                                         ": missing required field");
+    }
+
+    TextureCatalogOverride ov{};
+    auto idRes = parseEntityId(obj.at("id"), joinContext(ctx, "id"));
+    if (!idRes) {
+        return core::Result<TextureCatalogOverride>::err(idRes.error());
+    }
+    if (idRes.value() == 0u) {
+        return core::Result<TextureCatalogOverride>::err(joinContext(ctx, "id") +
+                                                         ": texture id must be non-zero");
+    }
+    ov.id = core::TextureId{idRes.value()};
+
+    if (auto res = readOptionalString(obj, "name", ov.name, ctx); !res) {
+        return core::Result<TextureCatalogOverride>::err(res.error());
+    }
+
+    auto csStrRes = parseString(obj.at("colorSpace"), joinContext(ctx, "colorSpace"));
+    if (!csStrRes) {
+        return core::Result<TextureCatalogOverride>::err(csStrRes.error());
+    }
+    auto csRes = textureColorSpaceFromString(csStrRes.value(), joinContext(ctx, "colorSpace"));
+    if (!csRes) {
+        return core::Result<TextureCatalogOverride>::err(csRes.error());
+    }
+    ov.colorSpace = csRes.value();
+
+    if (obj.contains("gltfImageIndex")) {
+        auto imgIdxRes = parseUInt32(obj.at("gltfImageIndex"), joinContext(ctx, "gltfImageIndex"));
+        if (!imgIdxRes) {
+            return core::Result<TextureCatalogOverride>::err(imgIdxRes.error());
+        }
+        ov.gltfImageIndex = imgIdxRes.value();
+    }
+    if (auto res = readOptionalString(obj, "archiveFile", ov.archiveFile, ctx); !res) {
+        return core::Result<TextureCatalogOverride>::err(res.error());
+    }
+    if (auto res = readOptionalString(obj, "rawFile", ov.rawFile, ctx); !res) {
+        return core::Result<TextureCatalogOverride>::err(res.error());
+    }
+    if (!ov.gltfImageIndex.has_value() && ov.archiveFile.empty() && ov.rawFile.empty()) {
+        return core::Result<TextureCatalogOverride>::err(
+            ctx + ": texture entry must specify gltfImageIndex, archiveFile, or rawFile");
+    }
+    return core::Result<TextureCatalogOverride>::ok(std::move(ov));
+}
+
+[[nodiscard]] core::Result<UnreferencedMeshOverride> parseUnreferencedMeshOverride(const Json& obj,
+                                                                                   size_t index) {
+    const std::string ctx = indexedContext("meshes", index);
+    if (!obj.is_object()) {
+        return core::Result<UnreferencedMeshOverride>::err(ctx + ": expected a JSON object");
+    }
+    if (!obj.contains("id")) {
+        return core::Result<UnreferencedMeshOverride>::err(joinContext(ctx, "id") +
+                                                           ": missing required field");
+    }
+    if (!obj.contains("gltfMeshIndex")) {
+        return core::Result<UnreferencedMeshOverride>::err(joinContext(ctx, "gltfMeshIndex") +
+                                                           ": missing required field");
+    }
+
+    UnreferencedMeshOverride ov{};
+    auto idRes = parseEntityId(obj.at("id"), joinContext(ctx, "id"));
+    if (!idRes) {
+        return core::Result<UnreferencedMeshOverride>::err(idRes.error());
+    }
+    if (idRes.value() == 0u) {
+        return core::Result<UnreferencedMeshOverride>::err(joinContext(ctx, "id") +
+                                                           ": mesh id must be non-zero");
+    }
+    ov.id = core::MeshId{idRes.value()};
+
+    auto meshIdxRes = parseUInt32(obj.at("gltfMeshIndex"), joinContext(ctx, "gltfMeshIndex"));
+    if (!meshIdxRes) {
+        return core::Result<UnreferencedMeshOverride>::err(meshIdxRes.error());
+    }
+    ov.gltfMeshIndex = meshIdxRes.value();
+    return core::Result<UnreferencedMeshOverride>::ok(ov);
+}
 
 [[nodiscard]] core::Result<MaterialOverride> parseMaterialOverride(const Json& obj, size_t index) {
     const std::string ctx = indexedContext("materials", index);
@@ -1471,7 +2116,7 @@ struct LightOverride {
     ov.gltfMaterialIndex = gltfIdxRes.value();
 
     if (obj.contains("id")) {
-        auto idRes = parseUInt64(obj.at("id"), joinContext(ctx, "id"));
+        auto idRes = parseEntityId(obj.at("id"), joinContext(ctx, "id"));
         if (!idRes) {
             return core::Result<MaterialOverride>::err(idRes.error());
         }
@@ -1484,6 +2129,70 @@ struct LightOverride {
         return core::Result<MaterialOverride>::err(res.error());
     }
     if (auto res = readOptionalFloat(obj, "reflectivity", ov.reflectivity, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptVec3(obj, "albedo", ov.albedo, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptFloat(obj, "transmission", ov.transmission, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptFloat(obj, "ior", ov.ior, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptVec3(obj, "emission", ov.emission, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptFloat(obj, "emissiveStrength", ov.emissiveStrength, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptFloat(obj, "metallic", ov.metallic, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptFloat(obj, "roughness", ov.roughness, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptFloat(obj, "anisotropy", ov.anisotropy, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res =
+            readOptionalOptFloat(obj, "anisotropyRotationDeg", ov.anisotropyRotationDeg, ctx);
+        !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptFloat(obj, "clearcoat", ov.clearcoat, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptFloat(obj, "clearcoatRoughness", ov.clearcoatRoughness, ctx);
+        !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res =
+            readOptionalOptVec3(obj, "volumeAttenuationColor", ov.volumeAttenuationColor, ctx);
+        !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptFloat(obj, "volumeAttenuationDistance",
+                                        ov.volumeAttenuationDistance, ctx);
+        !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptFloat(obj, "normalStrength", ov.normalStrength, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptTexId(obj, "albedoTextureId", ov.albedoTextureId, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptTexId(obj, "normalTextureId", ov.normalTextureId, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptTexId(obj, "metallicRoughnessTextureId",
+                                        ov.metallicRoughnessTextureId, ctx);
+        !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptTexId(obj, "emissiveTextureId", ov.emissiveTextureId, ctx);
+        !res) {
         return core::Result<MaterialOverride>::err(res.error());
     }
     return core::Result<MaterialOverride>::ok(ov);
@@ -1511,7 +2220,7 @@ struct LightOverride {
     ov.gltfNodeIndex = nodeIdxRes.value();
 
     if (obj.contains("id")) {
-        auto idRes = parseUInt64(obj.at("id"), joinContext(ctx, "id"));
+        auto idRes = parseEntityId(obj.at("id"), joinContext(ctx, "id"));
         if (!idRes) {
             return core::Result<ObjectOverride>::err(idRes.error());
         }
@@ -1529,14 +2238,14 @@ struct LightOverride {
     ov.primitive = primRes.value();
 
     if (obj.contains("meshId")) {
-        auto meshIdRes = parseUInt64(obj.at("meshId"), joinContext(ctx, "meshId"));
+        auto meshIdRes = parseEntityId(obj.at("meshId"), joinContext(ctx, "meshId"));
         if (!meshIdRes) {
             return core::Result<ObjectOverride>::err(meshIdRes.error());
         }
         ov.meshId = core::MeshId{meshIdRes.value()};
     }
     if (obj.contains("materialId")) {
-        auto matIdRes = parseUInt64(obj.at("materialId"), joinContext(ctx, "materialId"));
+        auto matIdRes = parseEntityId(obj.at("materialId"), joinContext(ctx, "materialId"));
         if (!matIdRes) {
             return core::Result<ObjectOverride>::err(matIdRes.error());
         }
@@ -1547,6 +2256,16 @@ struct LightOverride {
     }
     if (auto res = readOptionalBool(obj, "visible", ov.visible, ctx); !res) {
         return core::Result<ObjectOverride>::err(res.error());
+    }
+    if (auto res = readOptionalBool(obj, "hasMeshGeometry", ov.hasMeshGeometry, ctx); !res) {
+        return core::Result<ObjectOverride>::err(res.error());
+    }
+    if (obj.contains("transform")) {
+        auto tRes = parseTransform(obj.at("transform"), joinContext(ctx, "transform"));
+        if (!tRes) {
+            return core::Result<ObjectOverride>::err(tRes.error());
+        }
+        ov.transform = tRes.value();
     }
     return core::Result<ObjectOverride>::ok(std::move(ov));
 }
@@ -1573,7 +2292,7 @@ struct LightOverride {
     ov.gltfLightIndex = lightIdxRes.value();
 
     if (obj.contains("id")) {
-        auto idRes = parseUInt64(obj.at("id"), joinContext(ctx, "id"));
+        auto idRes = parseEntityId(obj.at("id"), joinContext(ctx, "id"));
         if (!idRes) {
             return core::Result<LightOverride>::err(idRes.error());
         }
@@ -1590,6 +2309,12 @@ struct LightOverride {
     }
     ov.type = typeRes.value();
 
+    if (auto res = readOptionalOptVec3(obj, "color", ov.color, ctx); !res) {
+        return core::Result<LightOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptFloat(obj, "intensity", ov.intensity, ctx); !res) {
+        return core::Result<LightOverride>::err(res.error());
+    }
     if (auto res = readOptionalFloat(obj, "radius", ov.radius, ctx); !res) {
         return core::Result<LightOverride>::err(res.error());
     }
@@ -1631,6 +2356,10 @@ template <typename Entity, typename IdType>
         if (!entity.id.valid()) {
             continue;
         }
+        if (entity.id.value == std::numeric_limits<uint64_t>::max()) {
+            return core::Result<void>::err("studio.json: " + std::string(kindName) +
+                                           " id UINT64_MAX is reserved and cannot be used");
+        }
         if (!seenIds.insert(entity.id.value).second) {
             return core::Result<void>::err("studio.json: duplicate " + std::string(kindName) +
                                            " id " + std::to_string(entity.id.value));
@@ -1642,7 +2371,7 @@ template <typename Entity, typename IdType>
 
     for (auto& entity : entities) {
         if (!entity.id.valid()) {
-            if (maxId == std::numeric_limits<uint64_t>::max()) {
+            if (maxId >= std::numeric_limits<uint64_t>::max() - 1u) {
                 return core::Result<void>::err("studio.json: cannot allocate new " +
                                                std::string(kindName) + " id: uint64 overflow");
             }
@@ -1728,10 +2457,11 @@ extractArchiveGltfPrimitive(const cgltf_mesh& gltfMesh, size_t primIdx,
     }
 
     scene::TriangleMesh mesh{};
-    if (gltfMesh.name != nullptr && gltfMesh.name[0] != '\0') {
-        mesh.name = gltfMesh.name;
+    const std::string decodedMeshName = decodeGltfJsonString(gltfMesh.name);
+    if (!decodedMeshName.empty()) {
+        mesh.name = decodedMeshName;
     } else if (!fallbackName.empty()) {
-        mesh.name = std::string(fallbackName);
+        mesh.name = sanitizeUtf8(fallbackName);
     } else {
         mesh.name = "Mesh";
     }
@@ -1861,6 +2591,54 @@ struct GltfImageCacheKeyHash {
 using GltfImageCache =
     std::unordered_map<GltfImageCacheKey, core::TextureId, GltfImageCacheKeyHash>;
 
+[[nodiscard]] core::Result<scene::Texture>
+decodeEmbeddedGltfImage(const cgltf_data* data, const cgltf_image* image,
+                        scene::TextureColorSpace colorSpace, std::string_view preferredName) {
+    if (image == nullptr) {
+        return core::Result<scene::Texture>::err("scene.glb: embedded image pointer is null");
+    }
+
+    std::string texName;
+    if (!preferredName.empty()) {
+        texName = sanitizeUtf8(preferredName);
+    } else if (const std::string decodedImg = decodeGltfJsonString(image->name);
+               !decodedImg.empty()) {
+        texName = decodedImg;
+    } else {
+        const size_t imgIdx = static_cast<size_t>(cgltf_image_index(data, image));
+        texName = "Texture " + std::to_string(imgIdx);
+    }
+
+    if (image->buffer_view == nullptr) {
+        return core::Result<scene::Texture>::err("scene.glb: embedded texture '" + texName +
+                                                 "' is missing a buffer_view");
+    }
+
+    const uint8_t* ptr = cgltf_buffer_view_data(image->buffer_view);
+    const size_t byteLen = static_cast<size_t>(image->buffer_view->size);
+    const bool boundsOk = ptr != nullptr && byteLen > 0u &&
+                          (image->buffer_view->data != nullptr ||
+                           (image->buffer_view->buffer != nullptr &&
+                            image->buffer_view->offset <= image->buffer_view->buffer->size &&
+                            image->buffer_view->size <=
+                                image->buffer_view->buffer->size - image->buffer_view->offset));
+    if (!boundsOk) {
+        return core::Result<scene::Texture>::err("scene.glb: invalid buffer_view for texture '" +
+                                                 texName + "'");
+    }
+
+    const std::span<const uint8_t> encodedSpan(ptr, byteLen);
+    auto texRes = loadTextureFromMemory(encodedSpan, colorSpace, texName);
+    if (!texRes) {
+        return core::Result<scene::Texture>::err("scene.glb: failed to decode embedded texture '" +
+                                                 texName + "': " + texRes.error());
+    }
+
+    scene::Texture texture = std::move(texRes).value();
+    texture.sourcePath.clear();
+    return core::Result<scene::Texture>::ok(std::move(texture));
+}
+
 [[nodiscard]] core::Result<core::TextureId>
 decodeEmbeddedGltfTexture(const cgltf_data* data, const cgltf_texture* gltfTex,
                           scene::TextureColorSpace colorSpace, scene::Scene& scene,
@@ -1875,54 +2653,13 @@ decodeEmbeddedGltfTexture(const cgltf_data* data, const cgltf_texture* gltfTex,
         return core::Result<core::TextureId>::ok(it->second);
     }
 
-    std::string texName;
-    if (gltfTex->name != nullptr && gltfTex->name[0] != '\0') {
-        texName = gltfTex->name;
-    } else if (image->name != nullptr && image->name[0] != '\0') {
-        texName = image->name;
-    } else {
-        const size_t imgIdx = static_cast<size_t>(cgltf_image_index(data, image));
-        texName = "Texture " + std::to_string(imgIdx);
-    }
-
-    if (image->buffer_view == nullptr) {
-        return core::Result<core::TextureId>::err("scene.glb: embedded texture '" + texName +
-                                                  "' is missing a buffer_view");
-    }
-
-    const uint8_t* ptr = cgltf_buffer_view_data(image->buffer_view);
-    const size_t byteLen = static_cast<size_t>(image->buffer_view->size);
-    const bool boundsOk = ptr != nullptr && byteLen > 0u &&
-                          (image->buffer_view->data != nullptr ||
-                           (image->buffer_view->buffer != nullptr &&
-                            image->buffer_view->offset <= image->buffer_view->buffer->size &&
-                            image->buffer_view->size <=
-                                image->buffer_view->buffer->size - image->buffer_view->offset));
-    if (!boundsOk) {
-        return core::Result<core::TextureId>::err("scene.glb: invalid buffer_view for texture '" +
-                                                  texName + "'");
-    }
-
-    const std::span<const uint8_t> encodedSpan(ptr, byteLen);
-    auto texRes = loadTextureFromMemory(encodedSpan, colorSpace, texName);
+    const std::string preferredName = decodeGltfJsonString(gltfTex->name);
+    auto texRes = decodeEmbeddedGltfImage(data, image, colorSpace, preferredName);
     if (!texRes) {
-        return core::Result<core::TextureId>::err("scene.glb: failed to decode embedded texture '" +
-                                                  texName + "': " + texRes.error());
+        return core::Result<core::TextureId>::err(texRes.error());
     }
 
-    scene::Texture texture = std::move(texRes).value();
-    texture.sourcePath.clear();
-    if (texture.encodedBytes.empty()) {
-        const std::string_view hintMime =
-            (image->mime_type != nullptr) ? std::string_view(image->mime_type) : std::string_view{};
-        const std::string mime = detectImageMimeType(encodedSpan, hintMime);
-        if (!mime.empty()) {
-            texture.encodedBytes.assign(ptr, ptr + byteLen);
-            texture.encodedMimeType = mime;
-        }
-    }
-
-    const core::TextureId texId = scene.addTexture(std::move(texture));
+    const core::TextureId texId = scene.addTexture(std::move(texRes).value());
     imageCache.emplace(cacheKey, texId);
     return core::Result<core::TextureId>::ok(texId);
 }
@@ -1937,9 +2674,10 @@ readArchiveFileBytes(const std::filesystem::path& path) {
         return core::Result<std::vector<uint8_t>>::err("Archive file path cannot be empty");
     }
 
-    const std::string utf8Path = RecentFiles::pathToUtf8(path);
+    const std::string utf8Path = pathToUtf8Safe(path);
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) {
+    const std::filesystem::file_status st = std::filesystem::status(path, ec);
+    if (ec || !std::filesystem::exists(st)) {
         if (ec) {
             return core::Result<std::vector<uint8_t>>::err("Failed to inspect archive file '" +
                                                            utf8Path + "': " + ec.message());
@@ -1947,9 +2685,13 @@ readArchiveFileBytes(const std::filesystem::path& path) {
         return core::Result<std::vector<uint8_t>>::err("Archive file does not exist: '" + utf8Path +
                                                        "'");
     }
-    if (std::filesystem::is_directory(path, ec)) {
+    if (std::filesystem::is_directory(st)) {
         return core::Result<std::vector<uint8_t>>::err(
             "Archive path is a directory, not a file: '" + utf8Path + "'");
+    }
+    if (!std::filesystem::is_regular_file(st)) {
+        return core::Result<std::vector<uint8_t>>::err("Archive path is not a regular file: '" +
+                                                       utf8Path + "'");
     }
 
     std::ifstream in(path, std::ios::binary | std::ios::ate);
@@ -1979,118 +2721,74 @@ readArchiveFileBytes(const std::filesystem::path& path) {
     return core::Result<std::vector<uint8_t>>::ok(std::move(bytes));
 }
 
-[[nodiscard]] core::Result<std::vector<uint8_t>> extractZipEntry(mz_zip_archive& zip,
-                                                                 const char* entryName) {
+[[nodiscard]] core::Result<std::vector<uint8_t>>
+extractZipEntry(mz_zip_archive& zip, const char* entryName,
+                size_t maxEntryBytes = kMaxZipEntryBytes) {
+    if (entryName == nullptr || entryName[0] == '\0') {
+        return core::Result<std::vector<uint8_t>>::err("Archive entry name cannot be empty");
+    }
+
     mz_uint32 fileIndex = 0u;
     if (mz_zip_reader_locate_file_v2(&zip, entryName, nullptr, 0u, &fileIndex) == MZ_FALSE) {
         return core::Result<std::vector<uint8_t>>::err(
-            std::string("Archive is missing required entry '") + entryName + "'");
-    }
-    if (mz_zip_reader_is_file_a_directory(&zip, fileIndex) != MZ_FALSE) {
-        return core::Result<std::vector<uint8_t>>::err(std::string("Archive entry '") + entryName +
-                                                       "' is a directory, not a file");
+            std::string("Archive is missing required entry '") + sanitizeUtf8(entryName) + "'");
     }
 
-    size_t extractedSize = 0u;
-    MzHeapPtr heapData(mz_zip_reader_extract_to_heap(&zip, fileIndex, &extractedSize, 0u));
-    if (!heapData) {
+    // Inspect central-directory metadata BEFORE allocating or decompressing (ZIP bomb / ZIP64
+    // hardening).
+    mz_zip_archive_file_stat stat{};
+    if (mz_zip_reader_file_stat(&zip, fileIndex, &stat) == MZ_FALSE) {
         return core::Result<std::vector<uint8_t>>::err(
-            std::string("Failed to extract archive entry '") + entryName +
+            std::string("Failed to stat archive entry '") + sanitizeUtf8(entryName) +
             "': " + mzErrorMessage(zip));
     }
-    if (extractedSize == 0u) {
-        return core::Result<std::vector<uint8_t>>::err(std::string("Archive entry '") + entryName +
-                                                       "' is empty");
+
+    if (stat.m_is_directory != MZ_FALSE ||
+        mz_zip_reader_is_file_a_directory(&zip, fileIndex) != MZ_FALSE) {
+        return core::Result<std::vector<uint8_t>>::err(std::string("Archive entry '") +
+                                                       sanitizeUtf8(entryName) +
+                                                       "' is a directory, not a file");
+    }
+    if (stat.m_is_encrypted != MZ_FALSE || stat.m_is_supported == MZ_FALSE) {
+        return core::Result<std::vector<uint8_t>>::err(
+            std::string("Archive entry '") + sanitizeUtf8(entryName) +
+            "' uses unsupported encryption or compression method");
+    }
+    if (stat.m_uncomp_size == 0u) {
+        return core::Result<std::vector<uint8_t>>::err(std::string("Archive entry '") +
+                                                       sanitizeUtf8(entryName) + "' is empty");
     }
 
-    const auto* src = static_cast<const uint8_t*>(heapData.get());
-    return core::Result<std::vector<uint8_t>>::ok(std::vector<uint8_t>(src, src + extractedSize));
-}
-
-[[nodiscard]] core::Result<void> writeBytesAtomically(const std::filesystem::path& path,
-                                                      const void* data, size_t size) {
-    if (path.empty()) {
-        return core::Result<void>::err("Archive file path cannot be empty");
+    const uint64_t effectiveMax = std::min<uint64_t>(static_cast<uint64_t>(maxEntryBytes),
+                                                     static_cast<uint64_t>(kMaxZipEntryBytes));
+    if (stat.m_uncomp_size > effectiveMax ||
+        stat.m_uncomp_size > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return core::Result<std::vector<uint8_t>>::err(
+            std::string("Archive entry '") + sanitizeUtf8(entryName) +
+            "' exceeds safe size limit (" + std::to_string(stat.m_uncomp_size) + " bytes)");
     }
 
-    const std::string utf8Path = RecentFiles::pathToUtf8(path);
-    std::error_code ec;
-    if (std::filesystem::is_directory(path, ec) || !path.has_filename()) {
-        return core::Result<void>::err("Target archive path is a directory, not a file: '" +
-                                       utf8Path + "'");
+    // Reject malformed ZIP64 / stored headers before extraction.
+    if (stat.m_uncomp_size > 0u && stat.m_comp_size == 0u) {
+        return core::Result<std::vector<uint8_t>>::err(
+            std::string("Archive entry '") + sanitizeUtf8(entryName) +
+            "' has malformed ZIP header (zero compressed size for non-empty payload)");
+    }
+    if (stat.m_method == 0u && stat.m_comp_size != stat.m_uncomp_size) {
+        return core::Result<std::vector<uint8_t>>::err(
+            std::string("Archive entry '") + sanitizeUtf8(entryName) +
+            "' has malformed stored ZIP header (compressed size != uncompressed size)");
     }
 
-    // Write to a sibling temporary file in the same directory so rename stays on one volume.
-    std::filesystem::path tempPath = path;
-    tempPath += ".tmp";
-
-    {
-        errno = 0;
-        std::ofstream out(tempPath, std::ios::binary | std::ios::trunc);
-        if (!out.is_open()) {
-            const int errCode = errno;
-            const std::string osReason =
-                (errCode != 0) ? (": " + std::generic_category().message(errCode)) : std::string{};
-            return core::Result<void>::err("Failed to open temporary archive file for writing: '" +
-                                           RecentFiles::pathToUtf8(tempPath) + "'" + osReason);
-        }
-
-        out.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
-        out.flush();
-        const bool writeOk = static_cast<bool>(out);
-        out.close();
-
-        if (!writeOk || out.fail()) {
-            std::error_code removeEc;
-            std::filesystem::remove(tempPath, removeEc);
-            return core::Result<void>::err("Failed to write archive bytes to temporary file: '" +
-                                           RecentFiles::pathToUtf8(tempPath) + "'");
-        }
+    // Extract directly into a single output buffer without intermediate heap copy.
+    std::vector<uint8_t> out(static_cast<size_t>(stat.m_uncomp_size));
+    if (mz_zip_reader_extract_to_mem(&zip, fileIndex, out.data(), out.size(), 0u) == MZ_FALSE) {
+        return core::Result<std::vector<uint8_t>>::err(
+            std::string("Failed to extract archive entry '") + sanitizeUtf8(entryName) +
+            "': " + mzErrorMessage(zip));
     }
 
-    std::error_code renameEc;
-    std::filesystem::rename(tempPath, path, renameEc);
-
-#if defined(_WIN32)
-    if (renameEc) {
-        // Fallback for Windows filesystems where rename rejects an existing destination.
-        // Use a RaySplitter-specific backup suffix so unrelated user .bak files are untouched.
-        std::filesystem::path backupPath = path;
-        backupPath += ".raysplitter.bak";
-        std::error_code cleanupEc;
-        std::filesystem::remove(backupPath, cleanupEc);
-
-        std::error_code existsEc;
-        const bool targetExisted = std::filesystem::exists(path, existsEc);
-        bool movedToBackup = false;
-        if (targetExisted && !existsEc) {
-            std::error_code backupEc;
-            std::filesystem::rename(path, backupPath, backupEc);
-            if (!backupEc) {
-                movedToBackup = true;
-            }
-        }
-
-        renameEc.clear();
-        std::filesystem::rename(tempPath, path, renameEc);
-        if (!renameEc) {
-            if (movedToBackup) {
-                std::filesystem::remove(backupPath, cleanupEc);
-            }
-        } else if (movedToBackup) {
-            std::filesystem::rename(backupPath, path, cleanupEc);
-        }
-    }
-#endif
-
-    if (renameEc) {
-        std::error_code removeEc;
-        std::filesystem::remove(tempPath, removeEc);
-        return core::Result<void>::err("Failed to replace target archive file '" + utf8Path +
-                                       "': " + renameEc.message());
-    }
-
-    return core::Result<void>::ok();
+    return core::Result<std::vector<uint8_t>>::ok(std::move(out));
 }
 
 } // namespace
@@ -2109,12 +2807,17 @@ core::Result<void> saveSceneArchiveToFile(const scene::Scene& scene,
         std::error_code ec;
         if (std::filesystem::is_directory(path, ec) || !path.has_filename()) {
             return core::Result<void>::err("Target archive path is a directory, not a file: '" +
-                                           RecentFiles::pathToUtf8(path) + "'");
+                                           pathToUtf8Safe(path) + "'");
         }
 
         // 1. Serialize full scene geometry, PBR materials, embedded surface textures, lights, and
-        //    camera into a standards-compliant glTF 2.0 binary payload (including hidden objects).
-        auto glbRes = serializeSceneToGlb(scene, GlbExportOptions{.skipHiddenObjects = false});
+        //    camera into a standards-compliant glTF 2.0 binary payload (including hidden objects,
+        //    disabled lights, and unreferenced meshes for lossless archive round-trip).
+        auto glbRes = serializeSceneToGlb(scene, GlbExportOptions{
+                                                     .skipHiddenObjects = false,
+                                                     .skipDisabledLights = false,
+                                                     .archiveMode = true,
+                                                 });
         if (!glbRes) {
             return core::Result<void>::err("Failed to serialize scene.glb for archive: " +
                                            glbRes.error());
@@ -2124,29 +2827,37 @@ core::Result<void> saveSceneArchiveToFile(const scene::Scene& scene,
             return core::Result<void>::err("Failed to serialize scene.glb: empty GLB output");
         }
 
-        // 2. Prepare optional environment map payload (original bytes, RGBE .hdr, or PNG).
+        // 2. Prepare optional environment map payload (original bytes, RGBE .hdr + lossless
+        //    .rsf32 for procedural HDR, or PNG) and full texture catalog (including HDR surface
+        //    maps and unreferenced textures).
         auto envRes = prepareEnvironmentEntry(scene);
         if (!envRes) {
             return core::Result<void>::err(envRes.error());
         }
         const std::optional<PreparedEnvironmentEntry>& envEntry = envRes.value();
 
-        const std::string_view envFile =
-            envEntry.has_value() ? std::string_view(envEntry->archiveFile) : std::string_view{};
-        const std::string_view envName =
-            envEntry.has_value() ? std::string_view(envEntry->displayName) : std::string_view{};
+        auto texAssetsRes = prepareTextureAssets(scene, glb, envEntry);
+        if (!texAssetsRes) {
+            return core::Result<void>::err(texAssetsRes.error());
+        }
+        const PreparedTextureAssets& texAssets = texAssetsRes.value();
 
         // 3. Build compact versioned studio.json companion metadata.
-        auto studioJsonRes = buildStudioJson(scene, glb, envFile, envName);
+        auto studioJsonRes = buildStudioJson(scene, glb, envEntry, texAssets);
         if (!studioJsonRes) {
             return core::Result<void>::err(studioJsonRes.error());
         }
         const std::string& studioJson = studioJsonRes.value();
 
         // 4. Assemble the ZIP archive completely in memory (100% UTF-8 path safe on all OSes).
-        const size_t estimatedSize = glb.glbBytes.size() +
-                                     (envEntry.has_value() ? envEntry->bytes.size() : 0u) +
-                                     studioJson.size() + 4096u;
+        size_t estimatedSize = glb.glbBytes.size() + studioJson.size() + 4096u;
+        if (envEntry.has_value()) {
+            estimatedSize += envEntry->bytes.size() + envEntry->rawBytes.size();
+        }
+        for (const PreparedZipPayload& extra : texAssets.extraEntries) {
+            estimatedSize += extra.bytes.size();
+        }
+
         MzZipWriterGuard zipWriter;
         if (!zipWriter.initHeap(0u, estimatedSize)) {
             return core::Result<void>::err("Failed to initialize in-memory ZIP writer: " +
@@ -2166,6 +2877,25 @@ core::Result<void> saveSceneArchiveToFile(const scene::Scene& scene,
                                       envEntry->compressionLevel) == MZ_FALSE) {
                 return core::Result<void>::err(
                     "Failed to add '" + envEntry->archiveFile +
+                    "' to archive: " + mzErrorMessage(zipWriter.archive()));
+            }
+            if (!envEntry->rawFile.empty() && !envEntry->rawBytes.empty()) {
+                if (mz_zip_writer_add_mem(&zipWriter.archive(), envEntry->rawFile.c_str(),
+                                          envEntry->rawBytes.data(), envEntry->rawBytes.size(),
+                                          static_cast<mz_uint>(MZ_DEFAULT_LEVEL)) == MZ_FALSE) {
+                    return core::Result<void>::err(
+                        "Failed to add '" + envEntry->rawFile +
+                        "' to archive: " + mzErrorMessage(zipWriter.archive()));
+                }
+            }
+        }
+
+        for (const PreparedZipPayload& extra : texAssets.extraEntries) {
+            if (mz_zip_writer_add_mem(&zipWriter.archive(), extra.archiveFile.c_str(),
+                                      extra.bytes.data(), extra.bytes.size(),
+                                      extra.compressionLevel) == MZ_FALSE) {
+                return core::Result<void>::err(
+                    "Failed to add '" + extra.archiveFile +
                     "' to archive: " + mzErrorMessage(zipWriter.archive()));
             }
         }
@@ -2190,7 +2920,8 @@ core::Result<void> saveSceneArchiveToFile(const scene::Scene& scene,
             return core::Result<void>::err("Failed to close ZIP writer cleanly");
         }
 
-        return writeBytesAtomically(path, zipMem.get(), zipByteSize);
+        return atomicWriteFile(
+            path, std::span<const uint8_t>{static_cast<const uint8_t*>(zipMem.get()), zipByteSize});
     } catch (const std::exception& ex) {
         return core::Result<void>::err(std::string("Failed to save scene archive: ") + ex.what());
     } catch (...) {
@@ -2210,16 +2941,17 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
         MzZipReaderGuard zipReader;
         if (!zipReader.initMem(archiveBytes.data(), archiveBytes.size())) {
             return core::Result<scene::Scene>::err("Failed to open RaySplitter archive '" +
-                                                   RecentFiles::pathToUtf8(path) +
+                                                   pathToUtf8Safe(path) +
                                                    "': " + mzErrorMessage(zipReader.archive()));
         }
 
-        // 2. Extract mandatory studio.json and scene.glb entries.
-        auto studioBytesRes = extractZipEntry(zipReader.archive(), kStudioJsonEntryName);
+        // 2. Extract mandatory studio.json and scene.glb entries (with size/ZIP64 pre-checks).
+        auto studioBytesRes =
+            extractZipEntry(zipReader.archive(), kStudioJsonEntryName, kMaxJsonFileBytes);
         if (!studioBytesRes) {
             return core::Result<scene::Scene>::err(studioBytesRes.error());
         }
-        auto glbBytesRes = extractZipEntry(zipReader.archive(), kGlbEntryName);
+        auto glbBytesRes = extractZipEntry(zipReader.archive(), kGlbEntryName, kMaxZipEntryBytes);
         if (!glbBytesRes) {
             return core::Result<scene::Scene>::err(glbBytesRes.error());
         }
@@ -2254,6 +2986,52 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
             studioCamera = std::move(camRes).value();
         }
 
+        std::vector<TextureCatalogOverride> textureCatalogOverrides;
+        if (root.contains("textures")) {
+            const Json& texArray = root.at("textures");
+            if (!texArray.is_array()) {
+                return core::Result<scene::Scene>::err(
+                    "studio.json: field 'textures' must be a JSON array");
+            }
+            textureCatalogOverrides.reserve(texArray.size());
+            std::unordered_set<uint64_t> seenTexIds;
+            seenTexIds.reserve(texArray.size());
+            for (size_t i = 0; i < texArray.size(); ++i) {
+                auto ovRes = parseTextureCatalogOverride(texArray.at(i), i);
+                if (!ovRes) {
+                    return core::Result<scene::Scene>::err(ovRes.error());
+                }
+                if (!seenTexIds.insert(ovRes.value().id.value).second) {
+                    return core::Result<scene::Scene>::err("studio.json: duplicate texture id " +
+                                                           std::to_string(ovRes.value().id.value));
+                }
+                textureCatalogOverrides.push_back(std::move(ovRes).value());
+            }
+        }
+
+        std::vector<UnreferencedMeshOverride> unreferencedMeshOverrides;
+        if (root.contains("meshes")) {
+            const Json& meshArray = root.at("meshes");
+            if (!meshArray.is_array()) {
+                return core::Result<scene::Scene>::err(
+                    "studio.json: field 'meshes' must be a JSON array");
+            }
+            unreferencedMeshOverrides.reserve(meshArray.size());
+            std::unordered_set<uint64_t> seenMeshIds;
+            seenMeshIds.reserve(meshArray.size());
+            for (size_t i = 0; i < meshArray.size(); ++i) {
+                auto ovRes = parseUnreferencedMeshOverride(meshArray.at(i), i);
+                if (!ovRes) {
+                    return core::Result<scene::Scene>::err(ovRes.error());
+                }
+                if (!seenMeshIds.insert(ovRes.value().id.value).second) {
+                    return core::Result<scene::Scene>::err("studio.json: duplicate mesh id " +
+                                                           std::to_string(ovRes.value().id.value));
+                }
+                unreferencedMeshOverrides.push_back(ovRes.value());
+            }
+        }
+
         std::unordered_map<uint32_t, MaterialOverride> materialOverrides;
         if (root.contains("materials")) {
             const Json& matArray = root.at("materials");
@@ -2276,41 +3054,39 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
             }
         }
 
+        if (!root.contains("objects") || !root.at("objects").is_array()) {
+            return core::Result<scene::Scene>::err(
+                "studio.json: missing required array field 'objects'");
+        }
+        const Json& objArray = root.at("objects");
         std::vector<ObjectOverride> objectOverrides;
-        if (root.contains("objects")) {
-            const Json& objArray = root.at("objects");
-            if (!objArray.is_array()) {
-                return core::Result<scene::Scene>::err(
-                    "studio.json: field 'objects' must be a JSON array");
+        objectOverrides.reserve(objArray.size());
+        for (size_t i = 0; i < objArray.size(); ++i) {
+            auto ovRes = parseObjectOverride(objArray.at(i), i);
+            if (!ovRes) {
+                return core::Result<scene::Scene>::err(ovRes.error());
             }
-            objectOverrides.reserve(objArray.size());
-            for (size_t i = 0; i < objArray.size(); ++i) {
-                auto ovRes = parseObjectOverride(objArray.at(i), i);
-                if (!ovRes) {
-                    return core::Result<scene::Scene>::err(ovRes.error());
-                }
-                objectOverrides.push_back(std::move(ovRes).value());
-            }
+            objectOverrides.push_back(std::move(ovRes).value());
         }
 
+        if (!root.contains("lights") || !root.at("lights").is_array()) {
+            return core::Result<scene::Scene>::err(
+                "studio.json: missing required array field 'lights'");
+        }
+        const Json& lightArray = root.at("lights");
         std::vector<LightOverride> lightOverrides;
-        if (root.contains("lights")) {
-            const Json& lightArray = root.at("lights");
-            if (!lightArray.is_array()) {
-                return core::Result<scene::Scene>::err(
-                    "studio.json: field 'lights' must be a JSON array");
+        lightOverrides.reserve(lightArray.size());
+        for (size_t i = 0; i < lightArray.size(); ++i) {
+            auto ovRes = parseLightOverride(lightArray.at(i), i);
+            if (!ovRes) {
+                return core::Result<scene::Scene>::err(ovRes.error());
             }
-            lightOverrides.reserve(lightArray.size());
-            for (size_t i = 0; i < lightArray.size(); ++i) {
-                auto ovRes = parseLightOverride(lightArray.at(i), i);
-                if (!ovRes) {
-                    return core::Result<scene::Scene>::err(ovRes.error());
-                }
-                lightOverrides.push_back(std::move(ovRes).value());
-            }
+            lightOverrides.push_back(std::move(ovRes).value());
         }
 
         // 4. Parse and validate scene.glb completely in memory via cgltf.
+        //    CRITICAL: run overflow-safe bounds pre-validation BEFORE buffer loading and
+        //    cgltf_validate() to block sparse/bufferView integer-wraparound OOB reads.
         cgltf_options gltfOptions{};
         cgltf_data* rawGltfData = nullptr;
         const cgltf_result parseRes =
@@ -2320,6 +3096,11 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
                                                    std::string(cgltfResultToString(parseRes)));
         }
         CgltfDataPtr gltfData(rawGltfData);
+
+        if (auto boundsRes = validateGltfDataBounds(gltfData.get()); !boundsRes) {
+            return core::Result<scene::Scene>::err("Invalid scene.glb bounds: " +
+                                                   boundsRes.error());
+        }
 
         const cgltf_result bufRes = cgltf_load_buffers(&gltfOptions, gltfData.get(), nullptr);
         if (bufRes != cgltf_result_success) {
@@ -2350,53 +3131,148 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
         scene.materials().clear();
         scene.lights().clear();
 
-        // 5a. Reconstruct materials & embedded surface textures (deduplicated per
-        // image+colorSpace).
+        // 5a-0. Reconstruct texture catalog from studio.json when present (preserves exact
+        // TextureIds across shared slots, HDR surface maps, lossless .rsf32 HDRIs, and
+        // unreferenced textures without duplicating shared assets).
+        std::unordered_set<core::TextureId> loadedCatalogTextureIds;
+        loadedCatalogTextureIds.reserve(textureCatalogOverrides.size());
+        for (const TextureCatalogOverride& ov : textureCatalogOverrides) {
+            scene::Texture tex{};
+            if (!ov.rawFile.empty()) {
+                if (ov.rawFile.find('\0') != std::string::npos) {
+                    return core::Result<scene::Scene>::err(
+                        "studio.json: texture rawFile contains NUL byte");
+                }
+                auto rawBytesRes =
+                    extractZipEntry(zipReader.archive(), ov.rawFile.c_str(), kMaxZipEntryBytes);
+                if (!rawBytesRes) {
+                    return core::Result<scene::Scene>::err(rawBytesRes.error());
+                }
+                auto decRes = decodeRsf32Texture(rawBytesRes.value(), ov.name);
+                if (!decRes) {
+                    return core::Result<scene::Scene>::err(
+                        "Failed to decode raw float32 texture '" + ov.rawFile +
+                        "': " + decRes.error());
+                }
+                tex = std::move(decRes).value();
+            } else if (!ov.archiveFile.empty()) {
+                if (ov.archiveFile.find('\0') != std::string::npos) {
+                    return core::Result<scene::Scene>::err(
+                        "studio.json: texture archiveFile contains NUL byte");
+                }
+                auto fileBytesRes =
+                    extractZipEntry(zipReader.archive(), ov.archiveFile.c_str(), kMaxZipEntryBytes);
+                if (!fileBytesRes) {
+                    return core::Result<scene::Scene>::err(fileBytesRes.error());
+                }
+                const std::string displayName = !ov.name.empty() ? ov.name : ov.archiveFile;
+                auto decRes =
+                    loadTextureFromMemory(fileBytesRes.value(), ov.colorSpace, displayName);
+                if (!decRes) {
+                    return core::Result<scene::Scene>::err("Failed to decode embedded texture '" +
+                                                           ov.archiveFile + "': " + decRes.error());
+                }
+                tex = std::move(decRes).value();
+            } else if (ov.gltfImageIndex.has_value()) {
+                if (static_cast<size_t>(*ov.gltfImageIndex) >= gltfData->images_count) {
+                    return core::Result<scene::Scene>::err(
+                        "studio.json: texture gltfImageIndex " +
+                        std::to_string(*ov.gltfImageIndex) + " out of range (scene.glb has " +
+                        std::to_string(gltfData->images_count) + " images)");
+                }
+                auto decRes = decodeEmbeddedGltfImage(
+                    gltfData.get(), &gltfData->images[*ov.gltfImageIndex], ov.colorSpace, ov.name);
+                if (!decRes) {
+                    return core::Result<scene::Scene>::err(decRes.error());
+                }
+                tex = std::move(decRes).value();
+            }
+
+            tex.id = ov.id;
+            tex.sourcePath.clear();
+            scene.addTextureWithId(std::make_shared<const scene::Texture>(std::move(tex)));
+            loadedCatalogTextureIds.insert(ov.id);
+        }
+        if (!loadedCatalogTextureIds.empty()) {
+            scene.syncIdCounters();
+        }
+
+        // 5a. Reconstruct materials & fallback embedded surface textures (deduplicated per
+        // image+colorSpace for older v1 archives without a texture catalog).
         GltfImageCache imageCache;
         std::vector<scene::Material> parsedMaterials;
         parsedMaterials.reserve(static_cast<size_t>(gltfData->materials_count));
 
+        auto resolveMaterialTextureSlot =
+            [&](const std::optional<core::TextureId>& explicitSlot, const cgltf_texture* gltfTex,
+                scene::TextureColorSpace fallbackCs, core::TextureId& outSlot,
+                std::string_view slotName) -> core::Result<void> {
+            if (explicitSlot.has_value()) {
+                if (!explicitSlot->valid()) {
+                    outSlot = core::TextureId{};
+                    return core::Result<void>::ok();
+                }
+                if (scene.findTexture(*explicitSlot) == nullptr) {
+                    return core::Result<void>::err(
+                        "studio.json: material " + std::string(slotName) +
+                        " references unknown texture id " + std::to_string(explicitSlot->value));
+                }
+                outSlot = *explicitSlot;
+                return core::Result<void>::ok();
+            }
+            if (gltfTex != nullptr) {
+                auto texRes = decodeEmbeddedGltfTexture(gltfData.get(), gltfTex, fallbackCs, scene,
+                                                        imageCache);
+                if (!texRes) {
+                    return core::Result<void>::err(texRes.error());
+                }
+                outSlot = texRes.value();
+            }
+            return core::Result<void>::ok();
+        };
+
         for (size_t matIdx = 0; matIdx < gltfData->materials_count; ++matIdx) {
             const cgltf_material& gltfMat = gltfData->materials[matIdx];
-            scene::Material mat{};
-            mat.name = (gltfMat.name != nullptr && gltfMat.name[0] != '\0')
-                           ? std::string(gltfMat.name)
-                           : ("Material " + std::to_string(matIdx));
+            const auto ovIt = materialOverrides.find(static_cast<uint32_t>(matIdx));
+            const MaterialOverride* ov =
+                (ovIt != materialOverrides.end()) ? &ovIt->second : nullptr;
 
+            scene::Material mat{};
+            const std::string decodedMatName = decodeGltfJsonString(gltfMat.name);
+            mat.name =
+                !decodedMatName.empty() ? decodedMatName : ("Material " + std::to_string(matIdx));
+
+            const cgltf_texture* gltfBaseColorTex = nullptr;
+            const cgltf_texture* gltfMrTex = nullptr;
             if (gltfMat.has_pbr_metallic_roughness != 0) {
                 const cgltf_pbr_metallic_roughness& pbr = gltfMat.pbr_metallic_roughness;
                 mat.albedo = clampFiniteVec3(pbr.base_color_factor, 0.0f, 1.0f, glm::vec3{1.0f});
                 mat.metallic = clampFinite(pbr.metallic_factor, 0.0f, 1.0f, 0.0f);
                 mat.roughness = clampFinite(pbr.roughness_factor, 0.0f, 1.0f, 0.5f);
-
-                if (pbr.base_color_texture.texture != nullptr) {
-                    auto texRes = decodeEmbeddedGltfTexture(
-                        gltfData.get(), pbr.base_color_texture.texture,
-                        scene::TextureColorSpace::Srgb, scene, imageCache);
-                    if (!texRes) {
-                        return core::Result<scene::Scene>::err(texRes.error());
-                    }
-                    mat.albedoTextureId = texRes.value();
-                }
-                if (pbr.metallic_roughness_texture.texture != nullptr) {
-                    auto texRes = decodeEmbeddedGltfTexture(
-                        gltfData.get(), pbr.metallic_roughness_texture.texture,
-                        scene::TextureColorSpace::Linear, scene, imageCache);
-                    if (!texRes) {
-                        return core::Result<scene::Scene>::err(texRes.error());
-                    }
-                    mat.metallicRoughnessTextureId = texRes.value();
-                }
+                gltfBaseColorTex = pbr.base_color_texture.texture;
+                gltfMrTex = pbr.metallic_roughness_texture.texture;
             }
 
+            if (auto res = resolveMaterialTextureSlot(
+                    ov ? ov->albedoTextureId : std::nullopt, gltfBaseColorTex,
+                    scene::TextureColorSpace::Srgb, mat.albedoTextureId, "albedoTextureId");
+                !res) {
+                return core::Result<scene::Scene>::err(res.error());
+            }
+            if (auto res = resolveMaterialTextureSlot(
+                    ov ? ov->metallicRoughnessTextureId : std::nullopt, gltfMrTex,
+                    scene::TextureColorSpace::Linear, mat.metallicRoughnessTextureId,
+                    "metallicRoughnessTextureId");
+                !res) {
+                return core::Result<scene::Scene>::err(res.error());
+            }
+            if (auto res = resolveMaterialTextureSlot(
+                    ov ? ov->normalTextureId : std::nullopt, gltfMat.normal_texture.texture,
+                    scene::TextureColorSpace::Linear, mat.normalTextureId, "normalTextureId");
+                !res) {
+                return core::Result<scene::Scene>::err(res.error());
+            }
             if (gltfMat.normal_texture.texture != nullptr) {
-                auto texRes =
-                    decodeEmbeddedGltfTexture(gltfData.get(), gltfMat.normal_texture.texture,
-                                              scene::TextureColorSpace::Linear, scene, imageCache);
-                if (!texRes) {
-                    return core::Result<scene::Scene>::err(texRes.error());
-                }
-                mat.normalTextureId = texRes.value();
                 mat.normalStrength = clampFinite(gltfMat.normal_texture.scale, 0.0f, 4.0f, 1.0f);
             }
 
@@ -2409,14 +3285,11 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
                 mat.emissiveStrength =
                     std::max(0.0f, finiteOr(gltfMat.emissive_strength.emissive_strength, 1.0f));
             }
-            if (gltfMat.emissive_texture.texture != nullptr) {
-                auto texRes =
-                    decodeEmbeddedGltfTexture(gltfData.get(), gltfMat.emissive_texture.texture,
-                                              scene::TextureColorSpace::Srgb, scene, imageCache);
-                if (!texRes) {
-                    return core::Result<scene::Scene>::err(texRes.error());
-                }
-                mat.emissiveTextureId = texRes.value();
+            if (auto res = resolveMaterialTextureSlot(
+                    ov ? ov->emissiveTextureId : std::nullopt, gltfMat.emissive_texture.texture,
+                    scene::TextureColorSpace::Srgb, mat.emissiveTextureId, "emissiveTextureId");
+                !res) {
+                return core::Result<scene::Scene>::err(res.error());
             }
 
             if (gltfMat.has_transmission != 0) {
@@ -2454,12 +3327,53 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
                                                     : 0.0f;
             }
 
-            if (const auto ovIt = materialOverrides.find(static_cast<uint32_t>(matIdx));
-                ovIt != materialOverrides.end()) {
-                mat.id = ovIt->second.id;
-                mat.specular = ovIt->second.specular;
-                mat.shininess = ovIt->second.shininess;
-                mat.reflectivity = ovIt->second.reflectivity;
+            if (ov != nullptr) {
+                mat.id = ov->id;
+                mat.specular = ov->specular;
+                mat.shininess = ov->shininess;
+                mat.reflectivity = ov->reflectivity;
+                if (ov->albedo.has_value()) {
+                    mat.albedo = *ov->albedo;
+                }
+                if (ov->transmission.has_value()) {
+                    mat.transmission = *ov->transmission;
+                }
+                if (ov->ior.has_value()) {
+                    mat.ior = *ov->ior;
+                }
+                if (ov->emission.has_value()) {
+                    mat.emission = *ov->emission;
+                }
+                if (ov->emissiveStrength.has_value()) {
+                    mat.emissiveStrength = *ov->emissiveStrength;
+                }
+                if (ov->metallic.has_value()) {
+                    mat.metallic = *ov->metallic;
+                }
+                if (ov->roughness.has_value()) {
+                    mat.roughness = *ov->roughness;
+                }
+                if (ov->anisotropy.has_value()) {
+                    mat.anisotropy = *ov->anisotropy;
+                }
+                if (ov->anisotropyRotationDeg.has_value()) {
+                    mat.anisotropyRotationDeg = *ov->anisotropyRotationDeg;
+                }
+                if (ov->clearcoat.has_value()) {
+                    mat.clearcoat = *ov->clearcoat;
+                }
+                if (ov->clearcoatRoughness.has_value()) {
+                    mat.clearcoatRoughness = *ov->clearcoatRoughness;
+                }
+                if (ov->volumeAttenuationColor.has_value()) {
+                    mat.volumeAttenuationColor = *ov->volumeAttenuationColor;
+                }
+                if (ov->volumeAttenuationDistance.has_value()) {
+                    mat.volumeAttenuationDistance = *ov->volumeAttenuationDistance;
+                }
+                if (ov->normalStrength.has_value()) {
+                    mat.normalStrength = *ov->normalStrength;
+                }
             } else {
                 // Fallback Whitted parameters if studio.json omitted an override entry.
                 const float r = std::clamp(mat.roughness, 0.04f, 1.0f);
@@ -2499,11 +3413,10 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
 
         // 5b. Reconstruct objects and deduplicated triangle meshes (analytic primitives stay
         // exact).
+        // Pass 1: Validate all node indices and register ALL explicit MeshIds (both referenced and
+        // unreferenced) FIRST so fallback `meshId: 0` allocations can NEVER collide with or be
+        // overwritten by a later object's explicit MeshId.
         std::unordered_set<core::MeshId> loadedMeshIds;
-        std::unordered_map<const cgltf_mesh*, core::MeshId> fallbackMeshCache;
-        std::vector<scene::SceneObject> parsedObjects;
-        parsedObjects.reserve(objectOverrides.size());
-
         for (const ObjectOverride& ov : objectOverrides) {
             if (static_cast<size_t>(ov.gltfNodeIndex) >= gltfData->nodes_count) {
                 return core::Result<scene::Scene>::err(
@@ -2511,18 +3424,81 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
                     " out of range (scene.glb has " + std::to_string(gltfData->nodes_count) +
                     " nodes)");
             }
-
+            if (ov.primitive != scene::PrimitiveType::Mesh || !ov.hasMeshGeometry) {
+                continue;
+            }
             const cgltf_node* node = &gltfData->nodes[ov.gltfNodeIndex];
-            cgltf_float rawWorld[16];
-            cgltf_node_transform_world(node, rawWorld);
-            core::Transform worldTransform =
-                core::Transform::fromMatrix(cgltfMatrixToGlm(rawWorld));
-            worldTransform.scale = worldTransform.safeScale();
+            if (node->mesh == nullptr || node->mesh->primitives_count == 0u) {
+                return core::Result<scene::Scene>::err("scene.glb: mesh object node " +
+                                                       std::to_string(ov.gltfNodeIndex) +
+                                                       " has no mesh geometry");
+            }
+            if (ov.meshId.valid() && loadedMeshIds.find(ov.meshId) == loadedMeshIds.end()) {
+                const std::string decodedNodeName = decodeGltfJsonString(node->name);
+                const std::string fallbackName =
+                    !decodedNodeName.empty() ? decodedNodeName
+                                             : std::string(scene::primitiveTypeName(ov.primitive));
+                auto meshRes = extractArchiveGltfPrimitive(*node->mesh, 0u, fallbackName);
+                if (!meshRes) {
+                    return core::Result<scene::Scene>::err(meshRes.error());
+                }
+                scene::TriangleMesh mesh = std::move(meshRes).value();
+                mesh.id = ov.meshId;
+                mesh.sourcePath.clear();
+                scene.addMeshWithId(std::make_shared<const scene::TriangleMesh>(std::move(mesh)));
+                loadedMeshIds.insert(ov.meshId);
+            }
+        }
+
+        for (const UnreferencedMeshOverride& um : unreferencedMeshOverrides) {
+            if (static_cast<size_t>(um.gltfMeshIndex) >= gltfData->meshes_count) {
+                return core::Result<scene::Scene>::err(
+                    "studio.json: mesh gltfMeshIndex " + std::to_string(um.gltfMeshIndex) +
+                    " out of range (scene.glb has " + std::to_string(gltfData->meshes_count) +
+                    " meshes)");
+            }
+            if (loadedMeshIds.find(um.id) != loadedMeshIds.end()) {
+                continue;
+            }
+            auto meshRes = extractArchiveGltfPrimitive(gltfData->meshes[um.gltfMeshIndex], 0u,
+                                                       "Mesh " + std::to_string(um.id.value));
+            if (!meshRes) {
+                return core::Result<scene::Scene>::err(meshRes.error());
+            }
+            scene::TriangleMesh mesh = std::move(meshRes).value();
+            mesh.id = um.id;
+            mesh.sourcePath.clear();
+            scene.addMeshWithId(std::make_shared<const scene::TriangleMesh>(std::move(mesh)));
+            loadedMeshIds.insert(um.id);
+        }
+
+        // Advance m_nextMeshId strictly above every explicit MeshId before allocating fallbacks.
+        scene.syncIdCounters();
+
+        // Pass 2: Build SceneObjects and allocate fallback IDs only for `meshId == 0` meshes.
+        std::unordered_map<const cgltf_mesh*, core::MeshId> fallbackMeshCache;
+        std::vector<scene::SceneObject> parsedObjects;
+        parsedObjects.reserve(objectOverrides.size());
+
+        for (const ObjectOverride& ov : objectOverrides) {
+            const cgltf_node* node = &gltfData->nodes[ov.gltfNodeIndex];
+
+            core::Transform worldTransform{};
+            if (ov.transform.has_value()) {
+                worldTransform = *ov.transform;
+            } else {
+                cgltf_float rawWorld[16];
+                cgltf_node_transform_world(node, rawWorld);
+                worldTransform = core::Transform::fromMatrix(cgltfMatrixToGlm(rawWorld));
+                worldTransform.scale = worldTransform.safeScale();
+            }
+
+            const std::string decodedNodeName = decodeGltfJsonString(node->name);
 
             scene::SceneObject obj{};
             obj.id = ov.id;
-            obj.name = (node->name != nullptr && node->name[0] != '\0')
-                           ? std::string(node->name)
+            obj.name = !decodedNodeName.empty()
+                           ? decodedNodeName
                            : std::string(scene::primitiveTypeName(ov.primitive));
             obj.groupName = ov.groupName;
             obj.primitive = ov.primitive;
@@ -2540,25 +3516,9 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
             }
 
             if (ov.primitive == scene::PrimitiveType::Mesh) {
-                if (node->mesh == nullptr || node->mesh->primitives_count == 0u) {
-                    return core::Result<scene::Scene>::err("scene.glb: mesh object node " +
-                                                           std::to_string(ov.gltfNodeIndex) +
-                                                           " has no mesh geometry");
-                }
-
-                if (ov.meshId.valid()) {
-                    if (loadedMeshIds.find(ov.meshId) == loadedMeshIds.end()) {
-                        auto meshRes = extractArchiveGltfPrimitive(*node->mesh, 0u, obj.name);
-                        if (!meshRes) {
-                            return core::Result<scene::Scene>::err(meshRes.error());
-                        }
-                        scene::TriangleMesh mesh = std::move(meshRes).value();
-                        mesh.id = ov.meshId;
-                        mesh.sourcePath.clear();
-                        scene.addMeshWithId(
-                            std::make_shared<const scene::TriangleMesh>(std::move(mesh)));
-                        loadedMeshIds.insert(ov.meshId);
-                    }
+                if (!ov.hasMeshGeometry) {
+                    obj.meshId = core::MeshId{};
+                } else if (ov.meshId.valid()) {
                     obj.meshId = ov.meshId;
                 } else {
                     if (const auto it = fallbackMeshCache.find(node->mesh);
@@ -2603,18 +3563,27 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
             }
 
             const cgltf_light& gltfLight = gltfData->lights[ov.gltfLightIndex];
+            const std::string decodedLightName = decodeGltfJsonString(gltfLight.name);
             scene::Light light{};
             light.id = ov.id;
-            light.name = (gltfLight.name != nullptr && gltfLight.name[0] != '\0')
-                             ? std::string(gltfLight.name)
+            light.name = !decodedLightName.empty()
+                             ? decodedLightName
                              : (std::string(scene::lightTypeName(ov.type)) + " Light");
             light.type = ov.type;
-            light.color = glm::vec3{
-                std::max(0.0f, finiteOr(gltfLight.color[0], 1.0f)),
-                std::max(0.0f, finiteOr(gltfLight.color[1], 1.0f)),
-                std::max(0.0f, finiteOr(gltfLight.color[2], 1.0f)),
-            };
-            light.intensity = std::max(0.0f, finiteOr(gltfLight.intensity, 1.0f));
+            if (ov.color.has_value()) {
+                light.color = *ov.color;
+            } else {
+                light.color = glm::vec3{
+                    std::max(0.0f, finiteOr(gltfLight.color[0], 1.0f)),
+                    std::max(0.0f, finiteOr(gltfLight.color[1], 1.0f)),
+                    std::max(0.0f, finiteOr(gltfLight.color[2], 1.0f)),
+                };
+            }
+            if (ov.intensity.has_value()) {
+                light.intensity = *ov.intensity;
+            } else {
+                light.intensity = std::max(0.0f, finiteOr(gltfLight.intensity, 1.0f));
+            }
             light.radius = ov.radius;
             light.angularRadiusDeg = ov.angularRadiusDeg;
             light.width = ov.width;
@@ -2638,18 +3607,47 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
         scene.renderCameraName() = std::move(studioCamera.name);
         scene.renderSettings() = studioSettings.settings;
 
-        if (!studioSettings.environmentFile.empty()) {
-            auto envBytesRes =
-                extractZipEntry(zipReader.archive(), studioSettings.environmentFile.c_str());
+        if (studioSettings.environmentTextureId.valid() &&
+            loadedCatalogTextureIds.contains(studioSettings.environmentTextureId)) {
+            scene.renderSettings().environmentTextureId = studioSettings.environmentTextureId;
+        } else if (!studioSettings.environmentRawFile.empty()) {
+            if (studioSettings.environmentRawFile.find('\0') != std::string::npos) {
+                return core::Result<scene::Scene>::err(
+                    "studio.json: environmentRawFile contains NUL byte");
+            }
+            auto rawBytesRes = extractZipEntry(
+                zipReader.archive(), studioSettings.environmentRawFile.c_str(), kMaxZipEntryBytes);
+            if (!rawBytesRes) {
+                return core::Result<scene::Scene>::err(rawBytesRes.error());
+            }
+            const std::string envDisplayName = !studioSettings.environmentName.empty()
+                                                   ? studioSettings.environmentName
+                                                   : studioSettings.environmentRawFile;
+            auto envTexRes = decodeRsf32Texture(rawBytesRes.value(), envDisplayName);
+            if (!envTexRes) {
+                return core::Result<scene::Scene>::err(
+                    "Failed to decode raw float32 environment map '" +
+                    studioSettings.environmentRawFile + "': " + envTexRes.error());
+            }
+            scene.renderSettings().environmentTextureId =
+                scene.addTexture(std::move(envTexRes).value());
+        } else if (!studioSettings.environmentFile.empty()) {
+            if (studioSettings.environmentFile.find('\0') != std::string::npos) {
+                return core::Result<scene::Scene>::err(
+                    "studio.json: environmentFile contains NUL byte");
+            }
+            auto envBytesRes = extractZipEntry(
+                zipReader.archive(), studioSettings.environmentFile.c_str(), kMaxZipEntryBytes);
             if (!envBytesRes) {
                 return core::Result<scene::Scene>::err(envBytesRes.error());
             }
             const std::vector<uint8_t>& envBytes = envBytesRes.value();
 
-            const std::string detectedMime =
-                detectImageMimeType(envBytes, {}, studioSettings.environmentFile);
-            const bool isHdr = (detectedMime == "image/vnd.radiance") ||
-                               toLowerAscii(studioSettings.environmentFile).ends_with(".hdr");
+            // Sniff magic bytes FIRST; only consult file extension when magic is unrecognized.
+            const std::string_view magicMime = detectImageMimeFromMagic(envBytes);
+            const bool isHdr = (magicMime == "image/vnd.radiance") ||
+                               (magicMime.empty() &&
+                                toLowerAscii(studioSettings.environmentFile).ends_with(".hdr"));
             const scene::TextureColorSpace envCs =
                 isHdr ? scene::TextureColorSpace::HdrFloat : scene::TextureColorSpace::Srgb;
             const std::string envDisplayName = !studioSettings.environmentName.empty()
@@ -2665,10 +3663,6 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
 
             scene::Texture envTex = std::move(envTexRes).value();
             envTex.sourcePath.clear();
-            if (envTex.encodedBytes.empty() && !detectedMime.empty()) {
-                envTex.encodedBytes = envBytes;
-                envTex.encodedMimeType = detectedMime;
-            }
             scene.renderSettings().environmentTextureId = scene.addTexture(std::move(envTex));
         }
 
@@ -2683,22 +3677,39 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
 }
 
 bool hasRaySplitterArchiveExtension(const std::filesystem::path& path) {
-    const std::string ext = toLowerAscii(RecentFiles::pathToUtf8(path.extension()));
-    return ext == ".raysplitter";
+    try {
+        const std::string ext = toLowerAscii(pathToUtf8Safe(path.extension()));
+        return ext == ".raysplitter";
+    } catch (...) {
+        return false;
+    }
 }
 
 core::Result<void> saveProjectToFile(const scene::Scene& scene, const std::filesystem::path& path) {
-    if (hasRaySplitterArchiveExtension(path)) {
-        return saveSceneArchiveToFile(scene, path);
+    try {
+        if (hasRaySplitterArchiveExtension(path)) {
+            return saveSceneArchiveToFile(scene, path);
+        }
+        return saveSceneToFile(scene, path);
+    } catch (const std::exception& ex) {
+        return core::Result<void>::err(std::string("Failed to save project file: ") + ex.what());
+    } catch (...) {
+        return core::Result<void>::err("Unknown error saving project file");
     }
-    return saveSceneToFile(scene, path);
 }
 
 core::Result<scene::Scene> loadProjectFromFile(const std::filesystem::path& path) {
-    if (hasRaySplitterArchiveExtension(path)) {
-        return loadSceneArchiveFromFile(path);
+    try {
+        if (hasRaySplitterArchiveExtension(path)) {
+            return loadSceneArchiveFromFile(path);
+        }
+        return loadSceneFromFile(path);
+    } catch (const std::exception& ex) {
+        return core::Result<scene::Scene>::err(std::string("Failed to load project file: ") +
+                                               ex.what());
+    } catch (...) {
+        return core::Result<scene::Scene>::err("Unknown error loading project file");
     }
-    return loadSceneFromFile(path);
 }
 
 } // namespace rs::io

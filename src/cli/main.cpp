@@ -1,6 +1,7 @@
 #include "core/log.hpp"
 #include "core/result.hpp"
 #include "io/image_io.hpp"
+#include "io/io_utils.hpp"
 #include "io/mesh_import.hpp"
 #include "io/scene_archive.hpp"
 #include "io/texture_io.hpp"
@@ -15,19 +16,29 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <locale>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
 namespace {
+
+constexpr uint32_t kMinBenchmarkObjects = 1u;
+constexpr uint32_t kMaxBenchmarkObjects = 100'000u;
+constexpr uint32_t kMaxThreads = 256u;
+constexpr uint64_t kPngRgbaChannels = 4u;
+constexpr float kImportTargetExtent = 2.5f;
+constexpr float kMultiImportSpacing = 3.0f;
 
 struct CliOptions {
     std::optional<std::filesystem::path> scenePath;
@@ -69,6 +80,89 @@ struct CliOptions {
     bool showHelp = false;
 };
 
+struct EngineLimits {
+    bool isPathTracer = false;
+    bool isMetalGpu = false;
+    uint32_t maxSpp = 1024u;
+    uint32_t maxDepth = 32u;
+    uint32_t minBounces = 0u;
+    uint32_t maxBounces = 64u;
+};
+
+struct EffectiveRenderParams {
+    uint32_t spp = 1u;
+    uint32_t maxDepth = 0u;
+    uint32_t bounces = 0u;
+    bool adaptiveActive = false;
+    uint32_t minAdaptiveSamples = 1u;
+    float filterRadius = 1.5f;
+};
+
+[[nodiscard]] EngineLimits resolveEngineLimits(std::string_view engineId) noexcept {
+    EngineLimits limits{};
+    if (engineId == "whitted_cpu") {
+        limits.isPathTracer = false;
+        limits.isMetalGpu = false;
+        limits.maxSpp = 1024u;
+        limits.maxDepth = 32u;
+    } else if (engineId == "whitted_metal_gpu") {
+        limits.isPathTracer = false;
+        limits.isMetalGpu = true;
+        limits.maxSpp = 1024u;
+        limits.maxDepth = 16u;
+    } else if (engineId == "pathtracer_cpu") {
+        limits.isPathTracer = true;
+        limits.isMetalGpu = false;
+        limits.maxSpp = 16384u;
+        limits.minBounces = 0u;
+        limits.maxBounces = 64u;
+    } else if (engineId == "pathtracer_metal_gpu") {
+        limits.isPathTracer = true;
+        limits.isMetalGpu = true;
+        limits.maxSpp = 65536u;
+        limits.minBounces = 1u;
+        limits.maxBounces = 32u;
+    } else {
+        limits.isPathTracer = engineId.starts_with("pathtracer");
+        limits.isMetalGpu = (engineId.find("metal") != std::string_view::npos);
+        limits.maxSpp = limits.isPathTracer ? 16384u : 1024u;
+        limits.maxDepth = limits.isMetalGpu ? 16u : 32u;
+        limits.minBounces = limits.isMetalGpu ? 1u : 0u;
+        limits.maxBounces = limits.isMetalGpu ? 32u : 64u;
+    }
+    return limits;
+}
+
+[[nodiscard]] float computeEffectiveFilterRadius(rs::scene::ReconstructionFilter filter,
+                                                 float requestedRadius) noexcept {
+    constexpr float kMinFilterRadius = 0.5f;
+    constexpr float kMinMitchellRadius = 1.0f;
+    constexpr float kMaxFilterRadius = 3.0f;
+
+    if (filter == rs::scene::ReconstructionFilter::Box) {
+        return kMinFilterRadius;
+    }
+    const float safeRadius = std::isfinite(requestedRadius) ? requestedRadius : 1.5f;
+    const float minRadius = (filter == rs::scene::ReconstructionFilter::Mitchell)
+                                ? kMinMitchellRadius
+                                : kMinFilterRadius;
+    return std::clamp(safeRadius, minRadius, kMaxFilterRadius);
+}
+
+[[nodiscard]] EffectiveRenderParams computeEffectiveParams(const rs::render::RenderConfig& config,
+                                                           const EngineLimits& limits) noexcept {
+    EffectiveRenderParams eff{};
+    eff.spp = std::clamp(config.samplesPerPixel, 1u, limits.maxSpp);
+    eff.maxDepth = std::min(config.maxDepth, limits.maxDepth);
+    eff.bounces = std::clamp(config.pathTracerBounces, limits.minBounces, limits.maxBounces);
+    eff.adaptiveActive = !limits.isPathTracer && config.adaptiveSampling && (eff.spp > 1u);
+    eff.minAdaptiveSamples =
+        eff.adaptiveActive ? std::clamp(config.minAdaptiveSamples, 2u, eff.spp) : eff.spp;
+    eff.filterRadius =
+        computeEffectiveFilterRadius(config.reconstructionFilter, config.filterRadius);
+    return eff;
+}
+
 [[nodiscard]] std::string toLowerAscii(std::string_view text) {
     std::string out;
     out.reserve(text.size());
@@ -80,6 +174,14 @@ struct CliOptions {
         }
     }
     return out;
+}
+
+[[nodiscard]] bool isNegativeNumericToken(std::string_view token) noexcept {
+    if (token.size() < 2u || token[0] != '-') {
+        return false;
+    }
+    const char next = token[1];
+    return (next >= '0' && next <= '9') || next == '.';
 }
 
 [[nodiscard]] std::string_view samplePatternName(rs::scene::SamplePattern pattern) noexcept {
@@ -163,22 +265,6 @@ parseReconstructionFilterArg(std::string_view value) {
         "' (expected mitchell, blackman_harris, gaussian, tent, or box)");
 }
 
-[[nodiscard]] std::string pathToUtf8(const std::filesystem::path& path) {
-    if (path.empty()) {
-        return {};
-    }
-    const std::u8string u8 = path.u8string();
-    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
-}
-
-[[nodiscard]] std::filesystem::path utf8ToPath(std::string_view utf8) {
-    if (utf8.empty()) {
-        return {};
-    }
-    const auto* u8 = reinterpret_cast<const char8_t*>(utf8.data());
-    return std::filesystem::path(std::u8string_view(u8, utf8.size()));
-}
-
 void printUsage(std::string_view programName) {
     std::cout
         << "RaySplitter Headless CLI Renderer\n\n"
@@ -186,24 +272,40 @@ void printUsage(std::string_view programName) {
         << "  " << programName << " [scene.raysplitter|scene.scene.json] [options]\n\n"
         << "If [scene.raysplitter|scene.scene.json] is omitted, renders the built-in default "
            "starter scene.\n\n"
-        << "Options:\n"
-        << "  -o, --output <file.png>      Output PNG file path (default: render.png)\n"
+        << "General & Scene Options (all engines):\n"
+        << "  -o, --output <file.png>      Output PNG file path (default: render.png; must not\n"
+        << "                               collide with any input scene/model/HDRI file)\n"
         << "      --engine <id>            Ray-tracing engine ID (default: whitted_cpu)\n"
-        << "      --import <model>         Import .obj/.gltf/.glb model (repeatable)\n"
+        << "      --import <model>         Import .obj/.gltf/.glb model (repeatable; multiple\n"
+        << "                               imports are laid out side-by-side automatically)\n"
         << "      --hdri <file>            Load equirectangular .hdr/.png/.jpg environment map\n"
         << "      --env-intensity <float>  Environment map radiance multiplier (>= 0)\n"
         << "      --env-rotation <deg>     Environment map horizontal yaw rotation in degrees\n"
-        << "      --width <N>              Override output image width in pixels\n"
-        << "      --height <N>             Override output image height in pixels\n"
-        << "      --spp <N>                Override samples per pixel\n"
-        << "      --depth <N>              Override maximum ray recursion depth\n"
-        << "      --bounces <N>            Override path tracer max indirect bounces (>= 0)\n"
-        << "      --firefly-clamp <float>  Indirect bounce luminance clamp (0 = unclamped)\n"
-        << "      --denoise                Apply edge-preserving denoiser on completion\n"
-        << "      --no-nee                 Disable Next-Event Estimation (pure BSDF paths)\n"
         << "      --area-light             Add a warm studio overhead Area softbox light\n"
-        << "      --threads <N>            Override worker thread count (0 = auto)\n"
+        << "      --benchmark-objects <N>  Render a deterministic procedural N-object stress\n"
+        << "                               scene (1.." << kMaxBenchmarkObjects
+        << "; cannot be combined with a scene file)\n"
+        << "  -h, --help                   Show this help message and available engines\n\n"
+        << "Common Render & Camera Options (all engines):\n"
+        << "      --width <N>              Override output image width in pixels (1.."
+        << rs::io::kMaxImageDimension << ")\n"
+        << "      --height <N>             Override output image height in pixels (1.."
+        << rs::io::kMaxImageDimension << ")\n"
+        << "      --spp <N>                Override samples per pixel (>= 1; clamped per engine:\n"
+        << "                               Whitted <= 1024, PT CPU <= 16384, PT Metal <= 65536)\n"
         << "      --pattern <name>         Sample pattern: r2|stratified|uniform_grid|random\n"
+        << "      --dof                    Enable thin-lens Depth of Field\n"
+        << "      --aperture <float>       Thin-lens aperture radius (>= 0)\n"
+        << "      --focus <float>          Thin-lens focus distance (> 0)\n"
+        << "      --fog                    Enable exponential distance fog\n"
+        << "      --no-sky                 Disable sky gradient background\n"
+        << "      --no-bvh                 Disable SAH BVH / HW RT (use linear scan for A/B "
+           "benchmarks)\n"
+        << "      --threads <N>            CPU engines only: worker thread count (0 = auto, max "
+        << kMaxThreads << ")\n\n"
+        << "Whitted-Only Options (whitted_cpu, whitted_metal_gpu):\n"
+        << "      --depth <N>              Override maximum ray recursion depth\n"
+        << "                               (clamped to 32 on CPU, 16 on Metal GPU)\n"
         << "      --filter <name>          Reconstruction filter:\n"
         << "                               mitchell|blackman_harris|gaussian|tent|box\n"
         << "      --filter-radius <float>  Reconstruction filter radius in pixels (> 0)\n"
@@ -211,17 +313,13 @@ void printUsage(std::string_view programName) {
         << "      --no-adaptive            Disable adaptive sampling (fixed --spp)\n"
         << "      --min-spp <N>            Minimum samples per pixel before adaptive stop\n"
         << "      --threshold <float>      Adaptive noise convergence threshold (>= 0)\n"
-        << "      --heatmap                Output per-pixel adaptive sample count heatmap\n"
-        << "      --dof                    Enable thin-lens Depth of Field\n"
-        << "      --aperture <float>       Thin-lens aperture radius (>= 0)\n"
-        << "      --focus <float>          Thin-lens focus distance (> 0)\n"
-        << "      --fog                    Enable exponential distance fog\n"
-        << "      --no-sky                 Disable sky gradient background\n"
-        << "      --no-bvh                 Disable SAH BVH (use O(N) linear scan for A/B "
-           "benchmarks)\n"
-        << "      --benchmark-objects <N>  Render a deterministic procedural N-object stress "
-           "scene\n"
-        << "  -h, --help                   Show this help message and available engines\n\n"
+        << "      --heatmap                Output per-pixel adaptive sample count heatmap\n\n"
+        << "Path Tracer-Only Options (pathtracer_cpu, pathtracer_metal_gpu):\n"
+        << "      --bounces <N>            Override path tracer max indirect bounces\n"
+        << "                               (clamped to 0..64 on CPU, 1..32 on Metal GPU)\n"
+        << "      --firefly-clamp <float>  Indirect bounce luminance clamp (0 = unclamped)\n"
+        << "      --denoise                Apply edge-preserving denoiser on completion\n"
+        << "      --no-nee                 Disable Next-Event Estimation (pure BSDF paths)\n\n"
         << "Available engines:\n";
 
     const auto engines = rs::render::availableRenderEngines();
@@ -229,13 +327,18 @@ void printUsage(std::string_view programName) {
         std::cout << "  (none)\n";
     } else {
         for (const auto& info : engines) {
-            std::cout << "  - " << info.id << " (" << info.displayName << ")\n";
+            std::cout << "  - " << info.id << " (" << info.displayName << ")";
+            if (!info.details.empty()) {
+                std::cout << " - " << info.details;
+            }
+            std::cout << '\n';
         }
     }
 }
 
-[[nodiscard]] rs::core::Result<uint32_t> parseUInt32Arg(std::string_view flag,
-                                                        std::string_view value, uint32_t minValue) {
+[[nodiscard]] rs::core::Result<uint32_t>
+parseUInt32Arg(std::string_view flag, std::string_view value, uint32_t minValue,
+               uint32_t maxValue = std::numeric_limits<uint32_t>::max()) {
     if (value.empty()) {
         return rs::core::Result<uint32_t>::err("Option '" + std::string(flag) +
                                                "' requires a non-negative integer value");
@@ -245,11 +348,25 @@ void printUsage(std::string_view programName) {
     const char* begin = value.data();
     const char* end = value.data() + value.size();
     const auto [ptr, ec] = std::from_chars(begin, end, parsed);
+    if (ec == std::errc::result_out_of_range) {
+        if (maxValue != std::numeric_limits<uint32_t>::max()) {
+            return rs::core::Result<uint32_t>::err(
+                "Option '" + std::string(flag) + "' must be in range " + std::to_string(minValue) +
+                ".." + std::to_string(maxValue) + " (got '" + std::string(value) + "')");
+        }
+        return rs::core::Result<uint32_t>::err("Integer out of range for '" + std::string(flag) +
+                                               "': '" + std::string(value) + "'");
+    }
     if (ec != std::errc{} || ptr != end) {
         return rs::core::Result<uint32_t>::err("Invalid integer for '" + std::string(flag) +
                                                "': '" + std::string(value) + "'");
     }
-    if (parsed < minValue) {
+    if (parsed < minValue || parsed > maxValue) {
+        if (maxValue != std::numeric_limits<uint32_t>::max()) {
+            return rs::core::Result<uint32_t>::err(
+                "Option '" + std::string(flag) + "' must be in range " + std::to_string(minValue) +
+                ".." + std::to_string(maxValue) + " (got " + std::to_string(parsed) + ")");
+        }
         return rs::core::Result<uint32_t>::err("Option '" + std::string(flag) +
                                                "' must be at least " + std::to_string(minValue) +
                                                " (got " + std::to_string(parsed) + ")");
@@ -369,9 +486,8 @@ void printUsage(std::string_view programName) {
             continue;
         }
 
-        auto readValue =
-            [&](std::string_view flag,
-                std::optional<std::string_view> inlineValue) -> rs::core::Result<std::string_view> {
+        auto readValue = [&](std::string_view flag, std::optional<std::string_view> inlineValue,
+                             bool allowNegativeNumber) -> rs::core::Result<std::string_view> {
             if (inlineValue.has_value()) {
                 return rs::core::Result<std::string_view>::ok(*inlineValue);
             }
@@ -379,8 +495,20 @@ void printUsage(std::string_view programName) {
                 return rs::core::Result<std::string_view>::err("Missing value for option '" +
                                                                std::string(flag) + "'");
             }
+            const std::string_view next(args[i + 1]);
+            if (next.starts_with('-') && !(allowNegativeNumber && isNegativeNumericToken(next))) {
+                const std::string hintFlag =
+                    (flag == "-o") ? std::string("--output") : std::string(flag);
+                std::string msg = "Missing value for option '" + std::string(flag) +
+                                  "' (found option-like token '" + std::string(next) + "')";
+                if (!allowNegativeNumber) {
+                    msg +=
+                        "; use '" + hintFlag + "=...' if the value intentionally starts with '-'";
+                }
+                return rs::core::Result<std::string_view>::err(std::move(msg));
+            }
             ++i;
-            return rs::core::Result<std::string_view>::ok(std::string_view(args[i]));
+            return rs::core::Result<std::string_view>::ok(next);
         };
 
         std::string_view flag = arg;
@@ -394,19 +522,19 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && (flag == "-o" || flag == "--output")) {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, false);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
             if (valRes.value().empty()) {
                 return rs::core::Result<CliOptions>::err("Output path cannot be empty");
             }
-            opts.outputPath = utf8ToPath(valRes.value());
+            opts.outputPath = rs::io::utf8ToPathSafe(valRes.value());
             continue;
         }
 
         if (!positionalOnly && flag == "--engine") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, false);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
@@ -418,31 +546,31 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && flag == "--import") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, false);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
             if (valRes.value().empty()) {
                 return rs::core::Result<CliOptions>::err("Import model path cannot be empty");
             }
-            opts.importPaths.push_back(utf8ToPath(valRes.value()));
+            opts.importPaths.push_back(rs::io::utf8ToPathSafe(valRes.value()));
             continue;
         }
 
         if (!positionalOnly && flag == "--hdri") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, false);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
             if (valRes.value().empty()) {
                 return rs::core::Result<CliOptions>::err("HDRI path cannot be empty");
             }
-            opts.hdriPath = utf8ToPath(valRes.value());
+            opts.hdriPath = rs::io::utf8ToPathSafe(valRes.value());
             continue;
         }
 
         if (!positionalOnly && flag == "--env-intensity") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, true);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
@@ -455,7 +583,7 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && flag == "--env-rotation") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, true);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
@@ -468,11 +596,11 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && flag == "--width") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, true);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
-            auto parsed = parseUInt32Arg(flag, valRes.value(), 1);
+            auto parsed = parseUInt32Arg(flag, valRes.value(), 1u, rs::io::kMaxImageDimension);
             if (!parsed) {
                 return rs::core::Result<CliOptions>::err(parsed.error());
             }
@@ -481,11 +609,11 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && flag == "--height") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, true);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
-            auto parsed = parseUInt32Arg(flag, valRes.value(), 1);
+            auto parsed = parseUInt32Arg(flag, valRes.value(), 1u, rs::io::kMaxImageDimension);
             if (!parsed) {
                 return rs::core::Result<CliOptions>::err(parsed.error());
             }
@@ -494,11 +622,11 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && flag == "--spp") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, true);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
-            auto parsed = parseUInt32Arg(flag, valRes.value(), 1);
+            auto parsed = parseUInt32Arg(flag, valRes.value(), 1u);
             if (!parsed) {
                 return rs::core::Result<CliOptions>::err(parsed.error());
             }
@@ -507,11 +635,11 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && flag == "--depth") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, true);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
-            auto parsed = parseUInt32Arg(flag, valRes.value(), 0);
+            auto parsed = parseUInt32Arg(flag, valRes.value(), 0u);
             if (!parsed) {
                 return rs::core::Result<CliOptions>::err(parsed.error());
             }
@@ -520,11 +648,11 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && flag == "--bounces") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, true);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
-            auto parsed = parseUInt32Arg(flag, valRes.value(), 0);
+            auto parsed = parseUInt32Arg(flag, valRes.value(), 0u);
             if (!parsed) {
                 return rs::core::Result<CliOptions>::err(parsed.error());
             }
@@ -533,7 +661,7 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && flag == "--firefly-clamp") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, true);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
@@ -546,11 +674,11 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && flag == "--threads") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, true);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
-            auto parsed = parseUInt32Arg(flag, valRes.value(), 0);
+            auto parsed = parseUInt32Arg(flag, valRes.value(), 0u, kMaxThreads);
             if (!parsed) {
                 return rs::core::Result<CliOptions>::err(parsed.error());
             }
@@ -559,7 +687,7 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && flag == "--pattern") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, false);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
@@ -572,7 +700,7 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && flag == "--filter") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, false);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
@@ -585,7 +713,7 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && flag == "--filter-radius") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, true);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
@@ -598,11 +726,11 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && flag == "--min-spp") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, true);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
-            auto parsed = parseUInt32Arg(flag, valRes.value(), 1);
+            auto parsed = parseUInt32Arg(flag, valRes.value(), 1u);
             if (!parsed) {
                 return rs::core::Result<CliOptions>::err(parsed.error());
             }
@@ -611,7 +739,7 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && flag == "--threshold") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, true);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
@@ -624,7 +752,7 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && flag == "--aperture") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, true);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
@@ -637,7 +765,7 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && flag == "--focus") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, true);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
@@ -650,11 +778,12 @@ void printUsage(std::string_view programName) {
         }
 
         if (!positionalOnly && flag == "--benchmark-objects") {
-            auto valRes = readValue(flag, inlineValue);
+            auto valRes = readValue(flag, inlineValue, true);
             if (!valRes) {
                 return rs::core::Result<CliOptions>::err(valRes.error());
             }
-            auto parsed = parseUInt32Arg(flag, valRes.value(), 1);
+            auto parsed =
+                parseUInt32Arg(flag, valRes.value(), kMinBenchmarkObjects, kMaxBenchmarkObjects);
             if (!parsed) {
                 return rs::core::Result<CliOptions>::err(parsed.error());
             }
@@ -671,23 +800,235 @@ void printUsage(std::string_view programName) {
             return rs::core::Result<CliOptions>::err("Unexpected extra positional argument '" +
                                                      std::string(arg) + "'");
         }
-        opts.scenePath = utf8ToPath(arg);
+        opts.scenePath = rs::io::utf8ToPathSafe(arg);
+    }
+
+    if (opts.benchmarkObjects.has_value() && opts.scenePath.has_value()) {
+        return rs::core::Result<CliOptions>::err(
+            "Cannot combine '--benchmark-objects' with a positional scene file ('" +
+            rs::io::pathToUtf8Safe(*opts.scenePath) + "')");
     }
 
     return rs::core::Result<CliOptions>::ok(std::move(opts));
 }
 
+[[nodiscard]] std::filesystem::path normalizePathForCollision(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return {};
+    }
+
+    // Resolve symlink chains explicitly (bounded to avoid loops) so even dangling symlinks
+    // pointing to an input path are caught before any render starts.
+    std::filesystem::path current = path;
+    for (int depth = 0; depth < 16; ++depth) {
+        std::error_code symEc;
+        if (!std::filesystem::is_symlink(current, symEc) || symEc) {
+            break;
+        }
+        const std::filesystem::path target = std::filesystem::read_symlink(current, symEc);
+        if (symEc || target.empty()) {
+            break;
+        }
+        current = target.is_relative() ? (current.parent_path() / target) : target;
+    }
+
+    std::error_code ec;
+    const std::filesystem::path canonical = std::filesystem::weakly_canonical(current, ec);
+    if (!ec && !canonical.empty()) {
+        return canonical.lexically_normal();
+    }
+    ec.clear();
+    const std::filesystem::path absolute = std::filesystem::absolute(current, ec);
+    if (!ec && !absolute.empty()) {
+        return absolute.lexically_normal();
+    }
+    return current.lexically_normal();
+}
+
+[[nodiscard]] bool pathsReferToSameFile(const std::filesystem::path& lhs,
+                                        const std::filesystem::path& rhs) {
+    if (lhs.empty() || rhs.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    if (std::filesystem::equivalent(lhs, rhs, ec) && !ec) {
+        return true;
+    }
+    const std::filesystem::path normLhs = normalizePathForCollision(lhs);
+    const std::filesystem::path normRhs = normalizePathForCollision(rhs);
+    return !normLhs.empty() && !normRhs.empty() && normLhs == normRhs;
+}
+
+[[nodiscard]] rs::core::Result<void> validateOutputPath(const CliOptions& opts) {
+    const std::filesystem::path& outputPath = opts.outputPath;
+    if (outputPath.empty()) {
+        return rs::core::Result<void>::err("Output PNG path cannot be empty");
+    }
+
+    const std::string filenameUtf8 = rs::io::pathToUtf8Safe(outputPath.filename());
+    std::error_code dirEc;
+    if (std::filesystem::is_directory(outputPath, dirEc) || !outputPath.has_filename() ||
+        filenameUtf8 == "." || filenameUtf8 == "..") {
+        return rs::core::Result<void>::err("Output PNG path is a directory, not a file: '" +
+                                           rs::io::pathToUtf8Safe(outputPath) + "'");
+    }
+
+    const auto checkParentDir = [](const std::filesystem::path& target) -> rs::core::Result<void> {
+        if (!target.has_parent_path()) {
+            return rs::core::Result<void>::ok();
+        }
+        const std::filesystem::path parentDir = target.parent_path();
+        if (parentDir.empty()) {
+            return rs::core::Result<void>::ok();
+        }
+        std::error_code parentEc;
+        if (!std::filesystem::exists(parentDir, parentEc) || parentEc) {
+            return rs::core::Result<void>::err("Output directory does not exist: '" +
+                                               rs::io::pathToUtf8Safe(parentDir) + "'");
+        }
+        if (!std::filesystem::is_directory(parentDir, parentEc) || parentEc) {
+            return rs::core::Result<void>::err("Output parent path is not a directory: '" +
+                                               rs::io::pathToUtf8Safe(parentDir) + "'");
+        }
+        return rs::core::Result<void>::ok();
+    };
+
+    if (auto parentRes = checkParentDir(outputPath); !parentRes) {
+        return parentRes;
+    }
+
+    // If outputPath is a symlink, verify its resolved write target is also a valid file
+    // destination.
+    std::error_code symEc;
+    if (std::filesystem::is_symlink(outputPath, symEc) && !symEc) {
+        const std::filesystem::path resolved = normalizePathForCollision(outputPath);
+        if (!resolved.empty()) {
+            std::error_code resolvedDirEc;
+            if (std::filesystem::is_directory(resolved, resolvedDirEc) ||
+                !resolved.has_filename()) {
+                return rs::core::Result<void>::err(
+                    "Output PNG symlink target is a directory, not a file: '" +
+                    rs::io::pathToUtf8Safe(resolved) + "'");
+            }
+            if (auto resolvedParentRes = checkParentDir(resolved); !resolvedParentRes) {
+                return resolvedParentRes;
+            }
+        }
+    }
+
+    const auto checkInputCollision = [&](const std::filesystem::path& inputPath,
+                                         std::string_view inputKind) -> rs::core::Result<void> {
+        if (pathsReferToSameFile(outputPath, inputPath)) {
+            return rs::core::Result<void>::err(
+                "Refusing to overwrite input " + std::string(inputKind) + " '" +
+                rs::io::pathToUtf8Safe(inputPath) + "': --output resolves to the same file ('" +
+                rs::io::pathToUtf8Safe(outputPath) + "')");
+        }
+        return rs::core::Result<void>::ok();
+    };
+
+    if (opts.scenePath.has_value()) {
+        if (auto res = checkInputCollision(*opts.scenePath, "scene file"); !res) {
+            return res;
+        }
+    }
+    for (const std::filesystem::path& importPath : opts.importPaths) {
+        if (auto res = checkInputCollision(importPath, "model file"); !res) {
+            return res;
+        }
+    }
+    if (opts.hdriPath.has_value()) {
+        if (auto res = checkInputCollision(*opts.hdriPath, "HDRI environment map"); !res) {
+            return res;
+        }
+    }
+
+    return rs::core::Result<void>::ok();
+}
+
+void warnIncompatibleEngineOptions(const CliOptions& opts, std::string_view engineId,
+                                   const EngineLimits& limits) {
+    if (limits.isPathTracer) {
+        if (opts.adaptiveSampling.has_value()) {
+            const std::string_view flagName =
+                *opts.adaptiveSampling ? "--adaptive" : "--no-adaptive";
+            rs::core::logWarn("cli", "Option '" + std::string(flagName) +
+                                         "' is only supported by Whitted engines and will be "
+                                         "ignored by '" +
+                                         std::string(engineId) + "'");
+        }
+        if (opts.minAdaptiveSamples.has_value()) {
+            rs::core::logWarn("cli",
+                              "Option '--min-spp' is only supported by Whitted engines and will "
+                              "be ignored by '" +
+                                  std::string(engineId) + "'");
+        }
+        if (opts.adaptiveThreshold.has_value()) {
+            rs::core::logWarn("cli",
+                              "Option '--threshold' is only supported by Whitted engines and will "
+                              "be ignored by '" +
+                                  std::string(engineId) + "'");
+        }
+        if (opts.reconstructionFilter.has_value()) {
+            rs::core::logWarn("cli",
+                              "Option '--filter' is only supported by Whitted engines and will be "
+                              "ignored by '" +
+                                  std::string(engineId) + "'");
+        }
+        if (opts.filterRadius.has_value()) {
+            rs::core::logWarn("cli",
+                              "Option '--filter-radius' is only supported by Whitted engines and "
+                              "will be ignored by '" +
+                                  std::string(engineId) + "'");
+        }
+        if (opts.showSampleHeatmap) {
+            rs::core::logWarn("cli",
+                              "Option '--heatmap' is only supported by Whitted engines and will "
+                              "be ignored by '" +
+                                  std::string(engineId) + "'");
+        }
+        if (opts.maxDepth.has_value()) {
+            rs::core::logWarn("cli", "Option '--depth' is only used by Whitted engines and will be "
+                                     "ignored by '" +
+                                         std::string(engineId) + "' (use '--bounces' instead)");
+        }
+    } else {
+        if (opts.pathTracerBounces.has_value()) {
+            rs::core::logWarn("cli",
+                              "Option '--bounces' is only used by Path Tracer engines and will be "
+                              "ignored by '" +
+                                  std::string(engineId) + "' (use '--depth' instead)");
+        }
+        if (opts.fireflyClamp.has_value()) {
+            rs::core::logWarn("cli",
+                              "Option '--firefly-clamp' is only used by Path Tracer engines and "
+                              "will be ignored by '" +
+                                  std::string(engineId) + "'");
+        }
+        if (opts.enableDenoise) {
+            rs::core::logWarn("cli",
+                              "Option '--denoise' is only used by Path Tracer engines and will be "
+                              "ignored by '" +
+                                  std::string(engineId) + "'");
+        }
+        if (opts.disableNee) {
+            rs::core::logWarn("cli",
+                              "Option '--no-nee' is only used by Path Tracer engines and will be "
+                              "ignored by '" +
+                                  std::string(engineId) + "'");
+        }
+    }
+
+    if (limits.isMetalGpu && opts.threadCount.has_value()) {
+        rs::core::logWarn("cli",
+                          "Option '--threads' applies only to CPU engines and will be ignored by "
+                          "Metal GPU engine '" +
+                              std::string(engineId) + "'");
+    }
+}
+
 [[nodiscard]] rs::scene::Scene buildProceduralBenchmarkScene(uint32_t objectCount) {
     rs::scene::Scene scene;
-
-    // Ground plane with subtle mirror reflection
-    rs::scene::Material floorMat;
-    floorMat.name = "Bench Floor";
-    floorMat.albedo = glm::vec3{0.55f, 0.58f, 0.62f};
-    floorMat.specular = glm::vec3{0.35f};
-    floorMat.shininess = 64.0f;
-    floorMat.reflectivity = 0.22f;
-    const auto floorMatId = scene.addMaterial(floorMat);
 
     // Palette of matte, glossy metal, and dielectric glass materials
     std::vector<rs::core::MaterialId> palette;
@@ -718,15 +1059,30 @@ void printUsage(std::string_view programName) {
     glassMat.ior = 1.5f;
     palette.push_back(scene.addMaterial(glassMat));
 
-    const uint32_t gridSide =
-        std::max(1u, static_cast<uint32_t>(std::ceil(std::sqrt(static_cast<double>(objectCount)))));
+    // Include a ground plane when objectCount >= 2 so the total scene object count equals
+    // `objectCount` exactly (1 ground plane + (objectCount - 1) grid primitives; for N == 1,
+    // a single hero primitive).
+    const bool includeFloor = (objectCount >= 2u);
+    const uint32_t primitiveCount = includeFloor ? (objectCount - 1u) : objectCount;
+    const uint32_t gridSide = std::max(
+        1u, static_cast<uint32_t>(std::ceil(std::sqrt(static_cast<double>(primitiveCount)))));
     constexpr float kSpacing = 1.15f;
     const float halfSpan = 0.5f * static_cast<float>(gridSide - 1u) * kSpacing;
 
-    rs::core::Transform floorTf;
-    floorTf.position = glm::vec3{0.0f, 0.0f, 0.0f};
-    floorTf.scale = glm::vec3{halfSpan * 2.8f + 12.0f, 1.0f, halfSpan * 2.8f + 12.0f};
-    scene.addObject(rs::scene::PrimitiveType::Plane, "Ground", floorTf, floorMatId);
+    if (includeFloor) {
+        rs::scene::Material floorMat;
+        floorMat.name = "Bench Floor";
+        floorMat.albedo = glm::vec3{0.55f, 0.58f, 0.62f};
+        floorMat.specular = glm::vec3{0.35f};
+        floorMat.shininess = 64.0f;
+        floorMat.reflectivity = 0.22f;
+        const auto floorMatId = scene.addMaterial(floorMat);
+
+        rs::core::Transform floorTf;
+        floorTf.position = glm::vec3{0.0f, 0.0f, 0.0f};
+        floorTf.scale = glm::vec3{halfSpan * 2.8f + 12.0f, 1.0f, halfSpan * 2.8f + 12.0f};
+        scene.addObject(rs::scene::PrimitiveType::Plane, "Ground", floorTf, floorMatId);
+    }
 
     constexpr std::array<rs::scene::PrimitiveType, 4> kPrims = {
         rs::scene::PrimitiveType::Sphere,
@@ -743,7 +1099,7 @@ void printUsage(std::string_view programName) {
         return static_cast<float>(h >> 8u) * (1.0f / 16777216.0f);
     };
 
-    for (uint32_t idx = 0; idx < objectCount; ++idx) {
+    for (uint32_t idx = 0; idx < primitiveCount; ++idx) {
         const uint32_t gx = idx % gridSide;
         const uint32_t gz = idx / gridSide;
         const float jx = (nextFloat() - 0.5f) * 0.45f;
@@ -788,16 +1144,107 @@ void printUsage(std::string_view programName) {
     return scene;
 }
 
-[[nodiscard]] rs::scene::Scene buildStudioImportScene() {
+[[nodiscard]] rs::scene::Scene buildStudioImportScene(size_t importCount) {
     rs::scene::Scene scene = rs::scene::Scene::createDefaultScene();
     std::erase_if(scene.objects(), [](const rs::scene::SceneObject& obj) noexcept {
         return obj.primitive != rs::scene::PrimitiveType::Plane;
     });
     auto& cam = scene.renderCamera();
-    cam.position = glm::vec3{4.0f, 2.5f, 5.2f};
-    cam.target = glm::vec3{0.0f, 0.9f, 0.0f};
-    cam.fovYDeg = 40.0f;
+    if (importCount <= 1u) {
+        cam.position = glm::vec3{4.0f, 2.5f, 5.2f};
+        cam.target = glm::vec3{0.0f, 0.9f, 0.0f};
+        cam.fovYDeg = 40.0f;
+    } else {
+        const size_t gridCols =
+            static_cast<size_t>(std::ceil(std::sqrt(static_cast<double>(importCount))));
+        const float halfSpan = 0.5f * static_cast<float>(gridCols - 1u) * kMultiImportSpacing;
+        for (auto& obj : scene.objects()) {
+            if (obj.primitive == rs::scene::PrimitiveType::Plane) {
+                const float planeSpan = std::max(14.0f, halfSpan * 3.0f + 12.0f);
+                obj.transform.scale = glm::vec3{planeSpan, 1.0f, planeSpan};
+            }
+        }
+        cam.position =
+            glm::vec3{4.0f + halfSpan * 1.15f, 2.5f + halfSpan * 0.55f, 5.2f + halfSpan * 1.25f};
+        cam.target = glm::vec3{0.0f, 0.9f, 0.0f};
+        cam.fovYDeg = 40.0f;
+    }
     return scene;
+}
+
+void logEngineAndAccelerationInfo(const rs::render::IRenderEngine& engine,
+                                  const EngineLimits& limits,
+                                  const rs::render::SceneSnapshot& snapshot,
+                                  const rs::render::RenderConfig& config) {
+    const std::string_view engineId(engine.id());
+    std::string engineDetails;
+    for (const auto& info : rs::render::availableRenderEngines()) {
+        if (info.id == engineId) {
+            engineDetails = info.details;
+            break;
+        }
+    }
+
+    if (!engineDetails.empty()) {
+        rs::core::logInfo("cli", std::string("Engine: ") + engine.displayName() + " [" +
+                                     std::string(engineId) + "] - " + engineDetails);
+    } else {
+        rs::core::logInfo("cli", std::string("Engine: ") + engine.displayName() + " [" +
+                                     std::string(engineId) + "]");
+    }
+
+    if (limits.isMetalGpu) {
+        bool hasMeshObjects = false;
+        for (const auto& obj : snapshot.objects) {
+            if (obj.primitive == rs::scene::PrimitiveType::Mesh && obj.meshIndex >= 0) {
+                hasMeshObjects = true;
+                break;
+            }
+        }
+
+        if (!config.useBvh) {
+            rs::core::logInfo("cli", limits.isPathTracer
+                                         ? "Acceleration: BVH/HW-RT disabled via --no-bvh (Metal "
+                                           "GPU linear scan)"
+                                         : "Acceleration: BVH disabled via --no-bvh (Metal GPU "
+                                           "linear scan)");
+        } else if (limits.isPathTracer && hasMeshObjects) {
+            rs::core::logInfo("cli",
+                              "Acceleration: Metal GPU (Hardware RT TLAS/BLAS for triangle meshes "
+                              "when supported, GPU SAH BVH for analytic primitives)");
+        } else if (!snapshot.bvh.empty() && snapshot.objects.size() >= 8u) {
+            const auto& bs = snapshot.bvh.stats();
+            std::ostringstream bvhMsg;
+            bvhMsg << std::fixed << std::setprecision(2) << "Acceleration: Metal GPU SAH BVH ("
+                   << bs.primitiveCount << " primitives, " << bs.nodeCount << " nodes, "
+                   << bs.leafCount << " leaves, depth=" << bs.maxDepth << ") built in "
+                   << std::setprecision(3) << bs.buildTimeMs << " ms";
+            rs::core::logInfo("cli", bvhMsg.str());
+        } else {
+            rs::core::logInfo("cli", "Acceleration: small scene (" +
+                                         std::to_string(snapshot.objects.size()) +
+                                         " objects), using Metal GPU linear AABB scan");
+        }
+    } else {
+        if (config.useBvh && !snapshot.bvh4.empty() && snapshot.objects.size() >= 8u) {
+            const auto& bs = snapshot.bvh4.stats();
+            std::ostringstream bvhMsg;
+            bvhMsg << std::fixed << std::setprecision(2)
+                   << "Acceleration: CPU 4-wide SIMD SAH BVH4 (" << bs.primitiveCount
+                   << " primitives, " << bs.nodeCount << " wide nodes, " << bs.leafCount
+                   << " leaves, depth=" << bs.maxDepth << ") built in " << std::setprecision(3)
+                   << bs.buildTimeMs << " ms";
+            rs::core::logInfo("cli", bvhMsg.str());
+        } else if (!config.useBvh) {
+            rs::core::logInfo("cli",
+                              "Acceleration: BVH disabled via --no-bvh (CPU 4-wide SIMD linear "
+                              "scan)");
+        } else {
+            rs::core::logInfo("cli", "Acceleration: small scene (" +
+                                         std::to_string(snapshot.objects.size()) +
+                                         " objects), using CPU 4-wide SIMD SoA AABB scan");
+        }
+    }
 }
 
 int runCli(const std::vector<std::string>& args) {
@@ -818,27 +1265,28 @@ int runCli(const std::vector<std::string>& args) {
             return 0;
         }
 
-        std::error_code dirEc;
-        if (std::filesystem::is_directory(opts.outputPath, dirEc) ||
-            !opts.outputPath.has_filename()) {
-            rs::core::logError("cli", "Output PNG path is a directory, not a file: '" +
-                                          pathToUtf8(opts.outputPath) + "'");
+        // Fail fast BEFORE loading heavy assets or running a multi-minute render:
+        // 1. Validate output destination (directory, parent directory, input-file collisions).
+        if (auto outRes = validateOutputPath(opts); !outRes) {
+            rs::core::logError("cli", outRes.error());
             return 1;
         }
-        if (opts.outputPath.has_parent_path()) {
-            const std::filesystem::path parentDir = opts.outputPath.parent_path();
-            std::error_code parentEc;
-            if (!std::filesystem::exists(parentDir, parentEc)) {
-                rs::core::logError("cli", "Output directory does not exist: '" +
-                                              pathToUtf8(parentDir) + "'");
-                return 1;
-            }
-            if (!std::filesystem::is_directory(parentDir, parentEc)) {
-                rs::core::logError("cli", "Output parent path is not a directory: '" +
-                                              pathToUtf8(parentDir) + "'");
-                return 1;
-            }
+
+        // 2. Declare framebuffer BEFORE engine so C++ reverse destruction guarantees worker threads
+        //    always join before framebuffer memory is released even on exception unwinding.
+        //    Validate & instantiate the requested engine before loading scenes/models/HDRIs.
+        rs::scene::Framebuffer framebuffer;
+
+        auto engineRes = rs::render::createRenderEngine(opts.engineId);
+        if (!engineRes) {
+            rs::core::logError("cli", engineRes.error());
+            return 1;
         }
+        auto engine = std::move(engineRes).value();
+        const std::string_view engineId(engine->id());
+        const EngineLimits limits = resolveEngineLimits(engineId);
+
+        warnIncompatibleEngineOptions(opts, engineId, limits);
 
         rs::scene::Scene scene;
         if (opts.benchmarkObjects.has_value()) {
@@ -853,11 +1301,12 @@ int runCli(const std::vector<std::string>& args) {
                 return 1;
             }
             scene = std::move(loaded).value();
-            rs::core::logInfo("cli", "Loaded scene '" + pathToUtf8(*opts.scenePath) + "' (" +
-                                         std::to_string(scene.objects().size()) + " objects, " +
-                                         std::to_string(scene.lights().size()) + " lights)");
+            rs::core::logInfo("cli", "Loaded scene '" + rs::io::pathToUtf8Safe(*opts.scenePath) +
+                                         "' (" + std::to_string(scene.objects().size()) +
+                                         " objects, " + std::to_string(scene.lights().size()) +
+                                         " lights)");
         } else if (!opts.importPaths.empty()) {
-            scene = buildStudioImportScene();
+            scene = buildStudioImportScene(opts.importPaths.size());
             rs::core::logInfo("cli", "Created clean studio scene for imported model(s)");
         } else {
             scene = rs::scene::Scene::createDefaultScene();
@@ -866,10 +1315,19 @@ int runCli(const std::vector<std::string>& args) {
                                          std::to_string(scene.lights().size()) + " lights)");
         }
 
-        for (const std::filesystem::path& importPath : opts.importPaths) {
+        const size_t totalImports = opts.importPaths.size();
+        const size_t importGridCols =
+            (totalImports > 1u)
+                ? static_cast<size_t>(std::ceil(std::sqrt(static_cast<double>(totalImports))))
+                : 1u;
+        const size_t importGridRows =
+            (totalImports > 1u) ? ((totalImports + importGridCols - 1u) / importGridCols) : 1u;
+
+        for (size_t importIdx = 0; importIdx < totalImports; ++importIdx) {
+            const std::filesystem::path& importPath = opts.importPaths[importIdx];
             rs::io::MeshImportOptions importOpts{};
             importOpts.normalizeScale = true;
-            importOpts.targetMaxExtent = 2.5f;
+            importOpts.targetMaxExtent = kImportTargetExtent;
             importOpts.placeOnGroundPlane = true;
             importOpts.centerXZ = true;
 
@@ -882,8 +1340,30 @@ int runCli(const std::vector<std::string>& args) {
             for (const std::string& warning : summary.warnings) {
                 rs::core::logWarn("cli", warning);
             }
+
+            // Preserve single --import centered placement; distribute multiple --import models
+            // across a centered non-overlapping XZ grid instead of stacking them at (0, 0, 0).
+            if (totalImports > 1u && !summary.addedObjects.empty()) {
+                const size_t row = importIdx / importGridCols;
+                const size_t col = importIdx % importGridCols;
+                const size_t colsInRow =
+                    std::min(importGridCols, totalImports - row * importGridCols);
+                const float offsetX =
+                    (static_cast<float>(col) - 0.5f * static_cast<float>(colsInRow - 1u)) *
+                    kMultiImportSpacing;
+                const float offsetZ =
+                    (static_cast<float>(row) - 0.5f * static_cast<float>(importGridRows - 1u)) *
+                    kMultiImportSpacing;
+                for (const rs::core::ObjectId objId : summary.addedObjects) {
+                    if (auto* obj = scene.findObject(objId)) {
+                        obj->transform.position.x += offsetX;
+                        obj->transform.position.z += offsetZ;
+                    }
+                }
+            }
+
             rs::core::logInfo("cli",
-                              "Imported model '" + pathToUtf8(importPath) + "' (" +
+                              "Imported model '" + rs::io::pathToUtf8Safe(importPath) + "' (" +
                                   std::to_string(summary.addedObjects.size()) + " objects, " +
                                   std::to_string(summary.addedMeshes.size()) + " meshes, " +
                                   std::to_string(summary.totalTriangles) + " triangles, " +
@@ -901,8 +1381,9 @@ int runCli(const std::vector<std::string>& args) {
             const bool envHdr = envRes.value().isHdr();
             const auto envTexId = scene.addTexture(std::move(envRes).value());
             scene.renderSettings().environmentTextureId = envTexId;
-            rs::core::logInfo("cli", "Loaded environment map '" + pathToUtf8(*opts.hdriPath) +
-                                         "' (" + std::to_string(envW) + "x" + std::to_string(envH) +
+            rs::core::logInfo("cli", "Loaded environment map '" +
+                                         rs::io::pathToUtf8Safe(*opts.hdriPath) + "' (" +
+                                         std::to_string(envW) + "x" + std::to_string(envH) +
                                          (envHdr ? ", HDR float" : ", LDR sRGB") + ")");
         }
 
@@ -997,28 +1478,83 @@ int runCli(const std::vector<std::string>& args) {
             config.enableNextEventEstimation = false;
         }
 
-        if (config.width == 0 || config.height == 0 || config.width > 16384u ||
-            config.height > 16384u) {
-            rs::core::logError("cli", "Render resolution must be in 1..16384 (got " +
+        // Align resolution & PNG filtered byte limits directly with rs::io encoder limits
+        // (supports full 16384x16384 without spurious rejection).
+        const bool dimOutOfRange = config.width == 0u || config.height == 0u ||
+                                   config.width > rs::io::kMaxImageDimension ||
+                                   config.height > rs::io::kMaxImageDimension;
+        const uint64_t stride64 =
+            dimOutOfRange ? 0u : (static_cast<uint64_t>(config.width) * kPngRgbaChannels);
+        const uint64_t filteredBytes =
+            dimOutOfRange ? 0u : ((stride64 + 1u) * static_cast<uint64_t>(config.height));
+        if (dimOutOfRange || filteredBytes > rs::io::kMaxPngFilteredBytes) {
+            rs::core::logError("cli", "Render resolution must be in 1.." +
+                                          std::to_string(rs::io::kMaxImageDimension) +
+                                          " and within PNG encoder limits (got " +
                                           std::to_string(config.width) + "x" +
                                           std::to_string(config.height) + ")");
             return 1;
         }
-        if (config.samplesPerPixel == 0) {
+        if (config.samplesPerPixel == 0u) {
             rs::core::logError("cli", "Samples per pixel (--spp) must be at least 1");
             return 1;
         }
-
-        // Declare framebuffer BEFORE engine so C++ reverse destruction guarantees worker threads
-        // always join before framebuffer memory is released even on exception unwinding.
-        rs::scene::Framebuffer framebuffer;
-
-        auto engineRes = rs::render::createRenderEngine(opts.engineId);
-        if (!engineRes) {
-            rs::core::logError("cli", engineRes.error());
-            return 1;
+        if (config.threadCount > kMaxThreads) {
+            rs::core::logWarn("cli", "Scene thread count " + std::to_string(config.threadCount) +
+                                         " exceeds safe limit " + std::to_string(kMaxThreads) +
+                                         "; clamping to " + std::to_string(kMaxThreads));
+            config.threadCount = kMaxThreads;
         }
-        auto engine = std::move(engineRes).value();
+
+        const EffectiveRenderParams eff = computeEffectiveParams(config, limits);
+        if (eff.spp != config.samplesPerPixel) {
+            rs::core::logWarn("cli", "Engine '" + std::string(engineId) +
+                                         "' clamps samples per pixel from " +
+                                         std::to_string(config.samplesPerPixel) + " to " +
+                                         std::to_string(eff.spp));
+            config.samplesPerPixel = eff.spp;
+        }
+        if (!limits.isPathTracer) {
+            if (eff.maxDepth != config.maxDepth) {
+                rs::core::logWarn("cli", "Engine '" + std::string(engineId) +
+                                             "' clamps max ray depth from " +
+                                             std::to_string(config.maxDepth) + " to " +
+                                             std::to_string(eff.maxDepth));
+                config.maxDepth = eff.maxDepth;
+            }
+            if (opts.adaptiveSampling.value_or(false) && !eff.adaptiveActive) {
+                rs::core::logWarn("cli",
+                                  "Option '--adaptive' requires --spp >= 2 (disabling adaptive "
+                                  "sampling at " +
+                                      std::to_string(eff.spp) + " spp)");
+            }
+            if (eff.adaptiveActive && opts.minAdaptiveSamples.has_value() &&
+                eff.minAdaptiveSamples != config.minAdaptiveSamples) {
+                rs::core::logWarn("cli", "Engine '" + std::string(engineId) +
+                                             "' clamps --min-spp from " +
+                                             std::to_string(config.minAdaptiveSamples) + " to " +
+                                             std::to_string(eff.minAdaptiveSamples));
+            }
+            if (opts.filterRadius.has_value() &&
+                std::fabs(eff.filterRadius - config.filterRadius) > 1e-4f) {
+                std::ostringstream radWarn;
+                radWarn << std::fixed << std::setprecision(2) << "Engine '" << engineId
+                        << "' clamps --filter-radius from " << config.filterRadius << " to "
+                        << eff.filterRadius;
+                rs::core::logWarn("cli", radWarn.str());
+            }
+            config.adaptiveSampling = eff.adaptiveActive;
+            config.minAdaptiveSamples = eff.minAdaptiveSamples;
+            config.filterRadius = eff.filterRadius;
+        } else {
+            if (eff.bounces != config.pathTracerBounces) {
+                rs::core::logWarn("cli", "Engine '" + std::string(engineId) +
+                                             "' clamps path tracer bounces from " +
+                                             std::to_string(config.pathTracerBounces) + " to " +
+                                             std::to_string(eff.bounces));
+                config.pathTracerBounces = eff.bounces;
+            }
+        }
 
         const auto snapshot = rs::render::SceneSnapshot::buildFromScene(scene);
         if (!snapshot) {
@@ -1026,45 +1562,36 @@ int runCli(const std::vector<std::string>& args) {
             return 1;
         }
 
-        if (config.useBvh && !snapshot->bvh4.empty() && snapshot->objects.size() >= 8u) {
-            const auto& bs = snapshot->bvh4.stats();
-            std::ostringstream bvhMsg;
-            bvhMsg << std::fixed << std::setprecision(2) << "Using 4-wide SIMD SAH BVH4 ("
-                   << bs.primitiveCount << " primitives, " << bs.nodeCount << " wide nodes, "
-                   << bs.leafCount << " leaves, depth=" << bs.maxDepth << ") built in "
-                   << std::setprecision(3) << bs.buildTimeMs << " ms";
-            rs::core::logInfo("cli", bvhMsg.str());
-        } else if (!config.useBvh) {
-            rs::core::logInfo("cli", "BVH disabled via --no-bvh (using 4-wide SIMD linear scan)");
-        } else {
-            rs::core::logInfo("cli", "Small scene (" + std::to_string(snapshot->objects.size()) +
-                                         " objects): using 4-wide SIMD SoA AABB scan");
-        }
+        logEngineAndAccelerationInfo(*engine, limits, *snapshot, config);
 
         {
             std::ostringstream startMsg;
             startMsg << "Rendering " << config.width << "x" << config.height << " @ "
-                     << (config.adaptiveSampling ? "up to " : "") << config.samplesPerPixel
-                     << " spp (pattern=" << samplePatternName(config.samplePattern)
-                     << ", filter=" << reconstructionFilterName(config.reconstructionFilter)
-                     << ", depth=" << config.maxDepth << ", threads="
-                     << (config.threadCount == 0 ? std::string("auto")
-                                                 : std::to_string(config.threadCount))
-                     << ", engine=" << engine->id();
-            if (config.enableDof) {
-                startMsg << ", dof=on";
-            }
-            if (config.showSampleHeatmap) {
-                startMsg << ", heatmap=on";
-            }
-            if (std::string_view(engine->id()).starts_with("pathtracer")) {
-                startMsg << ", bounces=" << config.pathTracerBounces;
+                     << (eff.adaptiveActive ? "up to " : "") << eff.spp
+                     << " spp (pattern=" << samplePatternName(config.samplePattern);
+            if (!limits.isPathTracer) {
+                startMsg << ", filter=" << reconstructionFilterName(config.reconstructionFilter)
+                         << ", depth=" << eff.maxDepth;
+            } else {
+                startMsg << ", bounces=" << eff.bounces;
                 if (!config.enableNextEventEstimation) {
                     startMsg << ", nee=off";
                 }
                 if (config.enableDenoise) {
                     startMsg << ", denoise=on";
                 }
+            }
+            if (!limits.isMetalGpu) {
+                startMsg << ", threads="
+                         << (config.threadCount == 0u ? std::string("auto")
+                                                      : std::to_string(config.threadCount));
+            }
+            startMsg << ", engine=" << engineId;
+            if (config.enableDof) {
+                startMsg << ", dof=on";
+            }
+            if (!limits.isPathTracer && config.showSampleHeatmap) {
+                startMsg << ", heatmap=on";
             }
             startMsg << ")";
             rs::core::logInfo("cli", startMsg.str());
@@ -1101,12 +1628,16 @@ int runCli(const std::vector<std::string>& args) {
         {
             std::ostringstream summary;
             summary << std::fixed << "Completed " << config.width << "x" << config.height << " @ "
-                    << config.samplesPerPixel << " spp";
-            if (config.adaptiveSampling) {
-                const float avgSpp = progress.pixelsCompleted > 0
-                                         ? progress.avgSamplesPerPixel()
-                                         : static_cast<float>(config.samplesPerPixel);
+                    << eff.spp << " spp";
+            if (eff.adaptiveActive) {
+                const float avgSpp = progress.pixelsCompleted > 0u ? progress.avgSamplesPerPixel()
+                                                                   : static_cast<float>(eff.spp);
                 summary << " (avg " << std::setprecision(1) << avgSpp << " spp)";
+            }
+            if (limits.isPathTracer) {
+                summary << " [bounces=" << eff.bounces << "]";
+            } else {
+                summary << " [depth=" << eff.maxDepth << "]";
             }
             summary << std::setprecision(2) << " in " << progress.elapsedMs << " ms | "
                     << progress.raysCast << " rays (" << mRaysPerSec << " MRays/s)";
@@ -1119,13 +1650,21 @@ int runCli(const std::vector<std::string>& args) {
             return 1;
         }
 
-        rs::core::logInfo("cli", "Saved PNG to '" + pathToUtf8(opts.outputPath) + "'");
+        rs::core::logInfo("cli", "Saved PNG to '" + rs::io::pathToUtf8Safe(opts.outputPath) + "'");
         return 0;
     } catch (const std::exception& ex) {
-        rs::core::logError("cli", std::string("Unhandled error: ") + ex.what());
+        try {
+            rs::core::logError("cli", std::string("Unhandled error: ") + ex.what());
+        } catch (...) {
+            std::fputs("[ERROR] [cli] Unhandled error\n", stderr);
+        }
         return 1;
     } catch (...) {
-        rs::core::logError("cli", "Unhandled unknown error");
+        try {
+            rs::core::logError("cli", "Unhandled unknown error");
+        } catch (...) {
+            std::fputs("[ERROR] [cli] Unhandled unknown error\n", stderr);
+        }
         return 1;
     }
 }
@@ -1134,21 +1673,58 @@ int runCli(const std::vector<std::string>& args) {
 
 #if defined(_WIN32)
 int wmain(int argc, wchar_t** argv) {
-    std::vector<std::string> args;
-    args.reserve(argc > 0 ? static_cast<size_t>(argc) : 0u);
-    for (int i = 0; i < argc; ++i) {
-        args.push_back(argv[i] != nullptr ? pathToUtf8(std::filesystem::path(argv[i]))
-                                          : std::string{});
+    try {
+        std::vector<std::string> args;
+        if (argc > 0 && argv != nullptr) {
+            args.reserve(static_cast<size_t>(argc));
+            for (int i = 0; i < argc; ++i) {
+                args.push_back(argv[i] != nullptr
+                                   ? rs::io::pathToUtf8Safe(std::filesystem::path(argv[i]))
+                                   : std::string{});
+            }
+        }
+        return runCli(args);
+    } catch (const std::exception& ex) {
+        try {
+            rs::core::logError("cli", std::string("Unhandled startup error: ") + ex.what());
+        } catch (...) {
+            std::fputs("[ERROR] [cli] Unhandled startup error\n", stderr);
+        }
+        return 1;
+    } catch (...) {
+        try {
+            rs::core::logError("cli", "Unhandled unknown startup error");
+        } catch (...) {
+            std::fputs("[ERROR] [cli] Unhandled unknown startup error\n", stderr);
+        }
+        return 1;
     }
-    return runCli(args);
 }
 #else
 int main(int argc, char** argv) {
-    std::vector<std::string> args;
-    args.reserve(argc > 0 ? static_cast<size_t>(argc) : 0u);
-    for (int i = 0; i < argc; ++i) {
-        args.push_back(argv[i] != nullptr ? std::string(argv[i]) : std::string{});
+    try {
+        std::vector<std::string> args;
+        if (argc > 0 && argv != nullptr) {
+            args.reserve(static_cast<size_t>(argc));
+            for (int i = 0; i < argc; ++i) {
+                args.push_back(argv[i] != nullptr ? std::string(argv[i]) : std::string{});
+            }
+        }
+        return runCli(args);
+    } catch (const std::exception& ex) {
+        try {
+            rs::core::logError("cli", std::string("Unhandled startup error: ") + ex.what());
+        } catch (...) {
+            std::fputs("[ERROR] [cli] Unhandled startup error\n", stderr);
+        }
+        return 1;
+    } catch (...) {
+        try {
+            rs::core::logError("cli", "Unhandled unknown startup error");
+        } catch (...) {
+            std::fputs("[ERROR] [cli] Unhandled unknown startup error\n", stderr);
+        }
+        return 1;
     }
-    return runCli(args);
 }
 #endif

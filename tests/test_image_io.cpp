@@ -1,4 +1,6 @@
 #include "io/image_io.hpp"
+#include "io/io_utils.hpp"
+#include "io/texture_io.hpp"
 #include "scene/framebuffer.hpp"
 
 #include <array>
@@ -241,5 +243,46 @@ TEST_CASE("PNG export rejects invalid inputs cleanly", "[io][image_io]") {
         const auto res = rs::io::saveRgba8ToPng(33000, 33000, dummy, tempFile.path);
         REQUIRE(res.isErr());
         REQUIRE_FALSE(res.error().empty());
+    }
+}
+
+TEST_CASE("Audit Wave 2: io_utils UTF-8/JSON/URI/MIME guards, truncated HDR rejection, and PNG "
+          "16384 limit alignment",
+          "[io][image_io][audit]") {
+    SECTION("C2-003 & C2-005: sanitizeUtf8, dumpJsonSafe, and decodeGltfJsonString") {
+        const std::string badUtf8 = std::string("M\xE9tal"); // Latin-1 byte 0xE9
+        const std::string clean = rs::io::sanitizeUtf8(badUtf8);
+        REQUIRE_FALSE(clean.empty());
+        nlohmann::json obj = {{"name", badUtf8}};
+        const std::string dumped = rs::io::dumpJsonSafe(obj);
+        REQUIRE(dumped.find("M") != std::string::npos);
+
+        // Escaped quotes/backslashes/unicode must unescape cleanly without exponential growth.
+        CHECK(rs::io::decodeGltfJsonString("Wall \\\"A\\\" \\\\ \\u0041") == "Wall \"A\" \\ A");
+    }
+
+    SECTION("C2-006: kMaxPngFilteredBytes accommodates full 16384x16384 RGBA8") {
+        const uint64_t expected16k = (16384ull * 4ull + 1ull) * 16384ull;
+        CHECK(rs::io::kMaxImageDimension == 16384u);
+        CHECK(rs::io::kMaxPngFilteredBytes >= expected16k);
+    }
+
+    SECTION("C2-008: resolveSafeRelativeAssetPath blocks traversal, absolute paths, and %00 NULs") {
+        const auto baseDir = std::filesystem::temp_directory_path();
+        CHECK(rs::io::resolveSafeRelativeAssetPath(baseDir, "../etc/passwd").isErr());
+        CHECK(rs::io::resolveSafeRelativeAssetPath(baseDir, "/etc/passwd").isErr());
+        CHECK(rs::io::resolveSafeRelativeAssetPath(baseDir, "foo%00.png", true).isErr());
+        CHECK(rs::io::resolveSafeRelativeAssetPath(baseDir, "C:\\Windows\\win.ini").isErr());
+        CHECK(rs::io::resolveSafeRelativeAssetPath(baseDir, "\\\\server\\share\\x.png").isErr());
+    }
+
+    SECTION("C2-019: Truncated Radiance HDR RLE file is rejected cleanly without UB") {
+        const std::string truncatedHdr =
+            "#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 4 +X 16\n\x02\x02";
+        const std::span<const uint8_t> bytes{reinterpret_cast<const uint8_t*>(truncatedHdr.data()),
+                                             truncatedHdr.size()};
+        const auto res =
+            rs::io::loadTextureFromMemory(bytes, rs::scene::TextureColorSpace::HdrFloat, "trunc");
+        CHECK(res.isErr());
     }
 }

@@ -1,3 +1,5 @@
+#include "io/image_io.hpp"
+#include "io/io_utils.hpp"
 #include "io/scene_json.hpp"
 
 #include <array>
@@ -9,9 +11,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
+#include <vector>
 
 namespace {
 
@@ -692,4 +698,538 @@ TEST_CASE("SamplePattern and ReconstructionFilter enums round-trip and parse cas
     REQUIRE(parsed.value().renderSettings().samplePattern == rs::scene::SamplePattern::UniformGrid);
     REQUIRE(parsed.value().renderSettings().reconstructionFilter ==
             rs::scene::ReconstructionFilter::BlackmanHarris);
+}
+
+TEST_CASE("Audit Wave 2: scene_json UTF-8, UINT64_MAX IDs, relative path resolution, submesh "
+          "cache, and embedded textures",
+          "[io][scene_json][audit]") {
+    struct TempDirGuard {
+        std::filesystem::path dir;
+
+        explicit TempDirGuard(std::string_view tag) {
+            static std::atomic<uint64_t> s_dirCounter{0};
+            const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+            const uint64_t seq = s_dirCounter.fetch_add(1u, std::memory_order_relaxed);
+            dir = std::filesystem::temp_directory_path() /
+                  ("raysplitter_scene_json_audit_" + std::string(tag) + "_" +
+                   std::to_string(ticks) + "_" + std::to_string(seq));
+            std::filesystem::create_directories(dir);
+        }
+
+        ~TempDirGuard() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+
+        TempDirGuard(const TempDirGuard&) = delete;
+        TempDirGuard& operator=(const TempDirGuard&) = delete;
+    };
+
+    struct ScopedCurrentPathGuard {
+        std::filesystem::path original;
+
+        explicit ScopedCurrentPathGuard(const std::filesystem::path& target)
+            : original(std::filesystem::current_path()) {
+            std::filesystem::current_path(target);
+        }
+
+        ~ScopedCurrentPathGuard() {
+            std::error_code ec;
+            std::filesystem::current_path(original, ec);
+        }
+
+        ScopedCurrentPathGuard(const ScopedCurrentPathGuard&) = delete;
+        ScopedCurrentPathGuard& operator=(const ScopedCurrentPathGuard&) = delete;
+    };
+
+    const auto writeText = [](const std::filesystem::path& p, std::string_view text) {
+        std::ofstream out(p, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.is_open());
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        REQUIRE(static_cast<bool>(out));
+    };
+
+    const auto writeSolidPng = [](const std::filesystem::path& p, uint8_t r, uint8_t g, uint8_t b) {
+        constexpr uint32_t kDim = 2u;
+        std::vector<uint8_t> rgba(static_cast<size_t>(kDim) * kDim * 4u, 255u);
+        for (size_t i = 0; i < static_cast<size_t>(kDim) * kDim; ++i) {
+            rgba[i * 4u + 0u] = r;
+            rgba[i * 4u + 1u] = g;
+            rgba[i * 4u + 2u] = b;
+            rgba[i * 4u + 3u] = 255u;
+        }
+        const auto res = rs::io::saveRgba8ToPng(kDim, kDim, rgba, p);
+        REQUIRE(res.isOk());
+    };
+
+    SECTION("C2-002: Embedded procedural LDR, linear, and HDR textures round-trip losslessly") {
+        rs::scene::Scene original;
+
+        rs::scene::Texture checker = rs::scene::Texture::makeCheckerboard(8u, 8u, 2u);
+        checker.name = "Procedural Checker";
+        REQUIRE(checker.sourcePath.empty());
+        const auto checkerId = original.addTexture(checker);
+
+        rs::scene::Texture linearTex{};
+        linearTex.name = "Procedural Normal";
+        linearTex.colorSpace = rs::scene::TextureColorSpace::Linear;
+        linearTex.width = 4u;
+        linearTex.height = 4u;
+        linearTex.rgba8.resize(4u * 4u * 4u);
+        for (size_t i = 0; i < 4u * 4u; ++i) {
+            linearTex.rgba8[i * 4u + 0u] = 128u;
+            linearTex.rgba8[i * 4u + 1u] = 128u;
+            linearTex.rgba8[i * 4u + 2u] = 255u;
+            linearTex.rgba8[i * 4u + 3u] = 255u;
+        }
+        const auto linearId = original.addTexture(linearTex);
+
+        rs::scene::Texture hdrTex{};
+        hdrTex.name = "Procedural HDRI";
+        hdrTex.colorSpace = rs::scene::TextureColorSpace::HdrFloat;
+        hdrTex.width = 4u;
+        hdrTex.height = 2u;
+        hdrTex.rgbFloat.resize(4u * 2u * 3u);
+        for (size_t i = 0; i < 4u * 2u; ++i) {
+            hdrTex.rgbFloat[i * 3u + 0u] = 12.5f + static_cast<float>(i);
+            hdrTex.rgbFloat[i * 3u + 1u] = 4.25f;
+            hdrTex.rgbFloat[i * 3u + 2u] = 0.75f;
+        }
+        const auto hdrId = original.addTexture(hdrTex);
+
+        rs::scene::Material mat{};
+        mat.name = "Procedural Material";
+        mat.albedoTextureId = checkerId;
+        mat.normalTextureId = linearId;
+        const auto matId = original.addMaterial(mat);
+        original.renderSettings().environmentTextureId = hdrId;
+
+        const auto jsonRes = rs::io::serializeSceneToJson(original);
+        REQUIRE(jsonRes.isOk());
+
+        const auto loadedRes = rs::io::deserializeSceneFromJson(jsonRes.value());
+        REQUIRE(loadedRes.isOk());
+        const auto& loaded = loadedRes.value();
+
+        REQUIRE(loaded.textures().size() == 3u);
+
+        const auto loadedChecker = loaded.findTexture(checkerId);
+        REQUIRE(loadedChecker != nullptr);
+        REQUIRE(loadedChecker->sourcePath.empty());
+        REQUIRE(loadedChecker->name == "Procedural Checker");
+        REQUIRE(loadedChecker->colorSpace == rs::scene::TextureColorSpace::Srgb);
+        REQUIRE(loadedChecker->width == 8u);
+        REQUIRE(loadedChecker->height == 8u);
+        REQUIRE(loadedChecker->rgba8 == checker.rgba8);
+
+        const auto loadedLinear = loaded.findTexture(linearId);
+        REQUIRE(loadedLinear != nullptr);
+        REQUIRE(loadedLinear->sourcePath.empty());
+        REQUIRE(loadedLinear->colorSpace == rs::scene::TextureColorSpace::Linear);
+        REQUIRE(loadedLinear->rgba8 == linearTex.rgba8);
+
+        const auto loadedHdr = loaded.findTexture(hdrId);
+        REQUIRE(loadedHdr != nullptr);
+        REQUIRE(loadedHdr->sourcePath.empty());
+        REQUIRE(loadedHdr->colorSpace == rs::scene::TextureColorSpace::HdrFloat);
+        REQUIRE(loadedHdr->width == 4u);
+        REQUIRE(loadedHdr->height == 2u);
+        REQUIRE(loadedHdr->rgbFloat == hdrTex.rgbFloat);
+
+        const auto* loadedMat = loaded.findMaterial(matId);
+        REQUIRE(loadedMat != nullptr);
+        REQUIRE(loadedMat->albedoTextureId == checkerId);
+        REQUIRE(loadedMat->normalTextureId == linearId);
+        REQUIRE(loaded.renderSettings().environmentTextureId == hdrId);
+
+        // Legacy empty-sourcePath textures without embedded data are skipped and their dangling
+        // references are scrubbed so subsequent texture additions cannot hijack removed IDs.
+        constexpr std::string_view kLegacyEmptyTexJson = R"({
+            "schemaVersion": 1,
+            "renderSettings": { "environmentTextureId": 7 },
+            "textures": [
+                { "id": 7, "name": "Legacy Dropped", "sourcePath": "", "colorSpace": "srgb" }
+            ],
+            "materials": [
+                { "id": 1, "name": "Mat", "albedoTextureId": 7 }
+            ]
+        })";
+        const auto legacyRes = rs::io::deserializeSceneFromJson(kLegacyEmptyTexJson);
+        REQUIRE(legacyRes.isOk());
+        REQUIRE(legacyRes.value().textures().empty());
+        REQUIRE_FALSE(legacyRes.value().renderSettings().environmentTextureId.valid());
+        REQUIRE_FALSE(legacyRes.value().materials().front().albedoTextureId.valid());
+    }
+
+    SECTION("C2-003: Non-UTF-8 strings serialize safely without throwing type_error.316") {
+        rs::scene::Scene scene;
+        const std::string badBytes = std::string("Bad") + "\xFF\xFE" + "Name";
+        const std::string badGroup = std::string("Grp") + "\x80\xC0";
+
+        scene.renderCameraName() = badBytes;
+
+        rs::scene::Texture tex = rs::scene::Texture::makeCheckerboard(4u, 4u, 2u);
+        tex.name = badBytes;
+        const auto texId = scene.addTexture(std::move(tex));
+
+        rs::scene::TriangleMesh mesh = rs::scene::TriangleMesh::makeUnitCube();
+        mesh.name = badBytes;
+        const auto meshId = scene.addMesh(std::move(mesh));
+
+        rs::scene::Material mat{};
+        mat.name = badBytes;
+        mat.albedoTextureId = texId;
+        const auto matId = scene.addMaterial(std::move(mat));
+
+        const auto objId = scene.addMeshObject(meshId, badBytes, rs::core::Transform{}, matId);
+        auto* obj = scene.findObject(objId);
+        REQUIRE(obj != nullptr);
+        obj->groupName = badGroup;
+
+        const auto lightId = scene.addLight(rs::scene::LightType::Point, badBytes);
+
+        const auto serialized = rs::io::serializeSceneToJson(scene);
+        REQUIRE(serialized.isOk());
+        REQUIRE(serialized.value().find("\xEF\xBF\xBD") != std::string::npos);
+
+        const auto deserialized = rs::io::deserializeSceneFromJson(serialized.value());
+        REQUIRE(deserialized.isOk());
+        const auto& loaded = deserialized.value();
+        const std::string expectedSanitized = rs::io::sanitizeUtf8(badBytes);
+        REQUIRE(loaded.renderCameraName() == expectedSanitized);
+        REQUIRE(loaded.findObject(objId) != nullptr);
+        REQUIRE(loaded.findObject(objId)->name == expectedSanitized);
+        REQUIRE(loaded.findObject(objId)->groupName == rs::io::sanitizeUtf8(badGroup));
+        REQUIRE(loaded.findMaterial(matId) != nullptr);
+        REQUIRE(loaded.findMaterial(matId)->name == expectedSanitized);
+        REQUIRE(loaded.findLight(lightId) != nullptr);
+        REQUIRE(loaded.findLight(lightId)->name == expectedSanitized);
+        REQUIRE(loaded.findMesh(meshId) != nullptr);
+        REQUIRE(loaded.findMesh(meshId)->name == expectedSanitized);
+        REQUIRE(loaded.findTexture(texId) != nullptr);
+        REQUIRE(loaded.findTexture(texId)->name == expectedSanitized);
+    }
+
+    SECTION("C2-004: Dangling meshId, materialId, and textureId references are scrubbed cleanly") {
+        constexpr std::string_view kDanglingJson = R"({
+            "schemaVersion": 1,
+            "renderSettings": { "environmentTextureId": 666 },
+            "materials": [
+                {
+                    "id": 10,
+                    "name": "ValidMat",
+                    "albedoTextureId": 555,
+                    "normalTextureId": 556,
+                    "metallicRoughnessTextureId": 557,
+                    "emissiveTextureId": 558
+                }
+            ],
+            "objects": [
+                { "id": 1, "name": "DanglingMeshObj", "primitive": "mesh", "meshId": 999, "materialId": 888 },
+                { "id": 2, "name": "MissingMeshIdObj", "primitive": "mesh", "materialId": 10 },
+                { "id": 3, "name": "SphereWithMeshId", "primitive": "sphere", "meshId": 777, "materialId": 10 }
+            ]
+        })";
+
+        const auto loadedRes = rs::io::deserializeSceneFromJson(kDanglingJson);
+        REQUIRE(loadedRes.isOk());
+        const auto& loaded = loadedRes.value();
+
+        REQUIRE_FALSE(loaded.renderSettings().environmentTextureId.valid());
+        const auto* mat = loaded.findMaterial(rs::core::MaterialId{10});
+        REQUIRE(mat != nullptr);
+        REQUIRE_FALSE(mat->albedoTextureId.valid());
+        REQUIRE_FALSE(mat->normalTextureId.valid());
+        REQUIRE_FALSE(mat->metallicRoughnessTextureId.valid());
+        REQUIRE_FALSE(mat->emissiveTextureId.valid());
+
+        const auto* obj1 = loaded.findObject(rs::core::ObjectId{1});
+        REQUIRE(obj1 != nullptr);
+        REQUIRE_FALSE(obj1->meshId.valid());
+        REQUIRE(obj1->materialId == rs::core::MaterialId{10});
+
+        const auto* obj2 = loaded.findObject(rs::core::ObjectId{2});
+        REQUIRE(obj2 != nullptr);
+        REQUIRE_FALSE(obj2->meshId.valid());
+
+        const auto* obj3 = loaded.findObject(rs::core::ObjectId{3});
+        REQUIRE(obj3 != nullptr);
+        REQUIRE_FALSE(obj3->meshId.valid());
+
+        // Subsequent save & reload must succeed cleanly with zero dangling IDs persisted.
+        const auto reserialized = rs::io::serializeSceneToJson(loaded);
+        REQUIRE(reserialized.isOk());
+        const auto reloaded = rs::io::deserializeSceneFromJson(reserialized.value());
+        REQUIRE(reloaded.isOk());
+        REQUIRE(reloaded.value().objects().size() == 3u);
+    }
+
+    SECTION("C2-009: Reject UINT64_MAX entity IDs and counter overflow") {
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion":1,"objects":[{"id":18446744073709551615,"primitive":"sphere"}]})")
+                .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion":1,"materials":[{"id":18446744073709551615,"name":"Bad"}]})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion":1,"lights":[{"id":18446744073709551615,"type":"point"}]})")
+                    .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion":1,"meshes":[{"id":18446744073709551615,"positions":[[0,0,0],[1,0,0],[0,1,0]],"indices":[0,1,2]}]})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion":1,"textures":[{"id":18446744073709551615,"sourcePath":""}]})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion":1,"objects":[{"id":1,"primitive":"mesh","meshId":18446744073709551615}]})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion":1,"objects":[{"id":1,"primitive":"sphere","materialId":18446744073709551615}]})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion":1,"materials":[{"id":1,"albedoTextureId":18446744073709551615}]})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion":1,"renderSettings":{"environmentTextureId":18446744073709551615}})")
+                .isErr());
+
+        // Auto-assignment must never allocate UINT64_MAX when another entity uses UINT64_MAX - 1.
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion":1,"objects":[{"id":18446744073709551614,"primitive":"sphere"},{"primitive":"box"}]})")
+                .isErr());
+    }
+
+    SECTION("C2-016: Relative paths prefer scene dir over CWD, rebase on Save As, cache submeshes, "
+            "and gracefully tolerate missing external assets") {
+        TempDirGuard tmp("c2_016");
+        const std::filesystem::path cwdDir = tmp.dir / "cwd_dir";
+        const std::filesystem::path sceneDir = tmp.dir / "scene_dir";
+        const std::filesystem::path otherDir = tmp.dir / "other_dir";
+        std::filesystem::create_directories(cwdDir);
+        std::filesystem::create_directories(sceneDir);
+        std::filesystem::create_directories(otherDir);
+
+        // Conflicting assets in CWD (x = 99.0, solid red) vs sceneDir (x = 11/22/33, solid green).
+        writeText(cwdDir / "prop.obj", R"(
+o CwdWrongPart
+v 99.0 0.0 0.0
+v 100.0 0.0 0.0
+v 99.0 1.0 0.0
+f 1 2 3
+)");
+        writeSolidPng(cwdDir / "albedo.png", 255u, 0u, 0u);
+
+        writeText(sceneDir / "prop.obj", R"(
+o PartZero
+v 11.0 0.0 0.0
+v 12.0 0.0 0.0
+v 11.0 1.0 0.0
+f 1 2 3
+
+o PartOne
+v 22.0 0.0 0.0
+v 23.0 0.0 0.0
+v 22.0 1.0 0.0
+f 4 5 6
+
+o PartTwo
+v 33.0 0.0 0.0
+v 34.0 0.0 0.0
+v 33.0 1.0 0.0
+f 7 8 9
+)");
+        writeSolidPng(sceneDir / "albedo.png", 0u, 255u, 0u);
+
+        const std::filesystem::path sceneFile = sceneDir / "project.scene.json";
+        writeText(sceneFile, R"({
+            "schemaVersion": 1,
+            "textures": [
+                { "id": 1, "name": "Albedo", "sourcePath": "albedo.png", "colorSpace": "srgb" }
+            ],
+            "meshes": [
+                { "id": 10, "name": "Sub0", "sourcePath": "prop.obj", "sourceSubmeshIndex": 0 },
+                { "id": 11, "name": "Sub1", "sourcePath": "prop.obj", "sourceSubmeshIndex": 1 },
+                { "id": 12, "name": "Sub2", "sourcePath": "prop.obj", "sourceSubmeshIndex": 2 },
+                { "id": 13, "name": "Sub1Dup", "sourcePath": "prop.obj", "sourceSubmeshIndex": 1 }
+            ],
+            "materials": [
+                { "id": 1, "name": "GreenMat", "albedoTextureId": 1 }
+            ],
+            "objects": [
+                { "id": 1, "name": "Obj0", "primitive": "mesh", "meshId": 10, "materialId": 1 },
+                { "id": 2, "name": "Obj1", "primitive": "mesh", "meshId": 11, "materialId": 1 },
+                { "id": 3, "name": "Obj2", "primitive": "mesh", "meshId": 12, "materialId": 1 },
+                { "id": 4, "name": "Obj1Dup", "primitive": "mesh", "meshId": 13, "materialId": 1 }
+            ]
+        })");
+
+        {
+            ScopedCurrentPathGuard cwdGuard(cwdDir);
+
+            const auto loadRes = rs::io::loadSceneFromFile(sceneFile);
+            REQUIRE(loadRes.isOk());
+            const auto& loaded = loadRes.value();
+
+            // Must resolve sceneDir/albedo.png (green), NOT cwdDir/albedo.png (red).
+            const auto tex = loaded.findTexture(rs::core::TextureId{1});
+            REQUIRE(tex != nullptr);
+            REQUIRE(tex->rgba8.size() >= 4u);
+            REQUIRE(tex->rgba8[0] == 0u);
+            REQUIRE(tex->rgba8[1] == 255u);
+            REQUIRE(tex->rgba8[2] == 0u);
+
+            // Must resolve all 3 distinct submeshes + cached duplicate from sceneDir/prop.obj.
+            const auto m0 = loaded.findMesh(rs::core::MeshId{10});
+            const auto m1 = loaded.findMesh(rs::core::MeshId{11});
+            const auto m2 = loaded.findMesh(rs::core::MeshId{12});
+            const auto m1Dup = loaded.findMesh(rs::core::MeshId{13});
+            REQUIRE(m0 != nullptr);
+            REQUIRE(m1 != nullptr);
+            REQUIRE(m2 != nullptr);
+            REQUIRE(m1Dup != nullptr);
+            REQUIRE(m0->positions[0].x == Catch::Approx(11.0f).margin(kFloatMargin));
+            REQUIRE(m1->positions[0].x == Catch::Approx(22.0f).margin(kFloatMargin));
+            REQUIRE(m2->positions[0].x == Catch::Approx(33.0f).margin(kFloatMargin));
+            REQUIRE(m1Dup->positions[0].x == Catch::Approx(22.0f).margin(kFloatMargin));
+
+            // Save As into a completely separate directory must rebase paths so reloading works.
+            const std::filesystem::path savedAsPath = otherDir / "saved_as.scene.json";
+            REQUIRE(rs::io::saveSceneToFile(loaded, savedAsPath).isOk());
+            const auto reloadSavedAs = rs::io::loadSceneFromFile(savedAsPath);
+            REQUIRE(reloadSavedAs.isOk());
+            REQUIRE(reloadSavedAs.value().findMesh(rs::core::MeshId{10}) != nullptr);
+            REQUIRE(reloadSavedAs.value().findMesh(rs::core::MeshId{10})->positions[0].x ==
+                    Catch::Approx(11.0f).margin(kFloatMargin));
+            REQUIRE(reloadSavedAs.value().findTexture(rs::core::TextureId{1}) != nullptr);
+            REQUIRE(reloadSavedAs.value().findTexture(rs::core::TextureId{1})->rgba8[1] == 255u);
+
+            // Saving inside sceneDir must store portable relative paths so moving the folder works.
+            const std::filesystem::path portablePath = sceneDir / "portable.scene.json";
+            REQUIRE(rs::io::saveSceneToFile(loaded, portablePath).isOk());
+            {
+                std::ifstream in(portablePath, std::ios::binary);
+                const std::string savedText((std::istreambuf_iterator<char>(in)),
+                                            std::istreambuf_iterator<char>());
+                REQUIRE(savedText.find("\"sourcePath\": \"prop.obj\"") != std::string::npos);
+                REQUIRE(savedText.find("\"sourcePath\": \"albedo.png\"") != std::string::npos);
+            }
+        }
+
+        // Move the entire sceneDir folder and verify portable reload still finds both assets.
+        const std::filesystem::path movedDir = tmp.dir / "moved_scene_dir";
+        std::filesystem::rename(sceneDir, movedDir);
+        const auto movedLoad = rs::io::loadSceneFromFile(movedDir / "portable.scene.json");
+        REQUIRE(movedLoad.isOk());
+        REQUIRE(movedLoad.value().findMesh(rs::core::MeshId{12}) != nullptr);
+        REQUIRE(movedLoad.value().findMesh(rs::core::MeshId{12})->positions[0].x ==
+                Catch::Approx(33.0f).margin(kFloatMargin));
+
+        // Missing external assets are tolerated gracefully and their references are scrubbed.
+        const std::filesystem::path missingAssetsScene = tmp.dir / "missing_assets.scene.json";
+        writeText(missingAssetsScene, R"({
+            "schemaVersion": 1,
+            "renderSettings": { "environmentTextureId": 2 },
+            "textures": [
+                { "id": 2, "name": "GoneTex", "sourcePath": "does_not_exist.png", "colorSpace": "srgb" }
+            ],
+            "meshes": [
+                { "id": 3, "name": "GoneMesh", "sourcePath": "does_not_exist.obj", "sourceSubmeshIndex": 0 }
+            ],
+            "materials": [
+                { "id": 1, "name": "Mat", "albedoTextureId": 2 }
+            ],
+            "objects": [
+                { "id": 1, "name": "MissingMeshObj", "primitive": "mesh", "meshId": 3, "materialId": 1 },
+                { "id": 2, "name": "SurvivingSphere", "primitive": "sphere", "materialId": 1 }
+            ]
+        })");
+        const auto missingLoad = rs::io::loadSceneFromFile(missingAssetsScene);
+        REQUIRE(missingLoad.isOk());
+        REQUIRE(missingLoad.value().textures().empty());
+        REQUIRE(missingLoad.value().meshes().empty());
+        REQUIRE_FALSE(missingLoad.value().renderSettings().environmentTextureId.valid());
+        const auto* missingMat = missingLoad.value().findMaterial(rs::core::MaterialId{1});
+        REQUIRE(missingMat != nullptr);
+        REQUIRE_FALSE(missingMat->albedoTextureId.valid());
+        const auto* missingObj = missingLoad.value().findObject(rs::core::ObjectId{1});
+        REQUIRE(missingObj != nullptr);
+        REQUIRE_FALSE(missingObj->meshId.valid());
+        REQUIRE(missingLoad.value().findObject(rs::core::ObjectId{2}) != nullptr);
+    }
+
+    SECTION("C2-024: threadCount is capped to a safe upper bound on deserialization") {
+        const auto cappedRes = rs::io::deserializeSceneFromJson(
+            R"({"schemaVersion": 1, "renderSettings": { "threadCount": 4294967295 }})");
+        REQUIRE(cappedRes.isOk());
+        REQUIRE(cappedRes.value().renderSettings().threadCount == 256u);
+
+        const auto autoRes = rs::io::deserializeSceneFromJson(
+            R"({"schemaVersion": 1, "renderSettings": { "threadCount": 0 }})");
+        REQUIRE(autoRes.isOk());
+        REQUIRE(autoRes.value().renderSettings().threadCount == 0u);
+
+        const auto normalRes = rs::io::deserializeSceneFromJson(
+            R"({"schemaVersion": 1, "renderSettings": { "threadCount": 16 }})");
+        REQUIRE(normalRes.isOk());
+        REQUIRE(normalRes.value().renderSettings().threadCount == 16u);
+    }
+
+    SECTION(
+        "C2-010 & C2-031: Atomic write hygiene, path validation, size cap, and version checks") {
+        TempDirGuard tmp("c2_031");
+
+        // Reject empty path, directory path, and trailing-slash path without filename.
+        REQUIRE(rs::io::loadSceneFromFile(std::filesystem::path{}).isErr());
+        REQUIRE(rs::io::loadSceneFromFile(tmp.dir).isErr());
+        REQUIRE(rs::io::loadSceneFromFile(tmp.dir / "").isErr());
+        REQUIRE(rs::io::saveSceneToFile(rs::scene::Scene{}, tmp.dir).isErr());
+        REQUIRE(rs::io::saveSceneToFile(rs::scene::Scene{}, tmp.dir / "").isErr());
+
+#if !defined(_WIN32)
+        // Reject non-regular files (e.g. character devices).
+        REQUIRE(rs::io::loadSceneFromFile("/dev/null").isErr());
+#endif
+
+        // Reject files exceeding kMaxJsonFileBytes (256 MiB) before reading into memory.
+        const std::filesystem::path hugePath = tmp.dir / "oversized.scene.json";
+        writeText(hugePath, "{}");
+        std::error_code resizeEc;
+        std::filesystem::resize_file(hugePath, rs::io::kMaxJsonFileBytes + 1u, resizeEc);
+        if (!resizeEc) {
+            const auto hugeRes = rs::io::loadSceneFromFile(hugePath);
+            REQUIRE(hugeRes.isErr());
+            REQUIRE_FALSE(hugeRes.error().empty());
+        }
+
+        // Validate optional "version" field cleanly alongside "schemaVersion".
+        REQUIRE(rs::io::deserializeSceneFromJson(R"({"schemaVersion": 1, "version": 0})").isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(R"({"schemaVersion": 1, "version": 2})").isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(R"({"schemaVersion": 1, "version": 99})").isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(R"({"schemaVersion": 1, "version": "1"})").isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(R"({"schemaVersion": 1, "version": 1})").isOk());
+
+        // Atomic write via atomicWriteFile must leave zero temp or .bak siblings behind.
+        const std::filesystem::path targetDir = tmp.dir / "atomic_dir";
+        std::filesystem::create_directories(targetDir);
+        const std::filesystem::path targetFile = targetDir / "atomic.scene.json";
+        const rs::scene::Scene sceneA = rs::scene::Scene::createDefaultScene();
+        REQUIRE(rs::io::saveSceneToFile(sceneA, targetFile).isOk());
+        REQUIRE(rs::io::saveSceneToFile(sceneA, targetFile).isOk());
+
+        size_t entryCount = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(targetDir)) {
+            REQUIRE(entry.path().filename() == "atomic.scene.json");
+            ++entryCount;
+        }
+        REQUIRE(entryCount == 1u);
+    }
 }
