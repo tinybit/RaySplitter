@@ -360,6 +360,7 @@ add_library(rs_gfx_common STATIC
     src/gfx/primitive_geometry.cpp
     src/gfx/image_utils.cpp
     src/gfx/viewport_draw_list.cpp
+    src/gfx/gizmo_math.cpp
 )
 target_link_libraries(rs_gfx_common PUBLIC rs_scene)
 rs_apply_warnings(rs_gfx_common)
@@ -615,6 +616,7 @@ if(RS_BUILD_TESTS)
         tests/test_whitted_render.cpp
         tests/test_pathtracer.cpp
         tests/test_viewport_draw_list.cpp
+        tests/test_viewport_math.cpp
     )
     target_link_libraries(rs_tests PRIVATE
         rs_io

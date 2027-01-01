@@ -498,6 +498,11 @@ core::Result<void> EditorApp::init(const AppLaunchOptions& options) {
         syncNativeMenuState();
     }
 
+    // Ensure Final Render Output synchronously pauses & joins Live Preview before starting,
+    // regardless of whether the user clicks F9, menu, or Render Settings' Start button (C6-010).
+    m_renderPanel.setBeforeRenderCallback(
+        [this]() { m_quadViewport.pausePreviewForFinalRender(); });
+
     m_running = true;
 
     // Install synchronous event watch so live OS window resizing on macOS/Windows renders frames
@@ -645,28 +650,90 @@ void EditorApp::shutdown() {
 }
 
 void EditorApp::syncFlyMouseCapture() noexcept {
-    const bool wantCapture = m_quadViewport.isFlyModeActive() && m_window != nullptr;
-    if (wantCapture == m_relativeMouseCaptured) {
+    SDL_Window* targetWindow = m_quadViewport.flyModeWindow();
+    if (targetWindow == nullptr) {
+        targetWindow = m_window;
+    }
+    const bool wantCapture = m_quadViewport.isFlyModeActive() && targetWindow != nullptr;
+    if (wantCapture == m_relativeMouseCaptured &&
+        (!wantCapture || m_flyCapturedWindow == targetWindow)) {
         return;
     }
-    if (m_window != nullptr) {
-        SDL_SetWindowRelativeMouseMode(m_window, wantCapture);
+
+    if (!wantCapture) {
+        SDL_Window* releaseWindow =
+            (m_flyCapturedWindow != nullptr) ? m_flyCapturedWindow : m_window;
+        if (releaseWindow != nullptr) {
+            SDL_SetWindowRelativeMouseMode(releaseWindow, false);
+        }
+        if (ImGui::GetCurrentContext() != nullptr) {
+            ImGuiIO& io = ImGui::GetIO();
+            io.ConfigFlags &= ~(ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoMouseCursorChange);
+            if (m_savedNavEnableKeyboard) {
+                io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+            }
+        }
+        m_savedNavEnableKeyboard = false;
+        m_flyCapturedWindow = nullptr;
+        m_relativeMouseCaptured = false;
+        return;
     }
+
+    // Release prior capture if the Viewports window migrated to another OS platform window.
+    if (m_relativeMouseCaptured && m_flyCapturedWindow != nullptr &&
+        m_flyCapturedWindow != targetWindow) {
+        SDL_SetWindowRelativeMouseMode(m_flyCapturedWindow, false);
+        m_flyCapturedWindow = nullptr;
+    }
+
+    // Only trap mouse & keyboard navigation if SDL actually grants relative mouse mode (C6-013b).
+    if (!SDL_SetWindowRelativeMouseMode(targetWindow, true)) {
+        core::logWarn("Editor", std::string("Could not enable Fly Mode relative mouse capture: ") +
+                                    SDL_GetError());
+        try {
+            m_quadViewport.exitFlyMode(m_scene, m_undoStack);
+        } catch (...) {
+            m_quadViewport.cancelActiveInteractions();
+        }
+        if (ImGui::GetCurrentContext() != nullptr) {
+            ImGuiIO& io = ImGui::GetIO();
+            io.ConfigFlags &= ~(ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoMouseCursorChange);
+            if (m_savedNavEnableKeyboard) {
+                io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+            }
+        }
+        m_savedNavEnableKeyboard = false;
+        m_flyCapturedWindow = nullptr;
+        m_relativeMouseCaptured = false;
+        return;
+    }
+
     if (ImGui::GetCurrentContext() != nullptr) {
         ImGuiIO& io = ImGui::GetIO();
-        if (wantCapture) {
-            io.ConfigFlags |= (ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoMouseCursorChange);
-        } else {
-            io.ConfigFlags &= ~(ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoMouseCursorChange);
+        if (!m_relativeMouseCaptured) {
+            m_savedNavEnableKeyboard = (io.ConfigFlags & ImGuiConfigFlags_NavEnableKeyboard) != 0;
         }
+        // Disable ImGui keyboard nav while flying so Arrow + Space cannot click header buttons
+        // or exit Fly Mode unexpectedly (C6-013a).
+        io.ConfigFlags &= ~ImGuiConfigFlags_NavEnableKeyboard;
+        io.ConfigFlags |= (ImGuiConfigFlags_NoMouse | ImGuiConfigFlags_NoMouseCursorChange);
     }
-    m_relativeMouseCaptured = wantCapture;
+    m_flyCapturedWindow = targetWindow;
+    m_relativeMouseCaptured = true;
 }
 
 void EditorApp::handleSdlEvent(const SDL_Event& event) {
     const SDL_WindowID mainWindowId = (m_window != nullptr) ? SDL_GetWindowID(m_window) : 0;
 
     if (m_quadViewport.isFlyModeActive()) {
+        SDL_Window* flyWin =
+            (m_flyCapturedWindow != nullptr) ? m_flyCapturedWindow : m_quadViewport.flyModeWindow();
+        if (flyWin == nullptr) {
+            flyWin = m_window;
+        }
+        const SDL_WindowID flyWindowId =
+            (flyWin != nullptr) ? SDL_GetWindowID(flyWin) : mainWindowId;
+
         if (event.type == SDL_EVENT_KEY_DOWN && event.key.key == SDLK_ESCAPE && !event.key.repeat) {
             m_quadViewport.exitFlyMode(m_scene, m_undoStack);
             syncFlyMouseCapture();
@@ -674,18 +741,18 @@ void EditorApp::handleSdlEvent(const SDL_Event& event) {
         }
         if ((event.type == SDL_EVENT_WINDOW_FOCUS_LOST ||
              event.type == SDL_EVENT_WINDOW_MINIMIZED || event.type == SDL_EVENT_WINDOW_HIDDEN) &&
-            event.window.windowID == mainWindowId) {
+            (event.window.windowID == flyWindowId || event.window.windowID == mainWindowId)) {
             m_quadViewport.exitFlyMode(m_scene, m_undoStack);
             syncFlyMouseCapture();
-        } else if (event.type == SDL_EVENT_MOUSE_MOTION && event.motion.windowID == mainWindowId) {
+        } else if (event.type == SDL_EVENT_MOUSE_MOTION && event.motion.windowID == flyWindowId) {
             m_quadViewport.onFlyMouseMotion(event.motion.xrel, event.motion.yrel);
             return;
-        } else if (event.type == SDL_EVENT_MOUSE_WHEEL && event.wheel.windowID == mainWindowId) {
+        } else if (event.type == SDL_EVENT_MOUSE_WHEEL && event.wheel.windowID == flyWindowId) {
             m_quadViewport.onFlyScroll(event.wheel.y);
             return;
         } else if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                     event.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
-                   event.button.windowID == mainWindowId) {
+                   event.button.windowID == flyWindowId) {
             return;
         }
     }
@@ -733,6 +800,15 @@ void EditorApp::processNativeMenuCommands() {
         if (m_quadViewport.isFlyModeActive()) {
             m_quadViewport.exitFlyMode(m_scene, m_undoStack);
             syncFlyMouseCapture();
+        }
+        // Finalize any active gizmo or Render Camera drag before processing menu commands so
+        // native Cmd+D / Cmd+Z / Delete mid-drag never corrupts the drag target or undo order
+        // (C6-003).
+        if (menuEvent->command != MenuCommand::FileNew &&
+            menuEvent->command != MenuCommand::FileOpen &&
+            menuEvent->command != MenuCommand::FileOpenRecent &&
+            menuEvent->command != MenuCommand::FileQuit) {
+            m_quadViewport.commitActiveInteractions(m_scene, m_undoStack);
         }
         switch (menuEvent->command) {
         case MenuCommand::FileNew:
@@ -817,10 +893,10 @@ void EditorApp::processNativeMenuCommands() {
             m_quadViewport.toggleAllGrids();
             break;
         case MenuCommand::ViewFrameSelected:
-            m_quadViewport.frameSelection(m_scene, m_selection, false);
+            actionFrameSelection(false);
             break;
         case MenuCommand::ViewFrameAll:
-            m_quadViewport.frameSelection(m_scene, m_selection, true);
+            actionFrameSelection(true);
             break;
         case MenuCommand::ViewResetCameras:
             m_quadViewport.resetCameras();
@@ -878,11 +954,24 @@ void EditorApp::syncNativeMenuState() {
 
 void EditorApp::handleGlobalShortcuts() {
     const ImGuiIO& io = ImGui::GetIO();
-    if (io.WantTextInput || m_quadViewport.isGizmoActive()) {
+    if (io.WantTextInput) {
         return;
     }
 
-    const bool primaryMod = io.ConfigMacOSXBehaviors ? io.KeySuper : io.KeyCtrl;
+    // Allow Escape to cancel and cleanly revert an active TransformGizmo drag (C6-003c).
+    if (m_quadViewport.isGizmoActive()) {
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+            if (m_quadViewport.cancelActiveDragAndRevert(m_scene)) {
+                ++m_sceneVersion;
+                m_statusMessage = "Cancelled transform";
+            }
+        }
+        return;
+    }
+
+    // ImGui already swaps Cmd <-> Ctrl when ConfigMacOSXBehaviors is enabled, so io.KeyCtrl is
+    // Cmd on macOS and Ctrl on Windows/Linux (C6-001).
+    const bool primaryMod = io.KeyCtrl;
     const bool noMods = !primaryMod && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt && !io.KeyShift;
     const bool nativeOwnsMenuShortcuts = m_nativeMenu.isActive();
 
@@ -976,7 +1065,7 @@ void EditorApp::handleGlobalShortcuts() {
     // Frame selected: F (active pane) / Shift+F (all 4 panes)
     if (!primaryMod && !io.KeyCtrl && !io.KeySuper && !io.KeyAlt &&
         ImGui::IsKeyPressed(ImGuiKey_F, false)) {
-        m_quadViewport.frameSelection(m_scene, m_selection, io.KeyShift);
+        actionFrameSelection(io.KeyShift);
         return;
     }
 
@@ -987,12 +1076,16 @@ void EditorApp::handleGlobalShortcuts() {
     if (ImGui::IsKeyPressed(ImGuiKey_F9, false)) {
         actionRenderScene();
     } else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-        if (m_renderPanel.isRendering()) {
-            m_renderPanel.cancelRender();
-            m_statusMessage = "Cancelling render...";
-        } else if (m_quadViewport.isPreviewRendering()) {
-            m_quadViewport.stopAllPreviews();
-            m_statusMessage = "Stopped live viewport preview";
+        // Do not also kill Live Preview or cancel a final render when Escape is closing an open
+        // ImGui popup/menu such as the Live Preview settings popover (C6-026).
+        if (!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
+            if (m_renderPanel.isRendering()) {
+                m_renderPanel.cancelRender();
+                m_statusMessage = "Cancelling render...";
+            } else if (m_quadViewport.isPreviewRendering()) {
+                m_quadViewport.stopAllPreviews();
+                m_statusMessage = "Stopped live viewport preview";
+            }
         }
     } else if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) ||
                ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) {
@@ -1170,10 +1263,10 @@ void EditorApp::drawMainMenuBar() {
         }
         ImGui::Separator();
         if (ImGui::MenuItem("Frame Selected (Active)", "F")) {
-            m_quadViewport.frameSelection(m_scene, m_selection, false);
+            actionFrameSelection(false);
         }
         if (ImGui::MenuItem("Frame Selected (All Views)", "Shift+F")) {
-            m_quadViewport.frameSelection(m_scene, m_selection, true);
+            actionFrameSelection(true);
         }
         ImGui::EndMenu();
     }
@@ -1578,6 +1671,7 @@ glm::uvec2 EditorApp::queryNativeDisplayResolution() const noexcept {
 
 void EditorApp::actionNewScene() {
     m_quadViewport.cancelActiveInteractions();
+    m_quadViewport.invalidatePreview();
     m_inspectorPanel.resetPendingEdit(true);
     m_renderPanel.resetPendingEdit();
     m_scene = scene::Scene::createDefaultScene();
@@ -1727,11 +1821,22 @@ void EditorApp::actionSavePngDialog() {
 }
 
 void EditorApp::actionRenderScene() {
+    // Synchronously stop any running Live Preview worker before launching Render Output so two
+    // ray-tracing engines never contend on CPU/Metal GPU resources (C6-010).
+    m_quadViewport.pausePreviewForFinalRender();
     m_renderPanel.startRender(m_scene);
     if (m_renderPanel.isRendering()) {
         m_statusMessage = "Rendering scene...";
     } else {
         m_statusMessage = m_renderPanel.statusSummary();
+    }
+}
+
+void EditorApp::actionFrameSelection(bool allPanes) {
+    if (m_quadViewport.frameSelection(m_scene, m_selection, allPanes, &m_undoStack)) {
+        ++m_sceneVersion;
+        m_dirty = true;
+        updateWindowTitle();
     }
 }
 
@@ -1766,6 +1871,7 @@ void EditorApp::actionAddLight(scene::LightType type) {
 }
 
 void EditorApp::actionDuplicateSelected() {
+    m_quadViewport.commitActiveInteractions(m_scene, m_undoStack);
     if (m_selection.kind == scene::SelectionKind::Object) {
         // Collect selected IDs in scene order so duplicated groups preserve child ordering.
         std::vector<core::ObjectId> orderedIds;
@@ -1848,7 +1954,7 @@ void EditorApp::actionDuplicateSelected() {
 }
 
 void EditorApp::actionDeleteSelected() {
-    m_quadViewport.cancelActiveInteractions();
+    m_quadViewport.commitActiveInteractions(m_scene, m_undoStack);
     m_inspectorPanel.resetPendingEdit(false);
     m_renderPanel.resetPendingEdit();
     if (m_selection.kind == scene::SelectionKind::Object) {
@@ -1909,6 +2015,7 @@ void EditorApp::actionSelectAllObjects() {
 }
 
 void EditorApp::actionGroupSelected() {
+    m_quadViewport.commitActiveInteractions(m_scene, m_undoStack);
     if (m_selection.kind != scene::SelectionKind::Object) {
         return;
     }
@@ -1937,6 +2044,7 @@ void EditorApp::actionGroupSelected() {
 }
 
 void EditorApp::actionUngroupSelected() {
+    m_quadViewport.commitActiveInteractions(m_scene, m_undoStack);
     if (m_selection.kind != scene::SelectionKind::Object) {
         return;
     }
@@ -1968,7 +2076,7 @@ void EditorApp::actionUngroupSelected() {
 }
 
 void EditorApp::actionUndo() {
-    m_quadViewport.cancelActiveInteractions();
+    m_quadViewport.commitActiveInteractions(m_scene, m_undoStack);
     m_inspectorPanel.resetPendingEdit(false);
     m_renderPanel.resetPendingEdit();
     if (!m_undoStack.canUndo()) {
@@ -1985,7 +2093,7 @@ void EditorApp::actionUndo() {
 }
 
 void EditorApp::actionRedo() {
-    m_quadViewport.cancelActiveInteractions();
+    m_quadViewport.commitActiveInteractions(m_scene, m_undoStack);
     m_inspectorPanel.resetPendingEdit(false);
     m_renderPanel.resetPendingEdit();
     if (!m_undoStack.canRedo()) {
@@ -2057,6 +2165,7 @@ bool EditorApp::loadSceneFromDisk(const std::filesystem::path& path) {
     }
 
     m_quadViewport.cancelActiveInteractions();
+    m_quadViewport.invalidatePreview();
     syncFlyMouseCapture();
     m_inspectorPanel.resetPendingEdit(true);
     m_renderPanel.resetPendingEdit();
@@ -2186,6 +2295,7 @@ bool EditorApp::openModelAsNewScene(const std::filesystem::path& path) {
     studio.renderCamera().fovYDeg = 42.0f;
 
     m_quadViewport.cancelActiveInteractions();
+    m_quadViewport.invalidatePreview();
     syncFlyMouseCapture();
     m_inspectorPanel.resetPendingEdit(true);
     m_renderPanel.resetPendingEdit();
@@ -2211,7 +2321,7 @@ bool EditorApp::openModelAsNewScene(const std::filesystem::path& path) {
 }
 
 bool EditorApp::importModelFromDisk(const std::filesystem::path& path) {
-    m_quadViewport.cancelActiveInteractions();
+    m_quadViewport.commitActiveInteractions(m_scene, m_undoStack);
     syncFlyMouseCapture();
     m_inspectorPanel.resetPendingEdit(false);
     m_renderPanel.resetPendingEdit();

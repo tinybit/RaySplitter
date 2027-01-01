@@ -1,12 +1,15 @@
 #include "editor/quad_viewport.hpp"
 
 #include "core/math.hpp"
+#include "gfx/gizmo_math.hpp"
 #include "scene/camera.hpp"
 #include "scene/light.hpp"
 #include "scene/picking.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <glm/gtc/matrix_transform.hpp>
 #include <imgui.h>
@@ -33,6 +36,20 @@ constexpr float kFlySlowMultiplier = 0.30f;
 constexpr float kFlyMaxRawDeltaPerEvent = 500.0f;
 constexpr float kLeftPanDragThresholdPx = 4.0f;
 constexpr float kPickMaxDragDistanceSq = kLeftPanDragThresholdPx * kLeftPanDragThresholdPx;
+constexpr int64_t kWheelZoomCoalesceMs = 250;
+
+[[nodiscard]] float currentUiScale() noexcept {
+    return std::max(ImGui::GetFontSize() / 15.0f, 1.0f);
+}
+
+[[nodiscard]] SDL_Window* sdlWindowFromImGuiViewport(const ImGuiViewport* viewport) noexcept {
+    if (viewport == nullptr || viewport->PlatformHandle == nullptr) {
+        return nullptr;
+    }
+    const auto windowId =
+        static_cast<SDL_WindowID>(reinterpret_cast<intptr_t>(viewport->PlatformHandle));
+    return (windowId != 0) ? SDL_GetWindowFromID(windowId) : nullptr;
+}
 
 [[nodiscard]] const char* shadingModeLabel(gfx::ShadingMode mode) noexcept {
     switch (mode) {
@@ -90,14 +107,16 @@ enum class PaneIcon {
 };
 
 bool drawPaneIconButton(const char* id, PaneIcon icon, bool active, const char* tooltip) {
-    constexpr ImVec2 kBtnSize(22.0f, 18.0f);
+    const float uiScale = currentUiScale();
+    const ImVec2 btnSize(std::round(22.0f * uiScale),
+                         std::max(ImGui::GetFrameHeight(), std::round(18.0f * uiScale)));
     if (active) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.82f, 0.90f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.54f, 0.90f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.40f, 0.74f, 1.0f));
     }
 
-    const bool clicked = ImGui::Button(id, kBtnSize);
+    const bool clicked = ImGui::Button(id, btnSize);
     const ImVec2 rMin = ImGui::GetItemRectMin();
     const ImVec2 rMax = ImGui::GetItemRectMax();
     const float cx = std::floor((rMin.x + rMax.x) * 0.5f) + 0.5f;
@@ -109,52 +128,71 @@ bool drawPaneIconButton(const char* id, PaneIcon icon, bool active, const char* 
     switch (icon) {
     case PaneIcon::Shaded: {
         // Solid shaded sphere icon with subtle specular crescent
-        constexpr float kR = 4.6f;
-        dl->AddCircleFilled(ImVec2(cx, cy), kR, col, 20);
-        dl->AddCircleFilled(ImVec2(cx - 1.4f, cy - 1.4f), 1.4f, IM_COL32(40, 44, 52, 90), 12);
+        const float r = 4.6f * uiScale;
+        const float cOff = 1.4f * uiScale;
+        dl->AddCircleFilled(ImVec2(cx, cy), r, col, 20);
+        dl->AddCircleFilled(ImVec2(cx - cOff, cy - cOff), cOff, IM_COL32(40, 44, 52, 90), 12);
         break;
     }
     case PaneIcon::Wireframe: {
         // Wireframe sphere icon (circle + equator + vertical meridian)
-        constexpr float kR = 4.6f;
-        dl->AddCircle(ImVec2(cx, cy), kR, col, 20, 1.2f);
-        dl->AddLine(ImVec2(cx - kR, cy), ImVec2(cx + kR, cy), col, 1.0f);
-        dl->AddLine(ImVec2(cx, cy - kR), ImVec2(cx, cy + kR), col, 1.0f);
+        const float r = 4.6f * uiScale;
+        dl->AddCircle(ImVec2(cx, cy), r, col, 20, 1.2f * uiScale);
+        dl->AddLine(ImVec2(cx - r, cy), ImVec2(cx + r, cy), col, 1.0f * uiScale);
+        dl->AddLine(ImVec2(cx, cy - r), ImVec2(cx, cy + r), col, 1.0f * uiScale);
         break;
     }
     case PaneIcon::ShadedWireframe: {
         // Shaded + Wireframe sphere (soft translucent fill + crisp wireframe cross)
-        constexpr float kR = 4.6f;
-        dl->AddCircleFilled(ImVec2(cx, cy), kR, IM_COL32(220, 226, 236, 95), 20);
-        dl->AddCircle(ImVec2(cx, cy), kR, col, 20, 1.2f);
-        dl->AddLine(ImVec2(cx - kR, cy), ImVec2(cx + kR, cy), col, 1.0f);
-        dl->AddLine(ImVec2(cx, cy - kR), ImVec2(cx, cy + kR), col, 1.0f);
+        const float r = 4.6f * uiScale;
+        dl->AddCircleFilled(ImVec2(cx, cy), r, IM_COL32(220, 226, 236, 95), 20);
+        dl->AddCircle(ImVec2(cx, cy), r, col, 20, 1.2f * uiScale);
+        dl->AddLine(ImVec2(cx - r, cy), ImVec2(cx + r, cy), col, 1.0f * uiScale);
+        dl->AddLine(ImVec2(cx, cy - r), ImVec2(cx, cy + r), col, 1.0f * uiScale);
         break;
     }
     case PaneIcon::Grid: {
         // Crisp 3x3 grid icon
-        dl->AddRect(ImVec2(cx - 4.8f, cy - 4.2f), ImVec2(cx + 4.8f, cy + 4.2f), col, 0.5f, 0, 1.1f);
-        dl->AddLine(ImVec2(cx - 1.6f, cy - 4.2f), ImVec2(cx - 1.6f, cy + 4.2f), col, 1.0f);
-        dl->AddLine(ImVec2(cx + 1.6f, cy - 4.2f), ImVec2(cx + 1.6f, cy + 4.2f), col, 1.0f);
-        dl->AddLine(ImVec2(cx - 4.8f, cy - 1.4f), ImVec2(cx + 4.8f, cy - 1.4f), col, 1.0f);
-        dl->AddLine(ImVec2(cx - 4.8f, cy + 1.4f), ImVec2(cx + 4.8f, cy + 1.4f), col, 1.0f);
+        const float hw = 4.8f * uiScale;
+        const float hh = 4.2f * uiScale;
+        const float sx = 1.6f * uiScale;
+        const float sy = 1.4f * uiScale;
+        dl->AddRect(ImVec2(cx - hw, cy - hh), ImVec2(cx + hw, cy + hh), col, 0.5f * uiScale, 0,
+                    1.1f * uiScale);
+        dl->AddLine(ImVec2(cx - sx, cy - hh), ImVec2(cx - sx, cy + hh), col, 1.0f * uiScale);
+        dl->AddLine(ImVec2(cx + sx, cy - hh), ImVec2(cx + sx, cy + hh), col, 1.0f * uiScale);
+        dl->AddLine(ImVec2(cx - hw, cy - sy), ImVec2(cx + hw, cy - sy), col, 1.0f * uiScale);
+        dl->AddLine(ImVec2(cx - hw, cy + sy), ImVec2(cx + hw, cy + sy), col, 1.0f * uiScale);
         break;
     }
     case PaneIcon::Maximize: {
         // Single full-frame expand icon
-        dl->AddRect(ImVec2(cx - 4.8f, cy - 4.0f), ImVec2(cx + 4.8f, cy + 4.0f), col, 0.5f, 0, 1.2f);
-        dl->AddLine(ImVec2(cx - 2.6f, cy - 1.8f), ImVec2(cx - 2.6f, cy - 0.1f), col, 1.1f);
-        dl->AddLine(ImVec2(cx - 2.6f, cy - 1.8f), ImVec2(cx - 0.9f, cy - 1.8f), col, 1.1f);
-        dl->AddLine(ImVec2(cx + 2.6f, cy + 1.8f), ImVec2(cx + 2.6f, cy + 0.1f), col, 1.1f);
-        dl->AddLine(ImVec2(cx + 2.6f, cy + 1.8f), ImVec2(cx + 0.9f, cy + 1.8f), col, 1.1f);
+        const float hw = 4.8f * uiScale;
+        const float hh = 4.0f * uiScale;
+        const float ix = 2.6f * uiScale;
+        const float iy = 1.8f * uiScale;
+        const float tx = 0.9f * uiScale;
+        const float ty = 0.1f * uiScale;
+        dl->AddRect(ImVec2(cx - hw, cy - hh), ImVec2(cx + hw, cy + hh), col, 0.5f * uiScale, 0,
+                    1.2f * uiScale);
+        dl->AddLine(ImVec2(cx - ix, cy - iy), ImVec2(cx - ix, cy - ty), col, 1.1f * uiScale);
+        dl->AddLine(ImVec2(cx - ix, cy - iy), ImVec2(cx - tx, cy - iy), col, 1.1f * uiScale);
+        dl->AddLine(ImVec2(cx + ix, cy + iy), ImVec2(cx + ix, cy + ty), col, 1.1f * uiScale);
+        dl->AddLine(ImVec2(cx + ix, cy + iy), ImVec2(cx + tx, cy + iy), col, 1.1f * uiScale);
         break;
     }
     case PaneIcon::Quad: {
         // Crisp 2x2 quad-view icon
-        dl->AddRect(ImVec2(cx - 4.8f, cy - 4.0f), ImVec2(cx - 0.7f, cy - 0.6f), col, 0.5f, 0, 1.1f);
-        dl->AddRect(ImVec2(cx + 0.7f, cy - 4.0f), ImVec2(cx + 4.8f, cy - 0.6f), col, 0.5f, 0, 1.1f);
-        dl->AddRect(ImVec2(cx - 4.8f, cy + 0.6f), ImVec2(cx - 0.7f, cy + 4.0f), col, 0.5f, 0, 1.1f);
-        dl->AddRect(ImVec2(cx + 0.7f, cy + 0.6f), ImVec2(cx + 4.8f, cy + 4.0f), col, 0.5f, 0, 1.1f);
+        const float hw = 4.8f * uiScale;
+        const float hh = 4.0f * uiScale;
+        const float gx = 0.7f * uiScale;
+        const float gy = 0.6f * uiScale;
+        const float rnd = 0.5f * uiScale;
+        const float st = 1.1f * uiScale;
+        dl->AddRect(ImVec2(cx - hw, cy - hh), ImVec2(cx - gx, cy - gy), col, rnd, 0, st);
+        dl->AddRect(ImVec2(cx + gx, cy - hh), ImVec2(cx + hw, cy - gy), col, rnd, 0, st);
+        dl->AddRect(ImVec2(cx - hw, cy + gy), ImVec2(cx - gx, cy + hh), col, rnd, 0, st);
+        dl->AddRect(ImVec2(cx + gx, cy + gy), ImVec2(cx + hw, cy + hh), col, rnd, 0, st);
         break;
     }
     }
@@ -219,16 +257,18 @@ computeRenderCameraFrameRect(ImVec2 imageMin, float canvasW, float canvasH, floa
 }
 
 [[nodiscard]] bool drawRenderPreviewToggleButton(bool active, bool isRendering, bool compact) {
+    const float uiScale = currentUiScale();
     const char* label = compact ? "Preview" : (active ? "Live Preview" : "Render Preview");
     const ImVec2 textSz = ImGui::CalcTextSize(label);
-    constexpr float kPadLeft = 7.0f;
-    constexpr float kIconW = 10.0f;
-    constexpr float kIconGap = 5.0f;
-    constexpr float kPadRight = 8.0f;
-    const float btnW = kPadLeft + kIconW + kIconGap + textSz.x + kPadRight;
+    const float padLeft = std::round(7.0f * uiScale);
+    const float iconW = std::round(10.0f * uiScale);
+    const float iconGap = std::round(5.0f * uiScale);
+    const float padRight = std::round(8.0f * uiScale);
+    const float btnW = padLeft + iconW + iconGap + textSz.x + padRight;
     const float btnH = ImGui::GetFrameHeight();
+    const float rounding = 3.0f * uiScale;
 
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, rounding);
     if (active) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.11f, 0.68f, 0.37f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.15f, 0.78f, 0.44f, 1.0f));
@@ -246,26 +286,28 @@ computeRenderCameraFrameRect(ImVec2 imageMin, float canvasW, float canvasH, floa
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
     if (active) {
-        dl->AddRect(bMin, bMax, IM_COL32(150, 255, 200, 230), 3.0f, 0, 1.25f);
+        dl->AddRect(bMin, bMax, IM_COL32(150, 255, 200, 230), rounding, 0, 1.25f * uiScale);
     } else {
-        dl->AddRect(bMin, bMax, IM_COL32(95, 235, 155, 145), 3.0f, 0, 1.0f);
+        dl->AddRect(bMin, bMax, IM_COL32(95, 235, 155, 145), rounding, 0, 1.0f * uiScale);
     }
 
-    const float iconCx = std::floor(bMin.x + kPadLeft + kIconW * 0.5f) + 0.5f;
+    const float iconCx = std::floor(bMin.x + padLeft + iconW * 0.5f) + 0.5f;
     const float iconCy = std::floor((bMin.y + bMax.y) * 0.5f) + 0.5f;
     if (active) {
         const ImU32 haloCol =
             isRendering ? IM_COL32(255, 255, 255, 125) : IM_COL32(215, 255, 230, 85);
-        dl->AddCircleFilled(ImVec2(iconCx, iconCy), 4.6f, haloCol, 14);
-        dl->AddCircleFilled(ImVec2(iconCx, iconCy), 2.8f, IM_COL32(255, 255, 255, 250), 12);
+        dl->AddCircleFilled(ImVec2(iconCx, iconCy), 4.6f * uiScale, haloCol, 14);
+        dl->AddCircleFilled(ImVec2(iconCx, iconCy), 2.8f * uiScale, IM_COL32(255, 255, 255, 250),
+                            12);
     } else {
         // Crisp right-pointing play triangle
-        dl->AddTriangleFilled(ImVec2(iconCx - 2.6f, iconCy - 3.6f),
-                              ImVec2(iconCx - 2.6f, iconCy + 3.6f), ImVec2(iconCx + 3.6f, iconCy),
+        dl->AddTriangleFilled(ImVec2(iconCx - 2.6f * uiScale, iconCy - 3.6f * uiScale),
+                              ImVec2(iconCx - 2.6f * uiScale, iconCy + 3.6f * uiScale),
+                              ImVec2(iconCx + 3.6f * uiScale, iconCy),
                               IM_COL32(255, 255, 255, 248));
     }
 
-    const float textX = bMin.x + kPadLeft + kIconW + kIconGap;
+    const float textX = bMin.x + padLeft + iconW + iconGap;
     const float textY = std::floor((bMin.y + bMax.y - textSz.y) * 0.5f);
     dl->AddText(ImVec2(textX, textY), IM_COL32(255, 255, 255, 252), label);
 
@@ -282,10 +324,12 @@ computeRenderCameraFrameRect(ImVec2 imageMin, float canvasW, float canvasH, floa
 }
 
 [[nodiscard]] bool drawPreviewSettingsGearButton(bool popupOpen, bool previewActive) {
+    const float uiScale = currentUiScale();
     const float btnH = ImGui::GetFrameHeight();
-    const float btnW = std::max(20.0f, btnH);
+    const float btnW = std::max(std::round(20.0f * uiScale), btnH);
+    const float rounding = 3.0f * uiScale;
 
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, rounding);
     if (popupOpen) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.56f, 0.34f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.18f, 0.64f, 0.39f, 1.0f));
@@ -307,7 +351,7 @@ computeRenderCameraFrameRect(ImVec2 imageMin, float canvasW, float canvasH, floa
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
     dl->AddRect(bMin, bMax, popupOpen ? IM_COL32(150, 255, 200, 235) : IM_COL32(95, 225, 155, 125),
-                3.0f, 0, 1.0f);
+                rounding, 0, 1.0f * uiScale);
 
     // Crisp 6-tooth studio gear vector glyph
     const float cx = std::floor((bMin.x + bMax.x) * 0.5f) + 0.5f;
@@ -315,14 +359,15 @@ computeRenderCameraFrameRect(ImVec2 imageMin, float canvasW, float canvasH, floa
     const ImU32 col =
         (popupOpen || previewActive) ? IM_COL32(250, 255, 252, 250) : IM_COL32(205, 236, 218, 235);
     constexpr float kTwoPi = 6.28318530717958647692f;
-    dl->AddCircle(ImVec2(cx, cy), 3.1f, col, 14, 1.25f);
-    dl->AddCircleFilled(ImVec2(cx, cy), 1.15f, col, 10);
+    dl->AddCircle(ImVec2(cx, cy), 3.1f * uiScale, col, 14, 1.25f * uiScale);
+    dl->AddCircleFilled(ImVec2(cx, cy), 1.15f * uiScale, col, 10);
     for (int i = 0; i < 6; ++i) {
         const float a = static_cast<float>(i) * (kTwoPi / 6.0f);
         const float ca = std::cos(a);
         const float sa = std::sin(a);
-        dl->AddLine(ImVec2(cx + ca * 3.4f, cy + sa * 3.4f), ImVec2(cx + ca * 5.2f, cy + sa * 5.2f),
-                    col, 1.6f);
+        dl->AddLine(ImVec2(cx + ca * 3.4f * uiScale, cy + sa * 3.4f * uiScale),
+                    ImVec2(cx + ca * 5.2f * uiScale, cy + sa * 5.2f * uiScale), col,
+                    1.6f * uiScale);
     }
 
     ImGui::PopStyleColor(3);
@@ -336,10 +381,12 @@ computeRenderCameraFrameRect(ImVec2 imageMin, float canvasW, float canvasH, floa
 
 void drawPreviewSettingsPopover(ViewportPreviewSettings& settings,
                                 const std::vector<render::RenderEngineInfo>& engines) {
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(11.0f, 10.0f));
-    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(6.0f, 7.0f));
+    const float uiScale = currentUiScale();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(std::round(11.0f * uiScale), std::round(10.0f * uiScale)));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
+                        ImVec2(std::round(6.0f * uiScale), std::round(7.0f * uiScale)));
     if (ImGui::BeginPopup("##PanePreviewSettingsPopup")) {
-        const float uiScale = std::max(ImGui::GetFontSize() / 15.0f, 1.0f);
         const float kLabelW = std::round(88.0f * uiScale);
         const float kControlW = std::round(206.0f * uiScale);
         const float kTotalW = kLabelW + kControlW;
@@ -366,6 +413,9 @@ void drawPreviewSettingsPopover(ViewportPreviewSettings& settings,
                 const bool selected = (info.id == settings.engineId);
                 if (ImGui::Selectable(info.displayName.c_str(), selected)) {
                     settings.engineId = info.id;
+                    const uint32_t engineMaxBounces =
+                        settings.engineId.starts_with("pathtracer_") ? 16u : 12u;
+                    settings.maxBounces = std::clamp(settings.maxBounces, 1u, engineMaxBounces);
                 }
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) && !info.details.empty()) {
                     ImGui::SetTooltip("%s", info.details.c_str());
@@ -394,12 +444,12 @@ void drawPreviewSettingsPopover(ViewportPreviewSettings& settings,
             }
         };
 
-        constexpr float kPresetGap = 4.0f;
-        const float presetBtnW = (kTotalW - 2.0f * kPresetGap) / 3.0f;
+        const float presetGap = std::round(4.0f * uiScale);
+        const float presetBtnW = (kTotalW - 2.0f * presetGap) / 3.0f;
         drawPresetBtn("Fast", PreviewQualityPreset::Fast, presetBtnW);
-        ImGui::SameLine(0.0f, kPresetGap);
+        ImGui::SameLine(0.0f, presetGap);
         drawPresetBtn("Balanced", PreviewQualityPreset::Balanced, presetBtnW);
-        ImGui::SameLine(0.0f, kPresetGap);
+        ImGui::SameLine(0.0f, presetGap);
         drawPresetBtn("High", PreviewQualityPreset::High, presetBtnW);
 
         // Compute budget sliders
@@ -407,8 +457,9 @@ void drawPreviewSettingsPopover(ViewportPreviewSettings& settings,
         ImGui::TextUnformatted("Samples");
         ImGui::SameLine(rowStartX + kLabelW);
         ImGui::SetNextItemWidth(kControlW);
-        int spp = static_cast<int>(settings.samplesPerPixel);
-        if (ImGui::SliderInt("##PreviewSamples", &spp, 1, 128)) {
+        int spp = static_cast<int>(std::clamp(settings.samplesPerPixel, 1u, 256u));
+        if (ImGui::SliderInt("##PreviewSamples", &spp, 1, 256, "%d",
+                             ImGuiSliderFlags_AlwaysClamp)) {
             settings.samplesPerPixel = static_cast<uint32_t>(std::clamp(spp, 1, 256));
         }
 
@@ -416,9 +467,13 @@ void drawPreviewSettingsPopover(ViewportPreviewSettings& settings,
         ImGui::TextUnformatted("Max Bounces");
         ImGui::SameLine(rowStartX + kLabelW);
         ImGui::SetNextItemWidth(kControlW);
+        const int maxBouncesCap = settings.engineId.starts_with("pathtracer_") ? 16 : 12;
+        settings.maxBounces =
+            std::clamp(settings.maxBounces, 1u, static_cast<uint32_t>(maxBouncesCap));
         int bounces = static_cast<int>(settings.maxBounces);
-        if (ImGui::SliderInt("##PreviewBounces", &bounces, 1, 12)) {
-            settings.maxBounces = static_cast<uint32_t>(std::clamp(bounces, 1, 16));
+        if (ImGui::SliderInt("##PreviewBounces", &bounces, 1, maxBouncesCap, "%d",
+                             ImGuiSliderFlags_AlwaysClamp)) {
+            settings.maxBounces = static_cast<uint32_t>(std::clamp(bounces, 1, maxBouncesCap));
         }
 
         ImGui::AlignTextToFramePadding();
@@ -427,7 +482,9 @@ void drawPreviewSettingsPopover(ViewportPreviewSettings& settings,
         ImGui::SetNextItemWidth(kControlW);
         int resPct =
             std::clamp(static_cast<int>(std::lround(settings.resolutionScale * 100.0f)), 25, 100);
-        if (ImGui::SliderInt("##PreviewResolution", &resPct, 25, 100, "%d%%")) {
+        if (ImGui::SliderInt("##PreviewResolution", &resPct, 25, 100, "%d%%",
+                             ImGuiSliderFlags_AlwaysClamp)) {
+            resPct = std::clamp(resPct, 25, 100);
             resPct = std::clamp(((resPct + 2) / 5) * 5, 25, 100);
             settings.resolutionScale = static_cast<float>(resPct) * 0.01f;
         }
@@ -445,17 +502,19 @@ void drawPreviewSettingsPopover(ViewportPreviewSettings& settings,
 }
 
 [[nodiscard]] bool drawFlyModeToggleButton(bool active, bool compact) {
+    const float uiScale = currentUiScale();
     const char* label =
         active ? (compact ? "Esc" : "Flying (Esc)") : (compact ? "Fly" : "Fly Mode");
     const ImVec2 textSz = ImGui::CalcTextSize(label);
-    constexpr float kPadLeft = 6.0f;
-    constexpr float kIconW = 11.0f;
-    constexpr float kIconGap = 5.0f;
-    constexpr float kPadRight = 8.0f;
-    const float btnW = kPadLeft + kIconW + kIconGap + textSz.x + kPadRight;
+    const float padLeft = std::round(6.0f * uiScale);
+    const float iconW = std::round(11.0f * uiScale);
+    const float iconGap = std::round(5.0f * uiScale);
+    const float padRight = std::round(8.0f * uiScale);
+    const float btnW = padLeft + iconW + iconGap + textSz.x + padRight;
     const float btnH = ImGui::GetFrameHeight();
+    const float rounding = 3.0f * uiScale;
 
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, rounding);
     if (active) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.46f, 0.86f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.54f, 0.94f, 1.0f));
@@ -473,19 +532,22 @@ void drawPreviewSettingsPopover(ViewportPreviewSettings& settings,
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
     dl->AddRect(bMin, bMax, active ? IM_COL32(145, 208, 255, 235) : IM_COL32(110, 145, 195, 120),
-                3.0f, 0, active ? 1.25f : 1.0f);
+                rounding, 0, (active ? 1.25f : 1.0f) * uiScale);
 
     // Crisp first-person reticle / crosshair vector icon
-    const float cx = std::floor(bMin.x + kPadLeft + kIconW * 0.5f) + 0.5f;
+    const float cx = std::floor(bMin.x + padLeft + iconW * 0.5f) + 0.5f;
     const float cy = std::floor((bMin.y + bMax.y) * 0.5f) + 0.5f;
     const ImU32 iconCol = active ? IM_COL32(255, 255, 255, 252) : IM_COL32(195, 222, 255, 240);
-    dl->AddCircle(ImVec2(cx, cy), 3.2f, iconCol, 14, 1.15f);
-    dl->AddLine(ImVec2(cx - 5.2f, cy), ImVec2(cx - 2.3f, cy), iconCol, 1.15f);
-    dl->AddLine(ImVec2(cx + 2.3f, cy), ImVec2(cx + 5.2f, cy), iconCol, 1.15f);
-    dl->AddLine(ImVec2(cx, cy - 5.2f), ImVec2(cx, cy - 2.3f), iconCol, 1.15f);
-    dl->AddLine(ImVec2(cx, cy + 2.3f), ImVec2(cx, cy + 5.2f), iconCol, 1.15f);
+    const float stroke = 1.15f * uiScale;
+    const float outer = 5.2f * uiScale;
+    const float inner = 2.3f * uiScale;
+    dl->AddCircle(ImVec2(cx, cy), 3.2f * uiScale, iconCol, 14, stroke);
+    dl->AddLine(ImVec2(cx - outer, cy), ImVec2(cx - inner, cy), iconCol, stroke);
+    dl->AddLine(ImVec2(cx + inner, cy), ImVec2(cx + outer, cy), iconCol, stroke);
+    dl->AddLine(ImVec2(cx, cy - outer), ImVec2(cx, cy - inner), iconCol, stroke);
+    dl->AddLine(ImVec2(cx, cy + inner), ImVec2(cx, cy + outer), iconCol, stroke);
 
-    const float textX = bMin.x + kPadLeft + kIconW + kIconGap;
+    const float textX = bMin.x + padLeft + iconW + iconGap;
     const float textY = std::floor((bMin.y + bMax.y - textSz.y) * 0.5f);
     dl->AddText(ImVec2(textX, textY),
                 active ? IM_COL32(255, 255, 255, 252) : IM_COL32(226, 236, 248, 245), label);
@@ -505,27 +567,29 @@ void drawPreviewSettingsPopover(ViewportPreviewSettings& settings,
 
 void drawFlyModeOverlayHud(ImDrawList* drawList, ImVec2 imageMin, float canvasW, float canvasH,
                            float flySpeed) {
+    const float uiScale = currentUiScale();
     // Minimal unobtrusive center crosshair reticle
     const float cx = std::floor(imageMin.x + canvasW * 0.5f) + 0.5f;
     const float cy = std::floor(imageMin.y + canvasH * 0.5f) + 0.5f;
-    constexpr float kGap = 3.5f;
-    constexpr float kLen = 8.5f;
+    const float gap = 3.5f * uiScale;
+    const float len = 8.5f * uiScale;
     const ImU32 shadowCol = IM_COL32(0, 0, 0, 145);
     const ImU32 retCol = IM_COL32(255, 255, 255, 190);
+    const float shadowOff = 1.0f * uiScale;
     auto drawTick = [&](ImVec2 a, ImVec2 b) {
-        drawList->AddLine(ImVec2(a.x + 1.0f, a.y + 1.0f), ImVec2(b.x + 1.0f, b.y + 1.0f), shadowCol,
-                          1.4f);
-        drawList->AddLine(a, b, retCol, 1.2f);
+        drawList->AddLine(ImVec2(a.x + shadowOff, a.y + shadowOff),
+                          ImVec2(b.x + shadowOff, b.y + shadowOff), shadowCol, 1.4f * uiScale);
+        drawList->AddLine(a, b, retCol, 1.2f * uiScale);
     };
-    drawTick(ImVec2(cx - kLen, cy), ImVec2(cx - kGap, cy));
-    drawTick(ImVec2(cx + kGap, cy), ImVec2(cx + kLen, cy));
-    drawTick(ImVec2(cx, cy - kLen), ImVec2(cx, cy - kGap));
-    drawTick(ImVec2(cx, cy + kGap), ImVec2(cx, cy + kLen));
-    drawList->AddCircleFilled(ImVec2(cx, cy), 1.3f, retCol, 8);
+    drawTick(ImVec2(cx - len, cy), ImVec2(cx - gap, cy));
+    drawTick(ImVec2(cx + gap, cy), ImVec2(cx + len, cy));
+    drawTick(ImVec2(cx, cy - len), ImVec2(cx, cy - gap));
+    drawTick(ImVec2(cx, cy + gap), ImVec2(cx, cy + len));
+    drawList->AddCircleFilled(ImVec2(cx, cy), 1.3f * uiScale, retCol, 8);
 
     // Bottom-center floating keybind + speed HUD pill
     char hintBuf[160]{};
-    if (canvasW >= 540.0f) {
+    if (canvasW >= 540.0f * uiScale) {
         std::snprintf(hintBuf, sizeof(hintBuf),
                       "FLY MODE  |  WASD Walk  |  E/Space Up  |  Q/C Down  |  Shift Sprint  |  "
                       "%.1f m/s (Scroll)  |  Esc Exit",
@@ -535,23 +599,26 @@ void drawFlyModeOverlayHud(ImDrawList* drawList, ImVec2 imageMin, float canvasW,
                       flySpeed);
     }
     const ImVec2 txtSz = ImGui::CalcTextSize(hintBuf);
-    constexpr float kPadX = 11.0f;
-    constexpr float kPadY = 4.0f;
-    const float pillW = txtSz.x + kPadX * 2.0f;
-    const float pillH = txtSz.y + kPadY * 2.0f;
+    const float padX = std::round(11.0f * uiScale);
+    const float padY = std::round(4.0f * uiScale);
+    const float pillW = txtSz.x + padX * 2.0f;
+    const float pillH = txtSz.y + padY * 2.0f;
+    const float bottomMargin = std::round(10.0f * uiScale);
     const float px = std::floor(imageMin.x + (canvasW - pillW) * 0.5f);
-    const float py = std::floor(imageMin.y + canvasH - pillH - 10.0f);
+    const float py = std::floor(imageMin.y + canvasH - pillH - bottomMargin);
     const ImVec2 pMin(px, py);
     const ImVec2 pMax(px + pillW, py + pillH);
-    drawList->AddRectFilled(pMin, pMax, IM_COL32(12, 18, 28, 205), 5.0f);
-    drawList->AddRect(pMin, pMax, IM_COL32(72, 156, 252, 195), 5.0f, 0, 1.2f);
-    drawList->AddText(ImVec2(px + kPadX, py + kPadY), IM_COL32(226, 238, 255, 245), hintBuf);
+    const float rounding = 5.0f * uiScale;
+    drawList->AddRectFilled(pMin, pMax, IM_COL32(12, 18, 28, 205), rounding);
+    drawList->AddRect(pMin, pMax, IM_COL32(72, 156, 252, 195), rounding, 0, 1.2f * uiScale);
+    drawList->AddText(ImVec2(px + padX, py + padY), IM_COL32(226, 238, 255, 245), hintBuf);
 }
 
 void drawRenderCameraFramingGuides(ImDrawList* drawList, ImVec2 imageMin, float canvasW,
                                    float canvasH, const RenderCameraFrameRect& frame,
                                    const scene::RenderSettings& settings, bool previewActive,
                                    const ViewportPreviewStatus& previewStatus) {
+    const float uiScale = currentUiScale();
     const ImVec2 imageMax(imageMin.x + canvasW, imageMin.y + canvasH);
 
     // Subtle letterbox/pillarbox dimming outside the WYSIWYG render frame.
@@ -565,27 +632,49 @@ void drawRenderCameraFramingGuides(ImDrawList* drawList, ImVec2 imageMin, float 
         drawList->AddRectFilled(ImVec2(frame.min.x, frame.max.y), imageMax, maskCol);
     }
 
-    const ImU32 borderCol =
-        previewActive ? IM_COL32(46, 224, 128, 225) : IM_COL32(250, 204, 72, 185);
-    drawList->AddRect(frame.min, frame.max, borderCol, 0.0f, 0, 1.5f);
+    ImU32 borderCol = IM_COL32(250, 204, 72, 185);
+    if (previewActive) {
+        if (previewStatus.isPaused) {
+            borderCol = IM_COL32(246, 186, 60, 225);
+        } else if (previewStatus.hasError) {
+            borderCol = IM_COL32(236, 82, 82, 225);
+        } else {
+            borderCol = IM_COL32(46, 224, 128, 225);
+        }
+    }
+    drawList->AddRect(frame.min, frame.max, borderCol, 0.0f, 0, 1.5f * uiScale);
 
-    if (previewActive && previewStatus.isRendering && !previewStatus.isDraft &&
-        previewStatus.progress > 0.0f && previewStatus.progress < 0.999f) {
+    if (previewActive && !previewStatus.isPaused && !previewStatus.hasError &&
+        previewStatus.isRendering && !previewStatus.isDraft && previewStatus.progress > 0.0f &&
+        previewStatus.progress < 0.999f) {
         const float barW = std::clamp(previewStatus.progress, 0.0f, 1.0f) * frame.width;
         drawList->AddRectFilled(ImVec2(frame.min.x, frame.min.y),
-                                ImVec2(frame.min.x + barW, frame.min.y + 2.5f),
+                                ImVec2(frame.min.x + barW, frame.min.y + 2.5f * uiScale),
                                 IM_COL32(46, 232, 134, 240));
     }
 
     if (previewActive) {
         // Top-right live ray-trace telemetry pill
         char liveBuf[96]{};
+        ImU32 pillBgCol = IM_COL32(10, 24, 17, 195);
+        ImU32 pillBorderCol = IM_COL32(46, 224, 128, 165);
+        ImU32 dotCol = IM_COL32(46, 236, 136, 250);
+        ImU32 textCol = IM_COL32(215, 252, 230, 245);
+
         if (previewStatus.isPaused) {
             std::snprintf(liveBuf, sizeof(liveBuf), "PAUSED  %s",
                           previewStatus.engineShortName.c_str());
+            pillBgCol = IM_COL32(30, 24, 10, 200);
+            pillBorderCol = IM_COL32(246, 186, 60, 185);
+            dotCol = IM_COL32(250, 196, 72, 250);
+            textCol = IM_COL32(255, 238, 196, 245);
         } else if (previewStatus.hasError) {
             std::snprintf(liveBuf, sizeof(liveBuf), "ERROR  %s",
                           previewStatus.engineShortName.c_str());
+            pillBgCol = IM_COL32(32, 12, 14, 205);
+            pillBorderCol = IM_COL32(236, 82, 82, 185);
+            dotCol = IM_COL32(246, 92, 92, 250);
+            textCol = IM_COL32(255, 214, 214, 245);
         } else if (previewStatus.isRendering && !previewStatus.isDraft) {
             const int pct =
                 std::clamp(static_cast<int>(std::lround(previewStatus.progress * 100.0f)), 0, 100);
@@ -599,23 +688,31 @@ void drawRenderCameraFramingGuides(ImDrawList* drawList, ImVec2 imageMin, float 
                           previewStatus.engineShortName.c_str());
         }
         const ImVec2 liveSz = ImGui::CalcTextSize(liveBuf);
-        constexpr float kDotR = 3.0f;
-        const float pillW = 8.0f + kDotR * 2.0f + 6.0f + liveSz.x + 7.0f;
-        const float pillH = liveSz.y + 4.0f;
-        const ImVec2 lpMax(frame.max.x - 5.0f, frame.min.y + 4.0f + pillH);
-        const ImVec2 lpMin(lpMax.x - pillW, frame.min.y + 4.0f);
-        if (lpMin.x > frame.min.x + 5.0f) {
-            drawList->AddRectFilled(lpMin, lpMax, IM_COL32(10, 24, 17, 195), 3.0f);
-            drawList->AddRect(lpMin, lpMax, IM_COL32(46, 224, 128, 165), 3.0f, 0, 1.0f);
-            drawList->AddCircleFilled(ImVec2(lpMin.x + 8.0f + kDotR, (lpMin.y + lpMax.y) * 0.5f),
-                                      kDotR, IM_COL32(46, 236, 136, 250), 12);
-            drawList->AddText(ImVec2(lpMin.x + 8.0f + kDotR * 2.0f + 6.0f, lpMin.y + 2.0f),
-                              IM_COL32(215, 252, 230, 245), liveBuf);
+        const float dotR = 3.0f * uiScale;
+        const float padLeft = std::round(8.0f * uiScale);
+        const float dotGap = std::round(6.0f * uiScale);
+        const float padRight = std::round(7.0f * uiScale);
+        const float padY = std::round(2.0f * uiScale);
+        const float marginX = std::round(5.0f * uiScale);
+        const float marginY = std::round(4.0f * uiScale);
+        const float pillW = padLeft + dotR * 2.0f + dotGap + liveSz.x + padRight;
+        const float pillH = liveSz.y + padY * 2.0f;
+        const ImVec2 lpMax(frame.max.x - marginX, frame.min.y + marginY + pillH);
+        const ImVec2 lpMin(lpMax.x - pillW, frame.min.y + marginY);
+        const float rounding = 3.0f * uiScale;
+        if (lpMin.x > frame.min.x + marginX) {
+            drawList->AddRectFilled(lpMin, lpMax, pillBgCol, rounding);
+            drawList->AddRect(lpMin, lpMax, pillBorderCol, rounding, 0, 1.0f * uiScale);
+            drawList->AddCircleFilled(ImVec2(lpMin.x + padLeft + dotR, (lpMin.y + lpMax.y) * 0.5f),
+                                      dotR, dotCol, 12);
+            drawList->AddText(ImVec2(lpMin.x + padLeft + dotR * 2.0f + dotGap, lpMin.y + padY),
+                              textCol, liveBuf);
         }
     } else {
         char resLabel[48]{};
         std::snprintf(resLabel, sizeof(resLabel), "%ux%u", settings.width, settings.height);
-        drawList->AddText(ImVec2(frame.min.x + 6.0f, frame.min.y + 4.0f),
+        drawList->AddText(ImVec2(frame.min.x + std::round(6.0f * uiScale),
+                                 frame.min.y + std::round(4.0f * uiScale)),
                           IM_COL32(250, 214, 102, 220), resLabel);
     }
 }
@@ -657,6 +754,15 @@ void QuadViewport::stopAllPreviews() noexcept {
     m_previewStatus = {};
 }
 
+void QuadViewport::invalidatePreview() noexcept {
+    m_viewportPreview.invalidateTexture();
+    m_previewStatus = {};
+}
+
+void QuadViewport::pausePreviewForFinalRender() {
+    m_viewportPreview.cancelAndWait();
+}
+
 bool QuadViewport::hasAnyActivePreviewPane() const noexcept {
     if (m_maximizedSlot.has_value() && *m_maximizedSlot < 4) {
         const auto& pane = m_panes[*m_maximizedSlot];
@@ -674,10 +780,35 @@ bool QuadViewport::isPreviewInteracting() const noexcept {
     if (m_flySlot.has_value()) {
         return m_flyMovedThisFrame;
     }
-    return m_gizmo.isActive() || m_renderCamDragging || m_pinchActive ||
+    const bool wheelActive = m_wheelUndoSnapshot.has_value() ||
+                             (m_lastWheelZoomTime != std::chrono::steady_clock::time_point{} &&
+                              std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - m_lastWheelZoomTime)
+                                      .count() < kWheelZoomCoalesceMs);
+    return m_gizmo.isActive() || m_renderCamDragging || m_pinchActive || wheelActive ||
            ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
            ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
            ImGui::IsMouseDown(ImGuiMouseButton_Middle);
+}
+
+void QuadViewport::flushWheelUndoIfSettled(const scene::Scene& scene, scene::UndoStack& undoStack,
+                                           bool forceCommit) {
+    if (!m_wheelUndoSnapshot.has_value()) {
+        return;
+    }
+    if (!forceCommit) {
+        const auto now = std::chrono::steady_clock::now();
+        const auto elapsedMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastWheelZoomTime)
+                .count();
+        if (elapsedMs < kWheelZoomCoalesceMs) {
+            return;
+        }
+    }
+    if (*m_wheelUndoSnapshot != scene) {
+        undoStack.pushUndoState(std::move(*m_wheelUndoSnapshot), "Zoom Render Camera");
+    }
+    m_wheelUndoSnapshot.reset();
 }
 
 void QuadViewport::applyViewMode(ViewportPaneState& pane, ViewportViewMode mode,
@@ -771,10 +902,11 @@ void QuadViewport::resetCameras() {
     }
 }
 
-void QuadViewport::frameSelection(const scene::Scene& scene, const scene::Selection& selection,
-                                  bool allPanes) {
+bool QuadViewport::frameSelection(scene::Scene& scene, const scene::Selection& selection,
+                                  bool allPanes, scene::UndoStack* undoStack) {
     glm::vec3 focus{0.0f, 0.5f, 0.0f};
     float radius = 3.2f;
+    bool hasExplicitFocus = false;
 
     if (selection.kind == scene::SelectionKind::Object) {
         core::Aabb combinedBounds{};
@@ -790,32 +922,87 @@ void QuadViewport::frameSelection(const scene::Scene& scene, const scene::Select
         if (combinedBounds.valid()) {
             focus = combinedBounds.center();
             radius = std::max(0.08f, glm::length(combinedBounds.extents()) * 0.65f);
+            hasExplicitFocus = true;
         } else if (foundCount > 0u) {
             focus = sumPos / static_cast<float>(foundCount);
             radius = 1.5f;
+            hasExplicitFocus = true;
         }
     } else if (selection.kind == scene::SelectionKind::Light) {
         if (const auto* light = scene.findLight(core::LightId{selection.id})) {
             focus = light->transform.position;
             radius = 1.5f;
+            hasExplicitFocus = true;
         }
     } else if (selection.kind == scene::SelectionKind::RenderCamera) {
         focus = scene.renderCamera().position;
         radius = 2.0f;
+        hasExplicitFocus = true;
     }
+
+    if (!hasExplicitFocus) {
+        core::Aabb sceneBounds{};
+        for (const auto& obj : scene.objects()) {
+            if (obj.visible) {
+                sceneBounds.expand(scene::computeObjectWorldBounds(scene, obj));
+            }
+        }
+        if (sceneBounds.valid()) {
+            focus = sceneBounds.center();
+            radius = std::max(0.08f, glm::length(sceneBounds.extents()) * 0.65f);
+        }
+    }
+
+    bool framedRenderCamOnce = false;
+    std::optional<scene::Scene> renderCamBefore;
 
     auto framePane = [&](uint32_t slot) {
         auto& pane = m_panes[slot];
+        const float paneAspect = (std::isfinite(m_paneAspects[slot]) && m_paneAspects[slot] > 0.05f)
+                                     ? m_paneAspects[slot]
+                                     : 1.0f;
+
+        if (pane.lockToRenderCamera) {
+            if (undoStack == nullptr || selection.kind == scene::SelectionKind::RenderCamera ||
+                framedRenderCamOnce) {
+                return;
+            }
+            framedRenderCamOnce = true;
+            if (!renderCamBefore.has_value()) {
+                renderCamBefore = scene;
+            }
+            scene::Camera& cam = scene.renderCamera();
+            const glm::vec3 fwd = cam.forward();
+            const float renderAspect = std::max(0.05f, scene.renderSettings().aspectRatio());
+            if (cam.projection == scene::ProjectionType::Orthographic) {
+                const float origDist = glm::length(cam.target - cam.position);
+                const float safeDist =
+                    (std::isfinite(origDist) && origDist > 0.05f) ? origDist : 10.0f;
+                cam.target = focus;
+                cam.position = focus - fwd * safeDist;
+                cam.orthoHalfHeight = gfx::computeAspectAwareOrthoHalfHeight(
+                    radius, renderAspect, kOrthoMinHalfHeight * 2.0f, kOrthoMaxHalfHeight * 0.5f);
+            } else {
+                const float dist = gfx::computeAspectAwareFrameDistance(
+                    radius, cam.fovYDeg, renderAspect, kOrbitMinDistance * 2.0f,
+                    kOrbitMaxDistance * 0.5f);
+                cam.target = focus;
+                cam.position = focus - fwd * dist;
+            }
+            return;
+        }
+
         if (pane.isOrtho) {
             const glm::vec3 viewOffset = pane.camera.position - pane.camera.target;
             pane.camera.target = focus;
             pane.camera.position = focus + viewOffset;
-            pane.camera.orthoHalfHeight =
-                std::clamp(radius * 1.8f, kOrthoMinHalfHeight * 2.0f, kOrthoMaxHalfHeight * 0.5f);
+            pane.camera.orthoHalfHeight = gfx::computeAspectAwareOrthoHalfHeight(
+                radius, paneAspect, kOrthoMinHalfHeight * 2.0f, kOrthoMaxHalfHeight * 0.5f);
         } else {
             pane.camera.target = focus;
-            pane.orbitDistance =
-                std::clamp(radius * 3.0f, kOrbitMinDistance * 2.0f, kOrbitMaxDistance * 0.5f);
+            pane.orbitDistance = gfx::computeAspectAwareFrameDistance(
+                radius, pane.camera.fovYDeg, paneAspect, kOrbitMinDistance * 2.0f,
+                kOrbitMaxDistance * 0.5f);
             syncPerspectiveOrbitCamera(pane);
         }
     };
@@ -827,6 +1014,12 @@ void QuadViewport::frameSelection(const scene::Scene& scene, const scene::Select
     } else if (m_activeSlot < 4) {
         framePane(m_activeSlot);
     }
+
+    if (renderCamBefore.has_value() && *renderCamBefore != scene) {
+        undoStack->pushUndoState(std::move(*renderCamBefore), "Frame Render Camera");
+        return true;
+    }
+    return false;
 }
 
 void QuadViewport::toggleMaximizeActive() noexcept {
@@ -851,19 +1044,62 @@ void QuadViewport::toggleAllGrids() noexcept {
     }
 }
 
+bool QuadViewport::cancelActiveDragAndRevert(scene::Scene& scene) {
+    return m_gizmo.cancelAndRevert(scene);
+}
+
+void QuadViewport::commitActiveInteractions(scene::Scene& scene, scene::UndoStack& undoStack) {
+    exitFlyMode(scene, undoStack);
+    m_gizmo.commitAndEnd(scene, undoStack);
+
+    m_renderCamDragging = false;
+    if (m_renderCamDragSnapshot.has_value()) {
+        if (*m_renderCamDragSnapshot != scene) {
+            undoStack.pushUndoState(std::move(*m_renderCamDragSnapshot), "Move Render Camera");
+        }
+        m_renderCamDragSnapshot.reset();
+    }
+
+    m_pinchActive = false;
+    m_pendingPinchScale = 1.0f;
+    if (m_pinchUndoSnapshot.has_value()) {
+        if (*m_pinchUndoSnapshot != scene) {
+            undoStack.pushUndoState(std::move(*m_pinchUndoSnapshot), "Zoom Render Camera");
+        }
+        m_pinchUndoSnapshot.reset();
+    }
+
+    flushWheelUndoIfSettled(scene, undoStack, true);
+    m_lastWheelZoomTime = {};
+
+    m_marqueeArmedSlot.reset();
+    m_marqueeStartScreen = glm::vec2{0.0f};
+    m_marqueeActive = false;
+    m_spacePanSlot.reset();
+    m_spacePanStartedThisFrame = false;
+    m_navDragSlot.reset();
+    m_navDragButton = -1;
+    m_navDragStartedThisFrame = false;
+}
+
 void QuadViewport::cancelActiveInteractions() noexcept {
     m_gizmo.cancel();
     m_marqueeArmedSlot.reset();
     m_marqueeStartScreen = glm::vec2{0.0f};
     m_marqueeActive = false;
     m_spacePanSlot.reset();
+    m_spacePanStartedThisFrame = false;
     m_navDragSlot.reset();
     m_navDragButton = -1;
+    m_navDragStartedThisFrame = false;
     m_pinchActive = false;
     m_pendingPinchScale = 1.0f;
     m_pinchUndoSnapshot.reset();
+    m_wheelUndoSnapshot.reset();
+    m_lastWheelZoomTime = {};
     m_renderCamDragging = false;
     m_renderCamDragSnapshot.reset();
+    m_flyTargetWindow = nullptr;
     m_flySlot.reset();
     m_flyPendingDeltaX = 0.0f;
     m_flyPendingDeltaY = 0.0f;
@@ -877,7 +1113,8 @@ void QuadViewport::enterFlyMode(uint32_t slot, const scene::Scene& scene) {
         return;
     }
     auto& pane = m_panes[slot];
-    if (pane.isOrtho) {
+    if (pane.isOrtho || (pane.lockToRenderCamera &&
+                         scene.renderCamera().projection == scene::ProjectionType::Orthographic)) {
         return;
     }
 
@@ -887,13 +1124,15 @@ void QuadViewport::enterFlyMode(uint32_t slot, const scene::Scene& scene) {
     m_marqueeStartScreen = glm::vec2{0.0f};
     m_marqueeActive = false;
     m_spacePanSlot.reset();
+    m_spacePanStartedThisFrame = false;
     m_navDragSlot.reset();
     m_navDragButton = -1;
+    m_navDragStartedThisFrame = false;
 
     const scene::Camera& cam = pane.lockToRenderCamera ? scene.renderCamera() : pane.camera;
     glm::vec3 look = cam.target - cam.position;
     float dist = glm::length(look);
-    if (dist < 0.05f) {
+    if (!std::isfinite(dist) || dist < 0.05f) {
         look = glm::vec3{0.0f, 0.0f, -1.0f};
         dist = 8.0f;
     }
@@ -901,11 +1140,13 @@ void QuadViewport::enterFlyMode(uint32_t slot, const scene::Scene& scene) {
 
     m_activeSlot = slot;
     m_flySlot = slot;
+    m_flyTargetWindow = m_viewportWindow;
     m_flyYawRad = std::atan2(fwd.x, fwd.z);
     m_flyPitchRad =
         std::clamp(std::asin(std::clamp(fwd.y, -1.0f, 1.0f)), -kOrbitMaxPitchDeg * core::kDegToRad,
                    kOrbitMaxPitchDeg * core::kDegToRad);
-    m_flyFocusDist = std::clamp(dist, 1.5f, 50.0f);
+    m_flyFocusDist = std::max(dist, 0.05f);
+    m_flyStartUp = cam.orthoUp();
     m_flyPendingDeltaX = 0.0f;
     m_flyPendingDeltaY = 0.0f;
     m_flySkipFirstMotionFrame = true;
@@ -917,8 +1158,9 @@ void QuadViewport::enterFlyMode(uint32_t slot, const scene::Scene& scene) {
     }
 }
 
-void QuadViewport::exitFlyMode(scene::Scene& scene, scene::UndoStack& undoStack) noexcept {
+void QuadViewport::exitFlyMode(scene::Scene& scene, scene::UndoStack& undoStack) {
     if (!m_flySlot.has_value()) {
+        m_flyTargetWindow = nullptr;
         return;
     }
     if (m_flyUndoSnapshot.has_value()) {
@@ -928,6 +1170,7 @@ void QuadViewport::exitFlyMode(scene::Scene& scene, scene::UndoStack& undoStack)
         m_flyUndoSnapshot.reset();
     }
     m_flySlot.reset();
+    m_flyTargetWindow = nullptr;
     m_flyPendingDeltaX = 0.0f;
     m_flyPendingDeltaY = 0.0f;
     m_flySkipFirstMotionFrame = false;
@@ -965,7 +1208,10 @@ bool QuadViewport::updateFlyMode(scene::Scene& scene) {
 
     const uint32_t slot = *m_flySlot;
     auto& pane = m_panes[slot];
-    if (pane.isOrtho || (m_maximizedSlot.has_value() && *m_maximizedSlot != slot)) {
+    if (pane.isOrtho ||
+        (pane.lockToRenderCamera &&
+         scene.renderCamera().projection == scene::ProjectionType::Orthographic) ||
+        (m_maximizedSlot.has_value() && *m_maximizedSlot != slot)) {
         return false;
     }
 
@@ -1057,8 +1303,14 @@ bool QuadViewport::updateFlyMode(scene::Scene& scene) {
     if (pane.lockToRenderCamera) {
         scene::Camera& cam = scene.renderCamera();
         cam.position += deltaPos;
-        cam.target = cam.position + fwd * m_flyFocusDist;
-        cam.up = glm::vec3{0.0f, 1.0f, 0.0f};
+        if (looked) {
+            cam.target = cam.position + fwd * m_flyFocusDist;
+            cam.up = glm::vec3{0.0f, 1.0f, 0.0f};
+            m_flyStartUp = cam.orthoUp();
+        } else {
+            cam.target += deltaPos;
+            cam.up = m_flyStartUp;
+        }
         return true;
     }
 
@@ -1081,7 +1333,7 @@ void QuadViewport::onPinchBegin() noexcept {
 }
 
 void QuadViewport::onPinchUpdate(float scale) noexcept {
-    if (!std::isfinite(scale) || scale <= 0.0f) {
+    if (!m_pinchActive || !std::isfinite(scale) || scale <= 0.0f) {
         return;
     }
     const float clamped = std::clamp(scale, 0.25f, 4.0f);
@@ -1122,19 +1374,26 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
     ImGui::PopStyleVar();
 
     if (!open) {
-        exitFlyMode(scene, undoStack);
+        commitActiveInteractions(scene, undoStack);
         m_viewportPreview.deactivate();
         ImGui::End();
         return false;
     }
 
+    m_viewportWindow = sdlWindowFromImGuiViewport(ImGui::GetWindowViewport());
+
     bool sceneMutated = false;
 
     // Auto-exit Fly Mode cleanly if its owner pane became hidden (e.g. another pane maximized) or
-    // switched to an orthographic mode.
+    // switched to an orthographic mode (including Orthographic Render Camera).
     if (m_flySlot.has_value()) {
         const uint32_t flySlot = *m_flySlot;
-        if (flySlot >= 4 || m_panes[flySlot].isOrtho ||
+        const bool flyPaneIsOrtho =
+            (flySlot < 4) &&
+            (m_panes[flySlot].isOrtho ||
+             (m_panes[flySlot].lockToRenderCamera &&
+              scene.renderCamera().projection == scene::ProjectionType::Orthographic));
+        if (flySlot >= 4 || flyPaneIsOrtho ||
             (m_maximizedSlot.has_value() && *m_maximizedSlot != flySlot)) {
             exitFlyMode(scene, undoStack);
         } else if (updateFlyMode(scene)) {
@@ -1146,7 +1405,7 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
     // Harvest any preview texture that finished between frames (read-only poll: never launches or
     // cancels with stale dimensions — the single authoritative update() runs once below).
     if (hasAnyActivePreviewPane()) {
-        m_previewStatus = m_viewportPreview.pollStatus(backend);
+        m_previewStatus = m_viewportPreview.pollStatus(backend, pausePreview);
     }
 
     bool paneMutated = false;
@@ -1188,11 +1447,22 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
     // Finalize any gizmo drag if mouse released outside owner pane or selection cleared.
     m_gizmo.finishFrame(scene, undoStack);
 
-    // Finalize coalesced locked Render Camera drag undo once all navigation mouse buttons release.
-    const bool anyNavButtonDown = ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
-                                  ImGui::IsMouseDown(ImGuiMouseButton_Middle) ||
-                                  ImGui::IsMouseDown(ImGuiMouseButton_Left);
-    if (m_renderCamDragging && !anyNavButtonDown) {
+    // Clear marquee & space-pan state once left mouse button is released anywhere.
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        m_marqueeArmedSlot.reset();
+        m_marqueeActive = false;
+        m_spacePanSlot.reset();
+    }
+
+    // Clear Right / Middle / Alt+Left navigation drag owner once its button releases.
+    if (m_navDragSlot.has_value() &&
+        (m_navDragButton < 0 || !ImGui::IsMouseDown(m_navDragButton))) {
+        m_navDragSlot.reset();
+        m_navDragButton = -1;
+    }
+
+    // Finalize coalesced locked Render Camera drag undo once the active drag gesture finishes.
+    if (m_renderCamDragging && !m_spacePanSlot.has_value() && !m_navDragSlot.has_value()) {
         m_renderCamDragging = false;
         if (m_renderCamDragSnapshot.has_value()) {
             if (*m_renderCamDragSnapshot != scene) {
@@ -1210,19 +1480,12 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
         m_pinchUndoSnapshot.reset();
     }
 
-    // Clear marquee & space-pan state once left mouse button is released anywhere.
-    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-        m_marqueeArmedSlot.reset();
-        m_marqueeActive = false;
-        m_spacePanSlot.reset();
-    }
+    // Finalize coalesced inertial trackpad / mouse-wheel zoom undo once scrolling settles.
+    flushWheelUndoIfSettled(scene, undoStack, false);
 
-    // Clear Right / Middle / Alt+Left navigation drag owner once its button releases.
-    if (m_navDragSlot.has_value() &&
-        (m_navDragButton < 0 || !ImGui::IsMouseDown(m_navDragButton))) {
-        m_navDragSlot.reset();
-        m_navDragButton = -1;
-    }
+    // Clear single-frame click-down delta suppression flags after all panes finish processing.
+    m_spacePanStartedThisFrame = false;
+    m_navDragStartedThisFrame = false;
 
     // Consume accumulated per-frame pinch scale cleanly so it never replays on the next frame.
     m_pendingPinchScale = 1.0f;
@@ -1258,6 +1521,7 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     auto& pane = m_panes[slot];
     const bool isActive = (slot == m_activeSlot);
     const bool viewingRenderCam = pane.lockToRenderCamera;
+    const float uiScale = currentUiScale();
 
     char childId[32]{};
     std::snprintf(childId, sizeof(childId), "##ViewportPane%u", slot);
@@ -1282,8 +1546,12 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
 
     // Sleek 1-line pane header bar (view selector dropdown on left, vector icons tucked on right)
     {
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(5.0f, 1.0f));
-        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(3.0f, 2.0f));
+        const float btnW = std::round(22.0f * uiScale);
+        const float btnGap = std::round(3.0f * uiScale);
+        const float groupGap = std::round(6.0f * uiScale);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,
+                            ImVec2(std::round(5.0f * uiScale), std::round(1.0f * uiScale)));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(btnGap, std::round(2.0f * uiScale)));
 
         // Compact view-mode selector dropdown (Perspective, Render Camera,
         // Top/Bottom/Front/Back/Right/Left)
@@ -1333,22 +1601,20 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
         }
 
         constexpr int kButtonCount = 3;
-        constexpr float kBtnW = 22.0f;
-        constexpr float kBtnGap = 3.0f;
-        const float groupW = static_cast<float>(kButtonCount) * kBtnW +
-                             static_cast<float>(kButtonCount - 1) * kBtnGap;
+        const float groupW =
+            static_cast<float>(kButtonCount) * btnW + static_cast<float>(kButtonCount - 1) * btnGap;
         const float rightX = ImGui::GetWindowContentRegionMax().x - groupW;
 
         if (pane.lockToRenderCamera) {
-            ImGui::SameLine(0.0f, 6.0f);
-            const float availForButtons = rightX - ImGui::GetCursorPosX() - 6.0f;
-            const bool compactPreview = (availForButtons < 252.0f);
+            ImGui::SameLine(0.0f, groupGap);
+            const float availForButtons = rightX - ImGui::GetCursorPosX() - groupGap;
+            const bool compactPreview = (availForButtons < 252.0f * uiScale);
             if (drawRenderPreviewToggleButton(pane.showRenderPreview, m_previewStatus.isRendering,
                                               compactPreview)) {
                 pane.showRenderPreview = !pane.showRenderPreview;
                 m_activeSlot = slot;
             }
-            ImGui::SameLine(0.0f, 3.0f);
+            ImGui::SameLine(0.0f, btnGap);
             const bool settingsPopupOpen = ImGui::IsPopupOpen("##PanePreviewSettingsPopup");
             if (drawPreviewSettingsGearButton(settingsPopupOpen, pane.showRenderPreview)) {
                 m_activeSlot = slot;
@@ -1357,25 +1623,28 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
             drawPreviewSettingsPopover(m_previewSettings, m_previewEngines);
         }
 
-        const bool supportsFlyMode = !pane.isOrtho;
+        const bool supportsFlyMode =
+            !pane.isOrtho && !(pane.lockToRenderCamera && scene.renderCamera().projection ==
+                                                              scene::ProjectionType::Orthographic);
         if (supportsFlyMode) {
-            ImGui::SameLine(0.0f, 5.0f);
+            ImGui::SameLine(0.0f, std::round(5.0f * uiScale));
             const bool isFlyPane = m_flySlot.has_value() && (*m_flySlot == slot);
-            const float availForFly = rightX - ImGui::GetCursorPosX() - 6.0f;
-            const bool compactFly = (availForFly < 96.0f);
+            const float availForFly = rightX - ImGui::GetCursorPosX() - groupGap;
+            const bool compactFly = (availForFly < 96.0f * uiScale);
             if (drawFlyModeToggleButton(isFlyPane, compactFly)) {
                 if (isFlyPane) {
                     exitFlyMode(scene, undoStack);
                 } else {
+                    flushWheelUndoIfSettled(scene, undoStack, true);
                     enterFlyMode(slot, scene);
                 }
             }
         }
 
-        if (rightX > ImGui::GetCursorPosX() + 6.0f) {
+        if (rightX > ImGui::GetCursorPosX() + groupGap) {
             ImGui::SameLine(rightX);
         } else {
-            ImGui::SameLine(0.0f, 6.0f);
+            ImGui::SameLine(0.0f, groupGap);
         }
 
         const PaneIcon shadeIcon =
@@ -1419,13 +1688,20 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     const float canvasW = std::max(1.0f, canvasAvail.x);
     const float canvasH = std::max(1.0f, canvasAvail.y);
     const float aspect = canvasW / canvasH;
+    m_paneAspects[slot] = aspect;
 
-    // Scale logical ImGui points to physical HiDPI / Retina pixels for crisp offscreen rendering.
+    // Scale logical ImGui points to physical HiDPI / Retina pixels for crisp offscreen rendering
+    // using the host window's actual monitor pixel density (handles multi-monitor undocked panels).
     const ImGuiIO& io = ImGui::GetIO();
-    const float fbScaleX =
-        io.DisplayFramebufferScale.x > 0.0f ? io.DisplayFramebufferScale.x : 1.0f;
-    const float fbScaleY =
-        io.DisplayFramebufferScale.y > 0.0f ? io.DisplayFramebufferScale.y : 1.0f;
+    float fbScaleX = io.DisplayFramebufferScale.x > 0.0f ? io.DisplayFramebufferScale.x : 1.0f;
+    float fbScaleY = io.DisplayFramebufferScale.y > 0.0f ? io.DisplayFramebufferScale.y : 1.0f;
+    if (m_viewportWindow != nullptr) {
+        const float pixelDensity = SDL_GetWindowPixelDensity(m_viewportWindow);
+        if (std::isfinite(pixelDensity) && pixelDensity > 0.0f) {
+            fbScaleX = pixelDensity;
+            fbScaleY = pixelDensity;
+        }
+    }
     const uint32_t pixelW = std::max(1u, static_cast<uint32_t>(std::lround(canvasW * fbScaleX)));
     const uint32_t pixelH = std::max(1u, static_cast<uint32_t>(std::lround(canvasH * fbScaleY)));
 
@@ -1512,19 +1788,21 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
         if (!selName.empty()) {
             ImDrawList* dl = ImGui::GetWindowDrawList();
             const ImVec2 txtSz = ImGui::CalcTextSize(selName.c_str());
-            constexpr float kPadX = 8.0f;
-            constexpr float kPadY = 3.0f;
-            constexpr float kDotR = 3.5f;
-            constexpr float kDotGap = 6.0f;
-            const float pillW = kPadX * 2.0f + kDotR * 2.0f + kDotGap + txtSz.x;
-            const float pillH = txtSz.y + kPadY * 2.0f;
-            const ImVec2 pillMin(imageMin.x + 8.0f, imageMin.y + canvasH - pillH - 8.0f);
+            const float padX = std::round(8.0f * uiScale);
+            const float padY = std::round(3.0f * uiScale);
+            const float dotR = 3.5f * uiScale;
+            const float dotGap = std::round(6.0f * uiScale);
+            const float margin = std::round(8.0f * uiScale);
+            const float rounding = 4.0f * uiScale;
+            const float pillW = padX * 2.0f + dotR * 2.0f + dotGap + txtSz.x;
+            const float pillH = txtSz.y + padY * 2.0f;
+            const ImVec2 pillMin(imageMin.x + margin, imageMin.y + canvasH - pillH - margin);
             const ImVec2 pillMax(pillMin.x + pillW, pillMin.y + pillH);
-            dl->AddRectFilled(pillMin, pillMax, IM_COL32(16, 18, 22, 185), 4.0f);
-            dl->AddRect(pillMin, pillMax, IM_COL32(26, 220, 118, 120), 4.0f, 0, 1.0f);
-            dl->AddCircleFilled(ImVec2(pillMin.x + kPadX + kDotR, pillMin.y + pillH * 0.5f), kDotR,
+            dl->AddRectFilled(pillMin, pillMax, IM_COL32(16, 18, 22, 185), rounding);
+            dl->AddRect(pillMin, pillMax, IM_COL32(26, 220, 118, 120), rounding, 0, 1.0f * uiScale);
+            dl->AddCircleFilled(ImVec2(pillMin.x + padX + dotR, pillMin.y + pillH * 0.5f), dotR,
                                 IM_COL32(26, 220, 118, 240), 12);
-            dl->AddText(ImVec2(pillMin.x + kPadX + kDotR * 2.0f + kDotGap, pillMin.y + kPadY),
+            dl->AddText(ImVec2(pillMin.x + padX + dotR * 2.0f + dotGap, pillMin.y + padY),
                         IM_COL32(232, 236, 242, 240), selName.c_str());
         }
     }
@@ -1545,13 +1823,14 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     const bool navDragOwnsOtherPane = m_navDragSlot.has_value() && (*m_navDragSlot != slot);
     const bool allowGizmoInteraction =
         !m_marqueeActive && !m_spacePanSlot.has_value() && !m_navDragSlot.has_value() &&
-        (gizmoActiveBefore ? (slot == m_gizmo.ownerSlot()) : (imageHovered && !io.KeyAlt));
+        (gizmoActiveBefore ? (slot == m_gizmo.ownerSlot())
+                           : (imageHovered && !io.KeyAlt && !ImGui::IsKeyDown(ImGuiKey_Space)));
 
     bool gizmoOver = false;
     {
         GizmoPaneContext gctx{};
         gctx.slot = slot;
-        gctx.isOrtho = pane.isOrtho;
+        gctx.isOrtho = (activeCam.projection == scene::ProjectionType::Orthographic);
         gctx.gridPlane = pane.gridPlane;
         gctx.lockToRenderCamera = pane.lockToRenderCamera;
         gctx.camera = activeCam;
@@ -1569,10 +1848,11 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     // - Holding Space arms universal Space+Left-drag pan across all viewports.
     // - Without Space arms Left-drag marquee box selection (short click < 4 px ray-picks).
     if (imageHovered && !io.KeyAlt && !gizmoOver && !gizmoUsing && !gizmoActiveBefore &&
-        !gizmoActiveAfter && !m_navDragSlot.has_value() &&
+        !gizmoActiveAfter && !m_navDragSlot.has_value() && !m_spacePanSlot.has_value() &&
         ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         if (ImGui::IsKeyDown(ImGuiKey_Space)) {
             m_spacePanSlot = slot;
+            m_spacePanStartedThisFrame = true;
             m_marqueeArmedSlot.reset();
             m_marqueeActive = false;
         } else {
@@ -1580,6 +1860,7 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
             m_marqueeStartScreen = glm::vec2{io.MousePos.x, io.MousePos.y};
             m_marqueeActive = false;
             m_spacePanSlot.reset();
+            m_spacePanStartedThisFrame = false;
         }
     }
 
@@ -1588,16 +1869,19 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     // - Plain Right-drag (2-finger click-drag) or Middle-drag -> Orbit / Rotate (3D views ONLY;
     //   locked Ortho panes stay flat, and Option + Right-drag is ignored to prevent confusion).
     if (imageHovered && !gizmoActiveBefore && !gizmoActiveAfter && !gizmoUsing &&
-        !m_marqueeActive && !m_spacePanSlot.has_value()) {
+        !m_marqueeActive && !m_spacePanSlot.has_value() && !m_navDragSlot.has_value()) {
         if (io.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             m_navDragSlot = slot;
             m_navDragButton = ImGuiMouseButton_Left;
+            m_navDragStartedThisFrame = true;
         } else if (!io.KeyAlt && !pane.isOrtho && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
             m_navDragSlot = slot;
             m_navDragButton = ImGuiMouseButton_Right;
+            m_navDragStartedThisFrame = true;
         } else if (!io.KeyAlt && !pane.isOrtho && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
             m_navDragSlot = slot;
             m_navDragButton = ImGuiMouseButton_Middle;
+            m_navDragStartedThisFrame = true;
         }
     }
 
@@ -1609,8 +1893,11 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
     }
 
     const bool spacePanForThisPane = m_spacePanSlot.has_value() && (*m_spacePanSlot == slot) &&
-                                     ImGui::IsMouseDown(ImGuiMouseButton_Left);
-    const bool navDragForThisPane = m_navDragSlot.has_value() && (*m_navDragSlot == slot);
+                                     (ImGui::IsMouseDown(ImGuiMouseButton_Left) ||
+                                      ImGui::IsMouseReleased(ImGuiMouseButton_Left));
+    const bool navDragForThisPane =
+        m_navDragSlot.has_value() && (*m_navDragSlot == slot) && (m_navDragButton >= 0) &&
+        (ImGui::IsMouseDown(m_navDragButton) || ImGui::IsMouseReleased(m_navDragButton));
     const bool altPanForThisPane = navDragForThisPane && (m_navDragButton == ImGuiMouseButton_Left);
 
     if (spacePanForThisPane || altPanForThisPane ||
@@ -1642,7 +1929,7 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
         const glm::vec2 dragVec = mouseNow - m_marqueeStartScreen;
         const float dragDistSq = glm::dot(dragVec, dragVec);
         const bool wasMarqueeDrag = m_marqueeActive || (dragDistSq >= kPickMaxDragDistanceSq);
-        const bool primaryMod = io.ConfigMacOSXBehaviors ? io.KeySuper : io.KeyCtrl;
+        const bool primaryMod = io.KeyCtrl;
 
         if (wasMarqueeDrag) {
             const ImVec2 p0 = clampToCanvas(m_marqueeStartScreen);
@@ -1677,7 +1964,8 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
                 if (uv01.x >= 0.0f && uv01.x <= 1.0f && uv01.y >= 0.0f && uv01.y <= 1.0f) {
                     const core::Ray ray = activeCam.screenPointToRay(uv01, aspect);
                     scene::PickOptions pickOpts{};
-                    pickOpts.includeLights = true;
+                    pickOpts.includeLights =
+                        !(isRenderCam && pane.showRenderPreview && m_previewStatus.hasTexture);
                     pickOpts.includeRenderCamera = !isRenderCam;
                     const scene::PickResult pick = scene::pickScene(scene, ray, pickOpts);
                     if (pick.selection.kind == scene::SelectionKind::Object && io.KeyShift) {
@@ -1717,6 +2005,9 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
                                         glm::vec2 frameSize, const scene::Camera& adjustedRenderCam,
                                         bool isHovered, bool spacePanActive, bool navDragActive) {
     (void)slot;
+    (void)undoStack;
+    (void)frameMin;
+    (void)frameSize;
     if (!isHovered && !spacePanActive && !navDragActive) {
         return false;
     }
@@ -1745,13 +2036,16 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
     };
 
     // Unified Option (Alt) + Left-drag (or Space + Left-drag) Pan across ALL viewports.
-    const bool altLeftPanDrag = navDragActive && (m_navDragButton == ImGuiMouseButton_Left) &&
-                                ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f);
+    // Suppress delta on the initial click-down frame (avoiding pre-press cursor jump) and keep
+    // active on the release frame so the final pointer delta lands before drag teardown / Undo.
+    const bool spacePanDragging = spacePanActive && !m_spacePanStartedThisFrame;
+    const bool altLeftPanDrag =
+        navDragActive && !m_navDragStartedThisFrame && (m_navDragButton == ImGuiMouseButton_Left);
 
     // Orthographic panes (Top, Bottom, Front, Back, Right, Left): Option+Left-drag pan +
     // cursor-anchored zoom; Right/Middle-drag does nothing so locked Ortho stays flat.
     if (pane.isOrtho) {
-        const bool panDrag = spacePanActive || altLeftPanDrag;
+        const bool panDrag = spacePanDragging || altLeftPanDrag;
         if (panDrag) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         }
@@ -1765,8 +2059,10 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
         }
 
         if (hasZoom) {
-            pane.camera.zoomOrthographicAt(zoomFactor, cursorUv, aspect, kOrthoMinHalfHeight,
-                                           kOrthoMaxHalfHeight);
+            const float curHalfH = std::max(pane.camera.orthoHalfHeight, core::kMinScale);
+            const float effMin = std::min(kOrthoMinHalfHeight, curHalfH);
+            const float effMax = std::max(kOrthoMaxHalfHeight, curHalfH);
+            pane.camera.zoomOrthographicAt(zoomFactor, cursorUv, aspect, effMin, effMax);
         }
         return false;
     }
@@ -1774,17 +2070,17 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
     // 3D panes (Perspective & Render Camera):
     // - Option (Alt) + Left-drag (or Space + Left-drag) -> Pan / Translate.
     // - Plain Right-drag (2-finger click-drag) or Middle-drag -> Orbit / Rotate.
-    const bool rightOrbitDrag = navDragActive && (m_navDragButton == ImGuiMouseButton_Right) &&
-                                ImGui::IsMouseDragging(ImGuiMouseButton_Right, 0.0f);
-    const bool middleOrbitDrag = navDragActive && (m_navDragButton == ImGuiMouseButton_Middle) &&
-                                 ImGui::IsMouseDragging(ImGuiMouseButton_Middle, 0.0f);
-    const bool panDrag = spacePanActive || altLeftPanDrag;
+    const bool rightOrbitDrag =
+        navDragActive && !m_navDragStartedThisFrame && (m_navDragButton == ImGuiMouseButton_Right);
+    const bool middleOrbitDrag =
+        navDragActive && !m_navDragStartedThisFrame && (m_navDragButton == ImGuiMouseButton_Middle);
+    const bool panDrag = spacePanDragging || altLeftPanDrag;
     const bool orbitDrag = !panDrag && (rightOrbitDrag || middleOrbitDrag);
     if (panDrag) {
         ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
     }
 
-    // Locked Render Camera navigation mutates the scene directly (with undo coalescing).
+    // Locked Render Camera navigation mutates the scene directly (with coalesced undo snapshots).
     if (pane.lockToRenderCamera) {
         scene::Camera& cam = scene.renderCamera();
         const bool hasDragMotion =
@@ -1794,17 +2090,34 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
             return false;
         }
 
-        // Capture a single pre-drag snapshot when continuous drag or pinch navigation begins.
+        // Capture / hand off a single non-interleaving pre-navigation snapshot so overlapping
+        // drag, pinch, and inertial wheel gestures never emit duplicate or out-of-order Undo.
         if (hasDragMotion && !m_renderCamDragging) {
             m_renderCamDragging = true;
-            m_renderCamDragSnapshot = scene;
+            if (m_pinchUndoSnapshot.has_value()) {
+                m_renderCamDragSnapshot = std::move(m_pinchUndoSnapshot);
+                m_pinchUndoSnapshot.reset();
+            } else if (m_wheelUndoSnapshot.has_value()) {
+                m_renderCamDragSnapshot = std::move(m_wheelUndoSnapshot);
+                m_wheelUndoSnapshot.reset();
+            } else {
+                m_renderCamDragSnapshot = scene;
+            }
         }
-        if (hasPinch && !m_pinchUndoSnapshot.has_value()) {
-            m_pinchUndoSnapshot = scene;
+        if ((hasPinch || (hasWheel && m_pinchActive)) && !m_renderCamDragging &&
+            !m_pinchUndoSnapshot.has_value()) {
+            if (m_wheelUndoSnapshot.has_value()) {
+                m_pinchUndoSnapshot = std::move(m_wheelUndoSnapshot);
+                m_wheelUndoSnapshot.reset();
+            } else {
+                m_pinchUndoSnapshot = scene;
+            }
         }
-        std::optional<scene::Scene> wheelBefore;
-        if (hasWheel && !m_renderCamDragging && !m_pinchActive) {
-            wheelBefore = scene;
+        bool capturedWheelSnapshotThisFrame = false;
+        if (hasWheel && !m_renderCamDragging && !m_pinchActive &&
+            !m_pinchUndoSnapshot.has_value() && !m_wheelUndoSnapshot.has_value()) {
+            m_wheelUndoSnapshot = scene;
+            capturedWheelSnapshotThisFrame = true;
         }
 
         bool mutated = false;
@@ -1842,16 +2155,21 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
             }
 
             if (hasZoom) {
-                const float safeFrameW = std::max(1.0f, frameSize.x);
-                const float safeFrameH = std::max(1.0f, frameSize.y);
-                const glm::vec2 frameUv{
-                    (io.MousePos.x - frameMin.x) / safeFrameW,
-                    (io.MousePos.y - frameMin.y) / safeFrameH,
-                };
-                cam.zoomOrthographicAt(zoomFactor, frameUv,
-                                       std::max(0.01f, scene.renderSettings().aspectRatio()),
-                                       kOrthoMinHalfHeight, kOrthoMaxHalfHeight);
-                mutated = true;
+                const float oldHalfH = std::max(cam.orthoHalfHeight, core::kMinScale);
+                const float adjScale = std::max(adjustedRenderCam.orthoHalfHeight / oldHalfH, 1.0f);
+                scene::Camera zoomedAdj = cam;
+                zoomedAdj.orthoHalfHeight = oldHalfH * adjScale;
+                const float effMin = std::min(kOrthoMinHalfHeight, oldHalfH) * adjScale;
+                const float effMax = std::max(kOrthoMaxHalfHeight, oldHalfH) * adjScale;
+                zoomedAdj.zoomOrthographicAt(zoomFactor, cursorUv, aspect, effMin, effMax);
+                const float newHalfH = zoomedAdj.orthoHalfHeight / adjScale;
+                if (std::abs(newHalfH - oldHalfH) > 1e-6f ||
+                    glm::length(zoomedAdj.position - cam.position) > 1e-6f) {
+                    cam.position = zoomedAdj.position;
+                    cam.target = zoomedAdj.target;
+                    cam.orthoHalfHeight = newHalfH;
+                    mutated = true;
+                }
             }
         } else {
             glm::vec3 offset = cam.position - cam.target;
@@ -1897,15 +2215,23 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
                     offset = glm::vec3{0.0f, 0.0f, 1.0f};
                     dist = 1.0f;
                 }
-                const float newDist =
-                    std::clamp(dist * zoomFactor, kOrbitMinDistance, kOrbitMaxDistance);
-                cam.position = cam.target + (offset / dist) * newDist;
-                mutated = true;
+                const glm::vec3 oldPos = cam.position;
+                const float newDist = gfx::clampZoomDistancePreservingOutOfRange(
+                    dist, zoomFactor, kOrbitMinDistance, kOrbitMaxDistance);
+                const glm::vec3 newPos = cam.target + (offset / dist) * newDist;
+                if (glm::length(newPos - oldPos) > 1e-6f) {
+                    cam.position = newPos;
+                    mutated = true;
+                }
             }
         }
 
-        if (mutated && wheelBefore.has_value() && *wheelBefore != scene) {
-            undoStack.pushUndoState(std::move(*wheelBefore), "Zoom Render Camera");
+        if (mutated) {
+            if (hasWheel) {
+                m_lastWheelZoomTime = std::chrono::steady_clock::now();
+            }
+        } else if (capturedWheelSnapshotThisFrame) {
+            m_wheelUndoSnapshot.reset();
         }
         return mutated;
     }
@@ -1929,8 +2255,8 @@ bool QuadViewport::handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, 
     }
 
     if (hasZoom) {
-        pane.orbitDistance =
-            std::clamp(pane.orbitDistance * zoomFactor, kOrbitMinDistance, kOrbitMaxDistance);
+        pane.orbitDistance = gfx::clampZoomDistancePreservingOutOfRange(
+            pane.orbitDistance, zoomFactor, kOrbitMinDistance, kOrbitMaxDistance);
         syncPerspectiveOrbitCamera(pane);
     }
 

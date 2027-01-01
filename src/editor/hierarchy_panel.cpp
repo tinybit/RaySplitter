@@ -601,7 +601,9 @@ bool HierarchyPanel::draw(scene::Scene& scene, scene::Selection& selection,
 
     const ImGuiIO& io = ImGui::GetIO();
     const bool mac = io.ConfigMacOSXBehaviors;
-    const bool primaryMod = mac ? io.KeySuper : io.KeyCtrl;
+    // ImGui already swaps Cmd <-> Ctrl when ConfigMacOSXBehaviors is enabled, so io.KeyCtrl is
+    // Cmd on macOS and Ctrl on Windows/Linux (C6-001).
+    const bool primaryMod = io.KeyCtrl;
 
     // Validate active inline rename target in case Undo/New/Open removed the entity.
     if (m_renameKind == RenameTargetKind::Object &&

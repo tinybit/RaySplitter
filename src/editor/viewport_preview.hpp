@@ -117,7 +117,8 @@ public:
 
     /// Harvests any finished render or progressive tile into the GPU texture without launching or
     /// cancelling renders (safe to call before pane drawing using current status).
-    [[nodiscard]] ViewportPreviewStatus pollStatus(gfx::IViewportBackend& backend);
+    [[nodiscard]] ViewportPreviewStatus pollStatus(gfx::IViewportBackend& backend,
+                                                   bool paused = false);
 
     /// Authoritative once-per-frame state machine advance using the exact current-frame viewport
     /// pixel dimensions and detached preview compute budget. Never blocks the UI thread.
@@ -131,6 +132,14 @@ public:
     /// Called on frames when no viewport pane currently has Render Preview enabled.
     void deactivate() noexcept;
 
+    /// Drops any stale preview texture / completed pass state and cancels in-flight renders
+    /// (called on document replacement such as New/Open/OpenModel so old frames never survive).
+    void invalidateTexture() noexcept;
+
+    /// Cancels any active preview render and synchronously joins worker threads so detached Final
+    /// Render Output never contends on CPU/GPU resources with an in-flight preview.
+    void cancelAndWait();
+
     /// Cancels any active preview render and joins worker threads cleanly (call before GPU
     /// teardown).
     void shutdown();
@@ -142,13 +151,18 @@ private:
                       const ViewportPreviewSettings& previewSettings, uint32_t framePixelWidth,
                       uint32_t framePixelHeight, bool draft);
     void recordFailure(std::string reason, uint64_t sceneVersion,
-                       const ViewportPreviewSettings& settings, uint32_t targetW, uint32_t targetH);
+                       const ViewportPreviewSettings& settings, uint32_t targetW, uint32_t targetH,
+                       bool isDraft);
     [[nodiscard]] bool matchesRecordedFailure(uint64_t sceneVersion,
                                               const ViewportPreviewSettings& settings,
-                                              uint32_t targetW, uint32_t targetH) const noexcept;
+                                              uint32_t targetW, uint32_t targetH,
+                                              bool isDraft) const noexcept;
+    [[nodiscard]] bool isInFailureCooldown(const ViewportPreviewSettings& settings,
+                                           bool isDraft) const noexcept;
     void clearFailure() noexcept;
     [[nodiscard]] ViewportPreviewStatus buildStatus(bool paused) const;
     [[nodiscard]] bool isGpuEngine() const noexcept;
+    [[nodiscard]] std::string shortEngineLabelForId(std::string_view engineId) const;
     [[nodiscard]] std::string shortEngineLabel() const;
 
     // Declare m_framebuffer BEFORE m_engine so reverse member destruction unconditionally joins
@@ -163,6 +177,7 @@ private:
     uint32_t m_textureWidth = 0;
     uint32_t m_textureHeight = 0;
     uint64_t m_uploadedRevision = 0;
+    bool m_displayTextureIsPartial = false;
 
     // In-flight & completed render tracking
     bool m_wasActiveLastFrame = false;
@@ -180,16 +195,23 @@ private:
     uint32_t m_completedTargetW = 0;
     uint32_t m_completedTargetH = 0;
     double m_lastRenderMs = 0.0;
+    bool m_hasLastObservedSettings = false;
+    ViewportPreviewSettings m_lastObservedSettings{};
 
-    // Circuit-breaker for failed renders so ViewportPreview NEVER retries a failing render in a
-    // tight loop until sceneVersion, previewSettings, viewport size, or engine changes.
+    // Circuit-breaker for failed renders and failed engine creation so ViewportPreview NEVER
+    // retries a failing render/engine in a tight loop until inputs change or cooldown elapses.
     bool m_hasFailedPass = false;
+    bool m_failedIsDraft = false;
     uint64_t m_failedSceneVersion = 0;
     ViewportPreviewSettings m_failedSettings{};
     uint32_t m_failedTargetW = 0;
     uint32_t m_failedTargetH = 0;
     std::string m_failedEngineId;
+    std::string m_failedEngineCreateId;
+    std::string m_failedEngineCreateError;
     std::string m_lastError;
+    uint32_t m_consecutiveFailures = 0;
+    std::chrono::steady_clock::time_point m_lastFailureTime{};
 
     // Timing for progressive upload threshold and interaction/resize settle debounce
     std::chrono::steady_clock::time_point m_launchTime{};

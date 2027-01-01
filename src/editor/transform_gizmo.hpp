@@ -65,7 +65,16 @@ public:
     /// owner pane was hidden / selection cleared. Call once at the end of QuadViewport::draw().
     void finishFrame(scene::Scene& scene, scene::UndoStack& undoStack);
 
-    /// Immediately cancels any active drag and discards its pending undo snapshot.
+    /// Commits any in-progress drag into `undoStack` (if mutated) and ends the drag cleanly.
+    /// Call before Undo/Redo/Delete/Duplicate/Group so pre-drag state is never silently dropped.
+    void commitAndEnd(scene::Scene& scene, scene::UndoStack& undoStack);
+
+    /// Cancels an active drag and restores `scene` to the pre-drag snapshot (e.g., on Escape).
+    /// Returns true if the scene was reverted.
+    bool cancelAndRevert(scene::Scene& scene);
+
+    /// Immediately cancels any active drag and discards its pending undo snapshot without touching
+    /// the scene (for document replacement New/Open or shutdown).
     void cancel() noexcept;
 
     [[nodiscard]] bool isActive() const noexcept { return m_active; }
@@ -94,7 +103,14 @@ private:
     bool m_active = false;
     uint32_t m_ownerSlot = 0;
     GizmoTool m_dragTool = GizmoTool::Select;
+    GizmoSpace m_dragSpace = GizmoSpace::World;
     HandleKind m_dragHandle = HandleKind::None;
+    bool m_dragHasMoved = false;
+
+    // Frozen target captured at drag start so external selection changes never corrupt drags.
+    scene::SelectionKind m_dragTargetKind = scene::SelectionKind::None;
+    uint64_t m_dragTargetId = 0;
+
     std::optional<scene::Scene> m_preDragSnapshot;
     std::vector<StartObjectState> m_startObjects;
     std::string m_dragUndoLabel;
@@ -105,6 +121,7 @@ private:
     glm::vec3 m_startEulerDeg{0.0f};
     glm::vec3 m_startScale{1.0f};
     glm::vec3 m_startCamForward{0.0f, 0.0f, -1.0f};
+    glm::vec3 m_startCamUp{0.0f, 1.0f, 0.0f};
     float m_startCamDist = 5.0f;
 
     // Per-tool drag geometry captured at click-down
@@ -122,6 +139,8 @@ private:
     glm::vec3 m_rotAxisWorld{0.0f, 1.0f, 0.0f};
     glm::vec3 m_rotStartVecWorld{1.0f, 0.0f, 0.0f};
     bool m_rotUse3DPlane = false;
+    bool m_rotUseLinearTangent = false;
+    glm::vec2 m_rotTangent2D{1.0f, 0.0f};
     float m_rotStartScreenAngle = 0.0f;
     float m_rotPrevAngle = 0.0f;
     float m_rotAccumRad = 0.0f;
