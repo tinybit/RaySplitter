@@ -1179,6 +1179,432 @@ struct LuaEngine::Impl {
         return 1;
     }
 
+    static int luaSceneAddMesh(lua_State* L) {
+        auto* self = fromUpvalue(L);
+        luaL_checktype(L, 1, LUA_TTABLE);
+
+        bool failed = false;
+        {
+            std::string err;
+            try {
+                constexpr size_t kMaxMeshVerts = 2'000'000u;
+                constexpr size_t kMaxMeshIndices = 6'000'000u;
+
+                std::string name = "Procedural Mesh";
+                bool nameSet = false;
+                core::Transform xf{};
+                uint64_t matIdRaw = 0;
+                bool matIdSet = false;
+                bool visible = true;
+
+                if (!readOptionalStringField(L, 1, "name", name, nameSet, err) ||
+                    !readOptionalVec3Field(L, 1, "position", xf.position, err) ||
+                    !readOptionalVec3Field(L, 1, "rotation", xf.rotationDeg, err) ||
+                    !readOptionalVec3Field(L, 1, "scale", xf.scale, err, true) ||
+                    !readOptionalUint64Field(L, 1, "materialId", matIdRaw, matIdSet, err) ||
+                    !readOptionalBoolFieldStrict(L, 1, "visible", visible, err)) {
+                    failed = true;
+                }
+
+                core::MaterialId matId{};
+                if (!failed && matIdSet) {
+                    matId = core::MaterialId{matIdRaw};
+                    if (self->scene.findMaterial(matId) == nullptr) {
+                        err = "rs.scene.addMesh: unknown materialId " + std::to_string(matIdRaw);
+                        failed = true;
+                    }
+                }
+
+                scene::TriangleMesh mesh{};
+                mesh.name = name;
+
+                // Required: positions = { {x, y, z}, ... }
+                if (!failed) {
+                    rawGetField(L, 1, "positions");
+                    if (!lua_istable(L, -1)) {
+                        lua_pop(L, 1);
+                        err = "rs.scene.addMesh: required field 'positions' must be an array of "
+                              "{x, y, z}";
+                        failed = true;
+                    } else {
+                        const lua_Integer nPos = static_cast<lua_Integer>(lua_rawlen(L, -1));
+                        if (nPos < 3 || static_cast<size_t>(nPos) > kMaxMeshVerts) {
+                            lua_pop(L, 1);
+                            err = "rs.scene.addMesh: 'positions' count must be in range 3..2000000";
+                            failed = true;
+                        } else {
+                            mesh.positions.reserve(static_cast<size_t>(nPos));
+                            for (lua_Integer i = 1; i <= nPos; ++i) {
+                                lua_rawgeti(L, -1, i);
+                                glm::vec3 p{0.0f};
+                                if (!readVec3At(L, -1, p, err, "positions")) {
+                                    lua_pop(L, 2);
+                                    failed = true;
+                                    break;
+                                }
+                                lua_pop(L, 1);
+                                mesh.positions.push_back(p);
+                            }
+                            if (!failed) {
+                                lua_pop(L, 1);
+                            }
+                        }
+                    }
+                }
+
+                // Required: indices = { i0, i1, i2, ... } (0-based vertex indices)
+                if (!failed) {
+                    rawGetField(L, 1, "indices");
+                    if (!lua_istable(L, -1)) {
+                        lua_pop(L, 1);
+                        err = "rs.scene.addMesh: required field 'indices' must be a 0-based "
+                              "integer array";
+                        failed = true;
+                    } else {
+                        const lua_Integer nIdx = static_cast<lua_Integer>(lua_rawlen(L, -1));
+                        if (nIdx < 3 || (nIdx % 3) != 0 ||
+                            static_cast<size_t>(nIdx) > kMaxMeshIndices) {
+                            lua_pop(L, 1);
+                            err = "rs.scene.addMesh: 'indices' length must be a multiple of 3 in "
+                                  "range 3..6000000";
+                            failed = true;
+                        } else {
+                            const size_t vertCount = mesh.positions.size();
+                            mesh.indices.reserve(static_cast<size_t>(nIdx));
+                            for (lua_Integer i = 1; i <= nIdx; ++i) {
+                                lua_rawgeti(L, -1, i);
+                                int isInt = 0;
+                                const lua_Integer vIdx = (lua_type(L, -1) == LUA_TNUMBER)
+                                                             ? lua_tointegerx(L, -1, &isInt)
+                                                             : -1;
+                                lua_pop(L, 1);
+                                if (isInt == 0 || vIdx < 0 ||
+                                    static_cast<size_t>(vIdx) >= vertCount) {
+                                    lua_pop(L, 1);
+                                    err = "rs.scene.addMesh: 0-based index at position " +
+                                          std::to_string(i) + " out of range [0, " +
+                                          std::to_string(vertCount - 1u) + "]";
+                                    failed = true;
+                                    break;
+                                }
+                                mesh.indices.push_back(static_cast<uint32_t>(vIdx));
+                            }
+                            if (!failed) {
+                                lua_pop(L, 1);
+                            }
+                        }
+                    }
+                }
+
+                // Optional: normals = { {nx, ny, nz}, ... } matching #positions
+                if (!failed) {
+                    rawGetField(L, 1, "normals");
+                    if (lua_isnil(L, -1)) {
+                        lua_pop(L, 1);
+                    } else if (!lua_istable(L, -1)) {
+                        lua_pop(L, 1);
+                        err = "rs.scene.addMesh: optional field 'normals' must be an array of "
+                              "{x, y, z}";
+                        failed = true;
+                    } else {
+                        const lua_Integer nNorm = static_cast<lua_Integer>(lua_rawlen(L, -1));
+                        if (static_cast<size_t>(nNorm) != mesh.positions.size()) {
+                            lua_pop(L, 1);
+                            err = "rs.scene.addMesh: 'normals' count must match 'positions' count";
+                            failed = true;
+                        } else {
+                            mesh.normals.reserve(static_cast<size_t>(nNorm));
+                            for (lua_Integer i = 1; i <= nNorm; ++i) {
+                                lua_rawgeti(L, -1, i);
+                                glm::vec3 n{0.0f, 1.0f, 0.0f};
+                                if (!readVec3At(L, -1, n, err, "normals")) {
+                                    lua_pop(L, 2);
+                                    failed = true;
+                                    break;
+                                }
+                                lua_pop(L, 1);
+                                mesh.normals.push_back(n);
+                            }
+                            if (!failed) {
+                                lua_pop(L, 1);
+                            }
+                        }
+                    }
+                }
+
+                // Optional: texCoords = { {u, v}, ... } matching #positions
+                if (!failed) {
+                    rawGetField(L, 1, "texCoords");
+                    if (lua_isnil(L, -1)) {
+                        lua_pop(L, 1);
+                    } else if (!lua_istable(L, -1)) {
+                        lua_pop(L, 1);
+                        err = "rs.scene.addMesh: optional field 'texCoords' must be an array of "
+                              "{u, v}";
+                        failed = true;
+                    } else {
+                        const lua_Integer nUv = static_cast<lua_Integer>(lua_rawlen(L, -1));
+                        if (static_cast<size_t>(nUv) != mesh.positions.size()) {
+                            lua_pop(L, 1);
+                            err =
+                                "rs.scene.addMesh: 'texCoords' count must match 'positions' count";
+                            failed = true;
+                        } else {
+                            mesh.texCoords.reserve(static_cast<size_t>(nUv));
+                            for (lua_Integer i = 1; i <= nUv; ++i) {
+                                lua_rawgeti(L, -1, i);
+                                if (!lua_istable(L, -1)) {
+                                    lua_pop(L, 2);
+                                    err = "rs.scene.addMesh: texCoords entries must be {u, v}";
+                                    failed = true;
+                                    break;
+                                }
+                                lua_rawgeti(L, -1, 1);
+                                lua_rawgeti(L, -2, 2);
+                                const bool okNums = (lua_type(L, -2) == LUA_TNUMBER &&
+                                                     lua_type(L, -1) == LUA_TNUMBER);
+                                const double u =
+                                    okNums ? static_cast<double>(lua_tonumber(L, -2)) : 0.0;
+                                const double v =
+                                    okNums ? static_cast<double>(lua_tonumber(L, -1)) : 0.0;
+                                lua_pop(L, 3);
+                                if (!okNums || !isRepresentableFloat(u) ||
+                                    !isRepresentableFloat(v)) {
+                                    lua_pop(L, 1);
+                                    err = "rs.scene.addMesh: texCoords must contain finite numbers";
+                                    failed = true;
+                                    break;
+                                }
+                                mesh.texCoords.emplace_back(static_cast<float>(u),
+                                                            static_cast<float>(v));
+                            }
+                            if (!failed) {
+                                mesh.hasTexCoords = true;
+                                lua_pop(L, 1);
+                            }
+                        }
+                    }
+                }
+
+                if (!failed) {
+                    mesh.finalize();
+                    const core::MeshId meshId = self->scene.addMesh(std::move(mesh));
+                    const core::ObjectId objId = self->scene.addMeshObject(meshId, name, xf, matId);
+                    if (auto* obj = self->scene.findObject(objId)) {
+                        obj->visible = visible;
+                    }
+                    self->notifySceneMutated();
+                    lua_pushinteger(L, static_cast<lua_Integer>(objId.value));
+                    lua_pushinteger(L, static_cast<lua_Integer>(meshId.value));
+                }
+            } catch (const std::exception& ex) {
+                err = std::string("rs.scene.addMesh: ") + ex.what();
+                failed = true;
+            }
+            if (failed) {
+                lua_pushlstring(L, err.data(), err.size());
+            }
+        }
+        if (failed) {
+            return lua_error(L);
+        }
+        return 2;
+    }
+
+    static int luaSceneRenderSettings(lua_State* L) {
+        auto* self = fromUpvalue(L);
+        const scene::RenderSettings& s = self->scene.renderSettings();
+        lua_newtable(L);
+        setIntField(L, "width", static_cast<lua_Integer>(s.width));
+        setIntField(L, "height", static_cast<lua_Integer>(s.height));
+        setVec3Field(L, "backgroundColor", s.backgroundColor);
+        setBoolField(L, "useSkyGradient", s.useSkyGradient);
+        setNumberField(L, "environmentIntensity", static_cast<double>(s.environmentIntensity));
+        setNumberField(L, "environmentRotationDeg", static_cast<double>(s.environmentRotationDeg));
+        setBoolField(L, "enableDof", s.enableDof);
+        setNumberField(L, "aperture", static_cast<double>(s.aperture));
+        setNumberField(L, "focusDistance", static_cast<double>(s.focusDistance));
+        setBoolField(L, "enableFog", s.enableFog);
+        setNumberField(L, "fogDensity", static_cast<double>(s.fogDensity));
+        setVec3Field(L, "fogColor", s.fogColor);
+        setNumberField(L, "exposure", static_cast<double>(s.exposure));
+        setBoolField(L, "acesToneMap", s.acesToneMap);
+        setIntField(L, "threadCount", static_cast<lua_Integer>(s.threadCount));
+
+        lua_newtable(L);
+        setIntField(L, "samplesPerPixel", static_cast<lua_Integer>(s.pathTracer.samplesPerPixel));
+        setIntField(L, "maxBounces", static_cast<lua_Integer>(s.pathTracer.maxBounces));
+        setIntField(L, "russianRouletteDepth",
+                    static_cast<lua_Integer>(s.pathTracer.russianRouletteDepth));
+        setNumberField(L, "fireflyClamp", static_cast<double>(s.pathTracer.fireflyClamp));
+        setBoolField(L, "enableShadows", s.pathTracer.enableShadows);
+        setBoolField(L, "enableReflections", s.pathTracer.enableReflections);
+        setBoolField(L, "enableRefractions", s.pathTracer.enableRefractions);
+        setBoolField(L, "enableNextEventEstimation", s.pathTracer.enableNextEventEstimation);
+        setBoolField(L, "enableHdriImportanceSampling", s.pathTracer.enableHdriImportanceSampling);
+        setBoolField(L, "enableDenoise", s.pathTracer.enableDenoise);
+        setNumberField(L, "denoiseStrength", static_cast<double>(s.pathTracer.denoiseStrength));
+        setIntField(L, "denoisePasses", static_cast<lua_Integer>(s.pathTracer.denoisePasses));
+        lua_setfield(L, -2, "pathTracer");
+
+        lua_newtable(L);
+        setIntField(L, "samplesPerPixel", static_cast<lua_Integer>(s.whitted.samplesPerPixel));
+        setIntField(L, "maxDepth", static_cast<lua_Integer>(s.whitted.maxDepth));
+        setNumberField(L, "ambientStrength", static_cast<double>(s.whitted.ambientStrength));
+        setBoolField(L, "enableShadows", s.whitted.enableShadows);
+        setBoolField(L, "enableReflections", s.whitted.enableReflections);
+        setBoolField(L, "enableRefractions", s.whitted.enableRefractions);
+        setBoolField(L, "enableSoftShadows", s.whitted.enableSoftShadows);
+        setBoolField(L, "enableGlossyReflRefr", s.whitted.enableGlossyReflRefr);
+        setBoolField(L, "enableAmbientOcclusion", s.whitted.enableAmbientOcclusion);
+        setNumberField(L, "aoRadius", static_cast<double>(s.whitted.aoRadius));
+        setNumberField(L, "aoStrength", static_cast<double>(s.whitted.aoStrength));
+        setIntField(L, "aoSamples", static_cast<lua_Integer>(s.whitted.aoSamples));
+        setBoolField(L, "enableVolumetricFog", s.whitted.enableVolumetricFog);
+        setNumberField(L, "fogAnisotropy", static_cast<double>(s.whitted.fogAnisotropy));
+        setNumberField(L, "fogScatterStrength", static_cast<double>(s.whitted.fogScatterStrength));
+        setIntField(L, "fogSteps", static_cast<lua_Integer>(s.whitted.fogSteps));
+        lua_setfield(L, -2, "whitted");
+        return 1;
+    }
+
+    static int luaSceneSetRenderSettings(lua_State* L) {
+        auto* self = fromUpvalue(L);
+        luaL_checktype(L, 1, LUA_TTABLE);
+
+        bool failed = false;
+        {
+            std::string err;
+            try {
+                scene::RenderSettings s = self->scene.renderSettings();
+                if (!readOptionalUintField(L, 1, "width", s.width, err, 1u, kMaxLuaRenderDim) ||
+                    !readOptionalUintField(L, 1, "height", s.height, err, 1u, kMaxLuaRenderDim) ||
+                    !readOptionalVec3Field(L, 1, "backgroundColor", s.backgroundColor, err) ||
+                    !readOptionalBoolFieldStrict(L, 1, "useSkyGradient", s.useSkyGradient, err) ||
+                    !readOptionalFloatField(L, 1, "environmentIntensity", s.environmentIntensity,
+                                            err, 0.0f, 1e4f) ||
+                    !readOptionalFloatField(L, 1, "environmentRotationDeg",
+                                            s.environmentRotationDeg, err, -3600.0f, 3600.0f) ||
+                    !readOptionalBoolFieldStrict(L, 1, "enableDof", s.enableDof, err) ||
+                    !readOptionalFloatField(L, 1, "aperture", s.aperture, err, 0.0f, 10.0f) ||
+                    !readOptionalFloatField(L, 1, "focusDistance", s.focusDistance, err, 0.05f,
+                                            1e6f) ||
+                    !readOptionalBoolFieldStrict(L, 1, "enableFog", s.enableFog, err) ||
+                    !readOptionalFloatField(L, 1, "fogDensity", s.fogDensity, err, 0.0f, 10.0f) ||
+                    !readOptionalVec3Field(L, 1, "fogColor", s.fogColor, err) ||
+                    !readOptionalFloatField(L, 1, "exposure", s.exposure, err, 1e-4f, 1e4f) ||
+                    !readOptionalBoolFieldStrict(L, 1, "acesToneMap", s.acesToneMap, err) ||
+                    !readOptionalUintField(L, 1, "threadCount", s.threadCount, err, 0u, 256u)) {
+                    failed = true;
+                }
+
+                if (!failed) {
+                    rawGetField(L, 1, "pathTracer");
+                    if (lua_isnil(L, -1)) {
+                        lua_pop(L, 1);
+                    } else if (!lua_istable(L, -1)) {
+                        lua_pop(L, 1);
+                        err = "rs.scene.setRenderSettings: field 'pathTracer' must be a table";
+                        failed = true;
+                    } else {
+                        const int ptIdx = lua_gettop(L);
+                        auto& pt = s.pathTracer;
+                        if (!readOptionalUintField(L, ptIdx, "samplesPerPixel", pt.samplesPerPixel,
+                                                   err, 1u, 16384u) ||
+                            !readOptionalUintField(L, ptIdx, "maxBounces", pt.maxBounces, err, 1u,
+                                                   32u) ||
+                            !readOptionalUintField(L, ptIdx, "russianRouletteDepth",
+                                                   pt.russianRouletteDepth, err, 1u, 32u) ||
+                            !readOptionalFloatField(L, ptIdx, "fireflyClamp", pt.fireflyClamp, err,
+                                                    0.0f, 1e6f) ||
+                            !readOptionalBoolFieldStrict(L, ptIdx, "enableShadows",
+                                                         pt.enableShadows, err) ||
+                            !readOptionalBoolFieldStrict(L, ptIdx, "enableReflections",
+                                                         pt.enableReflections, err) ||
+                            !readOptionalBoolFieldStrict(L, ptIdx, "enableRefractions",
+                                                         pt.enableRefractions, err) ||
+                            !readOptionalBoolFieldStrict(L, ptIdx, "enableNextEventEstimation",
+                                                         pt.enableNextEventEstimation, err) ||
+                            !readOptionalBoolFieldStrict(L, ptIdx, "enableHdriImportanceSampling",
+                                                         pt.enableHdriImportanceSampling, err) ||
+                            !readOptionalBoolFieldStrict(L, ptIdx, "enableDenoise",
+                                                         pt.enableDenoise, err) ||
+                            !readOptionalFloatField(L, ptIdx, "denoiseStrength", pt.denoiseStrength,
+                                                    err, 0.25f, 3.0f) ||
+                            !readOptionalUintField(L, ptIdx, "denoisePasses", pt.denoisePasses, err,
+                                                   1u, 5u)) {
+                            failed = true;
+                        }
+                        lua_pop(L, 1);
+                    }
+                }
+
+                if (!failed) {
+                    rawGetField(L, 1, "whitted");
+                    if (lua_isnil(L, -1)) {
+                        lua_pop(L, 1);
+                    } else if (!lua_istable(L, -1)) {
+                        lua_pop(L, 1);
+                        err = "rs.scene.setRenderSettings: field 'whitted' must be a table";
+                        failed = true;
+                    } else {
+                        const int wIdx = lua_gettop(L);
+                        auto& w = s.whitted;
+                        if (!readOptionalUintField(L, wIdx, "samplesPerPixel", w.samplesPerPixel,
+                                                   err, 1u, 16384u) ||
+                            !readOptionalUintField(L, wIdx, "maxDepth", w.maxDepth, err, 1u, 32u) ||
+                            !readOptionalFloatField(L, wIdx, "ambientStrength", w.ambientStrength,
+                                                    err, 0.0f, 10.0f) ||
+                            !readOptionalBoolFieldStrict(L, wIdx, "enableShadows", w.enableShadows,
+                                                         err) ||
+                            !readOptionalBoolFieldStrict(L, wIdx, "enableReflections",
+                                                         w.enableReflections, err) ||
+                            !readOptionalBoolFieldStrict(L, wIdx, "enableRefractions",
+                                                         w.enableRefractions, err) ||
+                            !readOptionalBoolFieldStrict(L, wIdx, "enableSoftShadows",
+                                                         w.enableSoftShadows, err) ||
+                            !readOptionalBoolFieldStrict(L, wIdx, "enableGlossyReflRefr",
+                                                         w.enableGlossyReflRefr, err) ||
+                            !readOptionalBoolFieldStrict(L, wIdx, "enableAmbientOcclusion",
+                                                         w.enableAmbientOcclusion, err) ||
+                            !readOptionalFloatField(L, wIdx, "aoRadius", w.aoRadius, err, 0.05f,
+                                                    50.0f) ||
+                            !readOptionalFloatField(L, wIdx, "aoStrength", w.aoStrength, err, 0.0f,
+                                                    1.0f) ||
+                            !readOptionalUintField(L, wIdx, "aoSamples", w.aoSamples, err, 1u,
+                                                   16u) ||
+                            !readOptionalBoolFieldStrict(L, wIdx, "enableVolumetricFog",
+                                                         w.enableVolumetricFog, err) ||
+                            !readOptionalFloatField(L, wIdx, "fogAnisotropy", w.fogAnisotropy, err,
+                                                    -0.9f, 0.9f) ||
+                            !readOptionalFloatField(L, wIdx, "fogScatterStrength",
+                                                    w.fogScatterStrength, err, 0.0f, 10.0f) ||
+                            !readOptionalUintField(L, wIdx, "fogSteps", w.fogSteps, err, 4u,
+                                                   128u)) {
+                            failed = true;
+                        }
+                        lua_pop(L, 1);
+                    }
+                }
+
+                if (!failed) {
+                    self->scene.renderSettings() = s;
+                    self->notifySceneMutated();
+                }
+            } catch (const std::exception& ex) {
+                err = std::string("rs.scene.setRenderSettings: ") + ex.what();
+                failed = true;
+            }
+            if (failed) {
+                lua_pushlstring(L, err.data(), err.size());
+            }
+        }
+        if (failed) {
+            return lua_error(L);
+        }
+        return 0;
+    }
+
     static int luaSceneUpdateObject(lua_State* L) {
         auto* self = fromUpvalue(L);
         const lua_Integer idArg = luaL_checkinteger(L, 1);
@@ -1871,6 +2297,43 @@ struct LuaEngine::Impl {
         return 1;
     }
 
+    static void pushPixelTraceTable(lua_State* L, const render::PixelTraceDebug& trace) {
+        lua_newtable(L);
+        setIntField(L, "px", static_cast<lua_Integer>(trace.px));
+        setIntField(L, "py", static_cast<lua_Integer>(trace.py));
+        setVec3Field(L, "rayOrigin", trace.rayOrigin);
+        setVec3Field(L, "rayDir", trace.rayDir);
+        setVec3Field(L, "finalRadiance", trace.finalRadiance);
+        setStringField(L, "terminatedReason", trace.terminatedReason);
+
+        lua_createtable(L, static_cast<int>(trace.bounces.size()), 0);
+        for (size_t i = 0; i < trace.bounces.size(); ++i) {
+            const render::PixelBounceDebug& b = trace.bounces[i];
+            lua_newtable(L);
+            setIntField(L, "depth", static_cast<lua_Integer>(b.depth));
+            setBoolField(L, "hit", b.hit);
+            setIntField(L, "objectId", static_cast<lua_Integer>(b.objectId));
+            setStringField(L, "objectName", b.objectName);
+            setStringField(L, "materialName", b.materialName);
+            setVec3Field(L, "hitPos", b.hitPos);
+            setNumberField(L, "hitT", static_cast<double>(b.hitT));
+            setBoolField(L, "frontFace", b.frontFace);
+            setVec3Field(L, "geomN", b.geomN);
+            setVec3Field(L, "shadingN", b.shadingN);
+            setVec3Field(L, "rawShadingN", b.rawShadingN);
+            setNumberField(L, "vDotGeomN", static_cast<double>(b.vDotGeomN));
+            setNumberField(L, "vDotRawShadingN", static_cast<double>(b.vDotRawShadingN));
+            setNumberField(L, "vDotShadingN", static_cast<double>(b.vDotShadingN));
+            setStringField(L, "bsdfBranch", b.bsdfBranch);
+            setVec3Field(L, "nextDir", b.nextDir);
+            setNumberField(L, "nextDirDotGeomN", static_cast<double>(b.nextDirDotGeomN));
+            setVec3Field(L, "throughput", b.throughput);
+            setVec3Field(L, "directRadiance", b.directRadiance);
+            lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1u));
+        }
+        lua_setfield(L, -2, "bounces");
+    }
+
     static int luaRenderTracePixel(lua_State* L) {
         auto* self = fromUpvalue(L);
         const lua_Integer px = luaL_checkinteger(L, 1);
@@ -1915,46 +2378,109 @@ struct LuaEngine::Impl {
                         const render::PixelTraceDebug trace =
                             render::tracePixelDebug(self->scene, cfg, static_cast<uint32_t>(px),
                                                     static_cast<uint32_t>(py), sampleIndex);
-                        lua_newtable(L);
-                        setIntField(L, "px", static_cast<lua_Integer>(trace.px));
-                        setIntField(L, "py", static_cast<lua_Integer>(trace.py));
-                        setVec3Field(L, "rayOrigin", trace.rayOrigin);
-                        setVec3Field(L, "rayDir", trace.rayDir);
-                        setVec3Field(L, "finalRadiance", trace.finalRadiance);
-                        setStringField(L, "terminatedReason", trace.terminatedReason);
-
-                        lua_createtable(L, static_cast<int>(trace.bounces.size()), 0);
-                        for (size_t i = 0; i < trace.bounces.size(); ++i) {
-                            const render::PixelBounceDebug& b = trace.bounces[i];
-                            lua_newtable(L);
-                            setIntField(L, "depth", static_cast<lua_Integer>(b.depth));
-                            setBoolField(L, "hit", b.hit);
-                            setIntField(L, "objectId", static_cast<lua_Integer>(b.objectId));
-                            setStringField(L, "objectName", b.objectName);
-                            setStringField(L, "materialName", b.materialName);
-                            setVec3Field(L, "hitPos", b.hitPos);
-                            setNumberField(L, "hitT", static_cast<double>(b.hitT));
-                            setBoolField(L, "frontFace", b.frontFace);
-                            setVec3Field(L, "geomN", b.geomN);
-                            setVec3Field(L, "shadingN", b.shadingN);
-                            setVec3Field(L, "rawShadingN", b.rawShadingN);
-                            setNumberField(L, "vDotGeomN", static_cast<double>(b.vDotGeomN));
-                            setNumberField(L, "vDotRawShadingN",
-                                           static_cast<double>(b.vDotRawShadingN));
-                            setNumberField(L, "vDotShadingN", static_cast<double>(b.vDotShadingN));
-                            setStringField(L, "bsdfBranch", b.bsdfBranch);
-                            setVec3Field(L, "nextDir", b.nextDir);
-                            setNumberField(L, "nextDirDotGeomN",
-                                           static_cast<double>(b.nextDirDotGeomN));
-                            setVec3Field(L, "throughput", b.throughput);
-                            setVec3Field(L, "directRadiance", b.directRadiance);
-                            lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1u));
-                        }
-                        lua_setfield(L, -2, "bounces");
+                        pushPixelTraceTable(L, trace);
                     }
                 }
             } catch (const std::exception& ex) {
                 err = std::string("rs.render.tracePixel: ") + ex.what();
+                failed = true;
+            }
+            if (failed) {
+                lua_pushlstring(L, err.data(), err.size());
+            }
+        }
+        if (failed) {
+            return lua_error(L);
+        }
+        return 1;
+    }
+
+    static int luaRenderTracePixels(lua_State* L) {
+        auto* self = fromUpvalue(L);
+        luaL_checktype(L, 1, LUA_TTABLE);
+        if (!lua_isnoneornil(L, 2)) {
+            luaL_checktype(L, 2, LUA_TTABLE);
+        }
+
+        bool failed = false;
+        {
+            std::string err;
+            try {
+                constexpr size_t kMaxBatchPixels = 262'144u;
+                render::RenderConfig cfg = render::RenderConfig::fromSceneSettings(
+                    self->scene.renderSettings(), "pathtracer_cpu");
+                cfg.width = kDefaultRenderWidth;
+                cfg.height = kDefaultRenderHeight;
+                uint32_t sampleIndex = 0u;
+
+                if (!lua_isnoneornil(L, 2)) {
+                    if (!readOptionalUintField(L, 2, "width", cfg.width, err, 1u,
+                                               kMaxLuaRenderDim) ||
+                        !readOptionalUintField(L, 2, "height", cfg.height, err, 1u,
+                                               kMaxLuaRenderDim) ||
+                        !readOptionalUintField(L, 2, "sampleIndex", sampleIndex, err, 0u,
+                                               1'000'000u) ||
+                        !readOptionalUintField(L, 2, "bounces", cfg.pathTracerBounces, err, 1u,
+                                               32u) ||
+                        !readOptionalBoolFieldStrict(L, 2, "nee", cfg.enableNextEventEstimation,
+                                                     err)) {
+                        failed = true;
+                    }
+                }
+
+                std::vector<glm::uvec2> coords;
+                if (!failed) {
+                    const size_t nCoords = static_cast<size_t>(lua_rawlen(L, 1));
+                    if (nCoords > kMaxBatchPixels) {
+                        err = "rs.render.tracePixels: coordinate count exceeds maximum 262144";
+                        failed = true;
+                    } else {
+                        coords.reserve(nCoords);
+                        for (size_t i = 1u; i <= nCoords; ++i) {
+                            lua_rawgeti(L, 1, static_cast<lua_Integer>(i));
+                            if (!lua_istable(L, -1)) {
+                                lua_pop(L, 1);
+                                err = "rs.render.tracePixels: entry " + std::to_string(i) +
+                                      " must be a {px, py} table";
+                                failed = true;
+                                break;
+                            }
+                            lua_rawgeti(L, -1, 1);
+                            lua_rawgeti(L, -2, 2);
+                            int okX = 0;
+                            int okY = 0;
+                            const lua_Integer px =
+                                (lua_type(L, -2) == LUA_TNUMBER) ? lua_tointegerx(L, -2, &okX) : -1;
+                            const lua_Integer py =
+                                (lua_type(L, -1) == LUA_TNUMBER) ? lua_tointegerx(L, -1, &okY) : -1;
+                            lua_pop(L, 3);
+                            if (okX == 0 || okY == 0 || px < 0 || py < 0 ||
+                                static_cast<uint64_t>(px) >= static_cast<uint64_t>(cfg.width) ||
+                                static_cast<uint64_t>(py) >= static_cast<uint64_t>(cfg.height)) {
+                                err = "rs.render.tracePixels: entry " + std::to_string(i) +
+                                      " pixel (" + std::to_string(px) + ", " + std::to_string(py) +
+                                      ") out of bounds for " + std::to_string(cfg.width) + "x" +
+                                      std::to_string(cfg.height);
+                                failed = true;
+                                break;
+                            }
+                            coords.emplace_back(static_cast<uint32_t>(px),
+                                                static_cast<uint32_t>(py));
+                        }
+                    }
+                }
+
+                if (!failed) {
+                    const auto traces =
+                        render::tracePixelsDebug(self->scene, cfg, coords, sampleIndex);
+                    lua_createtable(L, static_cast<int>(traces.size()), 0);
+                    for (size_t i = 0; i < traces.size(); ++i) {
+                        pushPixelTraceTable(L, traces[i]);
+                        lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1u));
+                    }
+                }
+            } catch (const std::exception& ex) {
+                err = std::string("rs.render.tracePixels: ") + ex.what();
                 failed = true;
             }
             if (failed) {
@@ -2071,12 +2597,15 @@ struct LuaEngine::Impl {
         bindMethod("loadHdri", &Impl::luaSceneLoadHdri);
         bindMethod("addMaterial", &Impl::luaSceneAddMaterial);
         bindMethod("addObject", &Impl::luaSceneAddObject);
+        bindMethod("addMesh", &Impl::luaSceneAddMesh);
         bindMethod("updateObject", &Impl::luaSceneUpdateObject);
         bindMethod("removeObject", &Impl::luaSceneRemoveObject);
         bindMethod("objects", &Impl::luaSceneObjects);
         bindMethod("addLight", &Impl::luaSceneAddLight);
         bindMethod("removeLight", &Impl::luaSceneRemoveLight);
         bindMethod("lights", &Impl::luaSceneLights);
+        bindMethod("renderSettings", &Impl::luaSceneRenderSettings);
+        bindMethod("setRenderSettings", &Impl::luaSceneSetRenderSettings);
         bindMethod("health", &Impl::luaSceneHealth);
         lua_setfield(L, -2, "scene");
 
@@ -2093,6 +2622,7 @@ struct LuaEngine::Impl {
         bindMethod("render", &Impl::luaRenderRender);
         bindMethod("aov", &Impl::luaRenderAov);
         bindMethod("tracePixel", &Impl::luaRenderTracePixel);
+        bindMethod("tracePixels", &Impl::luaRenderTracePixels);
         lua_setfield(L, -2, "render");
 
         // rs.image

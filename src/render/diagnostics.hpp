@@ -139,6 +139,13 @@ struct PixelTraceDebug {
 [[nodiscard]] PixelTraceDebug tracePixelDebug(const scene::Scene& scene, const RenderConfig& config,
                                               uint32_t px, uint32_t py, uint32_t sampleIndex = 0u);
 
+/// Batch single-pixel debugger building `SceneSnapshot` / BVH4 once and tracing all requested
+/// `(px, py)` pixels cleanly with zero per-pixel snapshot rebuild overhead.
+[[nodiscard]] std::vector<PixelTraceDebug> tracePixelsDebug(const scene::Scene& scene,
+                                                            const RenderConfig& config,
+                                                            std::span<const glm::uvec2> pixels,
+                                                            uint32_t sampleIndex = 0u);
+
 /// Renders a diagnostic false-color AOV buffer (`albedo`, `shading-normals`, `geom-normals`,
 /// `normal-deviation`, `depth`, `object-id`) directly into `outFramebuffer`.
 void renderDiagnosticAov(const scene::Scene& scene, const RenderConfig& config,

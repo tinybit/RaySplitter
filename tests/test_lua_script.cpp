@@ -506,3 +506,138 @@ TEST_CASE("R72-020 diagnostics rejects overflow dimensions and ranks exact PSNR 
     const auto nanStats = rs::render::computeFramebufferStats(nanFb);
     REQUIRE(nanStats.nanInfPixels == 1u);
 }
+
+TEST_CASE("LuaEngine rs.scene.addMesh builds finalized procedural meshes in memory",
+          "[lua][script]") {
+    rs::scene::Scene scene;
+    rs::script::LuaEngine engine(scene);
+
+    const auto res = engine.runString(R"lua(
+        local matId = rs.scene.addMaterial({ name = "Cyan", albedo = {0.1, 0.8, 0.95}, roughness = 0.2 })
+        local objId, meshId = rs.scene.addMesh({
+            name = "ProceduralQuad",
+            materialId = matId,
+            position = {0.0, 0.0, 0.0},
+            positions = {
+                {-1.0, -1.0, 0.0},
+                { 1.0, -1.0, 0.0},
+                { 1.0,  1.0, 0.0},
+                {-1.0,  1.0, 0.0},
+            },
+            normals = {
+                {0.0, 0.0, 1.0},
+                {0.0, 0.0, 1.0},
+                {0.0, 0.0, 1.0},
+                {0.0, 0.0, 1.0},
+            },
+            texCoords = {
+                {0.0, 0.0}, {1.0, 0.0}, {1.0, 1.0}, {0.0, 1.0},
+            },
+            indices = { 0, 1, 2, 0, 2, 3 },
+        })
+        assert(objId > 0 and meshId > 0)
+
+        rs.camera.lookAt({0.0, 0.0, 3.0}, {0.0, 0.0, 0.0})
+        local h = rs.scene.health()
+        assert(h.objectCount == 1 and h.meshCount == 1 and #h.warnings == 0)
+        assert(h.objects[1].vertexCount == 4 and h.objects[1].triangleCount == 2)
+
+        local tr = rs.render.tracePixel(16, 16, { width = 32, height = 32 })
+        assert(#tr.bounces >= 1 and tr.bounces[1].hit and tr.bounces[1].objectId == objId)
+        assert(tr.bounces[1].objectName == "ProceduralQuad")
+
+        -- Validation errors
+        assert(not pcall(rs.scene.addMesh, { positions = {{0,0,0},{1,0,0},{0,1,0}}, indices = {0, 1, 9} }))
+        assert(not pcall(rs.scene.addMesh, { positions = {{0,0,0},{1,0,0},{0,1,0}}, indices = {0, 1} }))
+        assert(not pcall(rs.scene.addMesh, { positions = {{0,0,0},{1,0,0},{0,1,0}}, normals = {{0,1,0}}, indices = {0, 1, 2} }))
+    )lua");
+    INFO((res.isErr() ? res.error() : std::string{}));
+    REQUIRE(res.isOk());
+    REQUIRE(scene.meshes().size() == 1u);
+    REQUIRE(scene.objects().size() == 1u);
+}
+
+TEST_CASE("LuaEngine rs.scene.renderSettings and setRenderSettings persist cleanly",
+          "[lua][script]") {
+    TempDirGuard tmp("rendersettings");
+    const std::string projPath = rs::io::pathToUtf8Safe(tmp.dir / "baked.raysplitter");
+
+    rs::scene::Scene scene = rs::scene::Scene::createDefaultScene();
+    rs::script::LuaEngine engine(scene);
+
+    const std::string script = "local projPath = [[" + projPath + "]]\n" +
+                               R"lua(
+            rs.scene.setRenderSettings({
+                width = 1920,
+                height = 1080,
+                exposure = 1.35,
+                acesToneMap = true,
+                enableDof = true,
+                aperture = 0.05,
+                focusDistance = 5.2,
+                pathTracer = {
+                    samplesPerPixel = 128,
+                    maxBounces = 12,
+                    enableDenoise = true,
+                    denoisePasses = 4,
+                },
+                whitted = {
+                    samplesPerPixel = 8,
+                    maxDepth = 6,
+                    enableSoftShadows = true,
+                },
+            })
+
+            local rs0 = rs.scene.renderSettings()
+            assert(rs0.width == 1920 and rs0.height == 1080)
+            assert(math.abs(rs0.exposure - 1.35) < 1e-4)
+            assert(rs0.pathTracer.samplesPerPixel == 128 and rs0.pathTracer.maxBounces == 12)
+            assert(rs0.pathTracer.enableDenoise == true and rs0.pathTracer.denoisePasses == 4)
+            assert(rs0.whitted.samplesPerPixel == 8 and rs0.whitted.maxDepth == 6)
+
+            rs.scene.save(projPath)
+            rs.scene.reset()
+            rs.scene.load(projPath)
+
+            local rs1 = rs.scene.renderSettings()
+            assert(rs1.width == 1920 and rs1.height == 1080)
+            assert(math.abs(rs1.exposure - 1.35) < 1e-4)
+            assert(rs1.pathTracer.maxBounces == 12 and rs1.pathTracer.enableDenoise == true)
+            assert(rs1.whitted.maxDepth == 6)
+
+            assert(not pcall(rs.scene.setRenderSettings, { exposure = -1.0 }))
+            assert(not pcall(rs.scene.setRenderSettings, { pathTracer = "bad" }))
+        )lua";
+
+    const auto res = engine.runString(script);
+    INFO((res.isErr() ? res.error() : std::string{}));
+    REQUIRE(res.isOk());
+}
+
+TEST_CASE("LuaEngine rs.render.tracePixels batch matches single tracePixel identically",
+          "[lua][script]") {
+    rs::scene::Scene scene = rs::scene::Scene::createDefaultScene();
+    rs::script::LuaEngine engine(scene);
+
+    const auto res = engine.runString(R"lua(
+        local coords = { {0, 0}, {32, 24}, {40, 24}, {63, 47} }
+        local batch = rs.render.tracePixels(coords, { width = 64, height = 48, sampleIndex = 3, bounces = 6 })
+        assert(#batch == #coords)
+
+        for i, c in ipairs(coords) do
+            local single = rs.render.tracePixel(c[1], c[2], { width = 64, height = 48, sampleIndex = 3, bounces = 6 })
+            local b = batch[i]
+            assert(b.px == single.px and b.py == single.py)
+            assert(b.terminatedReason == single.terminatedReason)
+            assert(#b.bounces == #single.bounces)
+            assert(math.abs(b.finalRadiance[1] - single.finalRadiance[1]) < 1e-5)
+            assert(math.abs(b.finalRadiance[2] - single.finalRadiance[2]) < 1e-5)
+            assert(math.abs(b.finalRadiance[3] - single.finalRadiance[3]) < 1e-5)
+        end
+
+        assert(#rs.render.tracePixels({}, { width = 64, height = 48 }) == 0)
+        assert(not pcall(rs.render.tracePixels, { {999, 0} }, { width = 64, height = 48 }))
+    )lua");
+    INFO((res.isErr() ? res.error() : std::string{}));
+    REQUIRE(res.isOk());
+}
