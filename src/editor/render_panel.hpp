@@ -43,7 +43,21 @@ public:
     }
     [[nodiscard]] bool isOpen() const noexcept { return m_open; }
     [[nodiscard]] bool isSettingsWindowOpen() const noexcept { return m_settingsWindowOpen; }
-    [[nodiscard]] bool hasOpenWindow() const noexcept { return m_open || m_settingsWindowOpen; }
+    [[nodiscard]] bool isDetached() const noexcept { return m_detachedWindow; }
+    void setDetached(bool detached) noexcept {
+        m_detachedWindow = detached;
+        if (detached) {
+            m_open = true;
+            m_pendingRaiseFrames = 3;
+        } else {
+            m_open = false;
+            m_configuredWindowId = 0;
+            m_pendingRaiseFrames = 0;
+        }
+    }
+    [[nodiscard]] bool hasOpenWindow() const noexcept {
+        return (m_detachedWindow && m_open) || m_settingsWindowOpen;
+    }
     [[nodiscard]] bool isOutputOrSettingsFocused() const noexcept { return m_anyPanelFocused; }
     [[nodiscard]] SDL_Window* renderWindowHandle() const noexcept { return m_renderWindow; }
     [[nodiscard]] bool isRendering() const noexcept;
@@ -59,13 +73,16 @@ public:
         }
         return {};
     }
+    void setSelectedEngineId(std::string_view engineId);
 
     /// Optional hook invoked right before launching a final render (e.g., to cancel & join Live
     /// Preview so two ray-tracing engines never contend on CPU/GPU resources).
     void setBeforeRenderCallback(std::function<void()> cb) { m_beforeRenderCb = std::move(cb); }
 
     /// Freezes a SceneSnapshot and launches an asynchronous CPU/GPU render (exception-safe).
-    void startRender(const scene::Scene& scene);
+    /// Set `openDetachedWindow = true` only when popping out a standalone OS window; the unified
+    /// Render Studio displays final renders in-place inside the center viewport by default.
+    void startRender(const scene::Scene& scene, bool openDetachedWindow = false);
     void cancelRender() noexcept;
 
     /// Cancels any active render and joins worker threads cleanly (called before app shutdown).
@@ -96,13 +113,29 @@ public:
     /// Exports the current rendered framebuffer to PNG on disk.
     [[nodiscard]] core::Result<void> savePngToDisk(const std::filesystem::path& path) const;
 
-    /// Displays an export confirmation or error notice right inside the Render Output window.
+    /// Native multi-touch trackpad pinch-to-zoom hooks for pixel-peeping the rendered image.
+    void onPinchBegin() noexcept;
+    void onPinchUpdate(float scale) noexcept;
+    void onPinchEnd() noexcept;
+
+    /// Displays an export confirmation or error notice right inside the Render Output viewer.
     void setExportFeedback(std::string message, bool isError);
 
-    /// Draws the Render Output window when open.
-    /// Sets `outRequestSavePng = true` when the user clicks "Save PNG...".
-    /// Sets `*outRequestOpenHdri = true` when the user clicks Browse for an Environment Map.
-    /// Returns true if scene render settings were mutated.
+    /// Draws the in-place 2D Final Render viewer inside the center "Viewports" dock window
+    /// (Blender-style F12 -> Esc non-destructive flow).
+    bool drawEmbeddedViewer(scene::Scene& scene, const scene::Selection& selection,
+                            scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
+                            bool& outRequestSavePng, bool& outRequestBackToLive,
+                            bool& outRequestPopOut);
+
+    /// Draws the docked "Render Settings" panel on the right studio dock (tabbed cleanly beside
+    /// Inspector while in Render Studio mode).
+    bool drawDockedSettings(scene::Scene& scene, const scene::Selection& selection,
+                            scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
+                            uint32_t targetDockId, bool focusThisFrame, bool& outRequestStartFinal,
+                            bool* outRequestOpenHdri = nullptr);
+
+    /// Draws optional popped-out detached Render Output window when `isDetached()` is enabled.
     bool draw(scene::Scene& scene, const scene::Selection& selection, scene::UndoStack& undoStack,
               gfx::IViewportBackend& backend, bool& outRequestSavePng,
               bool* outRequestOpenHdri = nullptr);
@@ -112,6 +145,7 @@ public:
 private:
     void ensureEngineSelected();
     void syncTextureIfNeeded(gfx::IViewportBackend& backend);
+    void refreshValidRenderImage() noexcept;
     [[nodiscard]] glm::vec3 resolveFocusTarget(const scene::Scene& scene,
                                                const scene::Selection& selection) const noexcept;
     void drawEngineCombo(bool rendering);
@@ -121,12 +155,18 @@ private:
     bool drawSettingsWindow(scene::Scene& scene, const scene::Selection& selection,
                             scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
                             bool* outRequestOpenHdri);
+    bool drawViewerContent(scene::Scene& scene, const scene::Selection& selection,
+                           scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
+                           bool embeddedInViewport, bool& outRequestSavePng,
+                           bool& outRequestBackToLive, bool& outRequestPopOut,
+                           bool& outRequestDockInPlace, bool* outRequestOpenHdri);
     void flushPendingUndo(const scene::Scene& currentScene, scene::UndoStack& undoStack);
     template <typename RestorePrevFn>
     void trackLazyOptionUndo(scene::Scene& scene, bool editedThisFrame, scene::UndoStack& undoStack,
                              const char* label, RestorePrevFn&& restorePrevFn);
 
     bool m_open = false;
+    bool m_detachedWindow = false;
     int m_pendingRaiseFrames = 0;
     bool m_settingsWindowOpen = false;
     int m_pendingSettingsRaiseFrames = 0;
@@ -159,10 +199,12 @@ private:
     std::string m_pendingUndoLabel;
     uint32_t m_pendingEditWidgetId = 0;
 
-    // Viewer zoom/pan state
+    // Viewer zoom/pan & multi-touch trackpad pinch state
     bool m_fitToWindow = true;
     float m_zoom = 1.0f;
     glm::vec2 m_panOffset{0.0f};
+    bool m_pinchActive = false;
+    float m_pendingPinchScale = 1.0f;
     std::string m_lastError;
     std::string m_exportMessage;
     bool m_exportMessageIsError = false;

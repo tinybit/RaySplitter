@@ -48,6 +48,17 @@ struct ViewportPaneState {
     float orbitDistance = 9.5f;
 };
 
+/// Optional studio action bar bridged between QuadViewport's Render Studio header and EditorApp.
+struct ViewportRenderStudioBar {
+    bool active = false;
+    bool hasFinalRender = false;
+    bool isFinalRendering = false;
+    bool requestRenderFinal = false;
+    bool requestViewFinal = false;
+    std::string selectedEngineId;
+    bool engineChanged = false;
+};
+
 /// Manages the 2x2 Quad Viewport (Top, Front, Right ortho + Perspective/Render Camera),
 /// interactive navigation, CPU ray-picking, unified native TransformGizmo, maximize toggle,
 /// and live in-viewport ray-traced Render Preview (IPR).
@@ -76,7 +87,17 @@ public:
     /// actively rendering so two ray-tracing engines never contend on CPU/GPU.
     bool draw(scene::Scene& scene, scene::Selection& selection, scene::UndoStack& undoStack,
               gfx::IViewportBackend& backend, uint64_t& sceneVersion,
-              std::string_view preferredEngineId, bool pausePreview = false);
+              std::string_view preferredEngineId, bool pausePreview = false,
+              ViewportRenderStudioBar* studioBar = nullptr);
+
+    /// Enters unified Render Studio mode: saves prior Quad/Maximize/Pane state, maximizes a
+    /// Render Camera pane, and enables Live Preview immediately.
+    void enterRenderStudio() noexcept;
+
+    /// Exits unified Render Studio mode: restores the exact prior Edit Quad/Maximize/Pane state.
+    void exitRenderStudio() noexcept;
+
+    [[nodiscard]] bool isInRenderStudio() const noexcept { return m_renderStudioActive; }
 
     [[nodiscard]] bool isPreviewRendering() const noexcept { return m_previewStatus.isRendering; }
 
@@ -149,7 +170,7 @@ private:
     bool drawSinglePane(uint32_t slot, float logicalWidth, float logicalHeight, scene::Scene& scene,
                         scene::Selection& selection, scene::UndoStack& undoStack,
                         gfx::IViewportBackend& backend, uint32_t& outPreviewFrameW,
-                        uint32_t& outPreviewFrameH);
+                        uint32_t& outPreviewFrameH, ViewportRenderStudioBar* studioBar);
     bool handlePaneNavigation(uint32_t slot, ViewportPaneState& pane, scene::Scene& scene,
                               scene::UndoStack& undoStack, glm::vec2 imageMin, float logicalWidth,
                               float logicalHeight, glm::vec2 frameMin, glm::vec2 frameSize,
@@ -160,6 +181,14 @@ private:
     std::array<float, 4> m_paneAspects{1.0f, 1.0f, 1.0f, 1.0f};
     uint32_t m_activeSlot = 3;
     std::optional<uint32_t> m_maximizedSlot;
+
+    // Saved Edit-mode Quad layout restored seamlessly upon exiting Render Studio
+    bool m_renderStudioActive = false;
+    uint32_t m_studioSlot = 3;
+    uint32_t m_savedEditActiveSlot = 3;
+    std::optional<uint32_t> m_savedEditMaximizedSlot;
+    ViewportViewMode m_savedStudioPaneMode = ViewportViewMode::Perspective;
+    bool m_savedStudioPanePreview = false;
 
     GizmoSettings m_gizmoSettings{};
     TransformGizmo m_gizmo{};

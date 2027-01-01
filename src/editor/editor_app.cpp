@@ -700,6 +700,10 @@ void EditorApp::shutdown() {
         m_sdlInitialized = false;
     }
     m_dockLayoutInitialized = false;
+    m_workspaceMode = WorkspaceMode::Edit;
+    m_showingFinalRenderInPlace = false;
+    m_focusRenderSettingsNextFrame = false;
+    m_focusInspectorNextFrame = false;
 }
 
 void EditorApp::syncFlyMouseCapture() noexcept {
@@ -844,10 +848,13 @@ void EditorApp::handleSdlEvent(const SDL_Event& event) {
         }
     } else if (event.type == SDL_EVENT_PINCH_BEGIN) {
         m_quadViewport.onPinchBegin();
+        m_renderPanel.onPinchBegin();
     } else if (event.type == SDL_EVENT_PINCH_UPDATE) {
         m_quadViewport.onPinchUpdate(event.pinch.scale);
+        m_renderPanel.onPinchUpdate(event.pinch.scale);
     } else if (event.type == SDL_EVENT_PINCH_END) {
         m_quadViewport.onPinchEnd();
+        m_renderPanel.onPinchEnd();
     }
 }
 
@@ -1001,7 +1008,11 @@ void EditorApp::processNativeMenuCommands() {
             actionAddLight(scene::LightType::Area);
             break;
         case MenuCommand::ViewToggleMaximize:
-            m_quadViewport.toggleMaximizeActive();
+            if (m_workspaceMode == WorkspaceMode::Render) {
+                exitRenderStudio();
+            } else {
+                m_quadViewport.toggleMaximizeActive();
+            }
             break;
         case MenuCommand::ViewToggleGrids:
             m_quadViewport.toggleAllGrids();
@@ -1016,13 +1027,17 @@ void EditorApp::processNativeMenuCommands() {
             m_quadViewport.resetCameras();
             break;
         case MenuCommand::RenderOpenSettings:
-            m_renderPanel.openSettingsWindow();
+            enterRenderStudio(false);
             break;
         case MenuCommand::RenderStart:
             actionRenderScene();
             break;
         case MenuCommand::RenderOpenWindow:
-            m_renderPanel.open();
+            if (m_renderPanel.isDetached()) {
+                m_renderPanel.open();
+            } else {
+                enterRenderStudio(true);
+            }
             break;
         case MenuCommand::RenderCancel:
             m_renderPanel.cancelRender();
@@ -1048,7 +1063,7 @@ void EditorApp::syncNativeMenuState() {
     state.canDuplicateOrDelete = ((m_selection.kind == scene::SelectionKind::Object &&
                                    m_selection.selectedObjectCount() > 0u) ||
                                   m_selection.kind == scene::SelectionKind::Light);
-    state.isMaximized = m_quadViewport.isMaximized();
+    state.isMaximized = (m_workspaceMode == WorkspaceMode::Render) || m_quadViewport.isMaximized();
     state.isRendering = m_renderPanel.isRendering();
     state.hasRenderImage = m_renderPanel.hasExportableImage();
     state.textInputActive = (ImGui::GetCurrentContext() != nullptr) && ImGui::GetIO().WantTextInput;
@@ -1196,7 +1211,7 @@ void EditorApp::handleGlobalShortcuts() {
             return;
         }
         if (!io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_R, false)) {
-            m_renderPanel.openSettingsWindow();
+            enterRenderStudio(false);
             return;
         }
     }
@@ -1204,7 +1219,11 @@ void EditorApp::handleGlobalShortcuts() {
     // Viewport maximize / quad toggle: Alt+W (handled by NSMenu on macOS)
     if (!nativeOwnsMenuShortcuts && io.KeyAlt && !primaryMod && !io.KeyCtrl && !io.KeySuper &&
         !io.KeyShift && ImGui::IsKeyPressed(ImGuiKey_W, false)) {
-        m_quadViewport.toggleMaximizeActive();
+        if (m_workspaceMode == WorkspaceMode::Render) {
+            exitRenderStudio();
+        } else {
+            m_quadViewport.toggleMaximizeActive();
+        }
         return;
     }
 
@@ -1222,12 +1241,15 @@ void EditorApp::handleGlobalShortcuts() {
     if (ImGui::IsKeyPressed(ImGuiKey_F9, false)) {
         actionRenderScene();
     } else if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
-        // Do not also kill Live Preview or cancel a final render when Escape is closing an open
-        // ImGui popup/menu such as the Live Preview settings popover (C6-026).
+        // Do not also kill Live Preview, leave Final Render, or cancel a final render when Escape
+        // is closing an open ImGui popup/menu such as the Live Preview settings popover (C6-026).
         if (!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
             if (m_renderPanel.isRendering()) {
                 m_renderPanel.cancelRender();
                 m_statusMessage = "Cancelling render...";
+            } else if (m_workspaceMode == WorkspaceMode::Render && m_showingFinalRenderInPlace) {
+                m_showingFinalRenderInPlace = false;
+                m_statusMessage = "Returned to live Render Camera (final render preserved)";
             } else if (m_quadViewport.isPreviewRendering()) {
                 m_quadViewport.stopAllPreviews();
                 m_statusMessage = "Stopped live viewport preview";
@@ -1235,10 +1257,10 @@ void EditorApp::handleGlobalShortcuts() {
         }
     } else if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) ||
                ImGui::IsKeyPressed(ImGuiKey_Backspace, false)) {
-        // Never delete 3D scene objects when an ImGui popup is open or a detached Render window
-        // has focus (C7-013).
+        // Never delete 3D scene objects when an ImGui popup is open, the in-place 2D Final Render
+        // viewer is active, or a detached Render window has focus (C7-013).
         if (!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId) &&
-            !m_renderPanel.isOutputOrSettingsFocused()) {
+            !m_showingFinalRenderInPlace && !m_renderPanel.isOutputOrSettingsFocused()) {
             actionDeleteSelected();
         }
     } else if (ImGui::IsKeyPressed(ImGuiKey_Q, false)) {
@@ -1402,9 +1424,15 @@ void EditorApp::drawMainMenuBar() {
 
     if (ImGui::BeginMenu("View")) {
         const char* layoutLabel =
-            m_quadViewport.isMaximized() ? "Quad View" : "Maximize Active Viewport";
+            (m_workspaceMode == WorkspaceMode::Render || m_quadViewport.isMaximized())
+                ? "Quad View"
+                : "Maximize Active Viewport";
         if (ImGui::MenuItem(layoutLabel, "Alt+W")) {
-            m_quadViewport.toggleMaximizeActive();
+            if (m_workspaceMode == WorkspaceMode::Render) {
+                exitRenderStudio();
+            } else {
+                m_quadViewport.toggleMaximizeActive();
+            }
         }
         if (ImGui::MenuItem("Toggle Grids")) {
             m_quadViewport.toggleAllGrids();
@@ -1424,13 +1452,17 @@ void EditorApp::drawMainMenuBar() {
 
     if (ImGui::BeginMenu("Render")) {
         if (ImGui::MenuItem("Render Scene...", mac ? "Cmd+R" : "Ctrl+R")) {
-            m_renderPanel.openSettingsWindow();
+            enterRenderStudio(false);
         }
         if (ImGui::MenuItem("Quick Render", "F9")) {
             actionRenderScene();
         }
         if (ImGui::MenuItem("Show Render Output")) {
-            m_renderPanel.open();
+            if (m_renderPanel.isDetached()) {
+                m_renderPanel.open();
+            } else {
+                enterRenderStudio(true);
+            }
         }
         ImGui::Separator();
         if (ImGui::MenuItem("Cancel Render", "Esc", false, m_renderPanel.isRendering())) {
@@ -1513,13 +1545,21 @@ void EditorApp::drawTopToolbar() {
 
         drawToolbarDivider(uiScale);
 
+        const bool inRenderStudio = (m_workspaceMode == WorkspaceMode::Render);
         const bool maximized = m_quadViewport.isMaximized();
-        if (drawToolbarIconButton(
-                "##ToolLayout", maximized ? ToolbarIcon::QuadView : ToolbarIcon::Maximize,
-                maximized,
-                maximized ? "Return to Quad View (Alt+W)" : "Maximize Active Viewport (Alt+W)",
-                uiScale)) {
-            m_quadViewport.toggleMaximizeActive();
+        if (drawToolbarIconButton("##ToolLayout",
+                                  (inRenderStudio || maximized) ? ToolbarIcon::QuadView
+                                                                : ToolbarIcon::Maximize,
+                                  maximized && !inRenderStudio,
+                                  inRenderStudio ? "Return to Edit Quad View (Alt+W)"
+                                                 : (maximized ? "Return to Quad View (Alt+W)"
+                                                              : "Maximize Active Viewport (Alt+W)"),
+                                  uiScale)) {
+            if (inRenderStudio) {
+                exitRenderStudio();
+            } else {
+                m_quadViewport.toggleMaximizeActive();
+            }
         }
         ImGui::SameLine();
         if (drawToolbarIconButton("##ToolResetViews", ToolbarIcon::ResetViews, false,
@@ -1527,17 +1567,113 @@ void EditorApp::drawTopToolbar() {
             m_quadViewport.resetCameras();
         }
 
-        // Right-aligned panel visibility toggles (Scene left sidebar + Inspector right sidebar).
-        // Use the previous button's right edge rather than post-Button CursorPosX (which resets to
-        // left padding) so right-aligned buttons never overlap left buttons on narrow windows
-        // (C7-034c).
+        // Centered segmented workspace switch: [ Edit | • Render ]
+        const float btnH = std::round(24.0f * uiScale);
+        const float segGap = std::round(3.0f * uiScale);
+        const float editBtnW =
+            std::max(std::round(60.0f * uiScale),
+                     ImGui::CalcTextSize("Edit").x + std::round(24.0f * uiScale));
+        const float renderBtnW =
+            std::max(std::round(102.0f * uiScale),
+                     ImGui::CalcTextSize("Render").x + std::round(40.0f * uiScale));
+        const float workspaceGroupW = editBtnW + segGap + renderBtnW;
+
+        const float leftEndX = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
         const float rightGroupW = btnW * 2.0f + itemGap;
         const float rightX = ImGui::GetWindowContentRegionMax().x - rightGroupW;
-        const float leftEndX = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
-        if (rightX > leftEndX + 6.0f * uiScale) {
+        const float minGap = std::round(12.0f * uiScale);
+
+        float centerX = std::floor((ImGui::GetWindowWidth() - workspaceGroupW) * 0.5f);
+        if (centerX + workspaceGroupW + minGap > rightX) {
+            centerX = rightX - workspaceGroupW - minGap;
+        }
+        if (centerX < leftEndX + minGap) {
+            centerX = leftEndX + minGap;
+        }
+        ImGui::SameLine(centerX);
+
+        // Subtle recessed studio pill behind the Edit | Render segmented workspace switch.
+        const ImVec2 segStart = ImGui::GetCursorScreenPos();
+        const float trayPad = std::round(2.0f * uiScale);
+        ImGui::GetWindowDrawList()->AddRectFilled(
+            ImVec2(segStart.x - trayPad, segStart.y - 1.0f * uiScale),
+            ImVec2(segStart.x + workspaceGroupW + trayPad, segStart.y + btnH + 1.0f * uiScale),
+            IM_COL32(18, 20, 25, 220), std::round(5.0f * uiScale));
+
+        const bool inEditMode = (m_workspaceMode == WorkspaceMode::Edit);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, std::round(4.0f * uiScale));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, std::max(1.0f, uiScale));
+        if (inEditMode) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.82f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.54f, 0.90f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.40f, 0.74f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.42f, 0.68f, 0.98f, 0.95f));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.17f, 0.20f, 0.25f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.29f, 0.36f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.19f, 0.24f, 0.31f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.26f, 0.30f, 0.36f, 0.85f));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.84f, 0.87f, 0.92f, 1.0f));
+        }
+        const bool editClicked = ImGui::Button("Edit##WorkspaceEdit", ImVec2(editBtnW, btnH));
+        ImGui::PopStyleColor(5);
+        ImGui::PopStyleVar(2);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+            ImGui::SetTooltip("Edit Workspace — 2x2 Quad Viewports for modeling & staging");
+        }
+        if (editClicked && !inEditMode) {
+            exitRenderStudio();
+        }
+
+        ImGui::SameLine(0.0f, segGap);
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, std::round(4.0f * uiScale));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, std::max(1.0f, uiScale));
+        if (inRenderStudio) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.46f, 0.82f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.28f, 0.54f, 0.90f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.18f, 0.40f, 0.74f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.42f, 0.68f, 0.98f, 0.95f));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.17f, 0.20f, 0.25f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.29f, 0.36f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.19f, 0.24f, 0.31f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.26f, 0.30f, 0.36f, 0.85f));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.84f, 0.87f, 0.92f, 1.0f));
+        }
+        const bool renderClicked =
+            ImGui::Button("Render##WorkspaceRender", ImVec2(renderBtnW, btnH));
+        ImGui::PopStyleColor(5);
+        ImGui::PopStyleVar(2);
+
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+            const bool mac = ImGui::GetIO().ConfigMacOSXBehaviors;
+            ImGui::SetTooltip(
+                "Render Workspace — maximized Render Camera, Render Settings & in-place Final "
+                "Render (%s)",
+                mac ? "Cmd+R" : "Ctrl+R");
+        }
+        if (renderClicked) {
+            if (!inRenderStudio) {
+                enterRenderStudio(false);
+            } else if (m_showingFinalRenderInPlace) {
+                m_showingFinalRenderInPlace = false;
+            } else {
+                m_showInspectorPanel = true;
+                m_focusRenderSettingsNextFrame = true;
+            }
+        }
+
+        // Right-aligned panel visibility toggles (Scene left sidebar + Inspector right sidebar).
+        // Use the previous button's right edge rather than post-Button CursorPosX (which resets to
+        // left padding) so right-aligned buttons never overlap left/center buttons on narrow
+        // windows (C7-034c).
+        const float prevEndX = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+        if (rightX > prevEndX + trayPad + 6.0f * uiScale) {
             ImGui::SameLine(rightX);
         } else {
-            ImGui::SameLine(0.0f, 6.0f * uiScale);
+            ImGui::SameLine(0.0f, trayPad + 6.0f * uiScale);
         }
         if (drawToolbarIconButton("##ToggleScenePanel", ToolbarIcon::SidebarLeft, m_showScenePanel,
                                   m_showScenePanel ? "Hide Scene Panel" : "Show Scene Panel",
@@ -1545,9 +1681,17 @@ void EditorApp::drawTopToolbar() {
             m_showScenePanel = !m_showScenePanel;
         }
         ImGui::SameLine();
-        if (drawToolbarIconButton(
-                "##ToggleInspectorPanel", ToolbarIcon::SidebarRight, m_showInspectorPanel,
-                m_showInspectorPanel ? "Hide Inspector Panel" : "Show Inspector Panel", uiScale)) {
+        const char* rightToggleTip =
+            inRenderStudio
+                ? (m_showInspectorPanel ? "Hide Right Studio Dock (Inspector / Render Settings)"
+                                        : "Show Right Studio Dock (Inspector / Render Settings)")
+                : (m_showInspectorPanel ? "Hide Inspector Panel" : "Show Inspector Panel");
+        if (drawToolbarIconButton("##ToggleInspectorPanel", ToolbarIcon::SidebarRight,
+                                  m_showInspectorPanel, rightToggleTip, uiScale)) {
+            if (m_showInspectorPanel) {
+                m_inspectorPanel.commitPendingEdit(m_scene, m_undoStack);
+                m_renderPanel.commitPendingEdit(m_scene, m_undoStack);
+            }
             m_showInspectorPanel = !m_showInspectorPanel;
         }
     }
@@ -1597,6 +1741,7 @@ void EditorApp::drawDockspaceAndPanels() {
 
             ImGui::DockBuilderDockWindow("Scene Hierarchy", dockLeft);
             ImGui::DockBuilderDockWindow("Inspector", dockRight);
+            ImGui::DockBuilderDockWindow("Render Settings###StudioRenderSettings", dockRight);
             ImGui::DockBuilderDockWindow("Viewports", dockMain);
             ImGui::DockBuilderFinish(dockspaceId);
         }
@@ -1621,20 +1766,141 @@ void EditorApp::drawDockspaceAndPanels() {
         ++m_sceneVersion;
         sceneMutated = true;
     }
-    if (m_quadViewport.draw(m_scene, m_selection, m_undoStack, *m_backend, m_sceneVersion,
-                            m_renderPanel.selectedEngineId(), m_renderPanel.isRendering())) {
-        sceneMutated = true;
+
+    // Center "Viewports" dock area: either the in-place 2D Final Render viewer or live 3D
+    // QuadViewport (2x2 Edit mode or maximized Render Studio Live Camera).
+    const bool showFinalEmbedded = (m_workspaceMode == WorkspaceMode::Render &&
+                                    m_showingFinalRenderInPlace && !m_renderPanel.isDetached());
+    if (showFinalEmbedded) {
+        ImGuiWindowClass viewportWindowClass{};
+        viewportWindowClass.DockNodeFlagsOverrideSet = ImGuiDockNodeFlags_NoTabBar;
+        ImGui::SetNextWindowClass(&viewportWindowClass);
+
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4.0f, 4.0f));
+        constexpr ImGuiWindowFlags viewportFlags =
+            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+        const bool viewportsOpen = ImGui::Begin("Viewports", nullptr, viewportFlags);
+        ImGui::PopStyleVar();
+
+        bool embeddedSavePng = false;
+        bool requestBackToLive = false;
+        bool requestPopOut = false;
+        if (viewportsOpen) {
+            if (m_renderPanel.drawEmbeddedViewer(m_scene, m_selection, m_undoStack, *m_backend,
+                                                 embeddedSavePng, requestBackToLive,
+                                                 requestPopOut)) {
+                ++m_sceneVersion;
+                sceneMutated = true;
+            }
+        }
+        ImGui::End();
+
+        requestSavePng = requestSavePng || embeddedSavePng;
+        if (requestBackToLive) {
+            m_showingFinalRenderInPlace = false;
+        }
+        if (requestPopOut) {
+            m_showingFinalRenderInPlace = false;
+            m_renderPanel.setDetached(true);
+        }
+    } else {
+        ViewportRenderStudioBar studioBar{};
+        if (m_workspaceMode == WorkspaceMode::Render) {
+            studioBar.active = true;
+            studioBar.hasFinalRender = m_renderPanel.hasExportableImage();
+            studioBar.isFinalRendering = m_renderPanel.isRendering();
+            studioBar.selectedEngineId = std::string(m_renderPanel.selectedEngineId());
+        }
+        if (m_quadViewport.draw(m_scene, m_selection, m_undoStack, *m_backend, m_sceneVersion,
+                                m_renderPanel.selectedEngineId(), m_renderPanel.isRendering(),
+                                studioBar.active ? &studioBar : nullptr)) {
+            sceneMutated = true;
+        }
+        if (studioBar.engineChanged) {
+            m_renderPanel.setSelectedEngineId(studioBar.selectedEngineId);
+        }
+        if (studioBar.requestRenderFinal) {
+            actionRenderScene();
+        } else if (studioBar.requestViewFinal) {
+            if (m_renderPanel.isDetached()) {
+                m_renderPanel.open();
+            } else {
+                m_showingFinalRenderInPlace = true;
+                m_quadViewport.pausePreviewForFinalRender();
+            }
+        }
     }
-    if (m_showInspectorPanel &&
-        m_inspectorPanel.draw(m_scene, m_selection, m_undoStack, &textureBrowseRequest)) {
+
+    // Smart context-driven right-dock tab switching in Render Studio mode:
+    // - Selecting an object/light/camera switches automatically to the Inspector tab.
+    // - Clicking empty space to deselect switches automatically back to Render Settings.
+    // - Triggers strictly on selection transitions so manual clicks on either tab are never fought.
+    if (m_workspaceMode == WorkspaceMode::Render) {
+        if (!m_hasLastStudioSelection || m_selection != m_lastStudioSelection) {
+            m_lastStudioSelection = m_selection;
+            m_hasLastStudioSelection = true;
+            if (m_selection.isEmpty()) {
+                m_focusRenderSettingsNextFrame = true;
+                m_focusInspectorNextFrame = false;
+            } else {
+                m_focusInspectorNextFrame = true;
+                m_focusRenderSettingsNextFrame = false;
+            }
+        }
+    } else {
+        m_hasLastStudioSelection = false;
+    }
+
+    // Right studio dock: Inspector + docked Render Settings tab while in Render Studio mode.
+    ImGuiID rightDockId = 0;
+    const bool focusInspectorAfterDock = m_focusInspectorNextFrame;
+    if (m_showInspectorPanel) {
+        if (m_focusInspectorNextFrame) {
+            ImGui::SetNextWindowFocus();
+            m_focusInspectorNextFrame = false;
+        }
+        if (m_inspectorPanel.draw(m_scene, m_selection, m_undoStack, &textureBrowseRequest)) {
+            ++m_sceneVersion;
+            sceneMutated = true;
+        }
+        if (const ImGuiWindow* inspWin = ImGui::FindWindowByName("Inspector")) {
+            rightDockId = inspWin->DockId;
+        }
+    } else {
+        m_focusInspectorNextFrame = false;
+    }
+
+    if (m_workspaceMode == WorkspaceMode::Render && m_showInspectorPanel) {
+        bool requestStartFinal = false;
+        bool dockedOpenHdri = false;
+        if (m_renderPanel.drawDockedSettings(
+                m_scene, m_selection, m_undoStack, *m_backend, static_cast<uint32_t>(rightDockId),
+                m_focusRenderSettingsNextFrame, requestStartFinal, &dockedOpenHdri)) {
+            ++m_sceneVersion;
+            sceneMutated = true;
+        }
+        m_focusRenderSettingsNextFrame = false;
+        if (focusInspectorAfterDock) {
+            ImGui::SetWindowFocus("Inspector");
+        }
+        requestOpenHdri = requestOpenHdri || dockedOpenHdri;
+        if (requestStartFinal) {
+            actionRenderScene();
+        }
+    } else {
+        m_focusRenderSettingsNextFrame = false;
+    }
+
+    // Optional detached pop-out Render Output window (zero-cost no-op when docked in-place).
+    bool detachedSavePng = false;
+    bool detachedOpenHdri = false;
+    if (m_renderPanel.draw(m_scene, m_selection, m_undoStack, *m_backend, detachedSavePng,
+                           &detachedOpenHdri)) {
         ++m_sceneVersion;
         sceneMutated = true;
     }
-    if (m_renderPanel.draw(m_scene, m_selection, m_undoStack, *m_backend, requestSavePng,
-                           &requestOpenHdri)) {
-        ++m_sceneVersion;
-        sceneMutated = true;
-    }
+    requestSavePng = requestSavePng || detachedSavePng;
+    requestOpenHdri = requestOpenHdri || detachedOpenHdri;
 
     if (requestImportModel) {
         actionImportModelDialog();
@@ -2293,6 +2559,7 @@ void EditorApp::actionNewSceneConfirmed() {
     m_inspectorPanel.resetPendingEdit(true);
     m_renderPanel.resetPendingEdit();
     m_renderPanel.clearImageForNewScene();
+    m_showingFinalRenderInPlace = false;
     m_pendingPngSnapshot.reset();
     m_afterSaveAction = PendingUnsavedAction::None;
     m_afterSavePath.clear();
@@ -2487,12 +2754,53 @@ void EditorApp::actionRenderScene() {
     // Synchronously stop any running Live Preview worker before launching Render Output so two
     // ray-tracing engines never contend on CPU/Metal GPU resources (C6-010).
     m_quadViewport.pausePreviewForFinalRender();
-    m_renderPanel.startRender(m_scene);
+    const bool detached = m_renderPanel.isDetached();
+    enterRenderStudio(!detached);
+    m_renderPanel.startRender(m_scene, detached);
     if (m_renderPanel.isRendering()) {
         m_statusMessage = "Rendering scene...";
     } else {
         m_statusMessage = m_renderPanel.statusSummary();
     }
+}
+
+void EditorApp::enterRenderStudio(bool showFinalInPlace) {
+    if (m_quadViewport.isFlyModeActive()) {
+        m_quadViewport.exitFlyMode(m_scene, m_undoStack);
+        syncFlyMouseCapture();
+    }
+    m_workspaceMode = WorkspaceMode::Render;
+    m_showingFinalRenderInPlace = showFinalInPlace && !m_renderPanel.isDetached();
+    m_quadViewport.enterRenderStudio();
+    if (!m_showInspectorPanel) {
+        m_showInspectorPanel = true;
+    }
+    m_lastStudioSelection = m_selection;
+    m_hasLastStudioSelection = true;
+    if (m_selection.isEmpty() || showFinalInPlace) {
+        m_focusInspectorNextFrame = false;
+        m_focusRenderSettingsNextFrame = true;
+    } else {
+        m_focusInspectorNextFrame = true;
+        m_focusRenderSettingsNextFrame = false;
+    }
+    if (m_showingFinalRenderInPlace) {
+        m_quadViewport.pausePreviewForFinalRender();
+    }
+}
+
+void EditorApp::exitRenderStudio() {
+    if (m_quadViewport.isFlyModeActive()) {
+        m_quadViewport.exitFlyMode(m_scene, m_undoStack);
+        syncFlyMouseCapture();
+    }
+    m_renderPanel.commitPendingEdit(m_scene, m_undoStack);
+    m_showingFinalRenderInPlace = false;
+    m_workspaceMode = WorkspaceMode::Edit;
+    m_quadViewport.exitRenderStudio();
+    m_hasLastStudioSelection = false;
+    m_focusRenderSettingsNextFrame = false;
+    m_focusInspectorNextFrame = true;
 }
 
 void EditorApp::actionFrameSelection(bool allPanes) {
@@ -2843,6 +3151,7 @@ bool EditorApp::loadSceneFromDisk(const std::filesystem::path& path) {
     m_inspectorPanel.resetPendingEdit(true);
     m_renderPanel.resetPendingEdit();
     m_renderPanel.clearImageForNewScene();
+    m_showingFinalRenderInPlace = false;
     m_pendingPngSnapshot.reset();
     m_afterSaveAction = PendingUnsavedAction::None;
     m_afterSavePath.clear();
@@ -2986,6 +3295,7 @@ bool EditorApp::openModelAsNewScene(const std::filesystem::path& path) {
     m_inspectorPanel.resetPendingEdit(true);
     m_renderPanel.resetPendingEdit();
     m_renderPanel.clearImageForNewScene();
+    m_showingFinalRenderInPlace = false;
     m_pendingPngSnapshot.reset();
     m_afterSaveAction = PendingUnsavedAction::None;
     m_afterSavePath.clear();

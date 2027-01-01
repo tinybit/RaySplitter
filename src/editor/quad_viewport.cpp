@@ -256,9 +256,12 @@ computeRenderCameraFrameRect(ImVec2 imageMin, float canvasW, float canvasH, floa
     return adjusted;
 }
 
-[[nodiscard]] bool drawRenderPreviewToggleButton(bool active, bool isRendering, bool compact) {
+[[nodiscard]] bool drawRenderPreviewToggleButton(bool active, bool isRendering, bool compact,
+                                                 bool subtleStudioStyle = false) {
     const float uiScale = currentUiScale();
-    const char* label = compact ? "Preview" : (active ? "Live Preview" : "Render Preview");
+    const char* label = subtleStudioStyle
+                            ? "Preview"
+                            : (compact ? "Preview" : (active ? "Live Preview" : "Render Preview"));
     const ImVec2 textSz = ImGui::CalcTextSize(label);
     const float padLeft = std::round(7.0f * uiScale);
     const float iconW = std::round(10.0f * uiScale);
@@ -269,7 +272,17 @@ computeRenderCameraFrameRect(ImVec2 imageMin, float canvasW, float canvasH, floa
     const float rounding = 3.0f * uiScale;
 
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, rounding);
-    if (active) {
+    if (subtleStudioStyle) {
+        if (active) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.24f, 0.22f, 0.96f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.20f, 0.32f, 0.28f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.13f, 0.20f, 0.18f, 1.0f));
+        } else {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.17f, 0.19f, 0.23f, 0.95f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.23f, 0.26f, 0.32f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.14f, 0.16f, 0.20f, 1.0f));
+        }
+    } else if (active) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.11f, 0.68f, 0.37f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.15f, 0.78f, 0.44f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.09f, 0.56f, 0.30f, 1.0f));
@@ -285,7 +298,10 @@ computeRenderCameraFrameRect(ImVec2 imageMin, float canvasW, float canvasH, floa
     const ImVec2 bMax = ImGui::GetItemRectMax();
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
-    if (active) {
+    if (subtleStudioStyle) {
+        dl->AddRect(bMin, bMax, active ? IM_COL32(58, 206, 128, 175) : IM_COL32(82, 90, 104, 130),
+                    rounding, 0, 1.0f * uiScale);
+    } else if (active) {
         dl->AddRect(bMin, bMax, IM_COL32(150, 255, 200, 230), rounding, 0, 1.25f * uiScale);
     } else {
         dl->AddRect(bMin, bMax, IM_COL32(95, 235, 155, 145), rounding, 0, 1.0f * uiScale);
@@ -295,21 +311,28 @@ computeRenderCameraFrameRect(ImVec2 imageMin, float canvasW, float canvasH, floa
     const float iconCy = std::floor((bMin.y + bMax.y) * 0.5f) + 0.5f;
     if (active) {
         const ImU32 haloCol =
-            isRendering ? IM_COL32(255, 255, 255, 125) : IM_COL32(215, 255, 230, 85);
+            subtleStudioStyle
+                ? (isRendering ? IM_COL32(72, 238, 146, 110) : IM_COL32(56, 224, 132, 70))
+                : (isRendering ? IM_COL32(255, 255, 255, 125) : IM_COL32(215, 255, 230, 85));
+        const ImU32 dotCol =
+            subtleStudioStyle ? IM_COL32(62, 232, 138, 250) : IM_COL32(255, 255, 255, 250);
         dl->AddCircleFilled(ImVec2(iconCx, iconCy), 4.6f * uiScale, haloCol, 14);
-        dl->AddCircleFilled(ImVec2(iconCx, iconCy), 2.8f * uiScale, IM_COL32(255, 255, 255, 250),
-                            12);
+        dl->AddCircleFilled(ImVec2(iconCx, iconCy), 2.8f * uiScale, dotCol, 12);
     } else {
         // Crisp right-pointing play triangle
         dl->AddTriangleFilled(ImVec2(iconCx - 2.6f * uiScale, iconCy - 3.6f * uiScale),
                               ImVec2(iconCx - 2.6f * uiScale, iconCy + 3.6f * uiScale),
                               ImVec2(iconCx + 3.6f * uiScale, iconCy),
-                              IM_COL32(255, 255, 255, 248));
+                              subtleStudioStyle ? IM_COL32(190, 200, 214, 230)
+                                                : IM_COL32(255, 255, 255, 248));
     }
 
     const float textX = bMin.x + padLeft + iconW + iconGap;
     const float textY = std::floor((bMin.y + bMax.y - textSz.y) * 0.5f);
-    dl->AddText(ImVec2(textX, textY), IM_COL32(255, 255, 255, 252), label);
+    dl->AddText(ImVec2(textX, textY),
+                (subtleStudioStyle && !active) ? IM_COL32(196, 204, 216, 235)
+                                               : IM_COL32(246, 250, 255, 252),
+                label);
 
     ImGui::PopStyleColor(3);
     ImGui::PopStyleVar();
@@ -380,8 +403,10 @@ computeRenderCameraFrameRect(ImVec2 imageMin, float canvasW, float canvasH, floa
 }
 
 void drawPreviewSettingsPopover(ViewportPreviewSettings& settings,
-                                const std::vector<render::RenderEngineInfo>& engines) {
+                                const std::vector<render::RenderEngineInfo>& engines,
+                                ViewportRenderStudioBar* studioBar) {
     const float uiScale = currentUiScale();
+    const bool hideEngineSelector = (studioBar != nullptr && studioBar->active);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
                         ImVec2(std::round(11.0f * uiScale), std::round(10.0f * uiScale)));
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,
@@ -394,37 +419,45 @@ void drawPreviewSettingsPopover(ViewportPreviewSettings& settings,
         ImGui::TextUnformatted("Live Preview");
         ImGui::Separator();
 
-        // Engine selector
         const float rowStartX = ImGui::GetCursorPosX();
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted("Engine");
-        ImGui::SameLine(rowStartX + kLabelW);
-        ImGui::SetNextItemWidth(kControlW);
 
-        const char* curEngineLabel = "Default";
-        for (const auto& info : engines) {
-            if (info.id == settings.engineId) {
-                curEngineLabel = info.displayName.c_str();
-                break;
-            }
-        }
-        if (ImGui::BeginCombo("##PreviewEngine", curEngineLabel)) {
+        // Engine selector (omitted in Render Studio where the header bar hosts the unified picker)
+        if (!hideEngineSelector) {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextUnformatted("Engine");
+            ImGui::SameLine(rowStartX + kLabelW);
+            ImGui::SetNextItemWidth(kControlW);
+
+            const char* curEngineLabel = "Default";
             for (const auto& info : engines) {
-                const bool selected = (info.id == settings.engineId);
-                if (ImGui::Selectable(info.displayName.c_str(), selected)) {
-                    settings.engineId = info.id;
-                    const uint32_t engineMaxBounces =
-                        settings.engineId.starts_with("pathtracer_") ? 16u : 12u;
-                    settings.maxBounces = std::clamp(settings.maxBounces, 1u, engineMaxBounces);
-                }
-                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) && !info.details.empty()) {
-                    ImGui::SetTooltip("%s", info.details.c_str());
-                }
-                if (selected) {
-                    ImGui::SetItemDefaultFocus();
+                if (info.id == settings.engineId) {
+                    curEngineLabel = info.displayName.c_str();
+                    break;
                 }
             }
-            ImGui::EndCombo();
+            if (ImGui::BeginCombo("##PreviewEngine", curEngineLabel)) {
+                for (const auto& info : engines) {
+                    const bool selected = (info.id == settings.engineId);
+                    if (ImGui::Selectable(info.displayName.c_str(), selected)) {
+                        settings.engineId = info.id;
+                        const uint32_t engineMaxBounces =
+                            settings.engineId.starts_with("pathtracer_") ? 16u : 12u;
+                        settings.maxBounces = std::clamp(settings.maxBounces, 1u, engineMaxBounces);
+                        if (studioBar != nullptr) {
+                            studioBar->selectedEngineId = info.id;
+                            studioBar->engineChanged = true;
+                        }
+                    }
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort) &&
+                        !info.details.empty()) {
+                        ImGui::SetTooltip("%s", info.details.c_str());
+                    }
+                    if (selected) {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                }
+                ImGui::EndCombo();
+            }
         }
 
         // Quality presets (preserve selected Engine)
@@ -561,6 +594,93 @@ void drawPreviewSettingsPopover(ViewportPreviewSettings& settings,
             active ? "Fly Mode active — press Esc to exit"
                    : "First-person Fly Mode (WASD walk, E/Space up, Q/C down, Trackpad/Mouse look, "
                      "Scroll speed, Esc exit)");
+    }
+    return clicked;
+}
+
+/// Consistent 2-state `[ Live | Final ]` segmented pill at the far left of the Render Studio
+/// viewport header (matching the identical pill in RenderPanel's embedded Final viewer).
+void drawStudioLiveFinalSwitcher(bool hasFinal, bool isFinalRendering, bool& outClickFinal) {
+    outClickFinal = false;
+    const float uiScale = currentUiScale();
+    const float btnH = ImGui::GetFrameHeight();
+    const float rounding = 3.0f * uiScale;
+    const float liveW = std::round(48.0f * uiScale);
+    const float finalW = std::round(50.0f * uiScale);
+    const float segGap = std::round(2.0f * uiScale);
+
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, rounding);
+    // Live (active in this 3D Render Camera view)
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.46f, 0.78f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.52f, 0.86f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.15f, 0.40f, 0.70f, 1.0f));
+    ImGui::Button("Live##StudioLiveTab", ImVec2(liveW, btnH));
+    ImGui::PopStyleColor(3);
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+        ImGui::SetTooltip("Interactive 3D Render Camera — orbit, select & drag gizmos live");
+    }
+
+    ImGui::SameLine(0.0f, segGap);
+    const bool finalAvailable = hasFinal || isFinalRendering;
+    ImGui::BeginDisabled(!finalAvailable);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.19f, 0.24f, 0.95f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.23f, 0.28f, 0.36f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.14f, 0.17f, 0.22f, 1.0f));
+    if (ImGui::Button("Final##StudioFinalTab", ImVec2(finalW, btnH))) {
+        outClickFinal = true;
+    }
+    ImGui::PopStyleColor(3);
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort)) {
+        ImGui::SetTooltip("%s",
+                          finalAvailable
+                              ? "Switch to your latest Final Render to inspect pixels or save PNG"
+                              : "No Final Render yet — click Render (F9) to generate one");
+    }
+    ImGui::PopStyleVar();
+}
+
+/// THE single primary emerald-green Render action button inside Render Studio.
+[[nodiscard]] bool drawPrimaryStudioRenderButton() {
+    const float uiScale = currentUiScale();
+    const char* label = "Render";
+    const ImVec2 textSz = ImGui::CalcTextSize(label);
+    const float padLeft = std::round(8.0f * uiScale);
+    const float iconW = std::round(9.0f * uiScale);
+    const float iconGap = std::round(5.0f * uiScale);
+    const float padRight = std::round(9.0f * uiScale);
+    const float btnW = padLeft + iconW + iconGap + textSz.x + padRight;
+    const float btnH = ImGui::GetFrameHeight();
+    const float rounding = 3.0f * uiScale;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, rounding);
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.11f, 0.64f, 0.36f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.15f, 0.74f, 0.43f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.09f, 0.54f, 0.30f, 1.0f));
+
+    const bool clicked = ImGui::Button("##StudioRenderFinal", ImVec2(btnW, btnH));
+
+    const ImVec2 bMin = ImGui::GetItemRectMin();
+    const ImVec2 bMax = ImGui::GetItemRectMax();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRect(bMin, bMax, IM_COL32(138, 250, 188, 210), rounding, 0, 1.15f * uiScale);
+
+    // Crisp play triangle glyph
+    const float cx = std::floor(bMin.x + padLeft + iconW * 0.5f) + 0.5f;
+    const float cy = std::floor((bMin.y + bMax.y) * 0.5f) + 0.5f;
+    dl->AddTriangleFilled(ImVec2(cx - 2.6f * uiScale, cy - 3.6f * uiScale),
+                          ImVec2(cx - 2.6f * uiScale, cy + 3.6f * uiScale),
+                          ImVec2(cx + 3.6f * uiScale, cy), IM_COL32(255, 255, 255, 252));
+
+    const float textX = bMin.x + padLeft + iconW + iconGap;
+    const float textY = std::floor((bMin.y + bMax.y - textSz.y) * 0.5f);
+    dl->AddText(ImVec2(textX, textY), IM_COL32(255, 255, 255, 252), label);
+
+    ImGui::PopStyleColor(3);
+    ImGui::PopStyleVar();
+
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort)) {
+        ImGui::SetTooltip("Render full-resolution Final image in-place (F9)");
     }
     return clicked;
 }
@@ -763,6 +883,71 @@ void QuadViewport::pausePreviewForFinalRender() {
     m_viewportPreview.cancelAndWait();
 }
 
+void QuadViewport::enterRenderStudio() noexcept {
+    if (m_renderStudioActive) {
+        if (m_studioSlot >= 4) {
+            m_studioSlot = 3;
+        }
+        auto& studioPane = m_panes[m_studioSlot];
+        if (!studioPane.lockToRenderCamera ||
+            studioPane.viewMode != ViewportViewMode::RenderCamera) {
+            applyViewMode(studioPane, ViewportViewMode::RenderCamera, false);
+        }
+        studioPane.showRenderPreview = true;
+        m_maximizedSlot = m_studioSlot;
+        m_activeSlot = m_studioSlot;
+        return;
+    }
+
+    m_savedEditActiveSlot = m_activeSlot;
+    m_savedEditMaximizedSlot = m_maximizedSlot;
+
+    uint32_t chosenSlot = 3;
+    if (m_activeSlot < 4 && m_panes[m_activeSlot].lockToRenderCamera) {
+        chosenSlot = m_activeSlot;
+    } else {
+        for (uint32_t i = 0; i < 4; ++i) {
+            if (m_panes[i].lockToRenderCamera) {
+                chosenSlot = i;
+                break;
+            }
+        }
+    }
+    m_studioSlot = chosenSlot;
+
+    auto& studioPane = m_panes[m_studioSlot];
+    m_savedStudioPaneMode = studioPane.viewMode;
+    m_savedStudioPanePreview = studioPane.showRenderPreview;
+
+    if (!studioPane.lockToRenderCamera || studioPane.viewMode != ViewportViewMode::RenderCamera) {
+        applyViewMode(studioPane, ViewportViewMode::RenderCamera, false);
+    }
+    studioPane.showRenderPreview = true;
+    m_maximizedSlot = m_studioSlot;
+    m_activeSlot = m_studioSlot;
+    m_renderStudioActive = true;
+}
+
+void QuadViewport::exitRenderStudio() noexcept {
+    if (!m_renderStudioActive) {
+        return;
+    }
+    if (m_studioSlot < 4) {
+        auto& studioPane = m_panes[m_studioSlot];
+        if (studioPane.viewMode != m_savedStudioPaneMode) {
+            applyViewMode(studioPane, m_savedStudioPaneMode, false);
+        }
+        studioPane.showRenderPreview = studioPane.lockToRenderCamera && m_savedStudioPanePreview;
+    }
+    m_activeSlot = (m_savedEditActiveSlot < 4) ? m_savedEditActiveSlot : 3;
+    m_maximizedSlot = m_savedEditMaximizedSlot;
+    m_renderStudioActive = false;
+    if (!hasAnyActivePreviewPane()) {
+        m_viewportPreview.deactivate();
+        m_previewStatus = {};
+    }
+}
+
 bool QuadViewport::hasAnyActivePreviewPane() const noexcept {
     if (m_maximizedSlot.has_value() && *m_maximizedSlot < 4) {
         const auto& pane = m_panes[*m_maximizedSlot];
@@ -894,11 +1079,21 @@ void QuadViewport::resetCameras() {
         ViewportViewMode::Right,
         ViewportViewMode::Perspective,
     };
+    const bool wasStudioPreview =
+        m_renderStudioActive && m_studioSlot < 4 && m_panes[m_studioSlot].showRenderPreview;
     for (uint32_t i = 0; i < 4; ++i) {
         auto& pane = m_panes[i];
         pane.shadingMode = gfx::ShadingMode::Shaded;
         pane.showGrid = true;
         applyViewMode(pane, kDefaultModes[i], true);
+    }
+    if (m_renderStudioActive && m_studioSlot < 4) {
+        m_savedStudioPaneMode = kDefaultModes[m_studioSlot];
+        m_savedStudioPanePreview = false;
+        applyViewMode(m_panes[m_studioSlot], ViewportViewMode::RenderCamera, false);
+        m_panes[m_studioSlot].showRenderPreview = wasStudioPreview;
+        m_maximizedSlot = m_studioSlot;
+        m_activeSlot = m_studioSlot;
     }
 }
 
@@ -1023,6 +1218,9 @@ bool QuadViewport::frameSelection(scene::Scene& scene, const scene::Selection& s
 }
 
 void QuadViewport::toggleMaximizeActive() noexcept {
+    if (m_renderStudioActive) {
+        return;
+    }
     if (m_maximizedSlot.has_value()) {
         m_maximizedSlot.reset();
     } else {
@@ -1361,7 +1559,27 @@ void QuadViewport::syncPerspectiveOrbitCamera(ViewportPaneState& pane) const {
 bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
                         scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
                         uint64_t& sceneVersion, std::string_view preferredEngineId,
-                        bool pausePreview) {
+                        bool pausePreview, ViewportRenderStudioBar* studioBar) {
+    if (studioBar != nullptr) {
+        studioBar->requestRenderFinal = false;
+        studioBar->requestViewFinal = false;
+        studioBar->engineChanged = false;
+    }
+
+    // Single Engine source of truth: keep Live Preview engine synced with Render Settings / Studio.
+    const std::string_view incomingEngineId =
+        !preferredEngineId.empty() ? preferredEngineId
+                                   : ((studioBar != nullptr && !studioBar->selectedEngineId.empty())
+                                          ? std::string_view{studioBar->selectedEngineId}
+                                          : std::string_view{});
+    if (!incomingEngineId.empty() && m_previewSettings.engineId != incomingEngineId) {
+        m_previewSettings.engineId = std::string{incomingEngineId};
+        const uint32_t engineMaxBounces =
+            m_previewSettings.engineId.starts_with("pathtracer_") ? 16u : 12u;
+        m_previewSettings.maxBounces =
+            std::clamp(m_previewSettings.maxBounces, 1u, engineMaxBounces);
+    }
+
     // Permanently hide the Viewports dock tab bar (with no corner unhide triangle).
     ImGuiWindowClass viewportWindowClass{};
     viewportWindowClass.DockNodeFlagsOverrideSet = ImGuiDockNodeFlags_NoTabBar;
@@ -1422,7 +1640,7 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
             uint32_t pw = 0;
             uint32_t ph = 0;
             paneMutated |= drawSinglePane(*m_maximizedSlot, avail.x, avail.y, scene, selection,
-                                          undoStack, backend, pw, ph);
+                                          undoStack, backend, pw, ph, studioBar);
             accumulatePreviewDim(pw, ph);
         } else {
             constexpr float kGap = 4.0f;
@@ -1437,7 +1655,7 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
                 uint32_t pw = 0;
                 uint32_t ph = 0;
                 paneMutated |= drawSinglePane(slot, cellW, cellH, scene, selection, undoStack,
-                                              backend, pw, ph);
+                                              backend, pw, ph, studioBar);
                 accumulatePreviewDim(pw, ph);
             }
             ImGui::PopStyleVar();
@@ -1503,8 +1721,13 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
     } else {
         // Single authoritative preview state-machine step per frame using the exact current-frame
         // dimensions and detached preview compute budget.
+        const std::string_view effectivePreferredEngine =
+            (studioBar != nullptr && studioBar->engineChanged &&
+             !studioBar->selectedEngineId.empty())
+                ? std::string_view{studioBar->selectedEngineId}
+                : preferredEngineId;
         m_previewStatus = m_viewportPreview.update(
-            scene, sceneVersion, preferredEngineId, m_previewSettings, maxPreviewFrameW,
+            scene, sceneVersion, effectivePreferredEngine, m_previewSettings, maxPreviewFrameW,
             maxPreviewFrameH, isPreviewInteracting(), pausePreview, backend);
     }
 
@@ -1515,7 +1738,8 @@ bool QuadViewport::draw(scene::Scene& scene, scene::Selection& selection,
 bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logicalHeight,
                                   scene::Scene& scene, scene::Selection& selection,
                                   scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
-                                  uint32_t& outPreviewFrameW, uint32_t& outPreviewFrameH) {
+                                  uint32_t& outPreviewFrameW, uint32_t& outPreviewFrameH,
+                                  ViewportRenderStudioBar* studioBar) {
     outPreviewFrameW = 0;
     outPreviewFrameH = 0;
     auto& pane = m_panes[slot];
@@ -1544,8 +1768,11 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
         return false;
     }
 
-    // Sleek 1-line pane header bar (view selector dropdown on left, vector icons tucked on right)
+    // Sleek 1-line pane header bar (Unified Render Studio controls when active; standard 2x2
+    // Quad Viewport view selector dropdown + vector icons otherwise)
     {
+        const bool isRenderStudioPane = studioBar != nullptr && studioBar->active &&
+                                        m_renderStudioActive && (slot == m_studioSlot);
         const float btnW = std::round(22.0f * uiScale);
         const float btnGap = std::round(3.0f * uiScale);
         const float groupGap = std::round(6.0f * uiScale);
@@ -1553,64 +1780,33 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
                             ImVec2(std::round(5.0f * uiScale), std::round(1.0f * uiScale)));
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(btnGap, std::round(2.0f * uiScale)));
 
-        // Compact view-mode selector dropdown (Perspective, Render Camera,
-        // Top/Bottom/Front/Back/Right/Left)
-        ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.14f, 0.16f, 0.19f, 0.70f));
-        ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.20f, 0.23f, 0.28f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.16f, 0.19f, 0.70f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.20f, 0.23f, 0.28f, 1.0f));
-        if (viewingRenderCam) {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.80f, 0.32f, 1.0f));
-        }
-        const bool viewComboOpen = ImGui::BeginCombo("##PaneViewMode", viewModeLabel(pane.viewMode),
-                                                     ImGuiComboFlags_WidthFitPreview);
-        if (viewingRenderCam) {
-            ImGui::PopStyleColor();
-        }
-        ImGui::PopStyleColor(4);
-
-        if (viewComboOpen) {
-            constexpr std::array<ViewportViewMode, 2> kCameraModes = {
-                ViewportViewMode::Perspective,
-                ViewportViewMode::RenderCamera,
-            };
-            constexpr std::array<ViewportViewMode, 6> kOrthoModes = {
-                ViewportViewMode::Top,  ViewportViewMode::Bottom, ViewportViewMode::Front,
-                ViewportViewMode::Back, ViewportViewMode::Right,  ViewportViewMode::Left,
-            };
-            auto drawModeOption = [&](ViewportViewMode m) {
-                const bool selected = (pane.viewMode == m);
-                if (ImGui::Selectable(viewModeLabel(m), selected)) {
-                    m_activeSlot = slot;
-                    if (pane.viewMode != m) {
-                        applyViewMode(pane, m, false);
-                    }
-                }
-                if (selected) {
-                    ImGui::SetItemDefaultFocus();
-                }
-            };
-            for (const auto m : kCameraModes) {
-                drawModeOption(m);
-            }
-            ImGui::Separator();
-            for (const auto m : kOrthoModes) {
-                drawModeOption(m);
-            }
-            ImGui::EndCombo();
-        }
-
-        constexpr int kButtonCount = 3;
-        const float groupW =
-            static_cast<float>(kButtonCount) * btnW + static_cast<float>(kButtonCount - 1) * btnGap;
+        const int rightButtonCount = isRenderStudioPane ? 2 : 3;
+        const float groupW = static_cast<float>(rightButtonCount) * btnW +
+                             static_cast<float>(rightButtonCount - 1) * btnGap;
         const float rightX = ImGui::GetWindowContentRegionMax().x - groupW;
+        const float winPosX = ImGui::GetWindowPos().x;
+        const bool supportsFlyMode =
+            !pane.isOrtho && !(pane.lockToRenderCamera && scene.renderCamera().projection ==
+                                                              scene::ProjectionType::Orthographic);
+        float leftEndX = 0.0f;
 
-        if (pane.lockToRenderCamera) {
+        if (isRenderStudioPane) {
+            const float headerAvailW = rightX - ImGui::GetCursorPosX() - groupGap;
+            const bool compactSecondary = headerAvailW < 460.0f * uiScale;
+
+            // Consistent 2-state [ Live | Final ] switcher matching the embedded Final viewer
+            bool clickFinal = false;
+            drawStudioLiveFinalSwitcher(studioBar->hasFinalRender, studioBar->isFinalRendering,
+                                        clickFinal);
+            if (clickFinal) {
+                studioBar->requestViewFinal = true;
+                m_activeSlot = slot;
+            }
+
+            // Subtle Live Preview toggle + IPR quality gear
             ImGui::SameLine(0.0f, groupGap);
-            const float availForButtons = rightX - ImGui::GetCursorPosX() - groupGap;
-            const bool compactPreview = (availForButtons < 252.0f * uiScale);
             if (drawRenderPreviewToggleButton(pane.showRenderPreview, m_previewStatus.isRendering,
-                                              compactPreview)) {
+                                              compactSecondary, /*subtleStudioStyle=*/true)) {
                 pane.showRenderPreview = !pane.showRenderPreview;
                 m_activeSlot = slot;
             }
@@ -1620,28 +1816,118 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
                 m_activeSlot = slot;
                 ImGui::OpenPopup("##PanePreviewSettingsPopup");
             }
-            drawPreviewSettingsPopover(m_previewSettings, m_previewEngines);
-        }
+            drawPreviewSettingsPopover(m_previewSettings, m_previewEngines, studioBar);
 
-        const bool supportsFlyMode =
-            !pane.isOrtho && !(pane.lockToRenderCamera && scene.renderCamera().projection ==
-                                                              scene::ProjectionType::Orthographic);
-        if (supportsFlyMode) {
-            ImGui::SameLine(0.0f, std::round(5.0f * uiScale));
-            const bool isFlyPane = m_flySlot.has_value() && (*m_flySlot == slot);
-            const float availForFly = rightX - ImGui::GetCursorPosX() - groupGap;
-            const bool compactFly = (availForFly < 96.0f * uiScale);
-            if (drawFlyModeToggleButton(isFlyPane, compactFly)) {
-                if (isFlyPane) {
-                    exitFlyMode(scene, undoStack);
-                } else {
-                    flushWheelUndoIfSettled(scene, undoStack, true);
-                    enterFlyMode(slot, scene);
+            // First-person Fly Mode button (when Render Camera is Perspective)
+            if (supportsFlyMode) {
+                ImGui::SameLine(0.0f, std::round(5.0f * uiScale));
+                const bool isFlyPane = m_flySlot.has_value() && (*m_flySlot == slot);
+                if (drawFlyModeToggleButton(isFlyPane, compactSecondary)) {
+                    if (isFlyPane) {
+                        exitFlyMode(scene, undoStack);
+                    } else {
+                        flushWheelUndoIfSettled(scene, undoStack, true);
+                        enterFlyMode(slot, scene);
+                    }
                 }
+            }
+
+            // Single primary emerald-green Render action button (Engine lives once in Render
+            // Settings)
+            ImGui::SameLine(0.0f, groupGap);
+            ImGui::BeginDisabled(m_previewEngines.empty());
+            if (drawPrimaryStudioRenderButton()) {
+                studioBar->requestRenderFinal = true;
+                m_activeSlot = slot;
+            }
+            leftEndX = ImGui::GetItemRectMax().x - winPosX;
+            ImGui::EndDisabled();
+        } else {
+            // Compact view-mode selector dropdown (Perspective, Render Camera,
+            // Top/Bottom/Front/Back/Right/Left)
+            ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.14f, 0.16f, 0.19f, 0.70f));
+            ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.20f, 0.23f, 0.28f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.16f, 0.19f, 0.70f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.20f, 0.23f, 0.28f, 1.0f));
+            if (viewingRenderCam) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.98f, 0.80f, 0.32f, 1.0f));
+            }
+            const bool viewComboOpen = ImGui::BeginCombo(
+                "##PaneViewMode", viewModeLabel(pane.viewMode), ImGuiComboFlags_WidthFitPreview);
+            if (viewingRenderCam) {
+                ImGui::PopStyleColor();
+            }
+            ImGui::PopStyleColor(4);
+            leftEndX = ImGui::GetItemRectMax().x - winPosX;
+
+            if (viewComboOpen) {
+                constexpr std::array<ViewportViewMode, 2> kCameraModes = {
+                    ViewportViewMode::Perspective,
+                    ViewportViewMode::RenderCamera,
+                };
+                constexpr std::array<ViewportViewMode, 6> kOrthoModes = {
+                    ViewportViewMode::Top,  ViewportViewMode::Bottom, ViewportViewMode::Front,
+                    ViewportViewMode::Back, ViewportViewMode::Right,  ViewportViewMode::Left,
+                };
+                auto drawModeOption = [&](ViewportViewMode m) {
+                    const bool selected = (pane.viewMode == m);
+                    if (ImGui::Selectable(viewModeLabel(m), selected)) {
+                        m_activeSlot = slot;
+                        if (pane.viewMode != m) {
+                            applyViewMode(pane, m, false);
+                        }
+                    }
+                    if (selected) {
+                        ImGui::SetItemDefaultFocus();
+                    }
+                };
+                for (const auto m : kCameraModes) {
+                    drawModeOption(m);
+                }
+                ImGui::Separator();
+                for (const auto m : kOrthoModes) {
+                    drawModeOption(m);
+                }
+                ImGui::EndCombo();
+            }
+
+            if (pane.lockToRenderCamera) {
+                ImGui::SameLine(0.0f, groupGap);
+                const float availForButtons = rightX - ImGui::GetCursorPosX() - groupGap;
+                const bool compactPreview = (availForButtons < 252.0f * uiScale);
+                if (drawRenderPreviewToggleButton(pane.showRenderPreview,
+                                                  m_previewStatus.isRendering, compactPreview)) {
+                    pane.showRenderPreview = !pane.showRenderPreview;
+                    m_activeSlot = slot;
+                }
+                ImGui::SameLine(0.0f, btnGap);
+                const bool settingsPopupOpen = ImGui::IsPopupOpen("##PanePreviewSettingsPopup");
+                if (drawPreviewSettingsGearButton(settingsPopupOpen, pane.showRenderPreview)) {
+                    m_activeSlot = slot;
+                    ImGui::OpenPopup("##PanePreviewSettingsPopup");
+                }
+                leftEndX = ImGui::GetItemRectMax().x - winPosX;
+                drawPreviewSettingsPopover(m_previewSettings, m_previewEngines, studioBar);
+            }
+
+            if (supportsFlyMode) {
+                ImGui::SameLine(0.0f, std::round(5.0f * uiScale));
+                const bool isFlyPane = m_flySlot.has_value() && (*m_flySlot == slot);
+                const float availForFly = rightX - ImGui::GetCursorPosX() - groupGap;
+                const bool compactFly = (availForFly < 96.0f * uiScale);
+                if (drawFlyModeToggleButton(isFlyPane, compactFly)) {
+                    if (isFlyPane) {
+                        exitFlyMode(scene, undoStack);
+                    } else {
+                        flushWheelUndoIfSettled(scene, undoStack, true);
+                        enterFlyMode(slot, scene);
+                    }
+                }
+                leftEndX = ImGui::GetItemRectMax().x - winPosX;
             }
         }
 
-        if (rightX > ImGui::GetCursorPosX() + groupGap) {
+        if (rightX > leftEndX + groupGap) {
             ImGui::SameLine(rightX);
         } else {
             ImGui::SameLine(0.0f, groupGap);
@@ -1667,16 +1953,18 @@ bool QuadViewport::drawSinglePane(uint32_t slot, float logicalWidth, float logic
             m_activeSlot = slot;
         }
 
-        ImGui::SameLine();
-        const bool isPaneMax = m_maximizedSlot.has_value() && *m_maximizedSlot == slot;
-        if (drawPaneIconButton("##PaneMax", isPaneMax ? PaneIcon::Quad : PaneIcon::Maximize,
-                               isPaneMax,
-                               isPaneMax ? "Return to Quad View" : "Maximize Viewport")) {
-            m_activeSlot = slot;
-            if (isPaneMax) {
-                m_maximizedSlot.reset();
-            } else {
-                m_maximizedSlot = slot;
+        if (!isRenderStudioPane) {
+            ImGui::SameLine();
+            const bool isPaneMax = m_maximizedSlot.has_value() && *m_maximizedSlot == slot;
+            if (drawPaneIconButton("##PaneMax", isPaneMax ? PaneIcon::Quad : PaneIcon::Maximize,
+                                   isPaneMax,
+                                   isPaneMax ? "Return to Quad View" : "Maximize Viewport")) {
+                m_activeSlot = slot;
+                if (isPaneMax) {
+                    m_maximizedSlot.reset();
+                } else {
+                    m_maximizedSlot = slot;
+                }
             }
         }
 
