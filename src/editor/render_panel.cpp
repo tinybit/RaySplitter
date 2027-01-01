@@ -127,6 +127,14 @@ solveLockedResolutionFromHeight(int requestedHeight, double aspect) noexcept {
     return {roundClampDim(computedW), newH};
 }
 
+[[nodiscard]] SDL_Window* sdlWindowFromImGuiViewport(const ImGuiViewport* vp) noexcept {
+    if (vp == nullptr || vp->PlatformHandle == nullptr) {
+        return nullptr;
+    }
+    const auto windowId = static_cast<SDL_WindowID>(reinterpret_cast<intptr_t>(vp->PlatformHandle));
+    return (windowId != 0) ? SDL_GetWindowFromID(windowId) : nullptr;
+}
+
 void restoreAndRaiseDetachedWindow(const ImGuiViewport* vp, SDL_Window* sdlWin,
                                    bool multiViewport) noexcept {
     if (!multiViewport || vp == nullptr || vp == ImGui::GetMainViewport() || sdlWin == nullptr) {
@@ -136,6 +144,47 @@ void restoreAndRaiseDetachedWindow(const ImGuiViewport* vp, SDL_Window* sdlWin,
         SDL_RestoreWindow(sdlWin);
     }
     SDL_RaiseWindow(sdlWin);
+}
+
+struct RenderPanelFrameTracker {
+    const RenderPanel* owner = nullptr;
+    int frameCount = -1;
+    bool embeddedViewerDrawn = false;
+    bool detachedViewerDrawn = false;
+    bool dockedSettingsDrawn = false;
+    int lastDockedSettingsVisibleFrame = -1;
+};
+
+RenderPanelFrameTracker& frameTracker() noexcept {
+    static RenderPanelFrameTracker s_tracker{};
+    return s_tracker;
+}
+
+void beginFrameFocusTracking(const RenderPanel* owner, bool& anyPanelFocused) noexcept {
+    RenderPanelFrameTracker& tracker = frameTracker();
+    const int currentFrame = ImGui::GetFrameCount();
+    if (tracker.owner != owner) {
+        tracker = {};
+        tracker.owner = owner;
+        tracker.frameCount = currentFrame;
+        anyPanelFocused = false;
+        return;
+    }
+    if (tracker.frameCount != currentFrame) {
+        tracker.frameCount = currentFrame;
+        tracker.embeddedViewerDrawn = false;
+        tracker.detachedViewerDrawn = false;
+        tracker.dockedSettingsDrawn = false;
+        anyPanelFocused = false;
+    }
+}
+
+[[nodiscard]] bool isDockedSettingsActive(const RenderPanel* owner) noexcept {
+    const RenderPanelFrameTracker& tracker = frameTracker();
+    if (tracker.owner != owner || tracker.lastDockedSettingsVisibleFrame < 0) {
+        return false;
+    }
+    return tracker.lastDockedSettingsVisibleFrame >= (ImGui::GetFrameCount() - 1);
 }
 
 [[nodiscard]] float sanitizeNonNegative(float value) noexcept {
@@ -1167,6 +1216,29 @@ bool RenderPanel::isRendering() const noexcept {
     return m_engine != nullptr && m_engine->isRunning();
 }
 
+void RenderPanel::setSelectedEngineId(std::string_view engineId) {
+    if (isRendering()) {
+        return;
+    }
+    if (m_engines.empty()) {
+        m_engines = render::availableRenderEngines();
+    }
+    for (size_t i = 0; i < m_engines.size(); ++i) {
+        if (m_engines[i].id == engineId) {
+            if (i != m_selectedEngineIndex) {
+                m_selectedEngineIndex = i;
+                m_lastError.clear();
+                m_startFailed = false;
+                if (!m_hasValidRenderImage) {
+                    m_hasRenderConfig = false;
+                }
+                ensureEngineSelected();
+            }
+            return;
+        }
+    }
+}
+
 void RenderPanel::ensureEngineSelected() {
     if (m_engines.empty()) {
         m_engines = render::availableRenderEngines();
@@ -1202,9 +1274,12 @@ void RenderPanel::ensureEngineSelected() {
     m_lastError.clear();
 }
 
-void RenderPanel::startRender(const scene::Scene& scene) {
-    m_open = true;
-    m_pendingRaiseFrames = 3;
+void RenderPanel::startRender(const scene::Scene& scene, bool openDetachedWindow) {
+    if (openDetachedWindow || m_detachedWindow) {
+        m_open = true;
+        m_detachedWindow = true;
+        m_pendingRaiseFrames = 3;
+    }
     if (m_beforeRenderCb) {
         m_beforeRenderCb();
     }
@@ -1323,6 +1398,10 @@ void RenderPanel::shutdown() {
     m_anyPanelFocused = false;
     m_renderWindow = nullptr;
     m_lastTextureUploadTime = {};
+    RenderPanelFrameTracker& tracker = frameTracker();
+    if (tracker.owner == this) {
+        tracker = {};
+    }
 }
 
 bool RenderPanel::captureRgba8Snapshot(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,
@@ -1348,9 +1427,43 @@ core::Result<void> RenderPanel::savePngToDisk(const std::filesystem::path& path)
     return io::saveFramebufferToPng(m_framebuffer, path);
 }
 
+void RenderPanel::onPinchBegin() noexcept {
+    m_pinchActive = true;
+    m_pendingPinchScale = 1.0f;
+}
+
+void RenderPanel::onPinchUpdate(float scale) noexcept {
+    if (!m_pinchActive || !std::isfinite(scale) || scale <= 0.0f) {
+        return;
+    }
+    const float clamped = std::clamp(scale, 0.25f, 4.0f);
+    m_pendingPinchScale = std::clamp(m_pendingPinchScale * clamped, 0.1f, 10.0f);
+}
+
+void RenderPanel::onPinchEnd() noexcept {
+    m_pinchActive = false;
+}
+
 void RenderPanel::setExportFeedback(std::string message, bool isError) {
     m_exportMessage = std::move(message);
     m_exportMessageIsError = isError;
+}
+
+void RenderPanel::refreshValidRenderImage() noexcept {
+    if (!hasImage() || m_startFailed) {
+        m_hasValidRenderImage = false;
+        return;
+    }
+    if (!m_hasValidRenderImage && m_engine && (isRendering() || m_hasRenderConfig)) {
+        try {
+            const render::RenderProgress curProg = m_engine->progress();
+            if (curProg.state == render::RenderState::Completed || curProg.tilesCompleted > 0u) {
+                m_hasValidRenderImage = true;
+            }
+        } catch (...) {
+            // Preserve prior state if querying progress fails to allocate.
+        }
+    }
 }
 
 void RenderPanel::syncTextureIfNeeded(gfx::IViewportBackend& backend) {
@@ -1612,7 +1725,7 @@ bool RenderPanel::drawSettingsWindow(scene::Scene& scene, const scene::Selection
         m_settingsWindowOpen = false;
         m_configuredSettingsWindowId = 0;
         m_pendingSettingsRaiseFrames = 0;
-        startRender(scene);
+        startRender(scene, true);
         syncTextureIfNeeded(backend);
     }
     ImGui::PopStyleColor(3);
@@ -1627,107 +1740,16 @@ bool RenderPanel::drawSettingsWindow(scene::Scene& scene, const scene::Selection
     return mutated;
 }
 
-bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
-                       scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
-                       bool& outRequestSavePng, bool* outRequestOpenHdri) {
+bool RenderPanel::drawViewerContent(scene::Scene& scene, const scene::Selection& selection,
+                                    scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
+                                    bool embeddedInViewport, bool& outRequestSavePng,
+                                    bool& outRequestBackToLive, bool& outRequestPopOut,
+                                    bool& outRequestDockInPlace, bool* outRequestOpenHdri) {
     outRequestSavePng = false;
-    if (outRequestOpenHdri != nullptr) {
-        *outRequestOpenHdri = false;
-    }
-    m_anyPanelFocused = false;
+    outRequestBackToLive = false;
+    outRequestPopOut = false;
+    outRequestDockInPlace = false;
     bool mutated = false;
-
-    auto refreshValidRenderImage = [&]() {
-        if (!hasImage() || m_startFailed) {
-            m_hasValidRenderImage = false;
-            return;
-        }
-        if (!m_hasValidRenderImage && m_engine && (isRendering() || m_hasRenderConfig)) {
-            const render::RenderProgress curProg = m_engine->progress();
-            if (curProg.state == render::RenderState::Completed || curProg.tilesCompleted > 0u) {
-                m_hasValidRenderImage = true;
-            }
-        }
-    };
-    refreshValidRenderImage();
-
-    // Draw the standalone Render Settings pre-flight window first so clicking Render opens and
-    // starts Render Output on the exact same frame without a blank blink.
-    mutated |= drawSettingsWindow(scene, selection, undoStack, backend, outRequestOpenHdri);
-
-    if (!m_open) {
-        m_configuredWindowId = 0;
-        m_pendingRaiseFrames = 0;
-        m_renderWindow = nullptr;
-        if (!m_settingsWindowOpen) {
-            flushPendingUndo(scene, undoStack);
-        }
-        return mutated;
-    }
-
-    const float uiScale = currentUiScale();
-
-    // Force Render Output to always live in its own real native OS window (never trapped inside
-    // the main editor viewport), with a genuine OS title bar (native traffic lights / resize /
-    // multi-monitor drag) and no duplicate ImGui title bar underneath.
-    const bool multiViewport = (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0;
-    ImGuiWindowFlags windowFlags = ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoScrollbar |
-                                   ImGuiWindowFlags_NoScrollWithMouse;
-    if (multiViewport) {
-        ImGuiWindowClass renderWindowClass{};
-        renderWindowClass.ViewportFlagsOverrideSet = ImGuiViewportFlags_NoAutoMerge;
-        renderWindowClass.ViewportFlagsOverrideClear =
-            ImGuiViewportFlags_NoDecoration | ImGuiViewportFlags_NoTaskBarIcon;
-        ImGui::SetNextWindowClass(&renderWindowClass);
-        windowFlags |= ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse;
-
-        const ImGuiViewport* mainVp = ImGui::GetMainViewport();
-        ImGui::SetNextWindowPos(ImVec2(mainVp->Pos.x + std::round(70.0f * uiScale),
-                                       mainVp->Pos.y + std::round(55.0f * uiScale)),
-                                ImGuiCond_FirstUseEver);
-    }
-
-    if (m_pendingRaiseFrames > 0) {
-        ImGui::SetNextWindowFocus();
-    }
-
-    ImGui::SetNextWindowSize(ImVec2(std::round(1180.0f * uiScale), std::round(740.0f * uiScale)),
-                             ImGuiCond_FirstUseEver);
-    const bool windowVisible = ImGui::Begin("Render Output", &m_open, windowFlags);
-    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
-        m_anyPanelFocused = true;
-    }
-
-    // Capture the hosting SDL_Window* for per-window HiDPI density and native PNG dialog parenting,
-    // enforce OS-level minimum size, and restore/raise across multi-viewport transition frames.
-    const ImGuiViewport* vp = ImGui::GetWindowViewport();
-    const SDL_WindowID windowId =
-        (vp != nullptr && vp->PlatformHandle != nullptr)
-            ? static_cast<SDL_WindowID>(reinterpret_cast<intptr_t>(vp->PlatformHandle))
-            : 0;
-    m_renderWindow = (m_open && windowId != 0) ? SDL_GetWindowFromID(windowId) : nullptr;
-
-    const bool isDetachedViewport = multiViewport && vp != nullptr &&
-                                    vp != ImGui::GetMainViewport() && m_renderWindow != nullptr;
-    if (isDetachedViewport && windowId != m_configuredWindowId) {
-        SDL_SetWindowMinimumSize(m_renderWindow, kMinRenderWindowWidth, kMinRenderWindowHeight);
-        m_configuredWindowId = windowId;
-    }
-    if (m_pendingRaiseFrames > 0) {
-        restoreAndRaiseDetachedWindow(vp, m_renderWindow, multiViewport);
-        --m_pendingRaiseFrames;
-    }
-
-    if (!windowVisible) {
-        ImGui::End();
-        if (!m_open) {
-            m_configuredWindowId = 0;
-            m_pendingRaiseFrames = 0;
-            m_renderWindow = nullptr;
-        }
-        flushPendingUndo(scene, undoStack);
-        return mutated;
-    }
 
     syncTextureIfNeeded(backend);
     refreshValidRenderImage();
@@ -1743,27 +1765,70 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         return out;
     };
 
+    const float uiScale = currentUiScale();
+    const ImGuiStyle& style = ImGui::GetStyle();
     bool rendering = isRendering();
     render::RenderProgress prog = sampleDisplayProgress(rendering);
 
+    ImGui::PushID(embeddedInViewport ? "EmbeddedRenderViewer" : "DetachedRenderViewer");
+
     // --- Top Control Toolbar ---
-    float engineComboWidth = std::round(185.0f * uiScale);
-    for (const auto& info : m_engines) {
-        const float w = ImGui::CalcTextSize(info.displayName.c_str()).x + ImGui::GetFrameHeight() +
-                        std::round(24.0f * uiScale);
-        engineComboWidth = std::max(engineComboWidth, w);
-    }
-    ImGui::SetNextItemWidth(engineComboWidth);
-    const std::string_view prevEngineId = selectedEngineId();
-    drawEngineCombo(rendering);
-    if (selectedEngineId() != prevEngineId) {
-        flushPendingUndo(scene, undoStack);
-        rendering = isRendering();
-        prog = sampleDisplayProgress(rendering);
+    if (embeddedInViewport) {
+        // Consistent 2-state [ Live | Final ] switcher matching QuadViewport's Render Studio bar
+        const float btnH = ImGui::GetFrameHeight();
+        const float rounding = 3.0f * uiScale;
+        const float liveW = std::round(48.0f * uiScale);
+        const float finalW = std::round(50.0f * uiScale);
+        const float segGap = std::round(2.0f * uiScale);
+
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, rounding);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.19f, 0.24f, 0.95f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.23f, 0.28f, 0.36f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.14f, 0.17f, 0.22f, 1.0f));
+        if (ImGui::Button("Live##FinalLiveTab", ImVec2(liveW, btnH))) {
+            outRequestBackToLive = true;
+        }
+        ImGui::PopStyleColor(3);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+            ImGui::SetTooltip(
+                "Return to live interactive 3D Render Camera (Esc) — keeps this rendered image "
+                "available");
+        }
+
+        ImGui::SameLine(0.0f, segGap);
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.46f, 0.78f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.22f, 0.52f, 0.86f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.15f, 0.40f, 0.70f, 1.0f));
+        ImGui::Button("Final##FinalActiveTab", ImVec2(finalW, btnH));
+        ImGui::PopStyleColor(3);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+            ImGui::SetTooltip(
+                "2D Final Render Viewer — scroll / pinch to zoom pixels safely without moving the "
+                "3D camera");
+        }
+        ImGui::PopStyleVar();
+        ImGui::SameLine(0.0f, std::round(8.0f * uiScale));
+    } else {
+        // Engine selector only appears in the detached Pop-Out window (docked mode uses the single
+        // Engine dropdown at the top of Render Settings).
+        float engineComboWidth = std::round(185.0f * uiScale);
+        for (const auto& info : m_engines) {
+            const float w = ImGui::CalcTextSize(info.displayName.c_str()).x +
+                            ImGui::GetFrameHeight() + std::round(24.0f * uiScale);
+            engineComboWidth = std::max(engineComboWidth, w);
+        }
+        ImGui::SetNextItemWidth(engineComboWidth);
+        const std::string_view prevEngineId = selectedEngineId();
+        drawEngineCombo(rendering);
+        if (selectedEngineId() != prevEngineId) {
+            flushPendingUndo(scene, undoStack);
+            rendering = isRendering();
+            prog = sampleDisplayProgress(rendering);
+        }
+        ImGui::SameLine();
     }
 
-    const float actionBtnW = std::round(88.0f * uiScale);
-    ImGui::SameLine();
+    const float actionBtnW = std::round((embeddedInViewport ? 96.0f : 88.0f) * uiScale);
     if (rendering) {
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.72f, 0.16f, 0.18f, 1.0f));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.84f, 0.22f, 0.24f, 1.0f));
@@ -1775,18 +1840,23 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
         }
         ImGui::PopStyleColor(3);
     } else {
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.50f, 0.86f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.58f, 0.94f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.14f, 0.42f, 0.76f, 1.0f));
-        if (ImGui::Button("Render", ImVec2(actionBtnW, 0.0f))) {
+        // Single emerald-green primary action button matching Live view's Render button
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.11f, 0.64f, 0.36f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.15f, 0.74f, 0.43f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.09f, 0.54f, 0.30f, 1.0f));
+        const char* renderBtnLabel = embeddedInViewport ? "Re-Render" : "Render";
+        if (ImGui::Button(renderBtnLabel, ImVec2(actionBtnW, 0.0f))) {
             flushPendingUndo(scene, undoStack);
-            startRender(scene);
+            startRender(scene, !embeddedInViewport);
             syncTextureIfNeeded(backend);
             refreshValidRenderImage();
             rendering = isRendering();
             prog = sampleDisplayProgress(rendering);
         }
         ImGui::PopStyleColor(3);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+            ImGui::SetTooltip("Re-render full-resolution Final image with current settings (F9)");
+        }
     }
 
     ImGui::SameLine();
@@ -1842,30 +1912,59 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
     ImGui::SameLine();
     ImGui::TextDisabled("%.0f%%", m_zoom * 100.0f);
 
-    // Right-aligned toggle button for the vertical Render Settings sidebar
-    const ImGuiStyle& style = ImGui::GetStyle();
-    const char* settingsBtnLabel = "Settings";
-    const float settingsBtnW =
-        ImGui::CalcTextSize(settingsBtnLabel).x + style.FramePadding.x * 2.0f;
-    const float settingsBtnX = ImGui::GetWindowContentRegionMax().x - settingsBtnW;
-    if (settingsBtnX > ImGui::GetCursorPosX() + std::round(12.0f * uiScale)) {
-        ImGui::SameLine(settingsBtnX);
-    } else {
-        ImGui::SameLine();
-    }
-    if (drawAccentToggleButton(settingsBtnLabel, m_showSettingsSidebar)) {
-        m_showSettingsSidebar = !m_showSettingsSidebar;
-        if (!m_showSettingsSidebar) {
-            flushPendingUndo(scene, undoStack);
+    // Right-aligned window mode & sidebar controls (use previous item's right edge so buttons
+    // never overlap zoom text on narrow windows).
+    const float leftEndX = ImGui::GetItemRectMax().x - ImGui::GetWindowPos().x;
+    if (embeddedInViewport) {
+        const char* popOutLabel = "Pop Out";
+        const float popOutBtnW = ImGui::CalcTextSize(popOutLabel).x + style.FramePadding.x * 2.0f;
+        const float popOutBtnX = ImGui::GetWindowContentRegionMax().x - popOutBtnW;
+        if (popOutBtnX > leftEndX + std::round(12.0f * uiScale)) {
+            ImGui::SameLine(popOutBtnX);
+        } else {
+            ImGui::SameLine();
         }
-    }
-    if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Show / hide vertical Render Settings panel");
+        if (ImGui::Button(popOutLabel)) {
+            outRequestPopOut = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip(
+                "Detach Render Output into its own OS window (e.g. for a second monitor)");
+        }
+    } else {
+        const char* dockBtnLabel = "Dock In-Place";
+        const char* settingsBtnLabel = "Settings";
+        const float dockBtnW = ImGui::CalcTextSize(dockBtnLabel).x + style.FramePadding.x * 2.0f;
+        const float settingsBtnW =
+            ImGui::CalcTextSize(settingsBtnLabel).x + style.FramePadding.x * 2.0f;
+        const float rightGroupW = dockBtnW + style.ItemSpacing.x + settingsBtnW;
+        const float rightGroupX = ImGui::GetWindowContentRegionMax().x - rightGroupW;
+        if (rightGroupX > leftEndX + std::round(12.0f * uiScale)) {
+            ImGui::SameLine(rightGroupX);
+        } else {
+            ImGui::SameLine();
+        }
+        if (ImGui::Button(dockBtnLabel)) {
+            outRequestDockInPlace = true;
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Move Final Render viewer back into the main Render Studio viewport");
+        }
+        ImGui::SameLine();
+        if (drawAccentToggleButton(settingsBtnLabel, m_showSettingsSidebar)) {
+            m_showSettingsSidebar = !m_showSettingsSidebar;
+            if (!m_showSettingsSidebar) {
+                flushPendingUndo(scene, undoStack);
+            }
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Show / hide vertical Render Settings panel");
+        }
     }
 
     ImGui::Separator();
 
-    // --- Split Workspace: Full-Height Viewer (Left) + Vertical Render Settings (Right) ---
+    // --- Split Workspace: Full-Height Viewer (Left) + Optional Detached Settings Sidebar ---
     const ImVec2 bodyAvail = ImGui::GetContentRegionAvail();
     const float bodyW = std::max(1.0f, bodyAvail.x);
     const float bodyH = std::max(1.0f, bodyAvail.y);
@@ -1875,8 +1974,8 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
     const float maxSidebarW = std::round(kMaxSidebarWidth * uiScale);
     const float minViewerW = std::round(kMinViewerWidth * uiScale);
 
-    const bool showSidebar =
-        m_showSettingsSidebar && (bodyW > minViewerW + minSidebarW + splitterW);
+    const bool showSidebar = !embeddedInViewport && m_showSettingsSidebar &&
+                             (bodyW > minViewerW + minSidebarW + splitterW);
     float sidebarW = 0.0f;
     float viewerW = bodyW;
     if (showSidebar) {
@@ -1926,9 +2025,14 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
 
             if (!hasImage() || !m_displayTexture.valid() || m_textureWidth == 0 ||
                 m_textureHeight == 0) {
-                const char* hint = ImGui::GetIO().ConfigMacOSXBehaviors
-                                       ? "Click Render (F9) or open Render Settings (Cmd+R)"
-                                       : "Click Render (F9) or open Render Settings (Ctrl+R)";
+                m_pendingPinchScale = 1.0f;
+                const char* hint =
+                    embeddedInViewport
+                        ? "Click Render (F9) to start a Final Render, or < Live (Esc) for "
+                          "interactive 3D"
+                        : (ImGui::GetIO().ConfigMacOSXBehaviors
+                               ? "Click Render (F9) or open Render Settings (Cmd+R)"
+                               : "Click Render (F9) or open Render Settings (Ctrl+R)");
                 const ImVec2 textSize = ImGui::CalcTextSize(hint);
                 ImGui::SetCursorScreenPos(
                     ImVec2(canvasCenter.x - textSize.x * 0.5f, canvasCenter.y - textSize.y * 0.5f));
@@ -1976,9 +2080,18 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
                     m_panOffset = glm::vec2{0.0f};
                 }
 
-                if (canvasHovered && std::abs(io.MouseWheel) > 1e-4f) {
+                const bool hasWheel = canvasHovered && (std::abs(io.MouseWheel) > 1e-4f);
+                const bool hasPinch =
+                    canvasHovered && (std::abs(m_pendingPinchScale - 1.0f) > 1e-5f);
+                if (hasWheel || hasPinch) {
                     const float prevZoom = m_fitToWindow ? fitScale : m_zoom;
-                    const float zoomFactor = std::pow(kZoomStepBase, io.MouseWheel);
+                    float zoomFactor = 1.0f;
+                    if (hasWheel) {
+                        zoomFactor *= std::pow(kZoomStepBase, io.MouseWheel);
+                    }
+                    if (hasPinch) {
+                        zoomFactor *= m_pendingPinchScale;
+                    }
                     const float nextZoom =
                         std::clamp(prevZoom * zoomFactor, std::min(kMinZoom, fitScale), kMaxZoom);
 
@@ -1995,6 +2108,7 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
                     m_fitToWindow = false;
                     m_zoom = nextZoom;
                 }
+                m_pendingPinchScale = 1.0f;
 
                 if (!m_fitToWindow && canvasActive &&
                     (ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f) ||
@@ -2025,7 +2139,53 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
                 drawList->AddImage(m_displayTexture.textureId, imageMin, imageMax,
                                    ImVec2(m_displayTexture.uv0.x, m_displayTexture.uv0.y),
                                    ImVec2(m_displayTexture.uv1.x, m_displayTexture.uv1.y));
-                drawList->AddRect(imageMin, imageMax, IM_COL32(90, 96, 108, 180));
+                drawList->AddRect(imageMin, imageMax,
+                                  embeddedInViewport ? IM_COL32(76, 156, 246, 215)
+                                                     : IM_COL32(90, 96, 108, 180),
+                                  0.0f, 0, embeddedInViewport ? (1.5f * uiScale) : 1.0f);
+
+                // Unmistakable top-right 2D Final Image pill so the user can tell at a glance
+                // that clicks pan/zoom the finished 2D image instead of selecting 3D objects.
+                if (embeddedInViewport) {
+                    char badgeBuf[80]{};
+                    if (rendering) {
+                        std::snprintf(badgeBuf, sizeof(badgeBuf),
+                                      "RENDERING FINAL  %ux%u  (Esc Cancel)",
+                                      static_cast<unsigned>(m_textureWidth),
+                                      static_cast<unsigned>(m_textureHeight));
+                    } else {
+                        std::snprintf(badgeBuf, sizeof(badgeBuf), "FINAL  %ux%u  (Esc -> Live)",
+                                      static_cast<unsigned>(m_textureWidth),
+                                      static_cast<unsigned>(m_textureHeight));
+                    }
+                    const ImVec2 badgeTextSz = ImGui::CalcTextSize(badgeBuf);
+                    const float dotR = 3.0f * uiScale;
+                    const float padL = std::round(8.0f * uiScale);
+                    const float padR = std::round(8.0f * uiScale);
+                    const float padY = std::round(3.0f * uiScale);
+                    const float dotGap = std::round(6.0f * uiScale);
+                    const float pillW = padL + dotR * 2.0f + dotGap + badgeTextSz.x + padR;
+                    const float pillH = badgeTextSz.y + padY * 2.0f;
+                    const float margin = std::round(8.0f * uiScale);
+                    const ImVec2 pMax(canvasMax.x - margin, canvasMin.y + margin + pillH);
+                    const ImVec2 pMin(pMax.x - pillW, canvasMin.y + margin);
+                    if (pMin.x > canvasMin.x + margin) {
+                        const ImU32 bgCol =
+                            rendering ? IM_COL32(34, 24, 10, 210) : IM_COL32(12, 24, 42, 210);
+                        const ImU32 borderCol =
+                            rendering ? IM_COL32(246, 178, 56, 200) : IM_COL32(76, 156, 246, 200);
+                        const ImU32 dotCol =
+                            rendering ? IM_COL32(252, 192, 68, 250) : IM_COL32(96, 178, 255, 250);
+                        drawList->AddRectFilled(pMin, pMax, bgCol, 4.0f * uiScale);
+                        drawList->AddRect(pMin, pMax, borderCol, 4.0f * uiScale, 0, 1.0f * uiScale);
+                        drawList->AddCircleFilled(
+                            ImVec2(pMin.x + padL + dotR, (pMin.y + pMax.y) * 0.5f), dotR, dotCol,
+                            12);
+                        drawList->AddText(
+                            ImVec2(pMin.x + padL + dotR * 2.0f + dotGap, pMin.y + padY),
+                            IM_COL32(228, 240, 255, 248), badgeBuf);
+                    }
+                }
 
                 if (canvasHovered && drawW > 0.0f && drawH > 0.0f) {
                     const ImVec2 mp = io.MousePos;
@@ -2082,7 +2242,7 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
     }
     ImGui::EndChild();
 
-    // Draggable Vertical Splitter + Vertical Right Render Settings Sidebar
+    // Draggable Vertical Splitter + Vertical Right Render Settings Sidebar (detached window only)
     if (showSidebar) {
         ImGui::SameLine(0.0f, 0.0f);
 
@@ -2124,16 +2284,230 @@ bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
                                                  outRequestOpenHdri);
         }
         ImGui::EndChild();
-    } else if (!m_settingsWindowOpen) {
+    } else if (!embeddedInViewport && !m_settingsWindowOpen && !isDockedSettingsActive(this)) {
         flushPendingUndo(scene, undoStack);
     }
 
+    ImGui::PopID();
+    return mutated;
+}
+
+bool RenderPanel::drawEmbeddedViewer(scene::Scene& scene, const scene::Selection& selection,
+                                     scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
+                                     bool& outRequestSavePng, bool& outRequestBackToLive,
+                                     bool& outRequestPopOut) {
+    beginFrameFocusTracking(this, m_anyPanelFocused);
+    frameTracker().embeddedViewerDrawn = true;
+
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
+        m_anyPanelFocused = true;
+    }
+    m_renderWindow = sdlWindowFromImGuiViewport(ImGui::GetWindowViewport());
+
+    bool embeddedSavePng = false;
+    bool dummyDockInPlace = false;
+    const bool mutated =
+        drawViewerContent(scene, selection, undoStack, backend,
+                          /*embeddedInViewport=*/true, embeddedSavePng, outRequestBackToLive,
+                          outRequestPopOut, dummyDockInPlace, nullptr);
+    if (!frameTracker().detachedViewerDrawn) {
+        outRequestSavePng = embeddedSavePng;
+    } else if (embeddedSavePng) {
+        outRequestSavePng = true;
+    }
+    return mutated;
+}
+
+bool RenderPanel::drawDockedSettings(scene::Scene& scene, const scene::Selection& selection,
+                                     scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
+                                     uint32_t targetDockId, bool focusThisFrame,
+                                     bool& outRequestStartFinal, bool* outRequestOpenHdri) {
+    (void)backend;
+    outRequestStartFinal = false;
+
+    beginFrameFocusTracking(this, m_anyPanelFocused);
+    frameTracker().dockedSettingsDrawn = true;
+    refreshValidRenderImage();
+
+    if (targetDockId != 0u) {
+        ImGui::SetNextWindowDockID(static_cast<ImGuiID>(targetDockId), ImGuiCond_FirstUseEver);
+    }
+    if (focusThisFrame) {
+        ImGui::SetNextWindowFocus();
+    }
+
+    constexpr ImGuiWindowFlags kDockedFlags =
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+    // Use a dedicated stable ImGui ID (`###StudioRenderSettings`) distinct from the legacy floating
+    // "Render Settings" popup so existing imgui.ini layouts dock it cleanly as a tab next to
+    // Inspector instead of inheriting an old floating window position.
+    const bool visible =
+        ImGui::Begin("Render Settings###StudioRenderSettings", nullptr, kDockedFlags);
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
+        m_anyPanelFocused = true;
+    }
+    if (!visible) {
+        flushPendingUndo(scene, undoStack);
+        ImGui::End();
+        return false;
+    }
+
+    frameTracker().lastDockedSettingsVisibleFrame = ImGui::GetFrameCount();
+
+    const float uiScale = currentUiScale();
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.10f, 0.11f, 0.13f, 1.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,
+                        ImVec2(std::round(10.0f * uiScale), std::round(8.0f * uiScale)));
+    const bool bodyVisible =
+        ImGui::BeginChild("##DockedRenderSettingsBody", ImVec2(0.0f, 0.0f),
+                          ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+
+    bool mutated = false;
+    if (bodyVisible) {
+        mutated |= drawRenderSettingsContent(scene, selection, undoStack,
+                                             /*includeEngineSelector=*/true,
+                                             /*showHeaderTitle=*/false, outRequestOpenHdri);
+    }
+    ImGui::EndChild();
+
     ImGui::End();
-    if (!m_open) {
+    return mutated;
+}
+
+bool RenderPanel::draw(scene::Scene& scene, const scene::Selection& selection,
+                       scene::UndoStack& undoStack, gfx::IViewportBackend& backend,
+                       bool& outRequestSavePng, bool* outRequestOpenHdri) {
+    beginFrameFocusTracking(this, m_anyPanelFocused);
+    if (!frameTracker().embeddedViewerDrawn) {
+        outRequestSavePng = false;
+    }
+    if (outRequestOpenHdri != nullptr && !frameTracker().dockedSettingsDrawn) {
+        *outRequestOpenHdri = false;
+    }
+    bool mutated = false;
+
+    refreshValidRenderImage();
+
+    // Keep the legacy standalone Render Settings window only if explicitly opened.
+    if (m_settingsWindowOpen) {
+        mutated |= drawSettingsWindow(scene, selection, undoStack, backend, outRequestOpenHdri);
+    } else {
+        m_configuredSettingsWindowId = 0;
+        m_pendingSettingsRaiseFrames = 0;
+    }
+
+    if (!m_detachedWindow || !m_open) {
+        m_pendingPinchScale = 1.0f;
         m_configuredWindowId = 0;
         m_pendingRaiseFrames = 0;
-        m_renderWindow = nullptr;
-        if (!m_settingsWindowOpen) {
+        if (!frameTracker().embeddedViewerDrawn) {
+            m_renderWindow = nullptr;
+        }
+        if (!m_settingsWindowOpen && !isDockedSettingsActive(this)) {
+            flushPendingUndo(scene, undoStack);
+        }
+        return mutated;
+    }
+
+    const float uiScale = currentUiScale();
+
+    // Force detached Render Output to live in its own real native OS window (never trapped inside
+    // the main editor viewport), with a genuine OS title bar (native traffic lights / resize /
+    // multi-monitor drag) and no duplicate ImGui title bar underneath.
+    const bool multiViewport = (ImGui::GetIO().ConfigFlags & ImGuiConfigFlags_ViewportsEnable) != 0;
+    ImGuiWindowFlags windowFlags = ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoScrollbar |
+                                   ImGuiWindowFlags_NoScrollWithMouse;
+    if (multiViewport) {
+        ImGuiWindowClass renderWindowClass{};
+        renderWindowClass.ViewportFlagsOverrideSet = ImGuiViewportFlags_NoAutoMerge;
+        renderWindowClass.ViewportFlagsOverrideClear =
+            ImGuiViewportFlags_NoDecoration | ImGuiViewportFlags_NoTaskBarIcon;
+        ImGui::SetNextWindowClass(&renderWindowClass);
+        windowFlags |= ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse;
+
+        const ImGuiViewport* mainVp = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(ImVec2(mainVp->Pos.x + std::round(70.0f * uiScale),
+                                       mainVp->Pos.y + std::round(55.0f * uiScale)),
+                                ImGuiCond_FirstUseEver);
+    }
+
+    if (m_pendingRaiseFrames > 0) {
+        ImGui::SetNextWindowFocus();
+    }
+
+    ImGui::SetNextWindowSize(ImVec2(std::round(1180.0f * uiScale), std::round(740.0f * uiScale)),
+                             ImGuiCond_FirstUseEver);
+    const bool windowVisible = ImGui::Begin("Render Output", &m_open, windowFlags);
+    if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) {
+        m_anyPanelFocused = true;
+    }
+
+    // Capture the hosting SDL_Window* for per-window HiDPI density and native PNG dialog parenting,
+    // enforce OS-level minimum size, and restore/raise across multi-viewport transition frames.
+    const ImGuiViewport* vp = ImGui::GetWindowViewport();
+    const SDL_WindowID windowId =
+        (vp != nullptr && vp->PlatformHandle != nullptr)
+            ? static_cast<SDL_WindowID>(reinterpret_cast<intptr_t>(vp->PlatformHandle))
+            : 0;
+    m_renderWindow = (m_open && windowId != 0) ? SDL_GetWindowFromID(windowId) : nullptr;
+
+    const bool isDetachedViewport = multiViewport && vp != nullptr &&
+                                    vp != ImGui::GetMainViewport() && m_renderWindow != nullptr;
+    if (isDetachedViewport && windowId != m_configuredWindowId) {
+        SDL_SetWindowMinimumSize(m_renderWindow, kMinRenderWindowWidth, kMinRenderWindowHeight);
+        m_configuredWindowId = windowId;
+    }
+    if (m_pendingRaiseFrames > 0) {
+        restoreAndRaiseDetachedWindow(vp, m_renderWindow, multiViewport);
+        --m_pendingRaiseFrames;
+    }
+
+    if (!windowVisible) {
+        ImGui::End();
+        if (!m_open) {
+            m_detachedWindow = false;
+            m_configuredWindowId = 0;
+            m_pendingRaiseFrames = 0;
+            if (!frameTracker().embeddedViewerDrawn) {
+                m_renderWindow = nullptr;
+            }
+        }
+        if (!m_settingsWindowOpen && !isDockedSettingsActive(this)) {
+            flushPendingUndo(scene, undoStack);
+        }
+        return mutated;
+    }
+
+    frameTracker().detachedViewerDrawn = true;
+    bool detachedSavePng = false;
+    bool dummyBackToLive = false;
+    bool dummyPopOut = false;
+    bool requestDockInPlace = false;
+    mutated |= drawViewerContent(scene, selection, undoStack, backend, /*embeddedInViewport=*/false,
+                                 detachedSavePng, dummyBackToLive, dummyPopOut, requestDockInPlace,
+                                 outRequestOpenHdri);
+    if (!frameTracker().embeddedViewerDrawn) {
+        outRequestSavePng = detachedSavePng;
+    } else if (detachedSavePng) {
+        outRequestSavePng = true;
+    }
+
+    ImGui::End();
+
+    if (requestDockInPlace) {
+        setDetached(false);
+    }
+
+    if (!m_open) {
+        m_detachedWindow = false;
+        m_configuredWindowId = 0;
+        m_pendingRaiseFrames = 0;
+        if (!frameTracker().embeddedViewerDrawn) {
+            m_renderWindow = nullptr;
+        }
+        if (!m_settingsWindowOpen && !isDockedSettingsActive(this)) {
             flushPendingUndo(scene, undoStack);
         }
     }

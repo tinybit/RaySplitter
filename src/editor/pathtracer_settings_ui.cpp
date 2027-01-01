@@ -137,8 +137,7 @@ void trackLazy(RenderSettingsUiContext& ctx, bool editedThisFrame, const char* l
         }
 
         renderSettingsPropertyRow(
-            "Russian Roulette Depth",
-            "Bounce depth at which unbiased Russian Roulette termination begins");
+            "RR Depth", "Bounce depth at which unbiased Russian Roulette termination begins");
         {
             const uint32_t prevRr = pt.russianRouletteDepth;
             int rrDepth = clampUintToInt(pt.russianRouletteDepth, 1, 16);

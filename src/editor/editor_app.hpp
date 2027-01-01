@@ -47,6 +47,11 @@ public:
     void shutdown();
 
 private:
+    enum class WorkspaceMode {
+        Edit,
+        Render,
+    };
+
     enum class PendingUnsavedAction {
         None,
         NewScene,
@@ -130,6 +135,8 @@ private:
     void actionExportGlbDialog();
     void actionSavePngDialog();
     void actionRenderScene();
+    void enterRenderStudio(bool showFinalInPlace = false);
+    void exitRenderStudio();
     void actionFrameSelection(bool allPanes);
     void actionAddPrimitive(scene::PrimitiveType primitive);
     void actionAddLight(scene::LightType type);
@@ -169,6 +176,12 @@ private:
     bool m_wasRendering = false;
     bool m_showScenePanel = true;
     bool m_showInspectorPanel = true;
+    WorkspaceMode m_workspaceMode = WorkspaceMode::Edit;
+    bool m_showingFinalRenderInPlace = false;
+    bool m_focusRenderSettingsNextFrame = false;
+    bool m_focusInspectorNextFrame = false;
+    bool m_hasLastStudioSelection = false;
+    scene::Selection m_lastStudioSelection{};
     bool m_relativeMouseCaptured = false;
     bool m_savedNavEnableKeyboard = false;
     SDL_Window* m_flyCapturedWindow = nullptr;
