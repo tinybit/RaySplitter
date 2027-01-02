@@ -1074,3 +1074,134 @@ TEST_CASE("LuaEngine rs.scene.addMaterial supports subsurface scattering fields"
     CHECK(def->subsurfaceRadius.z == Catch::Approx(0.1f));
     CHECK(def->subsurfaceAnisotropy == 0.0f);
 }
+
+TEST_CASE("LuaEngine exposes, validates, and persists PathTracer volumetric scattering settings",
+          "[lua][script][volumetric]") {
+    TempDirGuard tmp("lua_volumetric_pt");
+    const std::string projPath = rs::io::pathToUtf8Safe(tmp.dir / "volumetric.raysplitter");
+
+    rs::scene::Scene scene = rs::scene::Scene::createDefaultScene();
+    rs::script::LuaEngine engine(scene);
+
+    const std::string script = "local projPath = [[" + projPath + "]]\n" +
+                               R"lua(
+        -- 1. Verify safe defaults before any mutation
+        local def = rs.scene.renderSettings().pathTracer
+        assert(def.enableVolumetricFog == false)
+        assert(math.abs(def.volumeScatterAlbedo[1] - 0.85) < 1e-4)
+        assert(math.abs(def.volumeScatterAlbedo[2] - 0.88) < 1e-4)
+        assert(math.abs(def.volumeScatterAlbedo[3] - 0.92) < 1e-4)
+        assert(math.abs(def.volumeAnisotropy - 0.55) < 1e-4)
+        assert(math.abs(def.volumeHeightFalloff - 0.0) < 1e-4)
+        assert(math.abs(def.volumeBaseHeight - 0.0) < 1e-4)
+        assert(math.abs(def.volumeNoiseStrength - 0.0) < 1e-4)
+        assert(math.abs(def.volumeNoiseScale - 0.5) < 1e-4)
+        assert(def.maxVolumeBounces == 4)
+
+        -- 2. Set all 8 volumetric fields and verify getter + .raysplitter persistence
+        rs.scene.setRenderSettings({
+            enableFog = true,
+            fogDensity = 0.08,
+            pathTracer = {
+                enableVolumetricFog = true,
+                volumeScatterAlbedo = {0.72, 0.81, 0.95},
+                volumeAnisotropy = -0.35,
+                volumeHeightFalloff = 1.25,
+                volumeBaseHeight = -4.5,
+                volumeNoiseStrength = 0.6,
+                volumeNoiseScale = 2.25,
+                maxVolumeBounces = 9,
+            },
+        })
+
+        local pt0 = rs.scene.renderSettings().pathTracer
+        assert(pt0.enableVolumetricFog == true)
+        assert(math.abs(pt0.volumeScatterAlbedo[1] - 0.72) < 1e-4)
+        assert(math.abs(pt0.volumeScatterAlbedo[2] - 0.81) < 1e-4)
+        assert(math.abs(pt0.volumeScatterAlbedo[3] - 0.95) < 1e-4)
+        assert(math.abs(pt0.volumeAnisotropy - (-0.35)) < 1e-4)
+        assert(math.abs(pt0.volumeHeightFalloff - 1.25) < 1e-4)
+        assert(math.abs(pt0.volumeBaseHeight - (-4.5)) < 1e-4)
+        assert(math.abs(pt0.volumeNoiseStrength - 0.6) < 1e-4)
+        assert(math.abs(pt0.volumeNoiseScale - 2.25) < 1e-4)
+        assert(pt0.maxVolumeBounces == 9)
+
+        rs.scene.save(projPath)
+        rs.scene.reset()
+        rs.scene.load(projPath)
+
+        local pt1 = rs.scene.renderSettings().pathTracer
+        assert(pt1.enableVolumetricFog == true)
+        assert(math.abs(pt1.volumeScatterAlbedo[1] - 0.72) < 1e-4)
+        assert(math.abs(pt1.volumeScatterAlbedo[2] - 0.81) < 1e-4)
+        assert(math.abs(pt1.volumeScatterAlbedo[3] - 0.95) < 1e-4)
+        assert(math.abs(pt1.volumeAnisotropy - (-0.35)) < 1e-4)
+        assert(math.abs(pt1.volumeHeightFalloff - 1.25) < 1e-4)
+        assert(math.abs(pt1.volumeBaseHeight - (-4.5)) < 1e-4)
+        assert(math.abs(pt1.volumeNoiseStrength - 0.6) < 1e-4)
+        assert(math.abs(pt1.volumeNoiseScale - 2.25) < 1e-4)
+        assert(pt1.maxVolumeBounces == 9)
+
+        -- 3. Valid boundary values succeed cleanly
+        rs.scene.setRenderSettings({
+            pathTracer = {
+                volumeScatterAlbedo = {0.0, 0.5, 0.99},
+                volumeAnisotropy = -0.9,
+                volumeHeightFalloff = 5.0,
+                volumeBaseHeight = -1000.0,
+                volumeNoiseStrength = 1.0,
+                volumeNoiseScale = 0.01,
+                maxVolumeBounces = 1,
+            },
+        })
+        rs.scene.setRenderSettings({
+            pathTracer = {
+                volumeAnisotropy = 0.9,
+                volumeHeightFalloff = 0.0,
+                volumeBaseHeight = 1000.0,
+                volumeNoiseStrength = 0.0,
+                volumeNoiseScale = 50.0,
+                maxVolumeBounces = 16,
+            },
+        })
+
+        -- 4. Out-of-range, non-finite, and wrong-type values must fail cleanly
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { enableVolumetricFog = "yes" } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { volumeScatterAlbedo = {-0.01, 0.5, 0.5} } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { volumeScatterAlbedo = {0.5, 1.0, 0.5} } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { volumeScatterAlbedo = {0/0, 0.5, 0.5} } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { volumeScatterAlbedo = {0.5, 0.5} } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { volumeAnisotropy = -0.91 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { volumeAnisotropy = 0.91 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { volumeAnisotropy = 0/0 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { volumeHeightFalloff = -0.1 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { volumeHeightFalloff = 5.01 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { volumeBaseHeight = -1001.0 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { volumeBaseHeight = 1001.0 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { volumeNoiseStrength = -0.01 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { volumeNoiseStrength = 1.01 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { volumeNoiseScale = 0.005 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { volumeNoiseScale = 50.1 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { maxVolumeBounces = 0 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { maxVolumeBounces = 17 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { maxVolumeBounces = 2.5 } }))
+
+        -- 5. rs.render.render supports volumetricFog boolean override and rejects non-booleans
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, volumetricFog = "yes" }))
+        local volImg = rs.render.render({
+            engine = "pathtracer_cpu",
+            width = 16,
+            height = 16,
+            spp = 1,
+            bounces = 2,
+            fog = true,
+            volumetricFog = true,
+        })
+        assert(volImg:width() == 16 and volImg:height() == 16)
+        assert(volImg:stats().nanInfPixels == 0)
+    )lua";
+
+    const auto res = engine.runString(script);
+    INFO((res.isErr() ? res.error() : std::string{}));
+    REQUIRE(res.isOk());
+}

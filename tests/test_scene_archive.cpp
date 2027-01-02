@@ -702,6 +702,14 @@ TEST_CASE(".raysplitter archive lossless round-trip survives complete source del
     rsCfg.pathTracer.enableDenoise = true;
     rsCfg.pathTracer.denoiseStrength = 1.65f;
     rsCfg.pathTracer.denoisePasses = 4u;
+    rsCfg.pathTracer.enableVolumetricFog = true;
+    rsCfg.pathTracer.volumeScatterAlbedo = {0.72f, 0.81f, 0.94f};
+    rsCfg.pathTracer.volumeAnisotropy = 0.42f;
+    rsCfg.pathTracer.volumeHeightFalloff = 0.85f;
+    rsCfg.pathTracer.volumeBaseHeight = -2.5f;
+    rsCfg.pathTracer.volumeNoiseStrength = 0.65f;
+    rsCfg.pathTracer.volumeNoiseScale = 1.75f;
+    rsCfg.pathTracer.maxVolumeBounces = 7u;
 
     // Save to project.raysplitter
     const auto saveRes = rs::io::saveProjectToFile(original, archivePath);
@@ -943,6 +951,16 @@ TEST_CASE(".raysplitter archive lossless round-trip survives complete source del
     REQUIRE(loadedCfg.pathTracer.enableDenoise == true);
     REQUIRE(loadedCfg.pathTracer.denoiseStrength == Catch::Approx(1.65f).margin(kStrictEps));
     REQUIRE(loadedCfg.pathTracer.denoisePasses == 4u);
+    REQUIRE(loadedCfg.pathTracer.enableVolumetricFog == true);
+    REQUIRE(loadedCfg.pathTracer.volumeScatterAlbedo.x == Catch::Approx(0.72f).margin(kStrictEps));
+    REQUIRE(loadedCfg.pathTracer.volumeScatterAlbedo.y == Catch::Approx(0.81f).margin(kStrictEps));
+    REQUIRE(loadedCfg.pathTracer.volumeScatterAlbedo.z == Catch::Approx(0.94f).margin(kStrictEps));
+    REQUIRE(loadedCfg.pathTracer.volumeAnisotropy == Catch::Approx(0.42f).margin(kStrictEps));
+    REQUIRE(loadedCfg.pathTracer.volumeHeightFalloff == Catch::Approx(0.85f).margin(kStrictEps));
+    REQUIRE(loadedCfg.pathTracer.volumeBaseHeight == Catch::Approx(-2.5f).margin(kStrictEps));
+    REQUIRE(loadedCfg.pathTracer.volumeNoiseStrength == Catch::Approx(0.65f).margin(kStrictEps));
+    REQUIRE(loadedCfg.pathTracer.volumeNoiseScale == Catch::Approx(1.75f).margin(kStrictEps));
+    REQUIRE(loadedCfg.pathTracer.maxVolumeBounces == 7u);
 
     // Verify ID high-water marks synced (no collisions when adding new entities)
     const auto newObjId = loaded.addObject(rs::scene::PrimitiveType::Cone, "Post-Load Cone");
@@ -2704,5 +2722,158 @@ TEST_CASE(".raysplitter archive round-trips, defaults, clamps, and validates sub
         const auto badMatId = badScene.addMaterial(std::move(nanMat));
         badScene.addObject(rs::scene::PrimitiveType::Sphere, "S", rs::core::Transform{}, badMatId);
         REQUIRE(rs::io::saveSceneArchiveToFile(badScene, tmp.dir / "sss_nan.raysplitter").isErr());
+    }
+}
+
+TEST_CASE(".raysplitter archive round-trips, defaults, clamps, and validates PathTracer "
+          "volumetric fields",
+          "[io][scene_archive][volumetric]") {
+    TempDirGuard tmp("pt_volumetric_roundtrip");
+
+    rs::scene::Scene original;
+    original.addObject(rs::scene::PrimitiveType::Sphere, "S");
+    auto& pt = original.renderSettings().pathTracer;
+    pt.enableVolumetricFog = true;
+    pt.volumeScatterAlbedo = {0.68f, 0.77f, 0.91f};
+    pt.volumeAnisotropy = -0.45f;
+    pt.volumeHeightFalloff = 1.35f;
+    pt.volumeBaseHeight = -12.5f;
+    pt.volumeNoiseStrength = 0.75f;
+    pt.volumeNoiseScale = 3.25f;
+    pt.maxVolumeBounces = 11u;
+
+    const auto glbRes = rs::io::serializeSceneToGlb(original);
+    REQUIRE(glbRes.isOk());
+    const std::string glbStr(reinterpret_cast<const char*>(glbRes.value().glbBytes.data()),
+                             glbRes.value().glbBytes.size());
+
+    // 1. Full archive round-trip preserves all 8 volumetric fields losslessly.
+    {
+        const std::filesystem::path archivePath = tmp.dir / "pt_vol_full.raysplitter";
+        REQUIRE(rs::io::saveSceneArchiveToFile(original, archivePath).isOk());
+
+        const auto loadedRes = rs::io::loadSceneArchiveFromFile(archivePath);
+        REQUIRE(loadedRes.isOk());
+        const auto& lpt = loadedRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.enableVolumetricFog == true);
+        REQUIRE(lpt.volumeScatterAlbedo.x == Catch::Approx(0.68f).margin(kStrictEps));
+        REQUIRE(lpt.volumeScatterAlbedo.y == Catch::Approx(0.77f).margin(kStrictEps));
+        REQUIRE(lpt.volumeScatterAlbedo.z == Catch::Approx(0.91f).margin(kStrictEps));
+        REQUIRE(lpt.volumeAnisotropy == Catch::Approx(-0.45f).margin(kStrictEps));
+        REQUIRE(lpt.volumeHeightFalloff == Catch::Approx(1.35f).margin(kStrictEps));
+        REQUIRE(lpt.volumeBaseHeight == Catch::Approx(-12.5f).margin(kStrictEps));
+        REQUIRE(lpt.volumeNoiseStrength == Catch::Approx(0.75f).margin(kStrictEps));
+        REQUIRE(lpt.volumeNoiseScale == Catch::Approx(3.25f).margin(kStrictEps));
+        REQUIRE(lpt.maxVolumeBounces == 11u);
+    }
+
+    // 2. Older archive omitting volumetric fields under pathTracer loads with exact safe defaults.
+    {
+        const std::string legacyStudio =
+            R"({"archiveVersion":1,"renderSettings":{"enableVolumetricFog":true,"pathTracer":{"samplesPerPixel":64}},"objects":[],"lights":[]})";
+        const std::filesystem::path legacyPath = tmp.dir / "pt_vol_omitted.raysplitter";
+        writeZipWithEntries(legacyPath, {{"scene.glb", glbStr}, {"studio.json", legacyStudio}});
+
+        const auto loadedRes = rs::io::loadSceneArchiveFromFile(legacyPath);
+        REQUIRE(loadedRes.isOk());
+        const rs::scene::PathTracerSettings defaults{};
+        const auto& lpt = loadedRes.value().renderSettings().pathTracer;
+        REQUIRE(loadedRes.value().renderSettings().whitted.enableVolumetricFog == true);
+        REQUIRE(lpt.enableVolumetricFog == defaults.enableVolumetricFog);
+        REQUIRE(lpt.volumeScatterAlbedo.x ==
+                Catch::Approx(defaults.volumeScatterAlbedo.x).margin(kStrictEps));
+        REQUIRE(lpt.volumeScatterAlbedo.y ==
+                Catch::Approx(defaults.volumeScatterAlbedo.y).margin(kStrictEps));
+        REQUIRE(lpt.volumeScatterAlbedo.z ==
+                Catch::Approx(defaults.volumeScatterAlbedo.z).margin(kStrictEps));
+        REQUIRE(lpt.volumeAnisotropy ==
+                Catch::Approx(defaults.volumeAnisotropy).margin(kStrictEps));
+        REQUIRE(lpt.volumeHeightFalloff ==
+                Catch::Approx(defaults.volumeHeightFalloff).margin(kStrictEps));
+        REQUIRE(lpt.volumeBaseHeight ==
+                Catch::Approx(defaults.volumeBaseHeight).margin(kStrictEps));
+        REQUIRE(lpt.volumeNoiseStrength ==
+                Catch::Approx(defaults.volumeNoiseStrength).margin(kStrictEps));
+        REQUIRE(lpt.volumeNoiseScale ==
+                Catch::Approx(defaults.volumeNoiseScale).margin(kStrictEps));
+        REQUIRE(lpt.maxVolumeBounces == defaults.maxVolumeBounces);
+    }
+
+    // 3. Out-of-range volumetric values clamp safely and bad types fail cleanly.
+    {
+        const nlohmann::json highStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings",
+             {{"pathTracer",
+               {{"enableVolumetricFog", true},
+                {"volumeScatterAlbedo", {2.0, -0.5, 1.5}},
+                {"volumeAnisotropy", 1.8},
+                {"volumeHeightFalloff", 99.0},
+                {"volumeBaseHeight", 2500.0},
+                {"volumeNoiseStrength", 3.0},
+                {"volumeNoiseScale", 500.0},
+                {"maxVolumeBounces", 99}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path highPath = tmp.dir / "pt_vol_clamp_high.raysplitter";
+        writeZipWithEntries(highPath, {{"scene.glb", glbStr}, {"studio.json", highStudio.dump()}});
+
+        const auto highRes = rs::io::loadSceneArchiveFromFile(highPath);
+        REQUIRE(highRes.isOk());
+        const auto& hpt = highRes.value().renderSettings().pathTracer;
+        REQUIRE(hpt.volumeScatterAlbedo.x == Catch::Approx(0.99f).margin(kStrictEps));
+        REQUIRE(hpt.volumeScatterAlbedo.y == Catch::Approx(0.0f).margin(kStrictEps));
+        REQUIRE(hpt.volumeScatterAlbedo.z == Catch::Approx(0.99f).margin(kStrictEps));
+        REQUIRE(hpt.volumeAnisotropy == Catch::Approx(0.9f).margin(kStrictEps));
+        REQUIRE(hpt.volumeHeightFalloff == Catch::Approx(5.0f).margin(kStrictEps));
+        REQUIRE(hpt.volumeBaseHeight == Catch::Approx(1000.0f).margin(kStrictEps));
+        REQUIRE(hpt.volumeNoiseStrength == Catch::Approx(1.0f).margin(kStrictEps));
+        REQUIRE(hpt.volumeNoiseScale == Catch::Approx(50.0f).margin(kStrictEps));
+        REQUIRE(hpt.maxVolumeBounces == 16u);
+
+        const nlohmann::json lowStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings",
+             {{"pathTracer",
+               {{"volumeAnisotropy", -2.5},
+                {"volumeHeightFalloff", -1.0},
+                {"volumeBaseHeight", -5000.0},
+                {"volumeNoiseStrength", -0.5},
+                {"volumeNoiseScale", 0.0},
+                {"maxVolumeBounces", 0}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path lowPath = tmp.dir / "pt_vol_clamp_low.raysplitter";
+        writeZipWithEntries(lowPath, {{"scene.glb", glbStr}, {"studio.json", lowStudio.dump()}});
+
+        const auto lowRes = rs::io::loadSceneArchiveFromFile(lowPath);
+        REQUIRE(lowRes.isOk());
+        const auto& lpt = lowRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.volumeAnisotropy == Catch::Approx(-0.9f).margin(kStrictEps));
+        REQUIRE(lpt.volumeHeightFalloff == Catch::Approx(0.0f).margin(kStrictEps));
+        REQUIRE(lpt.volumeBaseHeight == Catch::Approx(-1000.0f).margin(kStrictEps));
+        REQUIRE(lpt.volumeNoiseStrength == Catch::Approx(0.0f).margin(kStrictEps));
+        REQUIRE(lpt.volumeNoiseScale == Catch::Approx(0.01f).margin(kStrictEps));
+        REQUIRE(lpt.maxVolumeBounces == 1u);
+
+        const nlohmann::json badStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings", {{"pathTracer", {{"volumeScatterAlbedo", {0.5, 0.5}}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path badPath = tmp.dir / "pt_vol_bad_albedo.raysplitter";
+        writeZipWithEntries(badPath, {{"scene.glb", glbStr}, {"studio.json", badStudio.dump()}});
+        REQUIRE(rs::io::loadSceneArchiveFromFile(badPath).isErr());
+    }
+
+    // 4. Non-finite volumetric values fail archive serialization cleanly.
+    {
+        rs::scene::Scene badScene;
+        badScene.renderSettings().pathTracer.volumeAnisotropy = std::nanf("");
+        REQUIRE(
+            rs::io::saveSceneArchiveToFile(badScene, tmp.dir / "pt_vol_nan.raysplitter").isErr());
     }
 }

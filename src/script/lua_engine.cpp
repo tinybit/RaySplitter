@@ -1655,6 +1655,16 @@ struct LuaEngine::Impl {
         setBoolField(L, "enableDenoise", s.pathTracer.enableDenoise);
         setNumberField(L, "denoiseStrength", static_cast<double>(s.pathTracer.denoiseStrength));
         setIntField(L, "denoisePasses", static_cast<lua_Integer>(s.pathTracer.denoisePasses));
+        setBoolField(L, "enableVolumetricFog", s.pathTracer.enableVolumetricFog);
+        setVec3Field(L, "volumeScatterAlbedo", s.pathTracer.volumeScatterAlbedo);
+        setNumberField(L, "volumeAnisotropy", static_cast<double>(s.pathTracer.volumeAnisotropy));
+        setNumberField(L, "volumeHeightFalloff",
+                       static_cast<double>(s.pathTracer.volumeHeightFalloff));
+        setNumberField(L, "volumeBaseHeight", static_cast<double>(s.pathTracer.volumeBaseHeight));
+        setNumberField(L, "volumeNoiseStrength",
+                       static_cast<double>(s.pathTracer.volumeNoiseStrength));
+        setNumberField(L, "volumeNoiseScale", static_cast<double>(s.pathTracer.volumeNoiseScale));
+        setIntField(L, "maxVolumeBounces", static_cast<lua_Integer>(s.pathTracer.maxVolumeBounces));
         lua_setfield(L, -2, "pathTracer");
 
         lua_newtable(L);
@@ -1742,8 +1752,40 @@ struct LuaEngine::Impl {
                             !readOptionalFloatField(L, ptIdx, "denoiseStrength", pt.denoiseStrength,
                                                     err, 0.25f, 3.0f) ||
                             !readOptionalUintField(L, ptIdx, "denoisePasses", pt.denoisePasses, err,
-                                                   1u, 5u)) {
+                                                   1u, 5u) ||
+                            !readOptionalBoolFieldStrict(L, ptIdx, "enableVolumetricFog",
+                                                         pt.enableVolumetricFog, err) ||
+                            !readOptionalFloatField(L, ptIdx, "volumeAnisotropy",
+                                                    pt.volumeAnisotropy, err, -0.9f, 0.9f) ||
+                            !readOptionalFloatField(L, ptIdx, "volumeHeightFalloff",
+                                                    pt.volumeHeightFalloff, err, 0.0f, 5.0f) ||
+                            !readOptionalFloatField(L, ptIdx, "volumeBaseHeight",
+                                                    pt.volumeBaseHeight, err, -1000.0f, 1000.0f) ||
+                            !readOptionalFloatField(L, ptIdx, "volumeNoiseStrength",
+                                                    pt.volumeNoiseStrength, err, 0.0f, 1.0f) ||
+                            !readOptionalFloatField(L, ptIdx, "volumeNoiseScale",
+                                                    pt.volumeNoiseScale, err, 0.01f, 50.0f) ||
+                            !readOptionalUintField(L, ptIdx, "maxVolumeBounces",
+                                                   pt.maxVolumeBounces, err, 1u, 16u)) {
                             failed = true;
+                        }
+                        if (!failed) {
+                            rawGetField(L, ptIdx, "volumeScatterAlbedo");
+                            if (!lua_isnil(L, -1)) {
+                                glm::vec3 parsedAlbedo{0.0f};
+                                if (!readVec3At(L, -1, parsedAlbedo, err, "volumeScatterAlbedo")) {
+                                    failed = true;
+                                } else if (parsedAlbedo.x < 0.0f || parsedAlbedo.x > 0.99f ||
+                                           parsedAlbedo.y < 0.0f || parsedAlbedo.y > 0.99f ||
+                                           parsedAlbedo.z < 0.0f || parsedAlbedo.z > 0.99f) {
+                                    err = "field 'volumeScatterAlbedo' components must be in range "
+                                          "[0.0, 0.99]";
+                                    failed = true;
+                                } else {
+                                    pt.volumeScatterAlbedo = parsedAlbedo;
+                                }
+                            }
+                            lua_pop(L, 1);
                         }
                         lua_pop(L, 1);
                     }
@@ -2292,6 +2334,9 @@ struct LuaEngine::Impl {
                 cfg.samplesPerPixel = 16u;
 
                 if (!failed && !lua_isnoneornil(L, 1)) {
+                    const bool isPathTracer = engineId.starts_with("pathtracer_");
+                    bool& volFogTarget =
+                        isPathTracer ? cfg.ptEnableVolumetricFog : cfg.enableVolumetricFog;
                     if (!readOptionalUintField(L, 1, "width", cfg.width, err, 1u,
                                                kMaxLuaRenderDim) ||
                         !readOptionalUintField(L, 1, "height", cfg.height, err, 1u,
@@ -2319,6 +2364,7 @@ struct LuaEngine::Impl {
                         !readOptionalFloatField(L, 1, "focusDistance", cfg.focusDistance, err,
                                                 0.05f, 1e6f) ||
                         !readOptionalBoolFieldStrict(L, 1, "fog", cfg.enableFog, err) ||
+                        !readOptionalBoolFieldStrict(L, 1, "volumetricFog", volFogTarget, err) ||
                         !readOptionalFloatField(L, 1, "exposure", cfg.exposure, err, 1e-4f, 1e4f) ||
                         !readOptionalBoolFieldStrict(L, 1, "acesToneMap", cfg.acesToneMap, err) ||
                         !readOptionalUintField(L, 1, "threads", cfg.threadCount, err, 0u, 256u)) {

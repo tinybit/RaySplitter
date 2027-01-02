@@ -151,7 +151,7 @@ struct GpuPtRenderParams {
     uint gridDimY;
     uint emissiveCount;
     uint hasAlphaObjects;
-    uint pad2;
+    uint enableVolumetricFog;
 
     float4 backgroundColor;
     float4 fogColor;
@@ -162,9 +162,14 @@ struct GpuPtRenderParams {
     float4 camTopLeft;
     float4 camStepU;
     float4 camStepV;
+    float4 volumeScatterAndAniso; // rgb = ptVolumeScatterAlbedo, w = ptVolumeAnisotropy
+    float4 volumeHeteroParams;    // x = heightFalloff, y = baseHeight, z = noiseStrength, w = noiseScale
+    float4 volumeExtraParams;     // x = float(ptMaxVolumeBounces), y = 0, z = 0, w = 0
 };
-static_assert(sizeof(GpuPtRenderParams) == 336,
-              "GpuPtRenderParams must match C++ layout (336 bytes)");
+static_assert(__builtin_offsetof(GpuPtRenderParams, backgroundColor) == 192,
+              "GpuPtRenderParams float4 block must start on a 16-byte boundary matching C++");
+static_assert(sizeof(GpuPtRenderParams) == 384,
+              "GpuPtRenderParams must match C++ layout (384 bytes)");
 static_assert(sizeof(GpuPtRenderParams) % 16 == 0, "GpuPtRenderParams must be 16-byte aligned");
 
 struct GpuPtCounters {
@@ -233,6 +238,8 @@ constant uint kAlphaBlend = 2u;
 constant uint kMaxAlphaPassThroughs = 32u;
 constant uint kMaxFalseBoundaryPassThroughs = 16u;
 constant uint kMaxSssWalkSteps = 48u;
+constant float kMaxVolumeDist = 250.0f;
+constant uint kMaxDeltaTrackingSteps = 128u;
 
 constant float kMaxRayT = 1e30f; // Finite ray-bound sentinel (safe under all FP modes)
 constant float kBaseRayBias = 1e-4f;
@@ -1720,7 +1727,7 @@ static inline bool sampleHdriDirection(float r1, float r2, constant GpuPtRenderP
 
 static inline float3 evaluateSky(float3 rayDir, constant GpuPtRenderParams& params,
                                  TextureBuffers textures) {
-    if (params.enableFog != 0u && params.fogDensity > 0.0f) {
+    if (params.enableFog != 0u && params.fogDensity > 0.0f && params.enableVolumetricFog == 0u) {
         return params.fogColor.rgb;
     }
     if (params.environmentTexIndex >= 0 && uint(params.environmentTexIndex) < params.textureCount) {
@@ -3178,7 +3185,164 @@ static inline void addPathRadiance(thread float3& radiance, float3 contrib, uint
     }
 }
 
-__attribute__((noinline)) static float3 evaluateSingleLightNee(
+// -----------------------------------------------------------------------------
+// Unbiased Volumetric Path Tracing (Delta / Ratio Tracking — Issue #79)
+// -----------------------------------------------------------------------------
+
+static inline float evalHenyeyGreenstein(float cosTheta, float g) {
+    float c = clamp(cosTheta, -1.0f, 1.0f);
+    float gg = clamp(g, -0.99f, 0.99f);
+    float denom = max(1.0f + gg * gg - 2.0f * gg * c, 1e-6f);
+    return (1.0f - gg * gg) / (4.0f * kPi * denom * sqrt(denom));
+}
+
+static inline float hashGrid3(int ix, int iy, int iz) {
+    uint h = uint(ix) * 374761393u + uint(iy) * 668265263u + uint(iz) * 2147483647u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h ^= (h >> 16u);
+    return float(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+}
+
+static inline float valueNoise3D(float3 p) {
+    if (!isFiniteVec3(p)) {
+        return 0.5f;
+    }
+    float3 safeP = clamp(p, float3(-1e7f), float3(1e7f));
+    float3 fl = floor(safeP);
+    float3 f = safeP - fl;
+    float3 u = f * f * (float3(3.0f) - 2.0f * f);
+    int ix = int(fl.x);
+    int iy = int(fl.y);
+    int iz = int(fl.z);
+    float c000 = hashGrid3(ix, iy, iz);
+    float c100 = hashGrid3(ix + 1, iy, iz);
+    float c010 = hashGrid3(ix, iy + 1, iz);
+    float c110 = hashGrid3(ix + 1, iy + 1, iz);
+    float c001 = hashGrid3(ix, iy, iz + 1);
+    float c101 = hashGrid3(ix + 1, iy, iz + 1);
+    float c011 = hashGrid3(ix, iy + 1, iz + 1);
+    float c111 = hashGrid3(ix + 1, iy + 1, iz + 1);
+    float x00 = mix(c000, c100, u.x);
+    float x10 = mix(c010, c110, u.x);
+    float x01 = mix(c001, c101, u.x);
+    float x11 = mix(c011, c111, u.x);
+    return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
+}
+
+static inline float fbmNoise3D(float3 p) {
+    // 3 octaves normalized strictly to [0, 1]
+    float n0 = valueNoise3D(p);
+    float n1 = valueNoise3D(p * 2.03f + float3(13.7f, -7.3f, 5.1f));
+    float n2 = valueNoise3D(p * 4.07f + float3(-9.2f, 17.4f, -11.8f));
+    return clamp((n0 * 0.5714286f) + (n1 * 0.2857143f) + (n2 * 0.1428571f), 0.0f, 1.0f);
+}
+
+static inline bool isVolumeHomogeneous(constant GpuPtRenderParams& params) {
+    float heightFalloff =
+        (isFiniteFloat(params.volumeHeteroParams.x) && params.volumeHeteroParams.x > 0.0f)
+            ? params.volumeHeteroParams.x
+            : 0.0f;
+    float noiseStrength = isFiniteFloat(params.volumeHeteroParams.z)
+                              ? clamp(params.volumeHeteroParams.z, 0.0f, 1.0f)
+                              : 0.0f;
+    return heightFalloff <= 1e-5f && noiseStrength <= 1e-5f;
+}
+
+static inline float evalVolumeSigmaT(constant GpuPtRenderParams& params, float3 p) {
+    float sigmaMaj = params.fogDensity;
+    if (!(sigmaMaj > 0.0f) || !isFiniteFloat(sigmaMaj)) {
+        return 0.0f;
+    }
+    float sigma = sigmaMaj;
+    float heightFalloff =
+        (isFiniteFloat(params.volumeHeteroParams.x) && params.volumeHeteroParams.x > 0.0f)
+            ? params.volumeHeteroParams.x
+            : 0.0f;
+    if (heightFalloff > 1e-5f) {
+        float baseHeight =
+            isFiniteFloat(params.volumeHeteroParams.y) ? params.volumeHeteroParams.y : 0.0f;
+        sigma *= exp(-heightFalloff * max(0.0f, p.y - baseHeight));
+    }
+    float noiseStrength = isFiniteFloat(params.volumeHeteroParams.z)
+                              ? clamp(params.volumeHeteroParams.z, 0.0f, 1.0f)
+                              : 0.0f;
+    if (noiseStrength > 1e-5f) {
+        float noiseScale =
+            (isFiniteFloat(params.volumeHeteroParams.w) && params.volumeHeteroParams.w > 0.0f)
+                ? params.volumeHeteroParams.w
+                : 0.5f;
+        float n = fbmNoise3D(p * noiseScale);
+        sigma *= mix(1.0f, n, noiseStrength);
+    }
+    return isFiniteFloat(sigma) ? clamp(sigma, 0.0f, sigmaMaj) : 0.0f;
+}
+
+/// Evaluates unbiased volumetric transmittance along `ray` over `[0, min(dist, kMaxVolumeDist)]`:
+/// analytical Beer-Lambert for homogeneous media and Ratio Tracking for heterogeneous media.
+__attribute__((noinline)) static float evalVolumeTransmittance(constant GpuPtRenderParams& params, Ray ray,
+                                            float dist, thread PcgRng& rng) {
+    if (params.enableVolumetricFog == 0u || !(params.fogDensity > 0.0f) ||
+        !isFiniteFloat(params.fogDensity)) {
+        return 1.0f;
+    }
+    float d = isNanFloat(dist) ? 0.0f : min(max(dist, 0.0f), kMaxVolumeDist);
+    if (d <= 1e-6f) {
+        return 1.0f;
+    }
+    if (isVolumeHomogeneous(params)) {
+        return clamp(exp(-params.fogDensity * d), 0.0f, 1.0f);
+    }
+    float tr = 1.0f;
+    float t = 0.0f;
+    float invMaj = 1.0f / params.fogDensity;
+    for (uint step = 0u; step < kMaxDeltaTrackingSteps; ++step) {
+        t += -log(max(1.0f - rngNextFloat(rng), 1e-7f)) * invMaj;
+        if (!isFiniteFloat(t) || t >= d) {
+            break;
+        }
+        tr *= clamp(1.0f - evalVolumeSigmaT(params, ray.origin + ray.dir * t) * invMaj, 0.0f, 1.0f);
+        if (tr <= 1e-4f) {
+            return 0.0f;
+        }
+    }
+    return tr;
+}
+
+/// Samples a free-flight volumetric scatter distance along `ray` over `[0, maxTrackT]` via
+/// analytical exponential sampling (homogeneous) or Woodcock Delta Tracking (heterogeneous).
+__attribute__((noinline)) static bool sampleVolumeScatterDistance(constant GpuPtRenderParams& params, Ray ray,
+                                               float maxTrackT, thread PcgRng& rng,
+                                               thread float& outTScatter) {
+    if (params.enableVolumetricFog == 0u || !(params.fogDensity > 0.0f) ||
+        !isFiniteFloat(params.fogDensity) || !(maxTrackT > kBiasedRayTMin)) {
+        return false;
+    }
+    float sigmaMaj = params.fogDensity;
+    float invMaj = 1.0f / sigmaMaj;
+    if (isVolumeHomogeneous(params)) {
+        float t = -log(max(1.0f - rngNextFloat(rng), 1e-7f)) * invMaj;
+        if (isFiniteFloat(t) && t < maxTrackT) {
+            outTScatter = t;
+            return true;
+        }
+        return false;
+    }
+    float t = 0.0f;
+    for (uint step = 0u; step < kMaxDeltaTrackingSteps; ++step) {
+        t += -log(max(1.0f - rngNextFloat(rng), 1e-7f)) * invMaj;
+        if (!isFiniteFloat(t) || t >= maxTrackT) {
+            return false;
+        }
+        float sigmaT = evalVolumeSigmaT(params, ray.origin + ray.dir * t);
+        if (rngNextFloat(rng) * sigmaMaj < sigmaT) {
+            outTScatter = t;
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline float3 evaluateSingleLightNee(
     const device GpuPtLight* lights, uint lightIdx, float pSelect, float3 hitPos, float3 geomN,
     float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat, float rayBias,
     bool isTerminalBounce, const device GpuPtObject* objects, const device GpuBvhNode* bvhNodes,
@@ -3195,6 +3359,7 @@ __attribute__((noinline)) static float3 evaluateSingleLightNee(
 
     float3 L = float3(0.0f, 1.0f, 0.0f);
     float shadowMaxT = kMaxRayT;
+    float lightDist = kMaxVolumeDist;
     float3 effectiveLi = float3(0.0f);
     float pdfLight = 0.0f;
     bool useMis = false;
@@ -3228,6 +3393,7 @@ __attribute__((noinline)) static float3 evaluateSingleLightNee(
         float atten = 1.0f / max(distSq, 1e-4f);
         effectiveLi = lightRadiance * (atten / pSelect);
         shadowMaxT = dist - 2.0f * rayBias;
+        lightDist = dist;
     } else if (ltype == kLightDirectional) {
         float3 dirToLight = safeNormalize(light.dirAndRadius.xyz, float3(0.0f, 1.0f, 0.0f));
         float angRad = light.dirAndRadius.w;
@@ -3245,6 +3411,7 @@ __attribute__((noinline)) static float3 evaluateSingleLightNee(
         }
         effectiveLi = lightRadiance / pSelect;
         shadowMaxT = kMaxRayT;
+        lightDist = kMaxVolumeDist;
     } else {
         // Rectangular Area light (exact solid-angle PDF + Power-Heuristic MIS)
         float width = max(light.axisUAndWidth.w, 1e-4f);
@@ -3276,6 +3443,7 @@ __attribute__((noinline)) static float3 evaluateSingleLightNee(
         }
         effectiveLi = lightRadiance / pdfLight;
         shadowMaxT = dist - 2.0f * rayBias;
+        lightDist = dist;
         useMis = true;
         ignoreLightIdx = lightIdx;
     }
@@ -3293,11 +3461,18 @@ __attribute__((noinline)) static float3 evaluateSingleLightNee(
     }
 
     float shadowTrans = 1.0f;
+    float3 shadowOrigin = offsetOriginForDir(hitPos, geomN, rayBias, L, true);
     if (params.enableShadows != 0u && shadowMaxT > kBiasedRayTMin) {
-        float3 shadowOrigin = offsetOriginForDir(hitPos, geomN, rayBias, L, true);
         shadowTrans = traceShadowTransmittance(
             objects, lights, bvhNodes, bvhPrims, meshes, textures, params, Ray{shadowOrigin, L},
             shadowMaxT, ignoreLightIdx, rayCount RS_HWRT_ARGS);
+        if (shadowTrans <= 0.0f) {
+            return float3(0.0f);
+        }
+    }
+    if (params.enableVolumetricFog != 0u &&
+        (ltype != kLightDirectional || params.volumeHeteroParams.x > 1e-5f)) {
+        shadowTrans *= evalVolumeTransmittance(params, Ray{shadowOrigin, L}, lightDist, rng);
         if (shadowTrans <= 0.0f) {
             return float3(0.0f);
         }
@@ -3359,29 +3534,40 @@ static inline float evalEmissiveHitNeePdf(const device GpuPtObject* objects,
     return (isFiniteFloat(pNee) && pNee > 1e-12f) ? pNee : 0.0f;
 }
 
-__attribute__((noinline)) static float3 evaluateEmissiveGeometryNee(
-    float3 hitPos, float3 geomN, float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat,
-    float rayBias, bool isTerminalBounce, const device GpuPtObject* objects,
-    const device GpuPtLight* lights, const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
-    MeshBuffers meshes, TextureBuffers textures, EmissiveBuffers emissives,
-    constant GpuPtRenderParams& params, thread PcgRng& rng,
-    thread uint& rayCount RS_HWRT_PARAMS) {
-    const float kMinEmissiveCosLight = 1e-4f;
-    const float kMinEmissiveDistSq = 1e-8f;
+struct EmissivePointSample {
+    bool valid;
+    GpuEmissiveEmitter emitter;
+    float3 samplePos;
+    float3 outwardWorldN;
+    float2 sampleUv;
+    bool hasSampleUv;
+};
+
+__attribute__((noinline)) static EmissivePointSample sampleEmissiveGeometryPoint(
+    const device GpuPtObject* objects, MeshBuffers meshes, EmissiveBuffers emissives,
+    constant GpuPtRenderParams& params, thread PcgRng& rng) {
+    EmissivePointSample out;
+    out.valid = false;
+    out.samplePos = float3(0.0f);
+    out.outwardWorldN = float3(0.0f, 1.0f, 0.0f);
+    out.sampleUv = float2(0.0f);
+    out.hasSampleUv = false;
+
     if (params.emissiveCount == 0u) {
-        return float3(0.0f);
+        return out;
     }
 
     float uPick = rngNextFloat(rng);
     uint emitterIdx = binarySearchCdf(emissives.cdf, 0u, params.emissiveCount, uPick);
     if (emitterIdx >= params.emissiveCount) {
-        return float3(0.0f);
+        return out;
     }
     GpuEmissiveEmitter emitter = emissives.emitters[emitterIdx];
     if (!(emitter.pmf > 0.0f) || !(emitter.invAreaOrScale > 0.0f) ||
         emitter.objectIndex >= params.objectCount) {
-        return float3(0.0f);
+        return out;
     }
+    out.emitter = emitter;
 
     const device GpuPtObject& emObj = objects[emitter.objectIndex];
     uint prim = uint(emObj.primAndTex1.y);
@@ -3390,19 +3576,14 @@ __attribute__((noinline)) static float3 evaluateEmissiveGeometryNee(
     float u1 = rngNextFloat(rng);
     float u2 = rngNextFloat(rng);
 
-    float3 samplePos = float3(0.0f);
-    float3 outwardWorldN = float3(0.0f, 1.0f, 0.0f);
-    float2 sampleUv = float2(0.0f);
-    bool hasSampleUv = false;
-
     if (prim == kPrimMesh) {
         int meshIdx = emObj.meshAndTex0.x;
         if (meshIdx < 0 || uint(meshIdx) >= params.meshCount) {
-            return float3(0.0f);
+            return out;
         }
         const device GpuMeshDesc& desc = meshes.descs[meshIdx];
         if (emitter.triangleIndex >= desc.triangleCount) {
-            return float3(0.0f);
+            return out;
         }
         uint idxBase = desc.indexOffset + emitter.triangleIndex * 3u;
         uint i0 = desc.vertexOffset + meshes.indices[idxBase + 0u];
@@ -3424,20 +3605,20 @@ __attribute__((noinline)) static float3 evaluateEmissiveGeometryNee(
         float3 pLocal = p0 * b0 + p1 * b1 + p2 * b2;
         float3 localGeomN = safeNormalizeCross(p1 - p0, p2 - p0, float3(0.0f, 1.0f, 0.0f));
 
-        samplePos = float3(dot(emObj.modelRow0.xyz, pLocal) + emObj.modelRow0.w,
-                           dot(emObj.modelRow1.xyz, pLocal) + emObj.modelRow1.w,
-                           dot(emObj.modelRow2.xyz, pLocal) + emObj.modelRow2.w);
-        outwardWorldN = safeNormalize(float3(dot(emObj.normRow0.xyz, localGeomN),
-                                             dot(emObj.normRow1.xyz, localGeomN),
-                                             dot(emObj.normRow2.xyz, localGeomN)),
-                                      float3(0.0f, 1.0f, 0.0f));
+        out.samplePos = float3(dot(emObj.modelRow0.xyz, pLocal) + emObj.modelRow0.w,
+                               dot(emObj.modelRow1.xyz, pLocal) + emObj.modelRow1.w,
+                               dot(emObj.modelRow2.xyz, pLocal) + emObj.modelRow2.w);
+        out.outwardWorldN = safeNormalize(float3(dot(emObj.normRow0.xyz, localGeomN),
+                                                 dot(emObj.normRow1.xyz, localGeomN),
+                                                 dot(emObj.normRow2.xyz, localGeomN)),
+                                          float3(0.0f, 1.0f, 0.0f));
 
         if ((desc.flags & kMeshFlagHasTexCoords) != 0u) {
             float2 uv0 = float2(mv0.posAndU.w, mv0.normAndV.w);
             float2 uv1 = float2(mv1.posAndU.w, mv1.normAndV.w);
             float2 uv2 = float2(mv2.posAndU.w, mv2.normAndV.w);
-            sampleUv = uv0 * b0 + uv1 * b1 + uv2 * b2;
-            hasSampleUv = true;
+            out.sampleUv = uv0 * b0 + uv1 * b1 + uv2 * b2;
+            out.hasSampleUv = true;
         }
     } else {
         float3 pLocal = float3(0.0f);
@@ -3454,7 +3635,7 @@ __attribute__((noinline)) static float3 evaluateEmissiveGeometryNee(
             float aZ = length(cross(c0, c1));
             float halfSum = aX + aY + aZ;
             if (!(halfSum > 1e-12f) || !isFiniteFloat(halfSum)) {
-                return float3(0.0f);
+                return out;
             }
             float pick = uPart * halfSum;
             if (pick < aX) {
@@ -3511,14 +3692,39 @@ __attribute__((noinline)) static float3 evaluateEmissiveGeometryNee(
             }
         }
 
-        samplePos = float3(dot(emObj.modelRow0.xyz, pLocal) + emObj.modelRow0.w,
-                           dot(emObj.modelRow1.xyz, pLocal) + emObj.modelRow1.w,
-                           dot(emObj.modelRow2.xyz, pLocal) + emObj.modelRow2.w);
-        outwardWorldN = safeNormalize(float3(dot(emObj.normRow0.xyz, nLocal),
-                                             dot(emObj.normRow1.xyz, nLocal),
-                                             dot(emObj.normRow2.xyz, nLocal)),
-                                      float3(0.0f, 1.0f, 0.0f));
+        out.samplePos = float3(dot(emObj.modelRow0.xyz, pLocal) + emObj.modelRow0.w,
+                               dot(emObj.modelRow1.xyz, pLocal) + emObj.modelRow1.w,
+                               dot(emObj.modelRow2.xyz, pLocal) + emObj.modelRow2.w);
+        out.outwardWorldN = safeNormalize(float3(dot(emObj.normRow0.xyz, nLocal),
+                                                 dot(emObj.normRow1.xyz, nLocal),
+                                                 dot(emObj.normRow2.xyz, nLocal)),
+                                          float3(0.0f, 1.0f, 0.0f));
     }
+
+    out.valid = true;
+    return out;
+}
+
+static inline float3 evaluateEmissiveGeometryNee(
+    float3 hitPos, float3 geomN, float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat,
+    float rayBias, bool isTerminalBounce, const device GpuPtObject* objects,
+    const device GpuPtLight* lights, const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
+    MeshBuffers meshes, TextureBuffers textures, EmissiveBuffers emissives,
+    constant GpuPtRenderParams& params, thread PcgRng& rng,
+    thread uint& rayCount RS_HWRT_PARAMS) {
+    const float kMinEmissiveCosLight = 1e-4f;
+    const float kMinEmissiveDistSq = 1e-8f;
+    EmissivePointSample sp = sampleEmissiveGeometryPoint(objects, meshes, emissives, params, rng);
+    if (!sp.valid) {
+        return float3(0.0f);
+    }
+
+    GpuEmissiveEmitter emitter = sp.emitter;
+    const device GpuPtObject& emObj = objects[emitter.objectIndex];
+    float3 samplePos = sp.samplePos;
+    float3 outwardWorldN = sp.outwardWorldN;
+    float2 sampleUv = sp.sampleUv;
+    bool hasSampleUv = sp.hasSampleUv;
 
     float3 toLight = samplePos - hitPos;
     float distSq = dot(toLight, toLight);
@@ -3596,10 +3802,10 @@ __attribute__((noinline)) static float3 evaluateEmissiveGeometryNee(
     }
 
     float shadowTrans = 1.0f;
+    float3 shadowOrigin = hitPos + geomN * rayBias;
     if (params.enableShadows != 0u) {
         float3 facingLightN = (cosLightRaw >= 0.0f) ? outwardWorldN : -outwardWorldN;
         float sampleBias = kBaseRayBias * max(1.0f, maxAbsComponent(samplePos));
-        float3 shadowOrigin = hitPos + geomN * rayBias;
         float3 shadowTarget = samplePos + facingLightN * sampleBias;
         float3 shadowDelta = shadowTarget - shadowOrigin;
         float shadowDistSq = dot(shadowDelta, shadowDelta);
@@ -3615,6 +3821,12 @@ __attribute__((noinline)) static float3 evaluateEmissiveGeometryNee(
                     return float3(0.0f);
                 }
             }
+        }
+    }
+    if (params.enableVolumetricFog != 0u) {
+        shadowTrans *= evalVolumeTransmittance(params, Ray{shadowOrigin, L}, dist, rng);
+        if (shadowTrans <= 0.0f) {
+            return float3(0.0f);
         }
     }
 
@@ -3678,17 +3890,343 @@ __attribute__((noinline)) static float3 evaluateDirectLighting(
                 float3 f = evalReflectionBsdf(mat, woLocal, wiLocal, pdfBsdf);
                 if (max(f.r, max(f.g, f.b)) > 1e-12f) {
                     float shadowTrans = 1.0f;
+                    float3 shadowOrigin =
+                        offsetOriginForDir(hitPos, geomN, rayBias, envDir, true);
                     if (params.enableShadows != 0u) {
-                        float3 shadowOrigin =
-                            offsetOriginForDir(hitPos, geomN, rayBias, envDir, true);
                         shadowTrans = traceShadowTransmittance(
                             objects, lights, bvhNodes, bvhPrims, meshes, textures, params,
                             Ray{shadowOrigin, envDir}, kMaxRayT, 0xFFFFFFFFu,
                             rayCount RS_HWRT_ARGS);
                     }
+                    if (shadowTrans > 0.0f && params.enableVolumetricFog != 0u) {
+                        shadowTrans *= evalVolumeTransmittance(
+                            params, Ray{shadowOrigin, envDir}, kMaxVolumeDist, rng);
+                    }
                     if (shadowTrans > 0.0f) {
                         float misW = isTerminalBounce ? 1.0f : powerHeuristic(pdfEnv, pdfBsdf);
                         direct += envRad * f * ((ndotl * misW * shadowTrans) / pdfEnv);
+                    }
+                }
+            }
+        }
+    }
+
+    return direct;
+}
+
+__attribute__((noinline)) static float3 evaluateSingleLightVolumeNee(
+    const device GpuPtLight* lights, uint lightIdx, float pSelect, float3 scatterPos, float3 inDir,
+    float g, bool isTerminalBounce, const device GpuPtObject* objects,
+    const device GpuBvhNode* bvhNodes, const device uint* bvhPrims, MeshBuffers meshes,
+    TextureBuffers textures, constant GpuPtRenderParams& params, thread PcgRng& rng,
+    thread uint& rayCount RS_HWRT_PARAMS) {
+    const device GpuPtLight& light = lights[lightIdx];
+    uint ltype = uint(light.posAndType.w + 0.5f);
+    float3 lightRadiance = light.radianceAndFlags.rgb;
+    if (!isFiniteVec3(lightRadiance) ||
+        max(lightRadiance.r, max(lightRadiance.g, lightRadiance.b)) <= 1e-9f) {
+        return float3(0.0f);
+    }
+
+    float volBias = kBaseRayBias * max(1.0f, maxAbsComponent(scatterPos));
+    float3 wi = float3(0.0f, 1.0f, 0.0f);
+    float shadowMaxT = kMaxRayT;
+    float lightDist = kMaxVolumeDist;
+    float3 effectiveLi = float3(0.0f);
+    float pdfLight = 0.0f;
+    bool useMis = false;
+    uint ignoreLightIdx = 0xFFFFFFFFu;
+
+    if (ltype == kLightPoint) {
+        float3 lightPos = light.posAndType.xyz;
+        float lightRadius = light.dirAndRadius.w;
+        float3 samplePos = lightPos;
+        if (lightRadius > 1e-5f) {
+            float3 toCenter = lightPos - scatterPos;
+            float centerDistSq = dot(toCenter, toCenter);
+            if (centerDistSq > lightRadius * lightRadius) {
+                float3 diskN = -toCenter * rsqrt(centerDistSq);
+                float3 dT = makeFallbackTangent(diskN);
+                float3 dB = cross(diskN, dT);
+                float2 disk =
+                    sampleConcentricDisk(float2(rngNextFloat(rng), rngNextFloat(rng))) * lightRadius;
+                samplePos = lightPos + dT * disk.x + dB * disk.y;
+            }
+        }
+        float3 toLight = samplePos - scatterPos;
+        float distSq = dot(toLight, toLight);
+        if (distSq < 1e-10f) {
+            return float3(0.0f);
+        }
+        float dist = sqrt(distSq);
+        wi = toLight / dist;
+        float atten = 1.0f / max(distSq, 1e-4f);
+        effectiveLi = lightRadiance * (atten / pSelect);
+        shadowMaxT = dist - 2.0f * volBias;
+        lightDist = dist;
+    } else if (ltype == kLightDirectional) {
+        float3 dirToLight = safeNormalize(light.dirAndRadius.xyz, float3(0.0f, 1.0f, 0.0f));
+        float angRad = light.dirAndRadius.w;
+        if (angRad > 1e-5f) {
+            float cosMax = cos(angRad);
+            float cosTheta = mix(cosMax, 1.0f, rngNextFloat(rng));
+            float sinTheta = sqrt(max(0.0f, 1.0f - cosTheta * cosTheta));
+            float phi = kTwoPi * rngNextFloat(rng);
+            float3 dT = makeFallbackTangent(dirToLight);
+            float3 dB = cross(dirToLight, dT);
+            wi = safeNormalize(sinTheta * (cos(phi) * dT + sin(phi) * dB) + cosTheta * dirToLight,
+                               dirToLight);
+        } else {
+            wi = dirToLight;
+        }
+        effectiveLi = lightRadiance / pSelect;
+        shadowMaxT = kMaxRayT;
+        lightDist = kMaxVolumeDist;
+    } else {
+        float width = max(light.axisUAndWidth.w, 1e-4f);
+        float height = max(light.axisVAndHeight.w, 1e-4f);
+        float area = width * height;
+        float su = (rngNextFloat(rng) - 0.5f) * width;
+        float sv = (rngNextFloat(rng) - 0.5f) * height;
+        float3 samplePos =
+            light.posAndType.xyz + light.axisUAndWidth.xyz * su + light.axisVAndHeight.xyz * sv;
+
+        float3 toLight = samplePos - scatterPos;
+        float distSq = dot(toLight, toLight);
+        if (distSq < 1e-10f) {
+            return float3(0.0f);
+        }
+        float dist = sqrt(distSq);
+        wi = toLight / dist;
+
+        float rawCosLight = dot(light.dirAndRadius.xyz, -wi);
+        bool doubleSided = (light.radianceAndFlags.w > 0.5f);
+        float cosLight = doubleSided ? abs(rawCosLight) : rawCosLight;
+        if (cosLight <= 1e-6f) {
+            return float3(0.0f);
+        }
+
+        pdfLight = pSelect * distSq / max(area * cosLight, 1e-12f);
+        if (pdfLight <= 1e-12f || !isFiniteFloat(pdfLight)) {
+            return float3(0.0f);
+        }
+        effectiveLi = lightRadiance / pdfLight;
+        shadowMaxT = dist - 2.0f * volBias;
+        lightDist = dist;
+        useMis = true;
+        ignoreLightIdx = lightIdx;
+    }
+
+    float phase = evalHenyeyGreenstein(dot(inDir, wi), g);
+    if (!(phase > 1e-12f) || !isFiniteFloat(phase)) {
+        return float3(0.0f);
+    }
+
+    float shadowTrans = 1.0f;
+    if (params.enableShadows != 0u && shadowMaxT > kBiasedRayTMin) {
+        shadowTrans = traceShadowTransmittance(
+            objects, lights, bvhNodes, bvhPrims, meshes, textures, params, Ray{scatterPos, wi},
+            shadowMaxT, ignoreLightIdx, rayCount RS_HWRT_ARGS);
+        if (shadowTrans <= 0.0f) {
+            return float3(0.0f);
+        }
+    }
+    if (ltype != kLightDirectional || params.volumeHeteroParams.x > 1e-5f) {
+        shadowTrans *= evalVolumeTransmittance(params, Ray{scatterPos, wi}, lightDist, rng);
+        if (shadowTrans <= 0.0f) {
+            return float3(0.0f);
+        }
+    }
+
+    float misW = (useMis && !isTerminalBounce) ? powerHeuristic(pdfLight, phase) : 1.0f;
+    float3 contrib = effectiveLi * (phase * misW * shadowTrans);
+    return isFiniteVec3(contrib) ? max(contrib, float3(0.0f)) : float3(0.0f);
+}
+
+__attribute__((noinline)) static float3 evaluateEmissiveGeometryVolumeNee(
+    float3 scatterPos, float3 inDir, float g, bool isTerminalBounce,
+    const device GpuPtObject* objects, const device GpuPtLight* lights,
+    const device GpuBvhNode* bvhNodes, const device uint* bvhPrims, MeshBuffers meshes,
+    TextureBuffers textures, EmissiveBuffers emissives, constant GpuPtRenderParams& params,
+    thread PcgRng& rng, thread uint& rayCount RS_HWRT_PARAMS) {
+    const float kMinEmissiveCosLight = 1e-4f;
+    const float kMinEmissiveDistSq = 1e-8f;
+    EmissivePointSample sp = sampleEmissiveGeometryPoint(objects, meshes, emissives, params, rng);
+    if (!sp.valid) {
+        return float3(0.0f);
+    }
+
+    GpuEmissiveEmitter emitter = sp.emitter;
+    const device GpuPtObject& emObj = objects[emitter.objectIndex];
+    float3 samplePos = sp.samplePos;
+    float3 outwardWorldN = sp.outwardWorldN;
+    float2 sampleUv = sp.sampleUv;
+    bool hasSampleUv = sp.hasSampleUv;
+
+    float3 toLight = samplePos - scatterPos;
+    float distSq = dot(toLight, toLight);
+    if (!(distSq > kMinEmissiveDistSq) || !isFiniteFloat(distSq)) {
+        return float3(0.0f);
+    }
+    float dist = sqrt(distSq);
+    float3 wi = toLight / dist;
+
+    float3 lightRadiance = max(emObj.emissionRoughness.rgb, float3(0.0f)) * max(emObj.coatParams.w, 0.0f);
+    int emissiveTexIdx = emObj.primAndTex1.x;
+    if (hasSampleUv && emissiveTexIdx >= 0 && uint(emissiveTexIdx) < params.textureCount) {
+        float4 s = sampleTextureBilinear(emissiveTexIdx, sampleUv, textures, params.textureCount);
+        lightRadiance *= max(s.rgb, float3(0.0f));
+    }
+    uint emAlphaMode = uint(emObj.primAndTex1.w);
+    if (emAlphaMode != kAlphaOpaque) {
+        float emAlpha =
+            evalSurfaceAlpha(emObj, sampleUv, hasSampleUv, textures, params.textureCount);
+        if (emAlphaMode == kAlphaMask) {
+            float emCutoff = clamp(emObj.normRow1.w, 0.0f, 1.0f);
+            if (emAlpha < emCutoff) {
+                return float3(0.0f);
+            }
+        } else if (emAlphaMode == kAlphaBlend) {
+            if (emAlpha <= 1e-6f) {
+                return float3(0.0f);
+            }
+            lightRadiance *= emAlpha;
+        }
+    }
+    if (!isFiniteVec3(lightRadiance) ||
+        max(lightRadiance.r, max(lightRadiance.g, lightRadiance.b)) <= 1e-9f) {
+        return float3(0.0f);
+    }
+
+    float lightMetallic = clamp(emObj.albedoMetallic.w, 0.0f, 1.0f);
+    int mrTexIdx = emObj.meshAndTex0.w;
+    if (hasSampleUv && mrTexIdx >= 0 && uint(mrTexIdx) < params.textureCount) {
+        float4 mr = sampleTextureBilinear(mrTexIdx, sampleUv, textures, params.textureCount);
+        lightMetallic = clamp(lightMetallic * mr.b, 0.0f, 1.0f);
+    }
+    float lightTrans =
+        (params.enableRefractions != 0u) ? clamp(emObj.pbrParams.x, 0.0f, 1.0f) : 0.0f;
+    bool lightIsDielectric = ((1.0f - lightMetallic) * lightTrans) > 1e-4f;
+
+    float cosLightRaw = dot(outwardWorldN, -wi);
+    if (lightIsDielectric && cosLightRaw <= kMinEmissiveCosLight) {
+        return float3(0.0f);
+    }
+    float cosLight = lightIsDielectric ? cosLightRaw : abs(cosLightRaw);
+    if (cosLight <= kMinEmissiveCosLight) {
+        return float3(0.0f);
+    }
+
+    float pA = evalEmissiveAreaPdf(emObj, emitter, outwardWorldN);
+    if (!(pA > 0.0f)) {
+        return float3(0.0f);
+    }
+    float pNee = (emitter.pmf * pA * distSq) / cosLight;
+    if (!(pNee > 1e-12f) || !isFiniteFloat(pNee)) {
+        return float3(0.0f);
+    }
+
+    float phase = evalHenyeyGreenstein(dot(inDir, wi), g);
+    if (!(phase > 1e-12f) || !isFiniteFloat(phase)) {
+        return float3(0.0f);
+    }
+
+    float shadowTrans = 1.0f;
+    if (params.enableShadows != 0u) {
+        float3 facingLightN = (cosLightRaw >= 0.0f) ? outwardWorldN : -outwardWorldN;
+        float sampleBias = kBaseRayBias * max(1.0f, maxAbsComponent(samplePos));
+        float3 shadowTarget = samplePos + facingLightN * sampleBias;
+        float3 shadowDelta = shadowTarget - scatterPos;
+        float shadowDistSq = dot(shadowDelta, shadowDelta);
+        if (shadowDistSq > kBiasedRayTMin * kBiasedRayTMin && isFiniteFloat(shadowDistSq)) {
+            float shadowDist = sqrt(shadowDistSq);
+            Ray shadowRay{scatterPos, shadowDelta / shadowDist};
+            float shadowMaxT = shadowDist * (1.0f - 1e-5f);
+            if (shadowMaxT > kBiasedRayTMin) {
+                shadowTrans = traceShadowTransmittance(
+                    objects, lights, bvhNodes, bvhPrims, meshes, textures, params, shadowRay,
+                    shadowMaxT, 0xFFFFFFFFu, rayCount RS_HWRT_ARGS);
+                if (shadowTrans <= 0.0f) {
+                    return float3(0.0f);
+                }
+            }
+        }
+    }
+    shadowTrans *= evalVolumeTransmittance(params, Ray{scatterPos, wi}, dist, rng);
+    if (shadowTrans <= 0.0f) {
+        return float3(0.0f);
+    }
+
+    float misW = (!isTerminalBounce && params.enableShadows != 0u)
+                     ? powerHeuristic(pNee, phase)
+                     : 1.0f;
+    float3 contrib = lightRadiance * ((phase * misW * shadowTrans) / pNee);
+    return isFiniteVec3(contrib) ? max(contrib, float3(0.0f)) : float3(0.0f);
+}
+
+__attribute__((noinline)) static float3 evaluateVolumeDirectLighting(
+    float3 scatterPos, float3 inDir, float g, bool isTerminalBounce,
+    const device GpuPtObject* objects, const device GpuPtLight* lights,
+    const device GpuBvhNode* bvhNodes, const device uint* bvhPrims, MeshBuffers meshes,
+    TextureBuffers textures, HdriCdfBuffers hdri, EmissiveBuffers emissives,
+    constant GpuPtRenderParams& params, bool hdriNeeActive, thread PcgRng& rng,
+    thread uint& rayCount RS_HWRT_PARAMS) {
+
+    float3 direct = float3(0.0f);
+
+    // 1. Explicit scene lights (all lights when <= 8; stochastic above, matching surface NEE)
+    if (params.lightCount > 0u) {
+        if (params.lightCount <= kMaxDirectLoopLights) {
+            for (uint li = 0u; li < params.lightCount; ++li) {
+                direct += evaluateSingleLightVolumeNee(
+                    lights, li, 1.0f, scatterPos, inDir, g, isTerminalBounce, objects, bvhNodes,
+                    bvhPrims, meshes, textures, params, rng, rayCount RS_HWRT_ARGS);
+            }
+        } else {
+            uint li = min(uint(rngNextFloat(rng) * float(params.lightCount)),
+                          params.lightCount - 1u);
+            float pSelect = 1.0f / float(params.lightCount);
+            direct += evaluateSingleLightVolumeNee(
+                lights, li, pSelect, scatterPos, inDir, g, isTerminalBounce, objects, bvhNodes,
+                bvhPrims, meshes, textures, params, rng, rayCount RS_HWRT_ARGS);
+        }
+    }
+
+    // 2. Power-weighted Emissive Geometry NEE + Veach Power-Heuristic MIS
+    if (params.emissiveCount > 0u) {
+        direct += evaluateEmissiveGeometryVolumeNee(
+            scatterPos, inDir, g, isTerminalBounce, objects, lights, bvhNodes, bvhPrims, meshes,
+            textures, emissives, params, rng, rayCount RS_HWRT_ARGS);
+    }
+
+    // 3. 2D CDF HDRI Environment Importance Sampling + Veach Power-Heuristic MIS
+    if (hdriNeeActive) {
+        float3 envDir = float3(0.0f, 1.0f, 0.0f);
+        float3 envRad = float3(0.0f);
+        float pdfEnv = 0.0f;
+        float r1 = rngNextFloat(rng);
+        float r2 = rngNextFloat(rng);
+        if (sampleHdriDirection(r1, r2, params, hdri, textures, envDir, envRad, pdfEnv)) {
+            if (isFiniteVec3(envRad) && max(envRad.r, max(envRad.g, envRad.b)) > 1e-9f) {
+                float phase = evalHenyeyGreenstein(dot(inDir, envDir), g);
+                if (phase > 1e-12f && isFiniteFloat(phase)) {
+                    float shadowTrans = 1.0f;
+                    if (params.enableShadows != 0u) {
+                        shadowTrans = traceShadowTransmittance(
+                            objects, lights, bvhNodes, bvhPrims, meshes, textures, params,
+                            Ray{scatterPos, envDir}, kMaxRayT, 0xFFFFFFFFu,
+                            rayCount RS_HWRT_ARGS);
+                    }
+                    if (shadowTrans > 0.0f) {
+                        shadowTrans *= evalVolumeTransmittance(
+                            params, Ray{scatterPos, envDir}, kMaxVolumeDist, rng);
+                    }
+                    if (shadowTrans > 0.0f) {
+                        float misW = isTerminalBounce ? 1.0f : powerHeuristic(pdfEnv, phase);
+                        float3 contrib = envRad * ((phase * misW * shadowTrans) / pdfEnv);
+                        if (isFiniteVec3(contrib)) {
+                            direct += max(contrib, float3(0.0f));
+                        }
                     }
                 }
             }
@@ -3906,21 +4444,32 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
     int mediumDepth = 0;
 
     bool fogActive = (params.enableFog != 0u && params.fogDensity > 0.0f);
+    bool volumetricActive = (fogActive && params.enableVolumetricFog != 0u);
     bool applyPrimaryFog = false;
     float primaryHitT = 0.0f;
+    uint volumeBounces = 0u;
+    uint maxVolBounces = max(1u, uint(params.volumeExtraParams.x + 0.5f));
 
     bool hdriNeeActive = (params.enableNee != 0u && params.enableHdriImportance != 0u &&
-                          params.hdriCdfValid != 0u && params.environmentTexIndex >= 0 && !fogActive);
+                          params.hdriCdfValid != 0u && params.environmentTexIndex >= 0 &&
+                          (!fogActive || volumetricActive));
     float pSelectArea = (params.lightCount <= kMaxDirectLoopLights)
                             ? 1.0f
                             : (1.0f / float(max(params.lightCount, 1u)));
 
     for (uint bounce = 0u; bounce <= params.maxBounces; ++bounce) {
+        float3 bounceStartOrigin = ray.origin;
         float rayTMin = (bounce == 0u) ? kBaseRayBias : kBiasedRayTMin;
         float accumT = 0.0f;
         SceneHit hit;
         hit.hit = false;
         bool hitAreaLight = false;
+        AreaLightHit areaHit;
+        areaHit.hit = false;
+        areaHit.t = kMaxRayT;
+        areaHit.cosLight = 0.0f;
+        areaHit.lightIndex = 0xFFFFFFFFu;
+        float areaTotalT = 0.0f;
         bool pathTerminated = false;
         uint alphaSteps = 0u;
         uint falseBoundarySteps = 0u;
@@ -3933,43 +4482,15 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
                                rayCount RS_HWRT_ARGS);
 
             // Check direct intersection against rectangular Area lights in front of closest
-            // geometry.
+            // geometry. Radiance accumulation is deferred until after confirming no volumetric
+            // scatter occurred before `areaTotalT` (Issue #79).
             if (params.hasAreaLights != 0u) {
                 float areaMaxT = hit.hit ? hit.t : kMaxRayT;
-                AreaLightHit areaHit = intersectAreaLights(lights, params.lightCount, ray, rayTMin,
-                                                           areaMaxT, 0xFFFFFFFFu);
-                if (areaHit.hit) {
-                    const device GpuPtLight& light = lights[areaHit.lightIndex];
-                    float totalT = accumT + areaHit.t;
-                    if (!aovCaptured) {
-                        float3 safeRad = isFiniteVec3(light.radianceAndFlags.rgb)
-                                             ? light.radianceAndFlags.rgb
-                                             : float3(0.0f);
-                        outAov.albedo = clamp(safeRad, float3(0.0f), float3(1.0f));
-                        float3 emitN = safeNormalize(light.dirAndRadius.xyz, -ray.dir);
-                        outAov.normal = (dot(emitN, ray.dir) < 0.0f) ? emitN : -emitN;
-                        aovCaptured = true;
-                    }
-                    if (mediumDepth > 0) {
-                        DielectricMedium activeMed = getActiveMedium(mediumStack, mediumDepth);
-                        if (maxComp(activeMed.sigmaA) > 0.0f) {
-                            throughput *= exp(-activeMed.sigmaA * max(totalT, 0.0f));
-                        }
-                    }
-                    if (bounce == 0u) {
-                        applyPrimaryFog = true;
-                        primaryHitT = totalT;
-                    }
-                    float3 emitRad = light.radianceAndFlags.rgb;
-                    float misW = 1.0f;
-                    if (bounce > 0u && !prevWasDelta && params.enableNee != 0u) {
-                        float area = max(light.axisUAndWidth.w * light.axisVAndHeight.w, 1e-6f);
-                        float pdfLight = pSelectArea * (totalT * totalT) /
-                                         max(area * areaHit.cosLight, 1e-12f);
-                        misW = powerHeuristic(prevBsdfPdf, pdfLight);
-                    }
-                    addPathRadiance(radiance, throughput * emitRad * misW, bounce,
-                                    params.fireflyClamp);
+                AreaLightHit candArea = intersectAreaLights(lights, params.lightCount, ray, rayTMin,
+                                                            areaMaxT, 0xFFFFFFFFu);
+                if (candArea.hit) {
+                    areaHit = candArea;
+                    areaTotalT = accumT + candArea.t;
                     hitAreaLight = true;
                     break;
                 }
@@ -4065,7 +4586,102 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
             break;
         }
 
-        if (hitAreaLight || pathTerminated) {
+        if (pathTerminated) {
+            break;
+        }
+
+        // Unbiased Participating Media: Woodcock Delta Tracking + Multi-Scattering Volumetric NEE
+        // (Issue #79). Active only while traveling through the world medium outside glass.
+        if (volumetricActive && mediumDepth == 0) {
+            float segT = hitAreaLight ? areaTotalT : (hit.hit ? hit.t : kMaxVolumeDist);
+            float maxTrackT = min(max(segT, 0.0f), kMaxVolumeDist);
+            float tScatter = 0.0f;
+            if (sampleVolumeScatterDistance(params, Ray{bounceStartOrigin, ray.dir}, maxTrackT, rng,
+                                            tScatter)) {
+                float3 scatterPos = bounceStartOrigin + ray.dir * tScatter;
+                float3 scatterAlbedo =
+                    clamp(params.volumeScatterAndAniso.rgb, float3(0.0f), float3(0.99f));
+                float volG = clamp(params.volumeScatterAndAniso.w, -0.9f, 0.9f);
+
+                if (!aovCaptured) {
+                    outAov.albedo = scatterAlbedo;
+                    outAov.normal = -ray.dir;
+                    aovCaptured = true;
+                }
+
+                throughput *= scatterAlbedo;
+                float maxTp = maxComp(throughput);
+                if (!isFiniteVec3(throughput) || maxTp <= 0.0f) {
+                    break;
+                }
+
+                bool isVolTerminal =
+                    (bounce >= params.maxBounces) || (volumeBounces + 1u >= maxVolBounces);
+
+                if (params.enableNee != 0u) {
+                    float3 volDirect = evaluateVolumeDirectLighting(
+                        scatterPos, ray.dir, volG, isVolTerminal, objects, lights, bvhNodes,
+                        bvhPrims, meshes, textures, hdri, emissives, params, hdriNeeActive, rng,
+                        rayCount RS_HWRT_ARGS);
+                    addPathRadiance(radiance, throughput * volDirect, bounce, params.fireflyClamp);
+                }
+
+                if (isVolTerminal) {
+                    break;
+                }
+
+                float3 nextDir =
+                    sampleHenyeyGreenstein(ray.dir, volG, rngNextFloat(rng), rngNextFloat(rng));
+                prevBsdfPdf = evalHenyeyGreenstein(dot(ray.dir, nextDir), volG);
+                prevWasDelta = false;
+                ray.origin = scatterPos;
+                ray.dir = nextDir;
+                ++volumeBounces;
+
+                if (bounce >= params.russianRouletteDepth) {
+                    float rrTp = maxTp / max(etaScale, 1e-4f);
+                    float pSurvive = clamp(rrTp, 0.05f, 0.95f);
+                    if (rngNextFloat(rng) >= pSurvive) {
+                        break;
+                    }
+                    throughput /= pSurvive;
+                }
+
+                continue;
+            }
+        }
+
+        // Direct AreaLight hit (confirmed no volume scatter occurred before `areaTotalT`)
+        if (hitAreaLight) {
+            const device GpuPtLight& light = lights[areaHit.lightIndex];
+            if (!aovCaptured) {
+                float3 safeRad = isFiniteVec3(light.radianceAndFlags.rgb)
+                                     ? light.radianceAndFlags.rgb
+                                     : float3(0.0f);
+                outAov.albedo = clamp(safeRad, float3(0.0f), float3(1.0f));
+                float3 emitN = safeNormalize(light.dirAndRadius.xyz, -ray.dir);
+                outAov.normal = (dot(emitN, ray.dir) < 0.0f) ? emitN : -emitN;
+                aovCaptured = true;
+            }
+            if (mediumDepth > 0) {
+                DielectricMedium activeMed = getActiveMedium(mediumStack, mediumDepth);
+                if (maxComp(activeMed.sigmaA) > 0.0f) {
+                    throughput *= exp(-activeMed.sigmaA * max(areaTotalT, 0.0f));
+                }
+            }
+            if (bounce == 0u) {
+                applyPrimaryFog = true;
+                primaryHitT = areaTotalT;
+            }
+            float3 emitRad = light.radianceAndFlags.rgb;
+            float misW = 1.0f;
+            if (bounce > 0u && !prevWasDelta && params.enableNee != 0u) {
+                float area = max(light.axisUAndWidth.w * light.axisVAndHeight.w, 1e-6f);
+                float pdfLight = pSelectArea * (areaTotalT * areaTotalT) /
+                                 max(area * areaHit.cosLight, 1e-12f);
+                misW = powerHeuristic(prevBsdfPdf, pdfLight);
+            }
+            addPathRadiance(radiance, throughput * emitRad * misW, bounce, params.fireflyClamp);
             break;
         }
 
@@ -4629,7 +5245,8 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
 
     // Exponential distance fog applied strictly to primary camera rays (`bounce == 0`, excluding
     // internal dielectric exits) with orthographic `orthoNear` offset subtraction (C4-003).
-    if (applyPrimaryFog && fogActive) {
+    // Disabled when unbiased volumetric path tracing (Issue #79) is active.
+    if (applyPrimaryFog && fogActive && params.enableVolumetricFog == 0u) {
         float fogDist = primaryHitT;
         if (params.isPerspective == 0u && params.orthoNear < 0.0f) {
             fogDist = max(0.0f, primaryHitT + params.orthoNear);

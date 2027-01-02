@@ -897,6 +897,36 @@ pathTracerSettingsToJson(const scene::PathTracerSettings& pathTracer, std::strin
     if (!denoiseStrengthRes) {
         return core::Result<Json>::err(denoiseStrengthRes.error());
     }
+    auto volumeScatterAlbedoRes =
+        vec3ToJson(pathTracer.volumeScatterAlbedo, joinContext(ctx, "volumeScatterAlbedo"));
+    if (!volumeScatterAlbedoRes) {
+        return volumeScatterAlbedoRes;
+    }
+    auto volumeAnisotropyRes =
+        finiteFloatToJson(pathTracer.volumeAnisotropy, joinContext(ctx, "volumeAnisotropy"));
+    if (!volumeAnisotropyRes) {
+        return core::Result<Json>::err(volumeAnisotropyRes.error());
+    }
+    auto volumeHeightFalloffRes =
+        finiteFloatToJson(pathTracer.volumeHeightFalloff, joinContext(ctx, "volumeHeightFalloff"));
+    if (!volumeHeightFalloffRes) {
+        return core::Result<Json>::err(volumeHeightFalloffRes.error());
+    }
+    auto volumeBaseHeightRes =
+        finiteFloatToJson(pathTracer.volumeBaseHeight, joinContext(ctx, "volumeBaseHeight"));
+    if (!volumeBaseHeightRes) {
+        return core::Result<Json>::err(volumeBaseHeightRes.error());
+    }
+    auto volumeNoiseStrengthRes =
+        finiteFloatToJson(pathTracer.volumeNoiseStrength, joinContext(ctx, "volumeNoiseStrength"));
+    if (!volumeNoiseStrengthRes) {
+        return core::Result<Json>::err(volumeNoiseStrengthRes.error());
+    }
+    auto volumeNoiseScaleRes =
+        finiteFloatToJson(pathTracer.volumeNoiseScale, joinContext(ctx, "volumeNoiseScale"));
+    if (!volumeNoiseScaleRes) {
+        return core::Result<Json>::err(volumeNoiseScaleRes.error());
+    }
 
     Json out = Json::object();
     out["samplesPerPixel"] = pathTracer.samplesPerPixel;
@@ -912,6 +942,14 @@ pathTracerSettingsToJson(const scene::PathTracerSettings& pathTracer, std::strin
     out["enableDenoise"] = pathTracer.enableDenoise;
     out["denoiseStrength"] = denoiseStrengthRes.value();
     out["denoisePasses"] = pathTracer.denoisePasses;
+    out["enableVolumetricFog"] = pathTracer.enableVolumetricFog;
+    out["volumeScatterAlbedo"] = std::move(volumeScatterAlbedoRes).value();
+    out["volumeAnisotropy"] = volumeAnisotropyRes.value();
+    out["volumeHeightFalloff"] = volumeHeightFalloffRes.value();
+    out["volumeBaseHeight"] = volumeBaseHeightRes.value();
+    out["volumeNoiseStrength"] = volumeNoiseStrengthRes.value();
+    out["volumeNoiseScale"] = volumeNoiseScaleRes.value();
+    out["maxVolumeBounces"] = pathTracer.maxVolumeBounces;
     return core::Result<Json>::ok(std::move(out));
 }
 
@@ -1966,8 +2004,7 @@ parseWhittedSettings(const Json& obj, scene::WhittedSettings& whitted, std::stri
 
 [[nodiscard]] core::Result<void> parsePathTracerSettings(const Json& obj,
                                                          scene::PathTracerSettings& pathTracer,
-                                                         std::string_view ctx,
-                                                         bool acceptMaxBounces) {
+                                                         std::string_view ctx, bool isNested) {
     if (auto res = readOptionalUInt32(obj, "samplesPerPixel", pathTracer.samplesPerPixel, ctx);
         !res) {
         return res;
@@ -1987,7 +2024,7 @@ parseWhittedSettings(const Json& obj, scene::WhittedSettings& whitted, std::stri
     if (auto res = readOptionalUInt32(obj, "pathTracerBounces", pathTracer.maxBounces, ctx); !res) {
         return res;
     }
-    if (acceptMaxBounces) {
+    if (isNested) {
         if (auto res = readOptionalUInt32(obj, "maxBounces", pathTracer.maxBounces, ctx); !res) {
             return res;
         }
@@ -2033,6 +2070,53 @@ parseWhittedSettings(const Json& obj, scene::WhittedSettings& whitted, std::stri
         return res;
     }
     pathTracer.denoisePasses = std::clamp(pathTracer.denoisePasses, 1u, 5u);
+    if (isNested) {
+        if (auto res =
+                readOptionalBool(obj, "enableVolumetricFog", pathTracer.enableVolumetricFog, ctx);
+            !res) {
+            return res;
+        }
+        if (auto res =
+                readOptionalVec3(obj, "volumeScatterAlbedo", pathTracer.volumeScatterAlbedo, ctx);
+            !res) {
+            return res;
+        }
+        pathTracer.volumeScatterAlbedo =
+            glm::clamp(pathTracer.volumeScatterAlbedo, glm::vec3{0.0f}, glm::vec3{0.99f});
+        if (auto res = readOptionalFloat(obj, "volumeAnisotropy", pathTracer.volumeAnisotropy, ctx);
+            !res) {
+            return res;
+        }
+        pathTracer.volumeAnisotropy = std::clamp(pathTracer.volumeAnisotropy, -0.9f, 0.9f);
+        if (auto res =
+                readOptionalFloat(obj, "volumeHeightFalloff", pathTracer.volumeHeightFalloff, ctx);
+            !res) {
+            return res;
+        }
+        pathTracer.volumeHeightFalloff = std::clamp(pathTracer.volumeHeightFalloff, 0.0f, 5.0f);
+        if (auto res = readOptionalFloat(obj, "volumeBaseHeight", pathTracer.volumeBaseHeight, ctx);
+            !res) {
+            return res;
+        }
+        pathTracer.volumeBaseHeight = std::clamp(pathTracer.volumeBaseHeight, -1000.0f, 1000.0f);
+        if (auto res =
+                readOptionalFloat(obj, "volumeNoiseStrength", pathTracer.volumeNoiseStrength, ctx);
+            !res) {
+            return res;
+        }
+        pathTracer.volumeNoiseStrength = std::clamp(pathTracer.volumeNoiseStrength, 0.0f, 1.0f);
+        if (auto res = readOptionalFloat(obj, "volumeNoiseScale", pathTracer.volumeNoiseScale, ctx);
+            !res) {
+            return res;
+        }
+        pathTracer.volumeNoiseScale = std::clamp(pathTracer.volumeNoiseScale, 0.01f, 50.0f);
+        if (auto res =
+                readOptionalUInt32(obj, "maxVolumeBounces", pathTracer.maxVolumeBounces, ctx);
+            !res) {
+            return res;
+        }
+        pathTracer.maxVolumeBounces = std::clamp(pathTracer.maxVolumeBounces, 1u, 16u);
+    }
     return core::Result<void>::ok();
 }
 

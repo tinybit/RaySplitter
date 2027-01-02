@@ -48,6 +48,8 @@ constexpr uint32_t kMaxAlphaPassThroughs = 32u;
 constexpr uint32_t kMaxFalseBoundaryPassThroughs = 16u;
 constexpr int kMaxMediumStack = 6;
 constexpr uint32_t kMaxSssWalkSteps = 48u;
+constexpr float kMaxVolumeDist = 250.0f;
+constexpr uint32_t kMaxDeltaTrackingSteps = 128u;
 
 [[nodiscard]] inline bool isFiniteVec3(const glm::vec3& v) noexcept {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
@@ -512,8 +514,8 @@ struct SkyLut {
     std::array<glm::vec3, kSkyLutSize + 1> table{};
 
     void build(const RenderConfig& config) noexcept {
-        fogOverridesSky =
-            config.enableFog && std::isfinite(config.fogDensity) && config.fogDensity > 0.0f;
+        fogOverridesSky = config.enableFog && !config.ptEnableVolumetricFog &&
+                          std::isfinite(config.fogDensity) && config.fogDensity > 0.0f;
         if (fogOverridesSky) {
             useGradient = false;
             flatColor = sanitizeNonNegVec3(config.fogColor, glm::vec3{0.10f, 0.12f, 0.16f});
@@ -1460,6 +1462,123 @@ constexpr float kSheenAlbedoLut[64] = {
     return safeNormalize(sinTheta * (std::cos(phi) * t + std::sin(phi) * b) + cosTheta * dir, dir);
 }
 
+/// Evaluates the exact Henyey-Greenstein phase function PDF matching `sampleHenyeyGreenstein`.
+[[nodiscard]] inline float evalHenyeyGreenstein(float cosTheta, float g) noexcept {
+    const float c = std::clamp(cosTheta, -1.0f, 1.0f);
+    const float gg = std::clamp(g, -0.99f, 0.99f);
+    const float denom = std::max(1.0f + gg * gg - 2.0f * gg * c, 1e-6f);
+    return (1.0f - gg * gg) / (4.0f * core::kPi * denom * std::sqrt(denom));
+}
+
+// ============================================================================
+// Unbiased Volumetric Path Tracing (Delta / Ratio Tracking — Issue #79)
+// ============================================================================
+
+[[nodiscard]] inline float hashGrid3(int32_t ix, int32_t iy, int32_t iz) noexcept {
+    uint32_t h = static_cast<uint32_t>(ix) * 374761393u + static_cast<uint32_t>(iy) * 668265263u +
+                 static_cast<uint32_t>(iz) * 2147483647u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    h ^= (h >> 16u);
+    return static_cast<float>(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+}
+
+[[nodiscard]] inline float valueNoise3D(const glm::vec3& p) noexcept {
+    if (!isFiniteVec3(p)) {
+        return 0.5f;
+    }
+    const glm::vec3 safeP = glm::clamp(p, glm::vec3{-1e7f}, glm::vec3{1e7f});
+    const glm::vec3 fl = glm::floor(safeP);
+    const glm::vec3 f = safeP - fl;
+    const glm::vec3 u = f * f * (glm::vec3{3.0f} - 2.0f * f);
+    const int32_t ix = static_cast<int32_t>(fl.x);
+    const int32_t iy = static_cast<int32_t>(fl.y);
+    const int32_t iz = static_cast<int32_t>(fl.z);
+    const float c000 = hashGrid3(ix, iy, iz);
+    const float c100 = hashGrid3(ix + 1, iy, iz);
+    const float c010 = hashGrid3(ix, iy + 1, iz);
+    const float c110 = hashGrid3(ix + 1, iy + 1, iz);
+    const float c001 = hashGrid3(ix, iy, iz + 1);
+    const float c101 = hashGrid3(ix + 1, iy, iz + 1);
+    const float c011 = hashGrid3(ix, iy + 1, iz + 1);
+    const float c111 = hashGrid3(ix + 1, iy + 1, iz + 1);
+    const float x00 = glm::mix(c000, c100, u.x);
+    const float x10 = glm::mix(c010, c110, u.x);
+    const float x01 = glm::mix(c001, c101, u.x);
+    const float x11 = glm::mix(c011, c111, u.x);
+    return glm::mix(glm::mix(x00, x10, u.y), glm::mix(x01, x11, u.y), u.z);
+}
+
+[[nodiscard]] inline float fbmNoise3D(const glm::vec3& p) noexcept {
+    // 3 octaves normalized strictly to [0, 1]
+    const float n0 = valueNoise3D(p);
+    const float n1 = valueNoise3D(p * 2.03f + glm::vec3{13.7f, -7.3f, 5.1f});
+    const float n2 = valueNoise3D(p * 4.07f + glm::vec3{-9.2f, 17.4f, -11.8f});
+    return std::clamp((n0 * 0.5714286f) + (n1 * 0.2857143f) + (n2 * 0.1428571f), 0.0f, 1.0f);
+}
+
+[[nodiscard]] inline bool isVolumeHomogeneous(const RenderConfig& cfg) noexcept {
+    const float heightFalloff =
+        (std::isfinite(cfg.ptVolumeHeightFalloff) && cfg.ptVolumeHeightFalloff > 0.0f)
+            ? cfg.ptVolumeHeightFalloff
+            : 0.0f;
+    const float noiseStrength = std::isfinite(cfg.ptVolumeNoiseStrength)
+                                    ? std::clamp(cfg.ptVolumeNoiseStrength, 0.0f, 1.0f)
+                                    : 0.0f;
+    return heightFalloff <= 1e-5f && noiseStrength <= 1e-5f;
+}
+
+[[nodiscard]] inline float evalVolumeSigmaT(const RenderConfig& cfg, const glm::vec3& p) noexcept {
+    float sigma = cfg.fogDensity;
+    const float heightFalloff =
+        (std::isfinite(cfg.ptVolumeHeightFalloff) && cfg.ptVolumeHeightFalloff > 0.0f)
+            ? cfg.ptVolumeHeightFalloff
+            : 0.0f;
+    if (heightFalloff > 1e-5f) {
+        const float baseHeight =
+            std::isfinite(cfg.ptVolumeBaseHeight) ? cfg.ptVolumeBaseHeight : 0.0f;
+        sigma *= std::exp(-heightFalloff * std::max(0.0f, p.y - baseHeight));
+    }
+    const float noiseStrength = std::isfinite(cfg.ptVolumeNoiseStrength)
+                                    ? std::clamp(cfg.ptVolumeNoiseStrength, 0.0f, 1.0f)
+                                    : 0.0f;
+    if (noiseStrength > 1e-5f) {
+        const float noiseScale =
+            (std::isfinite(cfg.ptVolumeNoiseScale) && cfg.ptVolumeNoiseScale > 0.0f)
+                ? cfg.ptVolumeNoiseScale
+                : 0.5f;
+        const float n = fbmNoise3D(p * noiseScale);
+        sigma *= glm::mix(1.0f, n, noiseStrength);
+    }
+    return std::isfinite(sigma) ? std::clamp(sigma, 0.0f, cfg.fogDensity) : 0.0f;
+}
+
+/// Evaluates unbiased volumetric transmittance along `ray` over `[0, min(dist, kMaxVolumeDist)]`:
+/// analytical Beer-Lambert for homogeneous media and Ratio Tracking for heterogeneous media.
+[[nodiscard]] inline float evalVolumeTransmittance(const RenderConfig& cfg, const core::Ray& ray,
+                                                   float dist, Pcg32Rng& rng) noexcept {
+    const float d = std::isnan(dist) ? 0.0f : std::min(std::max(dist, 0.0f), kMaxVolumeDist);
+    if (d <= 1e-6f) {
+        return 1.0f;
+    }
+    if (isVolumeHomogeneous(cfg)) {
+        return std::exp(-cfg.fogDensity * d);
+    }
+    float tr = 1.0f;
+    float t = 0.0f;
+    const float invMaj = 1.0f / cfg.fogDensity;
+    for (uint32_t step = 0u; step < kMaxDeltaTrackingSteps; ++step) {
+        t += -std::log(std::max(1.0f - rng.nextFloat(), 1e-7f)) * invMaj;
+        if (!std::isfinite(t) || t >= d) {
+            break;
+        }
+        tr *= std::clamp(1.0f - evalVolumeSigmaT(cfg, ray.at(t)) * invMaj, 0.0f, 1.0f);
+        if (tr <= 1e-4f) {
+            return 0.0f;
+        }
+    }
+    return tr;
+}
+
 struct BsdfState {
     glm::vec3 baseColor{0.8f};
     float metallic = 0.0f;
@@ -2183,6 +2302,12 @@ struct PathRenderContext {
     bool neeEmissiveActive = false;
     float lightSelectPdf = 1.0f;
 
+    bool volumetricActive = false;
+    bool volumeHomogeneous = true;
+    glm::vec3 volumeScatterAlbedo{0.85f, 0.88f, 0.92f};
+    float volumeAnisotropy = 0.55f;
+    uint32_t maxVolumeBounces = 4u;
+
     float invWidth = 1.0f;
     float invHeight = 1.0f;
     float aspect = 1.0f;
@@ -2227,6 +2352,7 @@ struct PathRenderContext {
 
     glm::vec3 wiWorld{0.0f};
     float shadowMaxT = std::numeric_limits<float>::infinity();
+    float volDist = kMaxVolumeDist;
     float geomWeight = 1.0f;
     float areaLightSolidAnglePdf = 0.0f;
     bool isAreaLight = false;
@@ -2254,6 +2380,7 @@ struct PathRenderContext {
         const float dist = std::sqrt(distSq);
         wiWorld = toLight / dist;
         shadowMaxT = std::max(dist - 2.0f * rayBias, 0.0f);
+        volDist = dist;
         const float atten = 1.0f / std::max(distSq, 1e-4f);
         geomWeight = atten / pSelect;
     } else if (light.type == scene::LightType::Directional) {
@@ -2302,6 +2429,7 @@ struct PathRenderContext {
         }
 
         shadowMaxT = std::max(dist - 2.0f * rayBias, 0.0f);
+        volDist = dist;
         areaLightSolidAnglePdf = (distSq / (safeArea * cosLight)) * pSelect;
         if (areaLightSolidAnglePdf <= 1e-12f || !std::isfinite(areaLightSolidAnglePdf)) {
             return glm::vec3{0.0f};
@@ -2331,6 +2459,15 @@ struct PathRenderContext {
         shadowTrans =
             traceShadowTransmittance(snapshot, *ctx.areaLightIndices, shadowRay, kBiasedRayTMin,
                                      shadowMaxT, config.useBvh, excludeIdx, rayCount);
+        if (shadowTrans <= 0.0f) {
+            return glm::vec3{0.0f};
+        }
+    }
+
+    if (ctx.volumetricActive &&
+        (light.type != scene::LightType::Directional || config.ptVolumeHeightFalloff > 1e-5f)) {
+        const core::Ray volRay{hit.position + hit.geometricNormal * rayBias, wiWorld};
+        shadowTrans *= evalVolumeTransmittance(config, volRay, volDist, rng);
         if (shadowTrans <= 0.0f) {
             return glm::vec3{0.0f};
         }
@@ -2409,21 +2546,21 @@ struct PathRenderContext {
     return (std::isfinite(pNee) && pNee > 1e-12f) ? pNee : 0.0f;
 }
 
-/// Evaluates Next-Event Estimation (power-weighted CDF + Veach Power-Heuristic MIS) for all
-/// visible emissive scene geometry (mesh triangles and analytic primitives).
-[[nodiscard]] glm::vec3 evalEmissiveGeometryNee(const PathRenderContext& ctx, const SceneHit& hit,
-                                                const BsdfState& bsdf, const glm::vec3& T,
-                                                const glm::vec3& B, const glm::vec3& N,
-                                                const glm::vec3& woLocal, float rayBias,
-                                                bool isTerminalBounce, Pcg32Rng& rng,
-                                                uint64_t& rayCount) noexcept {
-    constexpr float kMinEmissiveCosLight = 1e-4f;
-    constexpr float kMinEmissiveDistSq = 1e-8f;
-    const SceneSnapshot& snapshot = *ctx.snapshot;
-    const RenderConfig& config = *ctx.config;
+struct EmissivePointSample {
+    const EmissiveEmitter* emitter = nullptr;
+    const CompiledObject* obj = nullptr;
+    glm::vec3 pos{0.0f};
+    glm::vec3 outwardWorldN{0.0f, 1.0f, 0.0f};
+    glm::vec2 uv{0.0f};
+    bool hasUv = false;
+};
+
+/// Samples a point on an emissive scene primitive or mesh triangle from `snapshot.emissiveTable`.
+[[nodiscard]] bool sampleEmissiveEmitterPoint(const SceneSnapshot& snapshot, Pcg32Rng& rng,
+                                              EmissivePointSample& out) noexcept {
     const EmissiveTable& table = snapshot.emissiveTable;
     if (!table.valid()) {
-        return glm::vec3{0.0f};
+        return false;
     }
 
     const uint32_t emitterCount = static_cast<uint32_t>(table.emitters.size());
@@ -2431,16 +2568,15 @@ struct PathRenderContext {
     float unusedSub = 0.5f;
     const uint32_t emitterIdx = sampleCdfIndex(table.cdf.data(), emitterCount, uPick, unusedSub);
     if (emitterIdx >= emitterCount) {
-        return glm::vec3{0.0f};
+        return false;
     }
     const EmissiveEmitter& emitter = table.emitters[emitterIdx];
     if (!(emitter.pmf > 0.0f) || !(emitter.invAreaOrScale > 0.0f) ||
         emitter.objectIndex >= snapshot.objects.size()) {
-        return glm::vec3{0.0f};
+        return false;
     }
 
     const CompiledObject& emObj = snapshot.objects[emitter.objectIndex];
-    const scene::Material& emMat = emObj.material;
 
     const float uPart = rng.nextFloat();
     const glm::vec2 uSurf = rng.next2D();
@@ -2452,11 +2588,11 @@ struct PathRenderContext {
 
     if (emObj.primitive == scene::PrimitiveType::Mesh) {
         if (emObj.meshIndex < 0 || static_cast<size_t>(emObj.meshIndex) >= snapshot.meshes.size()) {
-            return glm::vec3{0.0f};
+            return false;
         }
         const auto& meshPtr = snapshot.meshes[static_cast<size_t>(emObj.meshIndex)];
         if (!meshPtr || emitter.triangleIndex >= meshPtr->triangleCount()) {
-            return glm::vec3{0.0f};
+            return false;
         }
         const scene::TriangleMesh& mesh = *meshPtr;
         const size_t base = static_cast<size_t>(emitter.triangleIndex) * 3u;
@@ -2465,7 +2601,7 @@ struct PathRenderContext {
         const uint32_t i2 = mesh.indices[base + 2u];
         if (i0 >= mesh.positions.size() || i1 >= mesh.positions.size() ||
             i2 >= mesh.positions.size()) {
-            return glm::vec3{0.0f};
+            return false;
         }
 
         const float su0 = std::sqrt(std::max(0.0f, uSurf.x));
@@ -2505,7 +2641,7 @@ struct PathRenderContext {
             const float aZ = glm::length(glm::cross(c0, c1));
             const float halfSum = aX + aY + aZ;
             if (!(halfSum > 1e-12f) || !std::isfinite(halfSum)) {
-                return glm::vec3{0.0f};
+                return false;
             }
             const float pick = uPart * halfSum;
             if (pick < aX) {
@@ -2570,29 +2706,27 @@ struct PathRenderContext {
             break;
         }
         case scene::PrimitiveType::Mesh:
-            return glm::vec3{0.0f};
+            return false;
         }
         samplePos = glm::vec3{emObj.modelMatrix * glm::vec4{pLocal, 1.0f}};
         outwardWorldN = safeNormalize(emObj.normalMatrix * nLocal, glm::vec3{0.0f, 1.0f, 0.0f});
     }
 
-    const glm::vec3 toLight = samplePos - hit.position;
-    const float distSq = glm::dot(toLight, toLight);
-    if (!(distSq > kMinEmissiveDistSq) || !std::isfinite(distSq)) {
-        return glm::vec3{0.0f};
-    }
-    const float dist = std::sqrt(distSq);
-    const glm::vec3 wiWorld = toLight / dist;
+    out.emitter = &emitter;
+    out.obj = &emObj;
+    out.pos = samplePos;
+    out.outwardWorldN = outwardWorldN;
+    out.uv = sampleUv;
+    out.hasUv = hasSampleUv;
+    return true;
+}
 
-    if (glm::dot(wiWorld, hit.geometricNormal) <= 1e-6f) {
-        return glm::vec3{0.0f};
-    }
-    const glm::vec3 wiLocal{glm::dot(wiWorld, T), glm::dot(wiWorld, B), glm::dot(wiWorld, N)};
-    if (wiLocal.z <= 1e-6f) {
-        return glm::vec3{0.0f};
-    }
-
-    // Evaluate surface emission (including emissive texture modulation on textured meshes).
+/// Evaluates surface emission radiance and dielectric-emitter flag at a sampled emissive point.
+[[nodiscard]] bool
+evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& config,
+                           const CompiledObject& emObj, const glm::vec2& sampleUv, bool hasSampleUv,
+                           glm::vec3& outRadiance, bool& outIsDielectric) noexcept {
+    const scene::Material& emMat = emObj.material;
     const float safeStrength =
         (std::isfinite(emMat.emissiveStrength) && emMat.emissiveStrength >= 0.0f)
             ? emMat.emissiveStrength
@@ -2611,17 +2745,17 @@ struct PathRenderContext {
             const float cutoff =
                 std::isfinite(emMat.alphaCutoff) ? std::clamp(emMat.alphaCutoff, 0.0f, 1.0f) : 0.5f;
             if (emAlpha < cutoff) {
-                return glm::vec3{0.0f};
+                return false;
             }
         } else if (emMat.alphaMode == scene::AlphaMode::Blend) {
             if (emAlpha <= 1e-6f) {
-                return glm::vec3{0.0f};
+                return false;
             }
             lightRadiance *= emAlpha;
         }
     }
     if (std::max({lightRadiance.r, lightRadiance.g, lightRadiance.b}) <= 1e-9f) {
-        return glm::vec3{0.0f};
+        return false;
     }
 
     // Match front-face / double-sided emission condition strictly with `!isInternalExit` on hits.
@@ -2641,9 +2775,55 @@ struct PathRenderContext {
             ? (std::isfinite(emMat.transmission) ? std::clamp(emMat.transmission, 0.0f, 1.0f)
                                                  : 0.0f)
             : 0.0f;
-    const bool lightIsDielectric = ((1.0f - lightMetallic) * lightEffTrans) > 1e-4f;
+    outRadiance = lightRadiance;
+    outIsDielectric = ((1.0f - lightMetallic) * lightEffTrans) > 1e-4f;
+    return true;
+}
 
-    const float cosLightRaw = glm::dot(outwardWorldN, -wiWorld);
+/// Evaluates Next-Event Estimation (power-weighted CDF + Veach Power-Heuristic MIS) for all
+/// visible emissive scene geometry (mesh triangles and analytic primitives).
+[[nodiscard]] glm::vec3 evalEmissiveGeometryNee(const PathRenderContext& ctx, const SceneHit& hit,
+                                                const BsdfState& bsdf, const glm::vec3& T,
+                                                const glm::vec3& B, const glm::vec3& N,
+                                                const glm::vec3& woLocal, float rayBias,
+                                                bool isTerminalBounce, Pcg32Rng& rng,
+                                                uint64_t& rayCount) noexcept {
+    constexpr float kMinEmissiveCosLight = 1e-4f;
+    constexpr float kMinEmissiveDistSq = 1e-8f;
+    const SceneSnapshot& snapshot = *ctx.snapshot;
+    const RenderConfig& config = *ctx.config;
+
+    EmissivePointSample sample{};
+    if (!sampleEmissiveEmitterPoint(snapshot, rng, sample)) {
+        return glm::vec3{0.0f};
+    }
+    const EmissiveEmitter& emitter = *sample.emitter;
+    const CompiledObject& emObj = *sample.obj;
+
+    const glm::vec3 toLight = sample.pos - hit.position;
+    const float distSq = glm::dot(toLight, toLight);
+    if (!(distSq > kMinEmissiveDistSq) || !std::isfinite(distSq)) {
+        return glm::vec3{0.0f};
+    }
+    const float dist = std::sqrt(distSq);
+    const glm::vec3 wiWorld = toLight / dist;
+
+    if (glm::dot(wiWorld, hit.geometricNormal) <= 1e-6f) {
+        return glm::vec3{0.0f};
+    }
+    const glm::vec3 wiLocal{glm::dot(wiWorld, T), glm::dot(wiWorld, B), glm::dot(wiWorld, N)};
+    if (wiLocal.z <= 1e-6f) {
+        return glm::vec3{0.0f};
+    }
+
+    glm::vec3 lightRadiance{0.0f};
+    bool lightIsDielectric = false;
+    if (!evalEmissiveSampleRadiance(snapshot, config, emObj, sample.uv, sample.hasUv, lightRadiance,
+                                    lightIsDielectric)) {
+        return glm::vec3{0.0f};
+    }
+
+    const float cosLightRaw = glm::dot(sample.outwardWorldN, -wiWorld);
     if (lightIsDielectric && cosLightRaw <= kMinEmissiveCosLight) {
         return glm::vec3{0.0f};
     }
@@ -2652,7 +2832,7 @@ struct PathRenderContext {
         return glm::vec3{0.0f};
     }
 
-    const float pA = evalEmissiveAreaPdf(emObj, emitter, outwardWorldN);
+    const float pA = evalEmissiveAreaPdf(emObj, emitter, sample.outwardWorldN);
     if (!(pA > 0.0f)) {
         return glm::vec3{0.0f};
     }
@@ -2670,12 +2850,13 @@ struct PathRenderContext {
     // on both curved analytic primitives and triangle meshes without per-object exclusion flags.
     float shadowTrans = 1.0f;
     if (config.enableShadows) {
-        const glm::vec3 facingLightN = (cosLightRaw >= 0.0f) ? outwardWorldN : -outwardWorldN;
-        const float sampleMaxCoord = maxAbsComponent(samplePos);
+        const glm::vec3 facingLightN =
+            (cosLightRaw >= 0.0f) ? sample.outwardWorldN : -sample.outwardWorldN;
+        const float sampleMaxCoord = maxAbsComponent(sample.pos);
         const float sampleBias =
             kBaseRayBias * (std::isfinite(sampleMaxCoord) ? std::max(1.0f, sampleMaxCoord) : 1.0f);
         const glm::vec3 shadowOrigin = hit.position + hit.geometricNormal * rayBias;
-        const glm::vec3 shadowTarget = samplePos + facingLightN * sampleBias;
+        const glm::vec3 shadowTarget = sample.pos + facingLightN * sampleBias;
         const glm::vec3 shadowDelta = shadowTarget - shadowOrigin;
         const float shadowDistSq = glm::dot(shadowDelta, shadowDelta);
         if (shadowDistSq > kBiasedRayTMin * kBiasedRayTMin && std::isfinite(shadowDistSq)) {
@@ -2690,6 +2871,14 @@ struct PathRenderContext {
                     return glm::vec3{0.0f};
                 }
             }
+        }
+    }
+
+    if (ctx.volumetricActive) {
+        const core::Ray volRay{hit.position + hit.geometricNormal * rayBias, wiWorld};
+        shadowTrans *= evalVolumeTransmittance(config, volRay, dist, rng);
+        if (shadowTrans <= 0.0f) {
+            return glm::vec3{0.0f};
         }
     }
 
@@ -2758,13 +2947,17 @@ struct PathRenderContext {
                 const glm::vec3 f = evalBsdf(bsdf, woLocal, wiLocal);
                 if (std::max({f.r, f.g, f.b}) > 1e-8f) {
                     float shadowTrans = 1.0f;
+                    const core::Ray shadowRay{hit.position + hit.geometricNormal * rayBias,
+                                              wiWorld};
                     if (config.enableShadows) {
-                        const core::Ray shadowRay{hit.position + hit.geometricNormal * rayBias,
-                                                  wiWorld};
                         shadowTrans = traceShadowTransmittance(
                             snapshot, areaLights, shadowRay, kBiasedRayTMin,
                             std::numeric_limits<float>::infinity(), config.useBvh,
                             kInvalidLightIndex, rayCount);
+                    }
+                    if (shadowTrans > 0.0f && ctx.volumetricActive) {
+                        shadowTrans *=
+                            evalVolumeTransmittance(config, shadowRay, kMaxVolumeDist, rng);
                     }
                     if (shadowTrans > 0.0f) {
                         const glm::vec3 envRad =
@@ -2778,6 +2971,323 @@ struct PathRenderContext {
                         if (isFiniteVec3(envContrib)) {
                             direct += glm::max(envContrib, glm::vec3{0.0f});
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    return direct;
+}
+
+/// Evaluates Volumetric Next-Event Estimation with Henyey-Greenstein phase + Veach MIS for one
+/// explicit `CompiledLight` at volume scatter vertex `scatterPos`.
+[[nodiscard]] glm::vec3 evalVolumeDirectLightSample(const PathRenderContext& ctx,
+                                                    const glm::vec3& scatterPos,
+                                                    const glm::vec3& inDir, size_t lightIndex,
+                                                    float pSelect, bool isVolTerminal,
+                                                    Pcg32Rng& rng, uint64_t& rayCount) noexcept {
+    const SceneSnapshot& snapshot = *ctx.snapshot;
+    const RenderConfig& config = *ctx.config;
+    const CompiledLight& light = snapshot.compiledLights[lightIndex];
+
+    const glm::vec3 lightRadiance = sanitizeNonNegVec3(light.radiance);
+    if (std::max({lightRadiance.r, lightRadiance.g, lightRadiance.b}) <= 1e-9f) {
+        return glm::vec3{0.0f};
+    }
+
+    glm::vec3 wiWorld{0.0f};
+    float shadowMaxT = std::numeric_limits<float>::infinity();
+    float volDist = kMaxVolumeDist;
+    float geomWeight = 1.0f;
+    float areaLightSolidAnglePdf = 0.0f;
+    bool isAreaLight = false;
+
+    if (light.type == scene::LightType::Point) {
+        glm::vec3 targetPos = light.position;
+        if (light.radius > 1e-5f && std::isfinite(light.radius)) {
+            const glm::vec3 toCenter = light.position - scatterPos;
+            const float centerDistSq = glm::dot(toCenter, toCenter);
+            if (std::isfinite(centerDistSq) && centerDistSq > light.radius * light.radius) {
+                const glm::vec3 diskN = -toCenter / std::sqrt(centerDistSq);
+                const glm::vec3 dT = makeFallbackTangent(diskN);
+                const glm::vec3 dB = glm::cross(diskN, dT);
+                const glm::vec2 disk =
+                    sampleConcentricDisk(glm::vec2{rng.nextFloat(), rng.nextFloat()}) *
+                    light.radius;
+                targetPos = light.position + dT * disk.x + dB * disk.y;
+            }
+        }
+        const glm::vec3 toLight = targetPos - scatterPos;
+        const float distSq = glm::dot(toLight, toLight);
+        if (distSq < 1e-10f || !std::isfinite(distSq)) {
+            return glm::vec3{0.0f};
+        }
+        const float dist = std::sqrt(distSq);
+        wiWorld = toLight / dist;
+        const float targetMaxCoord = maxAbsComponent(targetPos);
+        const float endBias =
+            kBaseRayBias * (std::isfinite(targetMaxCoord) ? std::max(1.0f, targetMaxCoord) : 1.0f);
+        shadowMaxT = std::max(dist - endBias, 0.0f);
+        volDist = dist;
+        const float atten = 1.0f / std::max(distSq, 1e-4f);
+        geomWeight = atten / pSelect;
+    } else if (light.type == scene::LightType::Directional) {
+        const glm::vec3 baseDir = safeNormalize(light.dirToLight, glm::vec3{0.0f, 1.0f, 0.0f});
+        wiWorld = baseDir;
+        if (light.angularRadiusRad > 1e-5f && std::isfinite(light.angularRadiusRad)) {
+            const float clampedHalfAngle =
+                std::clamp(light.angularRadiusRad, 0.0f, 0.49f * core::kPi);
+            const float cosMax = std::cos(clampedHalfAngle);
+            const float cosAlpha = 1.0f - rng.nextFloat() * (1.0f - cosMax);
+            const float sinAlpha = std::sqrt(std::max(0.0f, 1.0f - cosAlpha * cosAlpha));
+            const float phi = core::kTwoPi * rng.nextFloat();
+            const glm::vec3 uAxis = makeFallbackTangent(baseDir);
+            const glm::vec3 vAxis = glm::cross(baseDir, uAxis);
+            wiWorld = safeNormalize(uAxis * (sinAlpha * std::cos(phi)) +
+                                        vAxis * (sinAlpha * std::sin(phi)) + baseDir * cosAlpha,
+                                    baseDir);
+        }
+        geomWeight = 1.0f / pSelect;
+    } else {
+        // Rectangular Area softbox light
+        const float u = rng.nextFloat() - 0.5f;
+        const float v = rng.nextFloat() - 0.5f;
+        const glm::vec3 samplePos =
+            light.position + light.axisU * (u * light.width) + light.axisV * (v * light.height);
+        const glm::vec3 toLight = samplePos - scatterPos;
+        const float distSq = glm::dot(toLight, toLight);
+        if (distSq < 1e-10f || !std::isfinite(distSq)) {
+            return glm::vec3{0.0f};
+        }
+        const float dist = std::sqrt(distSq);
+        wiWorld = toLight / dist;
+
+        const float cosLightRaw = glm::dot(light.emitNormal, -wiWorld);
+        if (!light.doubleSided && cosLightRaw <= 1e-6f) {
+            return glm::vec3{0.0f};
+        }
+        const float cosLight = light.doubleSided ? std::abs(cosLightRaw) : cosLightRaw;
+        if (cosLight <= 1e-6f) {
+            return glm::vec3{0.0f};
+        }
+
+        const float safeArea = std::max(light.area, light.width * light.height);
+        if (safeArea <= 1e-8f || !std::isfinite(safeArea)) {
+            return glm::vec3{0.0f};
+        }
+
+        const float sampleMaxCoord = maxAbsComponent(samplePos);
+        const float endBias =
+            kBaseRayBias * (std::isfinite(sampleMaxCoord) ? std::max(1.0f, sampleMaxCoord) : 1.0f);
+        shadowMaxT = std::max(dist - 2.0f * endBias, 0.0f);
+        volDist = dist;
+        areaLightSolidAnglePdf = (distSq / (safeArea * cosLight)) * pSelect;
+        if (areaLightSolidAnglePdf <= 1e-12f || !std::isfinite(areaLightSolidAnglePdf)) {
+            return glm::vec3{0.0f};
+        }
+        geomWeight = 1.0f / areaLightSolidAnglePdf;
+        isAreaLight = true;
+    }
+
+    const float phase = evalHenyeyGreenstein(glm::dot(inDir, wiWorld), ctx.volumeAnisotropy);
+    if (phase <= 1e-9f || !std::isfinite(phase)) {
+        return glm::vec3{0.0f};
+    }
+
+    const core::Ray shadowRay{scatterPos, wiWorld};
+    float shadowTrans = 1.0f;
+    if (config.enableShadows && shadowMaxT > kBiasedRayTMin) {
+        const size_t excludeIdx = isAreaLight ? lightIndex : kInvalidLightIndex;
+        shadowTrans =
+            traceShadowTransmittance(snapshot, *ctx.areaLightIndices, shadowRay, kBiasedRayTMin,
+                                     shadowMaxT, config.useBvh, excludeIdx, rayCount);
+        if (shadowTrans <= 0.0f) {
+            return glm::vec3{0.0f};
+        }
+    }
+
+    if (light.type != scene::LightType::Directional || config.ptVolumeHeightFalloff > 1e-5f) {
+        shadowTrans *= evalVolumeTransmittance(config, shadowRay, volDist, rng);
+        if (shadowTrans <= 0.0f) {
+            return glm::vec3{0.0f};
+        }
+    }
+
+    float misW = 1.0f;
+    if (isAreaLight && !isVolTerminal && config.enableShadows) {
+        misW = misPowerHeuristic(areaLightSolidAnglePdf, phase);
+    }
+
+    const glm::vec3 contrib = lightRadiance * (phase * geomWeight * misW * shadowTrans);
+    return isFiniteVec3(contrib) ? glm::max(contrib, glm::vec3{0.0f}) : glm::vec3{0.0f};
+}
+
+/// Evaluates Volumetric Next-Event Estimation with Henyey-Greenstein phase + Veach MIS for
+/// emissive scene geometry at volume scatter vertex `scatterPos`.
+[[nodiscard]] glm::vec3 evalVolumeEmissiveGeometryNee(const PathRenderContext& ctx,
+                                                      const glm::vec3& scatterPos,
+                                                      const glm::vec3& inDir, bool isVolTerminal,
+                                                      Pcg32Rng& rng, uint64_t& rayCount) noexcept {
+    constexpr float kMinEmissiveCosLight = 1e-4f;
+    constexpr float kMinEmissiveDistSq = 1e-8f;
+    const SceneSnapshot& snapshot = *ctx.snapshot;
+    const RenderConfig& config = *ctx.config;
+
+    EmissivePointSample sample{};
+    if (!sampleEmissiveEmitterPoint(snapshot, rng, sample)) {
+        return glm::vec3{0.0f};
+    }
+    const EmissiveEmitter& emitter = *sample.emitter;
+    const CompiledObject& emObj = *sample.obj;
+
+    const glm::vec3 toLight = sample.pos - scatterPos;
+    const float distSq = glm::dot(toLight, toLight);
+    if (!(distSq > kMinEmissiveDistSq) || !std::isfinite(distSq)) {
+        return glm::vec3{0.0f};
+    }
+    const float dist = std::sqrt(distSq);
+    const glm::vec3 wiWorld = toLight / dist;
+
+    glm::vec3 lightRadiance{0.0f};
+    bool lightIsDielectric = false;
+    if (!evalEmissiveSampleRadiance(snapshot, config, emObj, sample.uv, sample.hasUv, lightRadiance,
+                                    lightIsDielectric)) {
+        return glm::vec3{0.0f};
+    }
+
+    const float cosLightRaw = glm::dot(sample.outwardWorldN, -wiWorld);
+    if (lightIsDielectric && cosLightRaw <= kMinEmissiveCosLight) {
+        return glm::vec3{0.0f};
+    }
+    const float cosLight = lightIsDielectric ? cosLightRaw : std::abs(cosLightRaw);
+    if (cosLight <= kMinEmissiveCosLight) {
+        return glm::vec3{0.0f};
+    }
+
+    const float pA = evalEmissiveAreaPdf(emObj, emitter, sample.outwardWorldN);
+    if (!(pA > 0.0f)) {
+        return glm::vec3{0.0f};
+    }
+    const float pNee = (emitter.pmf * pA * distSq) / cosLight;
+    if (!(pNee > 1e-12f) || !std::isfinite(pNee)) {
+        return glm::vec3{0.0f};
+    }
+
+    const float phase = evalHenyeyGreenstein(glm::dot(inDir, wiWorld), ctx.volumeAnisotropy);
+    if (phase <= 1e-9f || !std::isfinite(phase)) {
+        return glm::vec3{0.0f};
+    }
+
+    float shadowTrans = 1.0f;
+    if (config.enableShadows) {
+        const glm::vec3 facingLightN =
+            (cosLightRaw >= 0.0f) ? sample.outwardWorldN : -sample.outwardWorldN;
+        const float sampleMaxCoord = maxAbsComponent(sample.pos);
+        const float sampleBias =
+            kBaseRayBias * (std::isfinite(sampleMaxCoord) ? std::max(1.0f, sampleMaxCoord) : 1.0f);
+        const glm::vec3 shadowTarget = sample.pos + facingLightN * sampleBias;
+        const glm::vec3 shadowDelta = shadowTarget - scatterPos;
+        const float shadowDistSq = glm::dot(shadowDelta, shadowDelta);
+        if (glm::dot(shadowDelta, wiWorld) > 0.0f &&
+            shadowDistSq > kBiasedRayTMin * kBiasedRayTMin && std::isfinite(shadowDistSq)) {
+            const float shadowDist = std::sqrt(shadowDistSq);
+            const core::Ray shadowRay{scatterPos, shadowDelta / shadowDist};
+            const float shadowMaxT = shadowDist * (1.0f - 1e-5f);
+            if (shadowMaxT > kBiasedRayTMin) {
+                shadowTrans = traceShadowTransmittance(snapshot, *ctx.areaLightIndices, shadowRay,
+                                                       kBiasedRayTMin, shadowMaxT, config.useBvh,
+                                                       kInvalidLightIndex, rayCount);
+                if (shadowTrans <= 0.0f) {
+                    return glm::vec3{0.0f};
+                }
+            }
+        }
+    }
+
+    const core::Ray volRay{scatterPos, wiWorld};
+    shadowTrans *= evalVolumeTransmittance(config, volRay, dist, rng);
+    if (shadowTrans <= 0.0f) {
+        return glm::vec3{0.0f};
+    }
+
+    float misW = 1.0f;
+    if (!isVolTerminal && config.enableShadows) {
+        misW = misPowerHeuristic(pNee, phase);
+    }
+
+    const glm::vec3 contrib = lightRadiance * ((phase / pNee) * misW * shadowTrans);
+    return isFiniteVec3(contrib) ? glm::max(contrib, glm::vec3{0.0f}) : glm::vec3{0.0f};
+}
+
+/// Evaluates full Volumetric Next-Event Estimation (explicit lights, emissive geometry, and
+/// importance-sampled HDRI environment) with Henyey-Greenstein phase + Veach MIS at `scatterPos`.
+[[nodiscard]] glm::vec3 evalVolumeNextEventEstimation(const PathRenderContext& ctx,
+                                                      const glm::vec3& scatterPos,
+                                                      const glm::vec3& inDir, bool isVolTerminal,
+                                                      Pcg32Rng& rng, uint64_t& rayCount) noexcept {
+    const SceneSnapshot& snapshot = *ctx.snapshot;
+    const RenderConfig& config = *ctx.config;
+    const auto& areaLights = *ctx.areaLightIndices;
+    glm::vec3 direct{0.0f};
+
+    if (ctx.neeLightsActive) {
+        const size_t lightCount = snapshot.compiledLights.size();
+        if (lightCount <= kDirectLightLoopCutoff) {
+            for (size_t i = 0; i < lightCount; ++i) {
+                const glm::vec3 c = evalVolumeDirectLightSample(ctx, scatterPos, inDir, i, 1.0f,
+                                                                isVolTerminal, rng, rayCount);
+                if (isFiniteVec3(c)) {
+                    direct += glm::max(c, glm::vec3{0.0f});
+                }
+            }
+        } else {
+            const size_t picked =
+                std::min(static_cast<size_t>(rng.nextFloat() * static_cast<float>(lightCount)),
+                         lightCount - 1u);
+            const glm::vec3 c = evalVolumeDirectLightSample(
+                ctx, scatterPos, inDir, picked, ctx.lightSelectPdf, isVolTerminal, rng, rayCount);
+            if (isFiniteVec3(c)) {
+                direct += glm::max(c, glm::vec3{0.0f});
+            }
+        }
+    }
+
+    if (ctx.neeEmissiveActive) {
+        const glm::vec3 c =
+            evalVolumeEmissiveGeometryNee(ctx, scatterPos, inDir, isVolTerminal, rng, rayCount);
+        if (isFiniteVec3(c)) {
+            direct += glm::max(c, glm::vec3{0.0f});
+        }
+    }
+
+    if (ctx.neeHdriActive) {
+        const glm::vec2 uEnv = rng.next2D();
+        float envPdf = 0.0f;
+        const glm::vec3 wiWorld = sampleHdriImportance(snapshot, config, uEnv.x, uEnv.y, envPdf);
+        if (envPdf > 1e-8f) {
+            const float phase =
+                evalHenyeyGreenstein(glm::dot(inDir, wiWorld), ctx.volumeAnisotropy);
+            if (phase > 1e-9f && std::isfinite(phase)) {
+                const core::Ray shadowRay{scatterPos, wiWorld};
+                float shadowTrans = 1.0f;
+                if (config.enableShadows) {
+                    shadowTrans =
+                        traceShadowTransmittance(snapshot, areaLights, shadowRay, kBiasedRayTMin,
+                                                 std::numeric_limits<float>::infinity(),
+                                                 config.useBvh, kInvalidLightIndex, rayCount);
+                }
+                if (shadowTrans > 0.0f) {
+                    shadowTrans *= evalVolumeTransmittance(config, shadowRay, kMaxVolumeDist, rng);
+                }
+                if (shadowTrans > 0.0f) {
+                    const glm::vec3 envRad = sampleEnvironmentRadiance(snapshot, config, wiWorld);
+                    const float wMis = (isVolTerminal || !config.enableShadows)
+                                           ? 1.0f
+                                           : misPowerHeuristic(envPdf, phase);
+                    const glm::vec3 envContrib = envRad * ((phase / envPdf) * wMis * shadowTrans);
+                    if (isFiniteVec3(envContrib)) {
+                        direct += glm::max(envContrib, glm::vec3{0.0f});
                     }
                 }
             }
@@ -2817,6 +3327,7 @@ struct PathRenderContext {
     std::array<DielectricMedium, kMaxMediumStack> mediumStack{};
     int mediumDepth = 0;
     float heroLambdaNm = 0.0f;
+    uint32_t volumeBounces = 0u;
 
     auto applySigmaAAbsorption = [&](const glm::vec3& sigmaA, float travelT) noexcept {
         if (std::max({sigmaA.r, sigmaA.g, sigmaA.b}) > 0.0f && std::isfinite(travelT) &&
@@ -2838,6 +3349,7 @@ struct PathRenderContext {
     };
 
     for (uint32_t bounce = 0u; bounce <= ctx.maxBounces; ++bounce) {
+        const glm::vec3 bounceStartOrigin = ray.origin;
         SceneHit hit{};
         AreaLightHit lightHit{};
         float accumT = 0.0f;
@@ -2981,6 +3493,93 @@ struct PathRenderContext {
 
         if (pathTerminated) {
             break;
+        }
+
+        // Unbiased Participating Media: Woodcock Delta Tracking + Multi-Scattering Volumetric NEE
+        // (Issue #79). Active only while traveling through the world medium outside glass.
+        if (ctx.volumetricActive && mediumDepth == 0) {
+            const float segT = hitAreaLight ? (accumT + lightHit.t)
+                                            : (hit.hit ? (accumT + hit.t) : kMaxVolumeDist);
+            const float maxTrackT = std::min(std::max(segT, 0.0f), kMaxVolumeDist);
+            const float sigmaMaj = config.fogDensity;
+
+            bool scattered = false;
+            float tScatter = 0.0f;
+            if (maxTrackT > kBiasedRayTMin) {
+                if (ctx.volumeHomogeneous) {
+                    const float tSample =
+                        -std::log(std::max(1.0f - rng.nextFloat(), 1e-7f)) / sigmaMaj;
+                    if (std::isfinite(tSample) && tSample < maxTrackT) {
+                        scattered = true;
+                        tScatter = tSample;
+                    }
+                } else {
+                    const float invMaj = 1.0f / sigmaMaj;
+                    float t = 0.0f;
+                    for (uint32_t step = 0u; step < kMaxDeltaTrackingSteps; ++step) {
+                        t += -std::log(std::max(1.0f - rng.nextFloat(), 1e-7f)) * invMaj;
+                        if (!std::isfinite(t) || t >= maxTrackT) {
+                            break;
+                        }
+                        if (rng.nextFloat() * sigmaMaj <
+                            evalVolumeSigmaT(config, bounceStartOrigin + ray.dir * t)) {
+                            scattered = true;
+                            tScatter = t;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (scattered) {
+                const glm::vec3 scatterPos = bounceStartOrigin + ray.dir * tScatter;
+                if (!aovCaptured) {
+                    outPrimaryAov->albedo = sanitizeClamp01(ctx.volumeScatterAlbedo);
+                    outPrimaryAov->normal = -ray.dir;
+                    aovCaptured = true;
+                }
+
+                throughput *= ctx.volumeScatterAlbedo;
+                if (!isFiniteVec3(throughput) ||
+                    std::max({throughput.r, throughput.g, throughput.b}) <= 1e-9f) {
+                    break;
+                }
+
+                const bool isVolTerminal =
+                    (bounce >= ctx.maxBounces) || (volumeBounces + 1u >= ctx.maxVolumeBounces);
+
+                if (config.enableNextEventEstimation) {
+                    const glm::vec3 volDirect = evalVolumeNextEventEstimation(
+                        ctx, scatterPos, ray.dir, isVolTerminal, rng, rayCount);
+                    addRadiance(throughput * volDirect, bounce);
+                }
+
+                if (isVolTerminal) {
+                    break;
+                }
+
+                const glm::vec3 nextDir = sampleHenyeyGreenstein(ray.dir, ctx.volumeAnisotropy,
+                                                                 rng.nextFloat(), rng.nextFloat());
+                prevBsdfPdf =
+                    evalHenyeyGreenstein(glm::dot(ray.dir, nextDir), ctx.volumeAnisotropy);
+                prevWasDelta = false;
+                ray = core::Ray{scatterPos, nextDir};
+                ++volumeBounces;
+
+                if (bounce >= ctx.rrDepth) {
+                    const float maxComp = std::max({throughput.r, throughput.g, throughput.b});
+                    if (maxComp <= 1e-6f) {
+                        break;
+                    }
+                    const float pSurvive = std::clamp(maxComp, 0.05f, 0.95f);
+                    if (rng.nextFloat() >= pSurvive) {
+                        break;
+                    }
+                    throughput /= pSurvive;
+                }
+
+                continue;
+            }
         }
 
         if (hitAreaLight) {
@@ -3646,7 +4245,8 @@ struct PathRenderContext {
 
     const float safeFogDensity =
         (std::isfinite(config.fogDensity) && config.fogDensity > 0.0f) ? config.fogDensity : 0.0f;
-    if (hitPrimaryFog && config.enableFog && safeFogDensity > 0.0f) {
+    if (hitPrimaryFog && config.enableFog && !config.ptEnableVolumetricFog &&
+        safeFogDensity > 0.0f) {
         float fogDist = std::isfinite(primaryHitT) ? std::max(0.0f, primaryHitT) : 0.0f;
         if (snapshot.camera.projection == scene::ProjectionType::Orthographic) {
             const float safeOrthoNear =
@@ -3917,6 +4517,17 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                     !skyLut.fogOverridesSky && snap->environmentTexIndex >= 0 &&
                     static_cast<size_t>(snap->environmentTexIndex) < snap->textures.size() &&
                     snap->hdriImportance.valid();
+
+                ctx.volumetricActive = cfg.enableFog && cfg.ptEnableVolumetricFog &&
+                                       std::isfinite(cfg.fogDensity) && cfg.fogDensity > 1e-6f;
+                ctx.volumeHomogeneous = isVolumeHomogeneous(cfg);
+                ctx.volumeScatterAlbedo = glm::clamp(
+                    sanitizeNonNegVec3(cfg.ptVolumeScatterAlbedo, glm::vec3{0.85f, 0.88f, 0.92f}),
+                    glm::vec3{0.0f}, glm::vec3{1.0f});
+                ctx.volumeAnisotropy = std::isfinite(cfg.ptVolumeAnisotropy)
+                                           ? std::clamp(cfg.ptVolumeAnisotropy, -0.99f, 0.99f)
+                                           : 0.0f;
+                ctx.maxVolumeBounces = std::clamp(cfg.ptMaxVolumeBounces, 1u, kHardMaxBounces);
 
                 ctx.invWidth = 1.0f / static_cast<float>(cfg.width);
                 ctx.invHeight = 1.0f / static_cast<float>(cfg.height);
