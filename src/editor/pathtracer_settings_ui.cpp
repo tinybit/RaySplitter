@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <glm/gtc/type_ptr.hpp>
 #include <imgui.h>
 #include <utility>
 
@@ -337,6 +338,250 @@ void trackLazy(RenderSettingsUiContext& ctx, bool editedThisFrame, const char* l
     return mutated;
 }
 
+[[nodiscard]] glm::vec3 sanitizeVolumeScatterAlbedo(const glm::vec3& color,
+                                                    const glm::vec3& fallback) noexcept {
+    return glm::vec3{
+        sanitizeRenderSettingFloat(color.r, 0.0f, 0.99f, fallback.r),
+        sanitizeRenderSettingFloat(color.g, 0.0f, 0.99f, fallback.g),
+        sanitizeRenderSettingFloat(color.b, 0.0f, 0.99f, fallback.b),
+    };
+}
+
+[[nodiscard]] bool drawVolumetricSection(RenderSettingsUiContext& ctx,
+                                         scene::PathTracerSettings& pt, float uiScale,
+                                         float ptLabelW) {
+    bool mutated = false;
+    if (!ImGui::CollapsingHeader("Volumetric Scattering (Delta/Ratio Tracking)")) {
+        return false;
+    }
+
+    ImGui::BeginDisabled(ctx.isRendering);
+    const bool fogEnabled = ctx.scene.renderSettings().enableFog;
+    const float indentPx = std::round(14.0f * uiScale);
+
+    ImGui::BeginDisabled(!fogEnabled);
+    {
+        bool volFog = pt.enableVolumetricFog;
+        if (ImGui::Checkbox("Enable Volumetric Path Tracing", &volFog)) {
+            flushUndo(ctx);
+            ctx.undoStack.pushUndoState(ctx.scene, volFog ? "Enable Volumetric Path Tracing"
+                                                          : "Disable Volumetric Path Tracing");
+            pt.enableVolumetricFog = volFog;
+            mutated = true;
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled |
+                                 ImGuiHoveredFlags_DelayShort)) {
+            ImGui::SetTooltip(
+                "Unbiased delta/ratio tracking through participating media (uses Atmosphere Fog "
+                "Density as majorant extinction).");
+        }
+    }
+    ImGui::EndDisabled();
+
+    if (!fogEnabled) {
+        ImGui::Indent(indentPx);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped(
+            "Enable Distance Fog in Atmosphere below to activate volumetric path tracing "
+            "(uses Atmosphere Fog Density as majorant extinction).");
+        ImGui::PopStyleColor();
+        ImGui::Unindent(indentPx);
+    } else if (pt.enableVolumetricFog) {
+        if (ctx.scene.renderSettings().fogDensity <= 0.0f) {
+            ImGui::Indent(indentPx);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped(
+                "Atmosphere Fog Density is 0 — raise Fog Density below to set majorant "
+                "extinction.");
+            ImGui::PopStyleColor();
+            ImGui::Unindent(indentPx);
+        }
+
+        if (beginRenderSettingsTable("##PathTracerVolumetricProps", ptLabelW)) {
+            renderSettingsPropertyRow(
+                "Scatter Albedo",
+                "Single-scattering albedo per RGB channel [0, 0.99] (higher = brighter multiple "
+                "scattering; values below 1 absorb energy)");
+            {
+                const glm::vec3 prevAlbedo = pt.volumeScatterAlbedo;
+                glm::vec3 albedo = sanitizeVolumeScatterAlbedo(pt.volumeScatterAlbedo,
+                                                               glm::vec3{0.85f, 0.88f, 0.92f});
+                const bool edited =
+                    ImGui::ColorEdit3("##PtVolumeScatterAlbedo", glm::value_ptr(albedo));
+                bool changed = false;
+                if (edited) {
+                    const glm::vec3 sanitized = sanitizeVolumeScatterAlbedo(albedo, prevAlbedo);
+                    if (sanitized != pt.volumeScatterAlbedo) {
+                        pt.volumeScatterAlbedo = sanitized;
+                        changed = true;
+                        mutated = true;
+                    }
+                }
+                trackLazy(ctx, changed, "Edit Volume Scatter Albedo",
+                          [prevAlbedo](scene::Scene& snap) {
+                              snap.renderSettings().pathTracer.volumeScatterAlbedo = prevAlbedo;
+                          });
+            }
+
+            renderSettingsPropertyRow(
+                "Anisotropy (g)",
+                "Henyey-Greenstein phase asymmetry (-0.9 back-scatter, 0 isotropic, +0.9 "
+                "forward-scatter)");
+            {
+                const float prevAniso = pt.volumeAnisotropy;
+                float aniso = sanitizeRenderSettingFloat(pt.volumeAnisotropy, -0.9f, 0.9f, 0.55f);
+                const bool edited = ImGui::SliderFloat("##PtVolumeAnisotropy", &aniso, -0.9f, 0.9f,
+                                                       "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
+                if (edited) {
+                    const float sanitized =
+                        sanitizeRenderSettingFloat(aniso, -0.9f, 0.9f, prevAniso);
+                    if (sanitized != pt.volumeAnisotropy) {
+                        pt.volumeAnisotropy = sanitized;
+                        changed = true;
+                        mutated = true;
+                    }
+                }
+                trackLazy(ctx, changed, "Edit Volume Anisotropy", [prevAniso](scene::Scene& snap) {
+                    snap.renderSettings().pathTracer.volumeAnisotropy = prevAniso;
+                });
+            }
+
+            renderSettingsPropertyRow(
+                "Height Falloff",
+                "Exponential vertical density decay rate in m^-1 (0 = homogeneous medium)");
+            {
+                const float prevFalloff = pt.volumeHeightFalloff;
+                float falloff =
+                    sanitizeRenderSettingFloat(pt.volumeHeightFalloff, 0.0f, 5.0f, 0.0f);
+                const bool edited =
+                    ImGui::DragFloat("##PtVolumeHeightFalloff", &falloff, 0.02f, 0.0f, 5.0f,
+                                     "%.2f /m", ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
+                if (edited) {
+                    const float sanitized =
+                        sanitizeRenderSettingFloat(falloff, 0.0f, 5.0f, prevFalloff);
+                    if (sanitized != pt.volumeHeightFalloff) {
+                        pt.volumeHeightFalloff = sanitized;
+                        changed = true;
+                        mutated = true;
+                    }
+                }
+                trackLazy(ctx, changed, "Edit Volume Height Falloff",
+                          [prevFalloff](scene::Scene& snap) {
+                              snap.renderSettings().pathTracer.volumeHeightFalloff = prevFalloff;
+                          });
+            }
+
+            renderSettingsPropertyRow(
+                "Base Height", "Reference world Y height in meters where fog reaches full density");
+            {
+                const float prevBaseHeight = pt.volumeBaseHeight;
+                float baseHeight =
+                    sanitizeRenderSettingFloat(pt.volumeBaseHeight, -1000.0f, 1000.0f, 0.0f);
+                const bool edited =
+                    ImGui::DragFloat("##PtVolumeBaseHeight", &baseHeight, 0.1f, -100.0f, 100.0f,
+                                     "%.2f m", ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
+                if (edited) {
+                    const float sanitized =
+                        sanitizeRenderSettingFloat(baseHeight, -100.0f, 100.0f, prevBaseHeight);
+                    if (sanitized != pt.volumeBaseHeight) {
+                        pt.volumeBaseHeight = sanitized;
+                        changed = true;
+                        mutated = true;
+                    }
+                }
+                trackLazy(ctx, changed, "Edit Volume Base Height",
+                          [prevBaseHeight](scene::Scene& snap) {
+                              snap.renderSettings().pathTracer.volumeBaseHeight = prevBaseHeight;
+                          });
+            }
+
+            renderSettingsPropertyRow(
+                "Noise Strength",
+                "3D fBm heterogeneous density modulation strength (0 = smooth, 1 = wispy/cloudy)");
+            {
+                const float prevNoiseStrength = pt.volumeNoiseStrength;
+                float noiseStrength =
+                    sanitizeRenderSettingFloat(pt.volumeNoiseStrength, 0.0f, 1.0f, 0.0f);
+                const bool edited =
+                    ImGui::SliderFloat("##PtVolumeNoiseStrength", &noiseStrength, 0.0f, 1.0f,
+                                       "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
+                if (edited) {
+                    const float sanitized =
+                        sanitizeRenderSettingFloat(noiseStrength, 0.0f, 1.0f, prevNoiseStrength);
+                    if (sanitized != pt.volumeNoiseStrength) {
+                        pt.volumeNoiseStrength = sanitized;
+                        changed = true;
+                        mutated = true;
+                    }
+                }
+                trackLazy(ctx, changed, "Edit Volume Noise Strength",
+                          [prevNoiseStrength](scene::Scene& snap) {
+                              snap.renderSettings().pathTracer.volumeNoiseStrength =
+                                  prevNoiseStrength;
+                          });
+            }
+
+            renderSettingsPropertyRow("Noise Scale",
+                                      "Spatial frequency of 3D fBm density noise in m^-1");
+            {
+                const float prevNoiseScale = pt.volumeNoiseScale;
+                float noiseScale =
+                    sanitizeRenderSettingFloat(pt.volumeNoiseScale, 0.01f, 50.0f, 0.5f);
+                const bool edited =
+                    ImGui::DragFloat("##PtVolumeNoiseScale", &noiseScale, 0.05f, 0.05f, 20.0f,
+                                     "%.2f /m", ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
+                if (edited) {
+                    const float sanitized =
+                        sanitizeRenderSettingFloat(noiseScale, 0.05f, 20.0f, prevNoiseScale);
+                    if (sanitized != pt.volumeNoiseScale) {
+                        pt.volumeNoiseScale = sanitized;
+                        changed = true;
+                        mutated = true;
+                    }
+                }
+                trackLazy(ctx, changed, "Edit Volume Noise Scale",
+                          [prevNoiseScale](scene::Scene& snap) {
+                              snap.renderSettings().pathTracer.volumeNoiseScale = prevNoiseScale;
+                          });
+            }
+
+            renderSettingsPropertyRow(
+                "Max Volume Bounces",
+                "Maximum multiple-scattering volume bounce events per path (1-16)");
+            {
+                const uint32_t prevVolBounces = pt.maxVolumeBounces;
+                int volBounces = clampUintToInt(pt.maxVolumeBounces, 1, 16);
+                const bool edited = ImGui::SliderInt("##PtMaxVolumeBounces", &volBounces, 1, 16,
+                                                     "%d", ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
+                if (edited) {
+                    const uint32_t clamped = static_cast<uint32_t>(std::clamp(volBounces, 1, 16));
+                    if (clamped != pt.maxVolumeBounces) {
+                        pt.maxVolumeBounces = clamped;
+                        changed = true;
+                        mutated = true;
+                    }
+                }
+                trackLazy(ctx, changed, "Edit Max Volume Bounces",
+                          [prevVolBounces](scene::Scene& snap) {
+                              snap.renderSettings().pathTracer.maxVolumeBounces = prevVolBounces;
+                          });
+            }
+
+            ImGui::EndTable();
+        }
+    }
+
+    ImGui::EndDisabled();
+    ImGui::Spacing();
+    return mutated;
+}
+
 } // namespace
 
 bool drawPathTracerEngineSettingsUi(RenderSettingsUiContext& ctx) {
@@ -347,6 +592,7 @@ bool drawPathTracerEngineSettingsUi(RenderSettingsUiContext& ctx) {
     ImGui::PushID("PathTracerEngineSettings");
     bool mutated = false;
     mutated |= drawMonteCarloGiSection(ctx, pt, uiScale, ptLabelW);
+    mutated |= drawVolumetricSection(ctx, pt, uiScale, ptLabelW);
     mutated |= drawDenoiserSection(ctx, pt, ptLabelW);
     ImGui::PopID();
     return mutated;

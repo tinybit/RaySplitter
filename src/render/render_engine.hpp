@@ -92,6 +92,16 @@ struct RenderConfig {
     float denoiseStrength = 1.0f;
     uint32_t denoisePasses = 3u;
 
+    // Issue #79: Unbiased Volumetric Path Tracing (Delta / Ratio Tracking)
+    bool ptEnableVolumetricFog = false;
+    glm::vec3 ptVolumeScatterAlbedo{0.85f, 0.88f, 0.92f};
+    float ptVolumeAnisotropy = 0.55f;
+    float ptVolumeHeightFalloff = 0.0f;
+    float ptVolumeBaseHeight = 0.0f;
+    float ptVolumeNoiseStrength = 0.0f;
+    float ptVolumeNoiseScale = 0.5f;
+    uint32_t ptMaxVolumeBounces = 4u;
+
     [[nodiscard]] static RenderConfig fromSceneSettings(const scene::RenderSettings& s,
                                                         std::string_view engineId = {}) noexcept {
         auto safeClamp = [](float v, float lo, float hi, float fallback) noexcept -> float {
@@ -167,6 +177,16 @@ struct RenderConfig {
         cfg.enableDenoise = pt.enableDenoise;
         cfg.denoiseStrength = safeClamp(pt.denoiseStrength, 0.25f, 3.0f, 1.0f);
         cfg.denoisePasses = std::clamp(pt.denoisePasses, 1u, 5u);
+        cfg.ptEnableVolumetricFog = pt.enableVolumetricFog;
+        cfg.ptVolumeScatterAlbedo = glm::clamp(
+            safeColor(pt.volumeScatterAlbedo, glm::vec3{0.85f, 0.88f, 0.92f}), glm::vec3{0.0f},
+            glm::vec3{0.99f});
+        cfg.ptVolumeAnisotropy = safeClamp(pt.volumeAnisotropy, -0.9f, 0.9f, 0.55f);
+        cfg.ptVolumeHeightFalloff = safeClamp(pt.volumeHeightFalloff, 0.0f, 5.0f, 0.0f);
+        cfg.ptVolumeBaseHeight = safeClamp(pt.volumeBaseHeight, -1000.0f, 1000.0f, 0.0f);
+        cfg.ptVolumeNoiseStrength = safeClamp(pt.volumeNoiseStrength, 0.0f, 1.0f, 0.0f);
+        cfg.ptVolumeNoiseScale = safeClamp(pt.volumeNoiseScale, 0.01f, 50.0f, 0.5f);
+        cfg.ptMaxVolumeBounces = std::clamp(pt.maxVolumeBounces, 1u, 16u);
         return cfg;
     }
 };

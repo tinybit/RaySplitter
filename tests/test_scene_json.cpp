@@ -107,6 +107,14 @@ void requireSceneEquivalent(const rs::scene::Scene& actual, const rs::scene::Sce
     REQUIRE(apt.enableDenoise == ept.enableDenoise);
     REQUIRE(apt.denoiseStrength == Catch::Approx(ept.denoiseStrength).margin(kFloatMargin));
     REQUIRE(apt.denoisePasses == ept.denoisePasses);
+    REQUIRE(apt.enableVolumetricFog == ept.enableVolumetricFog);
+    requireVec3Near(apt.volumeScatterAlbedo, ept.volumeScatterAlbedo);
+    REQUIRE(apt.volumeAnisotropy == Catch::Approx(ept.volumeAnisotropy).margin(kFloatMargin));
+    REQUIRE(apt.volumeHeightFalloff == Catch::Approx(ept.volumeHeightFalloff).margin(kFloatMargin));
+    REQUIRE(apt.volumeBaseHeight == Catch::Approx(ept.volumeBaseHeight).margin(kFloatMargin));
+    REQUIRE(apt.volumeNoiseStrength == Catch::Approx(ept.volumeNoiseStrength).margin(kFloatMargin));
+    REQUIRE(apt.volumeNoiseScale == Catch::Approx(ept.volumeNoiseScale).margin(kFloatMargin));
+    REQUIRE(apt.maxVolumeBounces == ept.maxVolumeBounces);
 
     // Render camera
     const auto& actualCam = actual.renderCamera();
@@ -278,6 +286,14 @@ TEST_CASE("Scene JSON round-trips all primitives, lights, and orthographic camer
     settings.pathTracer.enableDenoise = true;
     settings.pathTracer.denoiseStrength = 1.4f;
     settings.pathTracer.denoisePasses = 4u;
+    settings.pathTracer.enableVolumetricFog = true;
+    settings.pathTracer.volumeScatterAlbedo = {0.72f, 0.81f, 0.94f};
+    settings.pathTracer.volumeAnisotropy = -0.25f;
+    settings.pathTracer.volumeHeightFalloff = 0.75f;
+    settings.pathTracer.volumeBaseHeight = 3.5f;
+    settings.pathTracer.volumeNoiseStrength = 0.45f;
+    settings.pathTracer.volumeNoiseScale = 1.5f;
+    settings.pathTracer.maxVolumeBounces = 6u;
 
     auto& cam = scene.renderCamera();
     cam.projection = rs::scene::ProjectionType::Orthographic;
@@ -1651,6 +1667,9 @@ TEST_CASE("Modular whitted and pathTracer settings round-trip independently and 
         REQUIRE(rs.pathTracer.enableDenoise == true);
         REQUIRE(rs.pathTracer.denoiseStrength == Catch::Approx(2.25f).margin(kFloatMargin));
         REQUIRE(rs.pathTracer.denoisePasses == 5u);
+        // Top-level legacy v4 enableVolumetricFog was Whitted-only and must not bleed into
+        // pathTracer
+        REQUIRE(rs.pathTracer.enableVolumetricFog == false);
     }
 
     SECTION("Nested objects override legacy fallback, support pathTracerBounces alias, clamp "
@@ -2201,6 +2220,171 @@ TEST_CASE("Material subsurface scattering fields round-trip, default, clamp, and
             rs::scene::Material infAnisoMat{};
             infAnisoMat.subsurfaceAnisotropy = std::numeric_limits<float>::infinity();
             badScene.addMaterial(std::move(infAnisoMat));
+            REQUIRE(rs::io::serializeSceneToJson(badScene).isErr());
+        }
+    }
+}
+
+TEST_CASE("PathTracer volumetric scattering fields round-trip, default, clamp, and validate",
+          "[io][scene_json][volumetric]") {
+    SECTION("All 8 PathTracer volumetric fields round-trip losslessly and feed RenderConfig") {
+        rs::scene::Scene scene;
+        auto& rs = scene.renderSettings();
+        rs.enableFog = true;
+        rs.fogDensity = 0.08f;
+        rs.pathTracer.enableVolumetricFog = true;
+        rs.pathTracer.volumeScatterAlbedo = {0.72f, 0.84f, 0.95f};
+        rs.pathTracer.volumeAnisotropy = -0.35f;
+        rs.pathTracer.volumeHeightFalloff = 1.4f;
+        rs.pathTracer.volumeBaseHeight = -6.25f;
+        rs.pathTracer.volumeNoiseStrength = 0.65f;
+        rs.pathTracer.volumeNoiseScale = 2.75f;
+        rs.pathTracer.maxVolumeBounces = 9u;
+
+        const auto serialized = rs::io::serializeSceneToJson(scene);
+        REQUIRE(serialized.isOk());
+        REQUIRE(serialized.value().find("\"volumeScatterAlbedo\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"volumeAnisotropy\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"volumeHeightFalloff\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"volumeBaseHeight\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"volumeNoiseStrength\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"volumeNoiseScale\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"maxVolumeBounces\"") != std::string::npos);
+
+        const auto loadedRes = rs::io::deserializeSceneFromJson(serialized.value());
+        REQUIRE(loadedRes.isOk());
+        const auto& lpt = loadedRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.enableVolumetricFog == true);
+        requireVec3Near(lpt.volumeScatterAlbedo, {0.72f, 0.84f, 0.95f});
+        REQUIRE(lpt.volumeAnisotropy == Catch::Approx(-0.35f).margin(kFloatMargin));
+        REQUIRE(lpt.volumeHeightFalloff == Catch::Approx(1.4f).margin(kFloatMargin));
+        REQUIRE(lpt.volumeBaseHeight == Catch::Approx(-6.25f).margin(kFloatMargin));
+        REQUIRE(lpt.volumeNoiseStrength == Catch::Approx(0.65f).margin(kFloatMargin));
+        REQUIRE(lpt.volumeNoiseScale == Catch::Approx(2.75f).margin(kFloatMargin));
+        REQUIRE(lpt.maxVolumeBounces == 9u);
+
+        const auto ptCfg = rs::render::RenderConfig::fromSceneSettings(
+            loadedRes.value().renderSettings(), "pathtracer_cpu");
+        REQUIRE(ptCfg.ptEnableVolumetricFog == true);
+        requireVec3Near(ptCfg.ptVolumeScatterAlbedo, {0.72f, 0.84f, 0.95f});
+        REQUIRE(ptCfg.ptVolumeAnisotropy == Catch::Approx(-0.35f).margin(kFloatMargin));
+        REQUIRE(ptCfg.ptVolumeHeightFalloff == Catch::Approx(1.4f).margin(kFloatMargin));
+        REQUIRE(ptCfg.ptVolumeBaseHeight == Catch::Approx(-6.25f).margin(kFloatMargin));
+        REQUIRE(ptCfg.ptVolumeNoiseStrength == Catch::Approx(0.65f).margin(kFloatMargin));
+        REQUIRE(ptCfg.ptVolumeNoiseScale == Catch::Approx(2.75f).margin(kFloatMargin));
+        REQUIRE(ptCfg.ptMaxVolumeBounces == 9u);
+    }
+
+    SECTION("Omitted PathTracer volumetric fields load with exact safe defaults") {
+        constexpr std::string_view kOlderJson = R"({
+            "schemaVersion": 1,
+            "renderSettings": {
+                "pathTracer": {
+                    "samplesPerPixel": 32,
+                    "maxBounces": 6
+                }
+            }
+        })";
+        const auto loadedRes = rs::io::deserializeSceneFromJson(kOlderJson);
+        REQUIRE(loadedRes.isOk());
+
+        const rs::scene::PathTracerSettings defaults{};
+        const auto& lpt = loadedRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.enableVolumetricFog == defaults.enableVolumetricFog);
+        requireVec3Near(lpt.volumeScatterAlbedo, defaults.volumeScatterAlbedo);
+        REQUIRE(lpt.volumeAnisotropy ==
+                Catch::Approx(defaults.volumeAnisotropy).margin(kFloatMargin));
+        REQUIRE(lpt.volumeHeightFalloff ==
+                Catch::Approx(defaults.volumeHeightFalloff).margin(kFloatMargin));
+        REQUIRE(lpt.volumeBaseHeight ==
+                Catch::Approx(defaults.volumeBaseHeight).margin(kFloatMargin));
+        REQUIRE(lpt.volumeNoiseStrength ==
+                Catch::Approx(defaults.volumeNoiseStrength).margin(kFloatMargin));
+        REQUIRE(lpt.volumeNoiseScale ==
+                Catch::Approx(defaults.volumeNoiseScale).margin(kFloatMargin));
+        REQUIRE(lpt.maxVolumeBounces == defaults.maxVolumeBounces);
+    }
+
+    SECTION("Out-of-range volumetric fields clamp safely and invalid types/non-finites fail") {
+        constexpr std::string_view kClampedHigh = R"({
+            "schemaVersion": 1,
+            "renderSettings": {
+                "pathTracer": {
+                    "enableVolumetricFog": true,
+                    "volumeScatterAlbedo": [2.0, -0.5, 1.0],
+                    "volumeAnisotropy": 2.5,
+                    "volumeHeightFalloff": 12.0,
+                    "volumeBaseHeight": 9999.0,
+                    "volumeNoiseStrength": 4.0,
+                    "volumeNoiseScale": 250.0,
+                    "maxVolumeBounces": 64
+                }
+            }
+        })";
+        const auto highRes = rs::io::deserializeSceneFromJson(kClampedHigh);
+        REQUIRE(highRes.isOk());
+        const auto& hpt = highRes.value().renderSettings().pathTracer;
+        requireVec3Near(hpt.volumeScatterAlbedo, {0.99f, 0.0f, 0.99f});
+        REQUIRE(hpt.volumeAnisotropy == Catch::Approx(0.9f).margin(kFloatMargin));
+        REQUIRE(hpt.volumeHeightFalloff == Catch::Approx(5.0f).margin(kFloatMargin));
+        REQUIRE(hpt.volumeBaseHeight == Catch::Approx(1000.0f).margin(kFloatMargin));
+        REQUIRE(hpt.volumeNoiseStrength == Catch::Approx(1.0f).margin(kFloatMargin));
+        REQUIRE(hpt.volumeNoiseScale == Catch::Approx(50.0f).margin(kFloatMargin));
+        REQUIRE(hpt.maxVolumeBounces == 16u);
+
+        constexpr std::string_view kClampedLow = R"({
+            "schemaVersion": 1,
+            "renderSettings": {
+                "pathTracer": {
+                    "volumeAnisotropy": -3.0,
+                    "volumeHeightFalloff": -1.0,
+                    "volumeBaseHeight": -9999.0,
+                    "volumeNoiseStrength": -2.0,
+                    "volumeNoiseScale": 0.0,
+                    "maxVolumeBounces": 0
+                }
+            }
+        })";
+        const auto lowRes = rs::io::deserializeSceneFromJson(kClampedLow);
+        REQUIRE(lowRes.isOk());
+        const auto& lpt = lowRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.volumeAnisotropy == Catch::Approx(-0.9f).margin(kFloatMargin));
+        REQUIRE(lpt.volumeHeightFalloff == Catch::Approx(0.0f).margin(kFloatMargin));
+        REQUIRE(lpt.volumeBaseHeight == Catch::Approx(-1000.0f).margin(kFloatMargin));
+        REQUIRE(lpt.volumeNoiseStrength == Catch::Approx(0.0f).margin(kFloatMargin));
+        REQUIRE(lpt.volumeNoiseScale == Catch::Approx(0.01f).margin(kFloatMargin));
+        REQUIRE(lpt.maxVolumeBounces == 1u);
+
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"enableVolumetricFog": "yes"}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"volumeScatterAlbedo": [0.8, 0.8]}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"volumeAnisotropy": "0.5"}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"volumeNoiseScale": 1e50}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"maxVolumeBounces": -1}}})")
+                .isErr());
+
+        {
+            rs::scene::Scene badScene;
+            badScene.renderSettings().pathTracer.volumeScatterAlbedo = {0.8f, std::nanf(""), 0.9f};
+            REQUIRE(rs::io::serializeSceneToJson(badScene).isErr());
+        }
+        {
+            rs::scene::Scene badScene;
+            badScene.renderSettings().pathTracer.volumeNoiseScale =
+                std::numeric_limits<float>::infinity();
             REQUIRE(rs::io::serializeSceneToJson(badScene).isErr());
         }
     }
