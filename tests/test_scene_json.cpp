@@ -141,6 +141,18 @@ void requireSceneEquivalent(const rs::scene::Scene& actual, const rs::scene::Sce
         REQUIRE(a.alphaMode == e.alphaMode);
         REQUIRE(a.alphaCutoff == Catch::Approx(e.alphaCutoff).margin(kFloatMargin));
         REQUIRE(a.opacity == Catch::Approx(e.opacity).margin(kFloatMargin));
+        requireVec3Near(a.sheenColor, e.sheenColor);
+        REQUIRE(a.sheenRoughness == Catch::Approx(e.sheenRoughness).margin(kFloatMargin));
+        REQUIRE(a.iridescence == Catch::Approx(e.iridescence).margin(kFloatMargin));
+        REQUIRE(a.iridescenceIor == Catch::Approx(e.iridescenceIor).margin(kFloatMargin));
+        REQUIRE(a.iridescenceThicknessMin ==
+                Catch::Approx(e.iridescenceThicknessMin).margin(kFloatMargin));
+        REQUIRE(a.iridescenceThicknessMax ==
+                Catch::Approx(e.iridescenceThicknessMax).margin(kFloatMargin));
+        REQUIRE(a.sheenColorTextureId == e.sheenColorTextureId);
+        REQUIRE(a.sheenRoughnessTextureId == e.sheenRoughnessTextureId);
+        REQUIRE(a.iridescenceTextureId == e.iridescenceTextureId);
+        REQUIRE(a.iridescenceThicknessTextureId == e.iridescenceThicknessTextureId);
     }
 
     // Objects
@@ -1783,6 +1795,148 @@ TEST_CASE("Material alphaMode, alphaCutoff, and opacity round-trip, default, cla
                     .isErr());
         REQUIRE(rs::io::deserializeSceneFromJson(
                     R"({"schemaVersion": 1, "materials": [{"id": 1, "opacity": 1e50}]})")
+                    .isErr());
+    }
+}
+
+TEST_CASE("Material sheen and iridescence fields and texture slots round-trip, default, clamp, and "
+          "scrub",
+          "[io][scene_json][sheen][iridescence]") {
+    SECTION("Active sheen and iridescence fields and all 4 texture slots round-trip losslessly") {
+        rs::scene::Scene scene;
+
+        rs::scene::Texture scTex = rs::scene::Texture::makeCheckerboard(4u, 4u, 2u);
+        scTex.name = "SheenColor";
+        scTex.colorSpace = rs::scene::TextureColorSpace::Srgb;
+        const auto scTexId = scene.addTexture(std::move(scTex));
+
+        rs::scene::Texture srTex = rs::scene::Texture::makeCheckerboard(4u, 4u, 2u);
+        srTex.name = "SheenRoughness";
+        srTex.colorSpace = rs::scene::TextureColorSpace::Linear;
+        const auto srTexId = scene.addTexture(std::move(srTex));
+
+        rs::scene::Texture irTex = rs::scene::Texture::makeCheckerboard(4u, 4u, 2u);
+        irTex.name = "IridescenceFactor";
+        irTex.colorSpace = rs::scene::TextureColorSpace::Linear;
+        const auto irTexId = scene.addTexture(std::move(irTex));
+
+        rs::scene::Texture itTex = rs::scene::Texture::makeCheckerboard(4u, 4u, 2u);
+        itTex.name = "IridescenceThickness";
+        itTex.colorSpace = rs::scene::TextureColorSpace::Linear;
+        const auto itTexId = scene.addTexture(std::move(itTex));
+
+        rs::scene::Material mat{};
+        mat.name = "VelvetIridescent";
+        mat.sheenColor = {0.82f, 0.34f, 0.64f};
+        mat.sheenRoughness = 0.27f;
+        mat.iridescence = 0.78f;
+        mat.iridescenceIor = 1.62f;
+        mat.iridescenceThicknessMin = 140.0f;
+        mat.iridescenceThicknessMax = 680.0f;
+        mat.sheenColorTextureId = scTexId;
+        mat.sheenRoughnessTextureId = srTexId;
+        mat.iridescenceTextureId = irTexId;
+        mat.iridescenceThicknessTextureId = itTexId;
+        const auto matId = scene.addMaterial(std::move(mat));
+
+        const auto serialized = rs::io::serializeSceneToJson(scene);
+        REQUIRE(serialized.isOk());
+        REQUIRE(serialized.value().find("\"sheenColor\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"sheenRoughness\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"iridescence\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"iridescenceIor\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"iridescenceThicknessMin\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"iridescenceThicknessMax\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"sheenColorTextureId\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"sheenRoughnessTextureId\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"iridescenceTextureId\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"iridescenceThicknessTextureId\"") != std::string::npos);
+
+        const auto loadedRes = rs::io::deserializeSceneFromJson(serialized.value());
+        REQUIRE(loadedRes.isOk());
+        requireSceneEquivalent(loadedRes.value(), scene);
+
+        const auto* loaded = loadedRes.value().findMaterial(matId);
+        REQUIRE(loaded != nullptr);
+        requireVec3Near(loaded->sheenColor, {0.82f, 0.34f, 0.64f});
+        REQUIRE(loaded->sheenRoughness == Catch::Approx(0.27f).margin(kFloatMargin));
+        REQUIRE(loaded->iridescence == Catch::Approx(0.78f).margin(kFloatMargin));
+        REQUIRE(loaded->iridescenceIor == Catch::Approx(1.62f).margin(kFloatMargin));
+        REQUIRE(loaded->iridescenceThicknessMin == Catch::Approx(140.0f).margin(kFloatMargin));
+        REQUIRE(loaded->iridescenceThicknessMax == Catch::Approx(680.0f).margin(kFloatMargin));
+        REQUIRE(loaded->sheenColorTextureId == scTexId);
+        REQUIRE(loaded->sheenRoughnessTextureId == srTexId);
+        REQUIRE(loaded->iridescenceTextureId == irTexId);
+        REQUIRE(loaded->iridescenceThicknessTextureId == itTexId);
+    }
+
+    SECTION("Omitted sheen/iridescence fields default cleanly, out-of-range values clamp, and "
+            "dangling texture IDs scrub") {
+        constexpr std::string_view kJson = R"({
+            "schemaVersion": 1,
+            "materials": [
+                { "id": 1, "name": "LegacyMat" },
+                {
+                    "id": 2,
+                    "name": "ClampedAndDangling",
+                    "sheenColor": [-0.5, 0.5, 2.0],
+                    "sheenRoughness": 0.0,
+                    "iridescence": 1.8,
+                    "iridescenceIor": 5.0,
+                    "iridescenceThicknessMin": -50.0,
+                    "iridescenceThicknessMax": 5000.0,
+                    "sheenColorTextureId": 901,
+                    "sheenRoughnessTextureId": 902,
+                    "iridescenceTextureId": 903,
+                    "iridescenceThicknessTextureId": 904
+                }
+            ]
+        })";
+        const auto res = rs::io::deserializeSceneFromJson(kJson);
+        REQUIRE(res.isOk());
+
+        const auto* m1 = res.value().findMaterial(rs::core::MaterialId{1});
+        REQUIRE(m1 != nullptr);
+        requireVec3Near(m1->sheenColor, {0.0f, 0.0f, 0.0f});
+        REQUIRE(m1->sheenRoughness == Catch::Approx(0.5f).margin(kFloatMargin));
+        REQUIRE(m1->iridescence == Catch::Approx(0.0f).margin(kFloatMargin));
+        REQUIRE(m1->iridescenceIor == Catch::Approx(1.3f).margin(kFloatMargin));
+        REQUIRE(m1->iridescenceThicknessMin == Catch::Approx(100.0f).margin(kFloatMargin));
+        REQUIRE(m1->iridescenceThicknessMax == Catch::Approx(400.0f).margin(kFloatMargin));
+        REQUIRE_FALSE(m1->sheenColorTextureId.valid());
+        REQUIRE_FALSE(m1->sheenRoughnessTextureId.valid());
+        REQUIRE_FALSE(m1->iridescenceTextureId.valid());
+        REQUIRE_FALSE(m1->iridescenceThicknessTextureId.valid());
+
+        const auto* m2 = res.value().findMaterial(rs::core::MaterialId{2});
+        REQUIRE(m2 != nullptr);
+        requireVec3Near(m2->sheenColor, {0.0f, 0.5f, 1.0f});
+        REQUIRE(m2->sheenRoughness == Catch::Approx(0.01f).margin(kFloatMargin));
+        REQUIRE(m2->iridescence == Catch::Approx(1.0f).margin(kFloatMargin));
+        REQUIRE(m2->iridescenceIor == Catch::Approx(3.0f).margin(kFloatMargin));
+        REQUIRE(m2->iridescenceThicknessMin == Catch::Approx(0.0f).margin(kFloatMargin));
+        REQUIRE(m2->iridescenceThicknessMax == Catch::Approx(2000.0f).margin(kFloatMargin));
+        REQUIRE_FALSE(m2->sheenColorTextureId.valid());
+        REQUIRE_FALSE(m2->sheenRoughnessTextureId.valid());
+        REQUIRE_FALSE(m2->iridescenceTextureId.valid());
+        REQUIRE_FALSE(m2->iridescenceThicknessTextureId.valid());
+    }
+
+    SECTION("Invalid sheen and iridescence field types are rejected cleanly") {
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "sheenColor": [1, 2]}]})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "sheenRoughness": "0.5"}]})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "iridescence": true}]})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "iridescenceIor": 1e50}]})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "sheenColorTextureId": -1}]})")
                     .isErr());
     }
 }

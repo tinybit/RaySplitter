@@ -34,8 +34,11 @@ struct GpuPtObject {
     float4 volumeParams;      // rgb = volumeAttenuationColor, w = volumeAttenuationDistance
     int4 meshAndTex0;         // x = meshIndex, y = albedoTex, z = normalTex, w = mrTex
     int4 primAndTex1;         // x = emissiveTex, y = primitiveType, z = emissiveOffset, w = alphaMode
+    float4 sheenParams;       // rgb = sheenColor ([0, 1]), w = sheenRoughness ([0.01, 1])
+    float4 iridescenceParams; // x = iridescence ([0, 1]), y = iridescenceIor ([1, 3]), z = thickMin ([0, 2000]), w = thickMax ([0, 2000])
+    int4 tex2;                // x = sheenColorTex, y = sheenRoughnessTex, z = iridescenceTex, w = iridescenceThicknessTex
 };
-static_assert(sizeof(GpuPtObject) == 288, "GpuPtObject must match C++ layout (288 bytes)");
+static_assert(sizeof(GpuPtObject) == 336, "GpuPtObject must match C++ layout (336 bytes)");
 
 struct GpuEmissiveEmitter {
     uint objectIndex;
@@ -266,6 +269,10 @@ static inline bool isFiniteVec3(float3 v) {
 
 static inline float maxAbsComponent(float3 v) {
     return max(abs(v.x), max(abs(v.y), abs(v.z)));
+}
+
+static inline float maxComp(float3 v) {
+    return max(v.x, max(v.y, v.z));
 }
 
 static inline float3 safeNormalize(float3 v, float3 fallback) {
@@ -2399,6 +2406,166 @@ static inline float ggxAnisoVndfReflPdf(float3 wo, float3 h, float ax, float ay)
     return D / max(2.0f * (wo.z + so), 1e-20f);
 }
 
+// -----------------------------------------------------------------------------
+// Estevez & Kulla (2017) Charlie Microfacet Sheen (KHR_materials_sheen)
+// -----------------------------------------------------------------------------
+
+// Precomputed 8x8 directional albedo E(cosT, alphaG) LUT for Charlie sheen
+// (rows: alphaG in [0.07, 1.0], cols: cosT in [0.01, 1.0]).
+constant float kSheenAlbedoLut[64] = {
+    0.96894f, 0.43438f, 0.21229f, 0.10136f, 0.04424f, 0.01651f, 0.00430f, 0.00026f,
+    0.80476f, 0.47764f, 0.31014f, 0.20398f, 0.13070f, 0.08024f, 0.04350f, 0.01654f,
+    0.81991f, 0.52803f, 0.37170f, 0.26707f, 0.18971f, 0.13260f, 0.08664f, 0.04799f,
+    0.86391f, 0.57624f, 0.42089f, 0.31500f, 0.23477f, 0.17425f, 0.12406f, 0.07764f,
+    0.90807f, 0.61591f, 0.45898f, 0.35142f, 0.26921f, 0.20678f, 0.15457f, 0.10702f,
+    0.93989f, 0.64334f, 0.48553f, 0.37730f, 0.29432f, 0.23125f, 0.17843f, 0.13116f,
+    0.95224f, 0.65639f, 0.50018f, 0.39308f, 0.31084f, 0.24842f, 0.19616f, 0.15034f,
+    0.94130f, 0.65396f, 0.50277f, 0.39907f, 0.31929f, 0.25884f, 0.20822f, 0.16384f,
+};
+
+static inline float charlieD(float hz, float alphaG) {
+    if (hz <= 0.0f) {
+        return 0.0f;
+    }
+    float invAlpha = 1.0f / max(alphaG, 0.07f);
+    float sin2H = max(1.0f - hz * hz, 0.0f);
+    if (sin2H <= 0.0f) {
+        return 0.0f;
+    }
+    float sinH = sqrt(sin2H);
+    return ((2.0f + invAlpha) * pow(sinH, invAlpha)) * kInvTwoPi;
+}
+
+static inline float charlieL(float x, float alphaG) {
+    float r = (1.0f - alphaG) * (1.0f - alphaG);
+    float a = mix(21.5473f, 25.3245f, r);
+    float b = mix(3.82987f, 3.32435f, r);
+    float c = mix(0.19823f, 0.16801f, r);
+    float d = mix(-1.97760f, -1.27393f, r);
+    float e = mix(-4.32054f, -4.85967f, r);
+    float xClamped = max(x, 0.0f);
+    float xPowC = (xClamped > 0.0f) ? pow(xClamped, c) : 0.0f;
+    return a / (1.0f + b * xPowC) + d * xClamped + e;
+}
+
+static inline float charlieLambda(float cosT, float alphaG) {
+    float c = clamp(cosT, 1e-4f, 1.0f);
+    if (c < 0.5f) {
+        return exp(charlieL(c, alphaG));
+    }
+    return exp(2.0f * charlieL(0.5f, alphaG) - charlieL(1.0f - c, alphaG));
+}
+
+static inline float evalSheenAlbedo(float cosT, float alphaG) {
+    float v = clamp((alphaG - 0.07f) / (1.0f - 0.07f), 0.0f, 1.0f) * 7.0f;
+    float u = clamp((cosT - 0.01f) / (1.0f - 0.01f), 0.0f, 1.0f) * 7.0f;
+    int r0 = min(int(v), 6);
+    int c0 = min(int(u), 6);
+    int r1 = r0 + 1;
+    int c1 = c0 + 1;
+    float fr = clamp(v - float(r0), 0.0f, 1.0f);
+    float fc = clamp(u - float(c0), 0.0f, 1.0f);
+    float a00 = kSheenAlbedoLut[r0 * 8 + c0];
+    float a01 = kSheenAlbedoLut[r0 * 8 + c1];
+    float a10 = kSheenAlbedoLut[r1 * 8 + c0];
+    float a11 = kSheenAlbedoLut[r1 * 8 + c1];
+    float top = mix(a00, a01, fc);
+    float bot = mix(a10, a11, fc);
+    return clamp(mix(top, bot, fr), 0.0f, 1.0f);
+}
+
+// -----------------------------------------------------------------------------
+// Belcour & Barla (2017) Airy Thin-Film Iridescence (KHR_materials_iridescence)
+// -----------------------------------------------------------------------------
+
+static inline float3 f0ToIor(float3 f0) {
+    float3 sqrtF0 = sqrt(clamp(f0, float3(0.0f), float3(0.9999f)));
+    return (float3(1.0f) + sqrtF0) / max(float3(1.0f) - sqrtF0, float3(1e-5f));
+}
+
+static inline float iorToF0Scalar(float transmittedIor, float incidentIor) {
+    float r = (transmittedIor - incidentIor) / max(transmittedIor + incidentIor, 1e-5f);
+    return r * r;
+}
+
+static inline float3 iorToF0Vec3(float3 transmittedIor, float incidentIor) {
+    float3 r = (transmittedIor - float3(incidentIor)) /
+               max(transmittedIor + float3(incidentIor), float3(1e-5f));
+    return r * r;
+}
+
+static inline float3 evalSensitivity(float opd, float3 shift) {
+    // Column-major CIE XYZ -> linear Rec.709 matrix matching Khronos glTF 2.0 spec.
+    const float3x3 XYZ_TO_REC709 = float3x3(
+        float3(3.2404542f, -0.9692660f, 0.0556434f),
+        float3(-1.5371385f, 1.8760108f, -0.2040259f),
+        float3(-0.4985314f, 0.0415560f, 1.0572252f));
+
+    float phase = kTwoPi * opd * 1.0e-9f;
+    float3 val = float3(5.4856e-13f, 4.4201e-13f, 5.2481e-13f);
+    float3 pos = float3(1.6810e+06f, 1.7953e+06f, 2.2084e+06f);
+    float3 var = float3(4.3278e+09f, 9.3046e+09f, 6.6121e+09f);
+
+    float phase2 = phase * phase;
+    float3 xyz = val * sqrt(kTwoPi * var) * cos(pos * phase + shift) * exp(-phase2 * var);
+    xyz.x += 9.7470e-14f * sqrt(kTwoPi * 4.5282e+09f) *
+             cos(2.2399e+06f * phase + shift.x) * exp(-4.5282e+09f * phase2);
+    xyz /= 1.0685e-7f;
+
+    return XYZ_TO_REC709 * xyz;
+}
+
+static inline float3 evalIridescence(float outsideIor, float eta2, float cosTheta1,
+                                     float thinFilmThickness, float3 baseF0) {
+    float c1 = clamp(cosTheta1, 0.0f, 1.0f);
+    float iridescenceIor = mix(outsideIor, eta2, smoothstep(0.0f, 0.03f, thinFilmThickness));
+    float etaRatio = outsideIor / max(iridescenceIor, 1e-4f);
+    float sinTheta2Sq = (etaRatio * etaRatio) * max(0.0f, 1.0f - c1 * c1);
+
+    // Handle Total Internal Reflection inside the outer interface
+    float cosTheta2Sq = 1.0f - sinTheta2Sq;
+    if (cosTheta2Sq <= 0.0f) {
+        return float3(1.0f);
+    }
+    float cosTheta2 = sqrt(cosTheta2Sq);
+
+    // First interface (outside medium -> thin film)
+    float R0 = iorToF0Scalar(iridescenceIor, outsideIor);
+    float R12 = fresnelSchlickScalar(c1, R0);
+    float T121 = 1.0f - R12;
+    float phi12 = (iridescenceIor < outsideIor) ? kPi : 0.0f;
+    float phi21 = kPi - phi12;
+
+    // Second interface (thin film -> base material)
+    float3 baseIor = f0ToIor(baseF0);
+    float3 R1 = iorToF0Vec3(baseIor, iridescenceIor);
+    float3 R23 = fresnelSchlick(cosTheta2, R1);
+    float3 phi23 = step(baseIor, float3(iridescenceIor)) * kPi;
+
+    // Optical path difference & phase shift
+    float opd = 2.0f * iridescenceIor * thinFilmThickness * cosTheta2;
+    float3 phi = float3(phi21) + phi23;
+
+    // Compound Airy reflectance terms
+    float3 R123 = clamp(R12 * R23, float3(1e-5f), float3(0.9999f));
+    float3 r123 = sqrt(R123);
+    float3 Rs = (T121 * T121) * R23 / (float3(1.0f) - R123);
+
+    // Reflectance term for m = 0 (DC term)
+    float3 I = float3(R12) + Rs;
+
+    // Reflectance terms for m = 1..2 (Fourier interference sum)
+    float3 Cm = Rs - float3(T121);
+    for (int m = 1; m <= 2; ++m) {
+        Cm *= r123;
+        float fm = float(m);
+        float3 Sm = 2.0f * evalSensitivity(fm * opd, fm * phi);
+        I += Cm * Sm;
+    }
+
+    return clamp(I, float3(0.0f), float3(1.0f));
+}
+
 struct BsdfMaterial {
     float3 albedo;
     float metallic;
@@ -2409,11 +2576,17 @@ struct BsdfMaterial {
     float ay;
     float clearcoat;
     float coatAlpha;
+    float3 sheenColor;
+    float sheenAlpha;
+    float iridescence;
+    float iridescenceIor;
+    float iridescenceThickness;
     bool enableSpecular;
 };
 
 struct LobeProbs {
     float pCoat;
+    float pSheen;
     float pSpec;
     float pDiff;
     float pTrans;
@@ -2430,32 +2603,66 @@ static inline LobeProbs computeLobeProbs(BsdfMaterial mat, float3 wo) {
                       ? max(mat.clearcoat * fCoatV, 0.05f * mat.clearcoat)
                       : 0.0f;
 
+    // Charlie sheen layer sits beneath Clearcoat and above Base Specular/Diffuse/Transmission.
+    float sheenMax = maxComp(mat.sheenColor);
+    float sheenAttenView = 1.0f;
+    float wSheen = 0.0f;
+    if (sheenMax > 1e-5f) {
+        float sheenEView = evalSheenAlbedo(cosV, mat.sheenAlpha);
+        sheenAttenView = clamp(1.0f - sheenMax * sheenEView, 0.0f, 1.0f);
+        wSheen = coatAtten * max(sheenMax * sheenEView, 0.05f * sheenMax);
+    }
+
+    float baseAttenView = coatAtten * sheenAttenView;
+    float opaqueDielWeight = (1.0f - mat.metallic) * (1.0f - mat.transmission);
+
     float fDielV = fresnelDielectric(cosV, 1.0f, mat.ior);
-    float3 fBaseV = mix(float3(fDielV), fresnelSchlick(cosV, mat.albedo), mat.metallic);
-    float fBaseMax = max(fBaseV.r, max(fBaseV.g, fBaseV.b));
+    float3 fDielVVec = float3(fDielV);
+    float3 fMetalVVec = fresnelSchlick(cosV, mat.albedo);
+    bool hasIridescence = (mat.iridescence > 1e-4f && mat.iridescenceThickness > 1e-3f);
+    if (hasIridescence) {
+        float outsideIor = mix(1.0f, 1.5f, mat.enableSpecular ? mat.clearcoat : 0.0f);
+        if (1.0f - mat.metallic > 1e-4f) {
+            float dielF0 = iorToF0Scalar(mat.ior, 1.0f);
+            float3 iridDielV = evalIridescence(outsideIor, mat.iridescenceIor, cosV,
+                                               mat.iridescenceThickness, float3(dielF0));
+            fDielVVec = mix(fDielVVec, iridDielV, mat.iridescence);
+        }
+        if (mat.metallic > 1e-4f) {
+            float3 iridMetalV = evalIridescence(outsideIor, mat.iridescenceIor, cosV,
+                                                mat.iridescenceThickness, mat.albedo);
+            fMetalVVec = mix(fMetalVVec, iridMetalV, mat.iridescence);
+        }
+    }
+    float fDielVMax = maxComp(fDielVVec);
+    float3 fBaseV = mix(fDielVVec, fMetalVVec, mat.metallic);
+    float fBaseMax = maxComp(fBaseV);
 
     float wSpec = 0.0f;
     if (mat.enableSpecular) {
-        float specBase =
-            (mat.transmission > 1e-4f && mat.metallic < 0.01f) ? fDielV : max(fBaseMax, 0.04f);
-        wSpec = coatAtten * specBase;
+        float specBase = (mat.transmission > 1e-4f && mat.metallic < 0.01f)
+                             ? fDielVMax
+                             : max(fBaseMax, 0.04f);
+        wSpec = baseAttenView * specBase;
     }
 
-    float albedoMax = max(mat.albedo.r, max(mat.albedo.g, mat.albedo.b));
-    float wDiff = coatAtten * (1.0f - mat.metallic) * (1.0f - mat.transmission) *
-                  max(1.0f - fDielV, 0.0f) * albedoMax;
+    float albedoMax = maxComp(mat.albedo);
+    float diffFresnelTerm =
+        hasIridescence ? max(1.0f - fDielVMax, 0.15f) : max(1.0f - fDielVMax, 0.0f);
+    float wDiff = baseAttenView * opaqueDielWeight * diffFresnelTerm * albedoMax;
 
-    float transTerm = (mat.roughness < kSmoothGlassRoughnessCutoff) ? max(1.0f - fDielV, 0.0f)
-                                                                    : max(1.0f - fDielV, 0.05f);
-    float wTrans = coatAtten * (1.0f - mat.metallic) * mat.transmission * transTerm;
+    float transTerm = (mat.roughness < kSmoothGlassRoughnessCutoff) ? max(1.0f - fDielVMax, 0.0f)
+                                                                    : max(1.0f - fDielVMax, 0.05f);
+    float wTrans = baseAttenView * (1.0f - mat.metallic) * mat.transmission * transTerm;
 
-    float sum = wCoat + wSpec + wDiff + wTrans;
+    float sum = wCoat + wSheen + wSpec + wDiff + wTrans;
     if (sum <= 1e-8f) {
-        return mat.enableSpecular ? LobeProbs{0.0f, 1.0f, 0.0f, 0.0f}
-                                  : LobeProbs{0.0f, 0.0f, 1.0f, 0.0f};
+        return mat.enableSpecular ? LobeProbs{0.0f, 0.0f, 1.0f, 0.0f, 0.0f}
+                                  : LobeProbs{0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
     }
     float invSum = 1.0f / sum;
-    return LobeProbs{wCoat * invSum, wSpec * invSum, wDiff * invSum, wTrans * invSum};
+    return LobeProbs{wCoat * invSum, wSheen * invSum, wSpec * invSum, wDiff * invSum,
+                     wTrans * invSum};
 }
 
 static inline float3 evalReflectionBsdf(BsdfMaterial mat, float3 wo, float3 wi,
@@ -2498,28 +2705,64 @@ static inline float3 evalReflectionBsdf(BsdfMaterial mat, float3 wo, float3 wi,
         pdf += lp.pCoat * ggxAnisoVndfReflPdf(wo, h, mat.coatAlpha, mat.coatAlpha);
     }
 
-    // 2. Base Anisotropic GGX Specular lobe
+    // 2. Charlie Microfacet Sheen lobe (beneath Clearcoat, above Base Specular/Diffuse)
+    float sheenAtten = 1.0f;
+    float sheenMax = maxComp(mat.sheenColor);
+    if (sheenMax > 1e-5f) {
+        float eO = evalSheenAlbedo(wo.z, mat.sheenAlpha);
+        float eI = evalSheenAlbedo(wi.z, mat.sheenAlpha);
+        sheenAtten = clamp(1.0f - sheenMax * max(eO, eI), 0.0f, 1.0f);
+
+        float dSheen = charlieD(h.z, mat.sheenAlpha);
+        float vSheen = 1.0f / max((1.0f + charlieLambda(wo.z, mat.sheenAlpha) +
+                                   charlieLambda(wi.z, mat.sheenAlpha)) *
+                                      4.0f * wo.z * wi.z,
+                                  1e-6f);
+        result += (coatAtten * dSheen * vSheen) * mat.sheenColor;
+        pdf += lp.pSheen * kInvTwoPi;
+    }
+
+    float baseAtten = coatAtten * sheenAtten;
+    float diffScale = (1.0f - mat.metallic) * (1.0f - mat.transmission);
+
+    // 3. Base Anisotropic GGX Specular lobe (with Belcour-Barla Airy Thin-Film Iridescence)
     float fDielH = fresnelDielectric(voh, 1.0f, mat.ior);
-    float3 fBase = mix(float3(fDielH), fresnelSchlick(voh, mat.albedo), mat.metallic);
+    float3 fDielIrr = float3(fDielH);
+    float3 fMetalIrr = fresnelSchlick(voh, mat.albedo);
+    if (mat.iridescence > 1e-4f && mat.iridescenceThickness > 1e-3f) {
+        float outsideIor = mix(1.0f, 1.5f, mat.enableSpecular ? mat.clearcoat : 0.0f);
+        if (1.0f - mat.metallic > 1e-4f) {
+            float dielF0 = iorToF0Scalar(mat.ior, 1.0f);
+            float3 iridDiel = evalIridescence(outsideIor, mat.iridescenceIor, voh,
+                                              mat.iridescenceThickness, float3(dielF0));
+            fDielIrr = mix(float3(fDielH), iridDiel, mat.iridescence);
+        }
+        if (mat.metallic > 1e-4f) {
+            float3 iridMetal = evalIridescence(outsideIor, mat.iridescenceIor, voh,
+                                               mat.iridescenceThickness, mat.albedo);
+            fMetalIrr = mix(fMetalIrr, iridMetal, mat.iridescence);
+        }
+    }
+    float3 fBase = mix(fDielIrr, fMetalIrr, mat.metallic);
 
     if (mat.enableSpecular) {
         float Db = ggxAnisoD(h, mat.ax, mat.ay);
         float sob = ggxAnisoSlopeTerm(wo, mat.ax, mat.ay);
         float sib = ggxAnisoSlopeTerm(wi, mat.ax, mat.ay);
-        float3 specBase = (coatAtten * Db / max(2.0f * (wi.z * sob + wo.z * sib), 1e-20f)) * fBase;
+        float3 specBase =
+            (baseAtten * Db / max(2.0f * (wi.z * sob + wo.z * sib), 1e-20f)) * fBase;
         result += specBase;
         pdf += lp.pSpec * ggxAnisoVndfReflPdf(wo, h, mat.ax, mat.ay);
     }
 
-    // 3. Diffuse Lambertian lobe with roughness-aware symmetric dielectric Fresnel coupling
+    // 4. Diffuse Lambertian lobe with roughness-aware symmetric dielectric Fresnel coupling
     //    (strictly reciprocal, energy-conserving <= 1.0 at smooth grazing, no rough dark rim — C4-012).
-    float diffScale = (1.0f - mat.metallic) * (1.0f - mat.transmission);
     if (diffScale > 1e-5f) {
         float avgAlpha = clamp(0.5f * (mat.ax + mat.ay), 0.0f, 1.0f);
         float fDielO = fresnelDielectric(mix(wo.z, 0.5f, avgAlpha), 1.0f, mat.ior);
         float fDielI = fresnelDielectric(mix(wi.z, 0.5f, avgAlpha), 1.0f, mat.ior);
-        float fDiffAtten = max(fDielH, max(fDielO, fDielI));
-        float3 kd = coatAtten * diffScale * max(1.0f - fDiffAtten, 0.0f) * mat.albedo;
+        float fDiffAtten = max(maxComp(fDielIrr), max(fDielO, fDielI));
+        float3 kd = baseAtten * diffScale * max(1.0f - fDiffAtten, 0.0f) * mat.albedo;
         result += kd * kInvPi;
         pdf += lp.pDiff * (wi.z * kInvPi);
     }
@@ -2582,8 +2825,31 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
         return out;
     }
 
-    // Branch 2: Base Anisotropic GGX VNDF reflection
-    if (uSelect < lp.pCoat + lp.pSpec) {
+    // Branch 2: Charlie Sheen uniform hemisphere reflection
+    if (lp.pSheen > 0.0f && uSelect < lp.pCoat + lp.pSheen) {
+        float z = clamp(u1, 0.0f, 1.0f);
+        float r = sqrt(max(0.0f, 1.0f - z * z));
+        float phi = kTwoPi * u2;
+        float3 wi = float3(r * cos(phi), r * sin(phi), z);
+        if (wi.z <= 1e-6f) {
+            return out;
+        }
+        float pdf = 0.0f;
+        float3 f = evalReflectionBsdf(mat, wo, wi, pdf);
+        if (pdf <= 1e-12f || !isFiniteFloat(pdf)) {
+            return out;
+        }
+        out.valid = true;
+        out.wi = wi;
+        out.pdf = pdf;
+        out.weight = f * (wi.z / pdf);
+        out.isRoughBounce = (mat.sheenAlpha > 0.15f);
+        out.nextMinRoughness = clamp(sqrt(mat.sheenAlpha) * 0.70f, 0.30f, 0.65f);
+        return out;
+    }
+
+    // Branch 3: Base Anisotropic GGX VNDF reflection
+    if (uSelect < lp.pCoat + lp.pSheen + lp.pSpec) {
         float3 h = sampleGgxVndfAniso(wo, mat.ax, mat.ay, u1, u2);
         float3 wi = reflect(-wo, h);
         if (wi.z <= 1e-6f) {
@@ -2604,8 +2870,8 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
         return out;
     }
 
-    // Branch 3: Cosine-weighted Lambertian diffuse reflection
-    if (uSelect < lp.pCoat + lp.pSpec + lp.pDiff) {
+    // Branch 4: Cosine-weighted Lambertian diffuse reflection
+    if (uSelect < lp.pCoat + lp.pSheen + lp.pSpec + lp.pDiff) {
         float3 wi = sampleCosineHemisphere(u1, u2);
         if (wi.z <= 1e-6f) {
             return out;
@@ -2624,7 +2890,7 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
         return out;
     }
 
-    // Branch 4: Dielectric Glass Transmission (smooth Snell or rough Walter VNDF)
+    // Branch 5: Dielectric Glass Transmission (smooth Snell or rough Walter VNDF)
     if (lp.pTrans <= 1e-8f) {
         return out;
     }
@@ -2645,14 +2911,26 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
     }
 
     float fDiel = fresnelDielectric(cosI, 1.0f, mat.ior);
+    float3 fDielVec = float3(fDiel);
+    if (mat.iridescence > 1e-4f && mat.iridescenceThickness > 1e-3f) {
+        float outsideIor = mix(1.0f, 1.5f, mat.enableSpecular ? mat.clearcoat : 0.0f);
+        float f0Diel = iorToF0Scalar(mat.ior, 1.0f);
+        float3 iridDiel = evalIridescence(outsideIor, mat.iridescenceIor, cosI,
+                                          mat.iridescenceThickness, float3(f0Diel));
+        fDielVec = mix(fDielVec, iridDiel, mat.iridescence);
+    }
     float coatAtten = (mat.enableSpecular && mat.clearcoat > 1e-4f)
                           ? max(1.0f - mat.clearcoat * fresnelSchlickScalar(wo.z, 0.04f), 0.0f)
                           : 1.0f;
+    float sheenMax = maxComp(mat.sheenColor);
+    float sheenAtten =
+        (sheenMax > 1e-5f) ? clamp(1.0f - sheenMax * evalSheenAlbedo(wo.z, mat.sheenAlpha), 0.0f, 1.0f)
+                           : 1.0f;
     float gRatio = smoothGlass ? 1.0f
                                : (ggxAnisoG2(wo, wi, mat.ax, mat.ay) /
                                   max(ggxAnisoG1(wo, mat.ax, mat.ay), 1e-6f));
-    float transEnergy =
-        coatAtten * (1.0f - mat.metallic) * mat.transmission * max(1.0f - fDiel, 0.0f);
+    float3 transEnergy = coatAtten * sheenAtten * (1.0f - mat.metallic) * mat.transmission *
+                         max(float3(1.0f) - fDielVec, float3(0.0f));
     // Radiance transport Jacobian `(etaI / etaT)^2` across air -> dielectric interface (C4-025),
     // dividing directly by consistent `lp.pTrans > 1e-8f` (C4-038).
     float etaSq = eta * eta;
@@ -2665,7 +2943,7 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
     out.etaScaleFactor = etaSq;
     out.wi = wi;
     out.pdf = 0.0f;
-    out.weight = mat.albedo * ((transEnergy * gRatio * etaSq) / lp.pTrans);
+    out.weight = mat.albedo * transEnergy * ((gRatio * etaSq) / lp.pTrans);
     return out;
 }
 
@@ -3525,10 +3803,23 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
         float3 volumeColor = clamp(obj.volumeParams.rgb, float3(1e-4f), float3(1.0f));
         float volumeDist = obj.volumeParams.w;
 
+        float3 sheenColor = clamp(obj.sheenParams.rgb, float3(0.0f), float3(1.0f));
+        float sheenRoughness = clamp(obj.sheenParams.w, 0.01f, 1.0f);
+
+        float iridescence = clamp(obj.iridescenceParams.x, 0.0f, 1.0f);
+        float iridescenceIor = clamp(obj.iridescenceParams.y, 1.0f, 3.0f);
+        float iridescenceThickMin = clamp(obj.iridescenceParams.z, 0.0f, 2000.0f);
+        float iridescenceThickMax = clamp(obj.iridescenceParams.w, 0.0f, 2000.0f);
+        float iridescenceThickness = iridescenceThickMax;
+
         int albedoTexIdx = obj.meshAndTex0.y;
         int normalTexIdx = obj.meshAndTex0.z;
         int mrTexIdx = obj.meshAndTex0.w;
         int emissiveTexIdx = obj.primAndTex1.x;
+        int sheenColorTexIdx = obj.tex2.x;
+        int sheenRoughnessTexIdx = obj.tex2.y;
+        int iridescenceTexIdx = obj.tex2.z;
+        int iridescenceThicknessTexIdx = obj.tex2.w;
 
         // Surface texture modulation + tangent-space normal mapping (evaluated BEFORE
         // `isInternalExit` so MR textures modulating metallic are honored cleanly — C4-021).
@@ -3553,6 +3844,32 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
                     sampleTextureBilinear(mrTexIdx, hit.texCoord, textures, params.textureCount);
                 roughness = clamp(roughness * mr.g, 0.0f, 1.0f);
                 metallic = clamp(metallic * mr.b, 0.0f, 1.0f);
+            }
+            if (sheenColorTexIdx >= 0 && uint(sheenColorTexIdx) < params.textureCount) {
+                float4 s = sampleTextureBilinear(sheenColorTexIdx, hit.texCoord, textures,
+                                                 params.textureCount);
+                sheenColor =
+                    clamp(sheenColor * max(s.rgb, float3(0.0f)), float3(0.0f), float3(1.0f));
+            }
+            if (sheenRoughnessTexIdx >= 0 && uint(sheenRoughnessTexIdx) < params.textureCount) {
+                // glTF 2.0 KHR_materials_sheen: roughness stored in alpha channel (.a)
+                float4 s = sampleTextureBilinear(sheenRoughnessTexIdx, hit.texCoord, textures,
+                                                 params.textureCount);
+                sheenRoughness = clamp(sheenRoughness * s.a, 0.01f, 1.0f);
+            }
+            if (iridescenceTexIdx >= 0 && uint(iridescenceTexIdx) < params.textureCount) {
+                // glTF 2.0 KHR_materials_iridescence: factor stored in red channel (.r)
+                float4 s = sampleTextureBilinear(iridescenceTexIdx, hit.texCoord, textures,
+                                                 params.textureCount);
+                iridescence = clamp(iridescence * s.r, 0.0f, 1.0f);
+            }
+            if (iridescenceThicknessTexIdx >= 0 &&
+                uint(iridescenceThicknessTexIdx) < params.textureCount) {
+                // glTF 2.0 KHR_materials_iridescence: thickness stored in green channel (.g)
+                float4 s = sampleTextureBilinear(iridescenceThicknessTexIdx, hit.texCoord, textures,
+                                                 params.textureCount);
+                iridescenceThickness =
+                    mix(iridescenceThickMin, iridescenceThickMax, clamp(s.g, 0.0f, 1.0f));
             }
             if (normalTexIdx >= 0 && hit.hasTangents &&
                 uint(normalTexIdx) < params.textureCount) {
@@ -3701,6 +4018,7 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
         float regCoatRoughness =
             (bounce > 0u) ? max(clearcoatRoughness, pathMinRoughness) : clearcoatRoughness;
         float alpha = max(regRoughness * regRoughness, kMinAlpha);
+        float alphaSheen = clamp(sheenRoughness * sheenRoughness, 0.07f, 1.0f);
         BsdfMaterial mat;
         mat.albedo = albedo;
         mat.metallic = metallic;
@@ -3711,6 +4029,11 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
         mat.ay = max(alpha * (1.0f - anisotropy), kMinAlpha);
         mat.clearcoat = clearcoat;
         mat.coatAlpha = max(regCoatRoughness * regCoatRoughness, kMinAlpha);
+        mat.sheenColor = sheenColor;
+        mat.sheenAlpha = alphaSheen;
+        mat.iridescence = iridescence;
+        mat.iridescenceIor = iridescenceIor;
+        mat.iridescenceThickness = iridescenceThickness;
         mat.enableSpecular = (params.enableReflections != 0u);
 
         // Magnitude-scaled ray origin bias matching coordinate ULP scale (C4-028).

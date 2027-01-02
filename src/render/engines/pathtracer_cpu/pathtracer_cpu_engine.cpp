@@ -1057,7 +1057,8 @@ intersectAreaLights(const SceneSnapshot& snapshot, const std::vector<size_t>& ar
 
 // ============================================================================
 // Physically-Based Principled BSDF (Heitz 2018 VNDF Anisotropic GGX, Clearcoat,
-// Smooth & Rough Dielectric Glass, Lambertian Diffuse)
+// Estevez & Kulla 2017 Charlie Cloth Sheen, Belcour & Barla 2017 Airy Thin-Film
+// Iridescence, Smooth & Rough Dielectric Glass, Lambertian Diffuse)
 // ============================================================================
 
 [[nodiscard]] inline glm::vec3 fresnelSchlick(float cosTheta, const glm::vec3& f0) noexcept {
@@ -1086,6 +1087,156 @@ intersectAreaLights(const SceneSnapshot& snapshot, const std::vector<size_t>& ar
     const float rParl = (etaT * cosI - etaI * cosT) / std::max(etaT * cosI + etaI * cosT, 1e-8f);
     const float rPerp = (etaI * cosI - etaT * cosT) / std::max(etaI * cosI + etaT * cosT, 1e-8f);
     return std::clamp(0.5f * (rParl * rParl + rPerp * rPerp), 0.0f, 1.0f);
+}
+
+// Pre-integrated 8x8 directional albedo LUT for Estevez & Kulla (2017) Charlie sheen
+// over alphaG in [0.07, 1.0] (row index ia) and cosT in [0.01, 1.0] (col index ic).
+constexpr float kSheenAlbedoLut[64] = {
+    0.96894f, 0.43438f, 0.21229f, 0.10136f, 0.04424f, 0.01651f, 0.00430f, 0.00026f,
+    0.80476f, 0.47764f, 0.31014f, 0.20398f, 0.13070f, 0.08024f, 0.04350f, 0.01654f,
+    0.81991f, 0.52803f, 0.37170f, 0.26707f, 0.18971f, 0.13260f, 0.08664f, 0.04799f,
+    0.86391f, 0.57624f, 0.42089f, 0.31500f, 0.23477f, 0.17425f, 0.12406f, 0.07764f,
+    0.90807f, 0.61591f, 0.45898f, 0.35142f, 0.26921f, 0.20678f, 0.15457f, 0.10702f,
+    0.93989f, 0.64334f, 0.48553f, 0.37730f, 0.29432f, 0.23125f, 0.17843f, 0.13116f,
+    0.95224f, 0.65639f, 0.50018f, 0.39308f, 0.31084f, 0.24842f, 0.19616f, 0.15034f,
+    0.94130f, 0.65396f, 0.50277f, 0.39907f, 0.31929f, 0.25884f, 0.20822f, 0.16384f,
+};
+
+[[nodiscard]] inline float charlieD(float hz, float alphaG) noexcept {
+    if (hz <= 0.0f) {
+        return 0.0f;
+    }
+    const float invAlpha = 1.0f / std::max(alphaG, 0.07f);
+    const float sin2H = std::max(0.0f, 1.0f - hz * hz);
+    if (sin2H <= 0.0f) {
+        return 0.0f;
+    }
+    const float sinH = std::sqrt(sin2H);
+    return ((2.0f + invAlpha) * std::pow(sinH, invAlpha)) / core::kTwoPi;
+}
+
+[[nodiscard]] inline float charlieL(float x, float alphaG) noexcept {
+    const float om = 1.0f - alphaG;
+    const float omr = om * om;
+    const float a = glm::mix(21.5473f, 25.3245f, omr);
+    const float b = glm::mix(3.82987f, 3.32435f, omr);
+    const float c = glm::mix(0.19823f, 0.16801f, omr);
+    const float d = glm::mix(-1.97760f, -1.27393f, omr);
+    const float e = glm::mix(-4.32054f, -4.85967f, omr);
+    const float px = (x > 0.0f) ? std::pow(x, c) : 0.0f;
+    return a / (1.0f + b * px) + d * x + e;
+}
+
+[[nodiscard]] inline float charlieLambda(float cosT, float alphaG) noexcept {
+    const float c = std::clamp(cosT, 1e-4f, 1.0f);
+    if (c < 0.5f) {
+        return std::exp(charlieL(c, alphaG));
+    }
+    return std::exp(2.0f * charlieL(0.5f, alphaG) - charlieL(1.0f - c, alphaG));
+}
+
+[[nodiscard]] inline float evalSheenAlbedo(float cosT, float alphaG) noexcept {
+    const float fa = std::clamp((alphaG - 0.07f) / (1.0f - 0.07f), 0.0f, 1.0f) * 7.0f;
+    const float fc = std::clamp((cosT - 0.01f) / (1.0f - 0.01f), 0.0f, 1.0f) * 7.0f;
+    const int ia0 = std::min(static_cast<int>(fa), 6);
+    const int ic0 = std::min(static_cast<int>(fc), 6);
+    const float ta = std::clamp(fa - static_cast<float>(ia0), 0.0f, 1.0f);
+    const float tc = std::clamp(fc - static_cast<float>(ic0), 0.0f, 1.0f);
+    const float v00 = kSheenAlbedoLut[ia0 * 8 + ic0];
+    const float v01 = kSheenAlbedoLut[ia0 * 8 + ic0 + 1];
+    const float v10 = kSheenAlbedoLut[(ia0 + 1) * 8 + ic0];
+    const float v11 = kSheenAlbedoLut[(ia0 + 1) * 8 + ic0 + 1];
+    const float v0 = v00 + (v01 - v00) * tc;
+    const float v1 = v10 + (v11 - v10) * tc;
+    return std::clamp(v0 + (v1 - v0) * ta, 0.0f, 1.0f);
+}
+
+[[nodiscard]] inline glm::vec3 fresnel0ToIor(const glm::vec3& f0) noexcept {
+    const glm::vec3 sqrtF0 = glm::sqrt(glm::clamp(f0, glm::vec3{0.0f}, glm::vec3{0.9999f}));
+    return (glm::vec3{1.0f} + sqrtF0) / glm::max(glm::vec3{1.0f} - sqrtF0, glm::vec3{1e-5f});
+}
+
+/// Khronos glTF 2.0 / Belcour & Barla (2017) spectral XYZ sensitivity integral converted to
+/// linear Rec.709 (sRGB).
+[[nodiscard]] inline glm::vec3 evalSensitivity(float opd, const glm::vec3& shift) noexcept {
+    const float phase = core::kTwoPi * opd * 1e-9f;
+    const glm::vec3 val{5.4856e-13f, 4.4201e-13f, 5.2481e-13f};
+    const glm::vec3 pos{1.6810e+06f, 1.7953e+06f, 2.2084e+06f};
+    const glm::vec3 var{4.3278e+09f, 9.3046e+09f, 6.6121e+09f};
+
+    const float phaseSq = phase * phase;
+    glm::vec3 xyz = val * glm::sqrt(core::kTwoPi * var) * glm::cos(pos * phase + shift) *
+                    glm::exp(-phaseSq * var);
+    xyz.x += 9.7470e-14f * std::sqrt(core::kTwoPi * 4.5282e+09f) *
+             std::cos(2.2399e+06f * phase + shift.x) * std::exp(-4.5282e+09f * phaseSq);
+    xyz /= 1.0685e-7f;
+
+    // Exact XYZ -> linear Rec.709 (sRGB) matrix rows
+    return glm::vec3{
+        3.2404542f * xyz.x - 1.5371385f * xyz.y - 0.4985314f * xyz.z,
+        -0.9692660f * xyz.x + 1.8760108f * xyz.y + 0.0415560f * xyz.z,
+        0.0556434f * xyz.x - 0.2040259f * xyz.y + 1.0572252f * xyz.z,
+    };
+}
+
+/// Khronos glTF 2.0 `KHR_materials_iridescence` / Belcour & Barla (2017) Airy thin-film
+/// interference Fresnel reflectance in linear sRGB, clamped to `[0, 1]` for energy conservation.
+[[nodiscard]] inline glm::vec3 evalIridescence(float outsideIor, float eta2, float cosTheta1,
+                                               float thinFilmThickness,
+                                               const glm::vec3& baseF0) noexcept {
+    const float cos1 = std::clamp(cosTheta1, 0.0f, 1.0f);
+    const float tSmooth = std::clamp(thinFilmThickness / 0.03f, 0.0f, 1.0f);
+    const float smooth03 = tSmooth * tSmooth * (3.0f - 2.0f * tSmooth);
+    const float iridescenceIor = glm::mix(outsideIor, eta2, smooth03);
+
+    // Snell's law into the thin film + total internal reflection guard
+    const float iorRatio = outsideIor / std::max(iridescenceIor, 1e-4f);
+    const float sinTheta2Sq = (iorRatio * iorRatio) * std::max(0.0f, 1.0f - cos1 * cos1);
+    const float cosTheta2Sq = 1.0f - sinTheta2Sq;
+    if (cosTheta2Sq < 0.0f) {
+        return glm::vec3{1.0f};
+    }
+    const float cosTheta2 = std::sqrt(cosTheta2Sq);
+
+    // First interface (outside medium -> thin film)
+    const float r0Num = iridescenceIor - outsideIor;
+    const float r0Den = std::max(iridescenceIor + outsideIor, 1e-5f);
+    const float f0_12 = (r0Num / r0Den) * (r0Num / r0Den);
+    const float r12 = fresnelSchlickScalar(cos1, f0_12);
+    const float t121 = 1.0f - r12;
+    const float phi12 = (iridescenceIor < outsideIor) ? core::kPi : 0.0f;
+    const float phi21 = core::kPi - phi12;
+
+    // Second interface (thin film -> base layer)
+    const glm::vec3 baseIor =
+        fresnel0ToIor(glm::clamp(baseF0, glm::vec3{0.0f}, glm::vec3{0.9999f}));
+    const glm::vec3 r1Ratio = (baseIor - glm::vec3{iridescenceIor}) /
+                              glm::max(baseIor + glm::vec3{iridescenceIor}, glm::vec3{1e-5f});
+    const glm::vec3 baseF0Eff = r1Ratio * r1Ratio;
+    const glm::vec3 r23 = fresnelSchlick(cosTheta2, baseF0Eff);
+    const glm::vec3 phi23{
+        (baseIor.x < iridescenceIor) ? core::kPi : 0.0f,
+        (baseIor.y < iridescenceIor) ? core::kPi : 0.0f,
+        (baseIor.z < iridescenceIor) ? core::kPi : 0.0f,
+    };
+
+    // Phase shift & Airy summation (m = 0..2)
+    const float opd = 2.0f * iridescenceIor * thinFilmThickness * cosTheta2;
+    const glm::vec3 phi = glm::vec3{phi21} + phi23;
+
+    const glm::vec3 r123 = glm::clamp(r12 * r23, glm::vec3{1e-5f}, glm::vec3{0.9999f});
+    const glm::vec3 sqrtR123 = glm::sqrt(r123);
+    const glm::vec3 rs = ((t121 * t121) * r23) / (glm::vec3{1.0f} - r123);
+
+    glm::vec3 I = glm::vec3{r12} + rs;
+    glm::vec3 cm = rs - glm::vec3{t121};
+    for (int m = 1; m <= 2; ++m) {
+        cm *= sqrtR123;
+        const float fm = static_cast<float>(m);
+        const glm::vec3 sm = 2.0f * evalSensitivity(fm * opd, fm * phi);
+        I += cm * sm;
+    }
+    return sanitizeClamp01(I);
 }
 
 [[nodiscard]] inline float ggxDAniso(const glm::vec3& h, float ax, float ay) noexcept {
@@ -1165,6 +1316,14 @@ struct BsdfState {
     float clearcoat = 0.0f;
     float alphaCoat = 0.0025f;
     float coatAttenView = 1.0f;
+    glm::vec3 sheenColor{0.0f};
+    float alphaSheen = 0.25f;
+    float sheenAttenView = 1.0f;
+    float iridescence = 0.0f;
+    float iridescenceIor = 1.3f;
+    float iridescenceThickness = 400.0f;
+    float outsideIor = 1.0f;
+    float f0Diel = 0.04f;
     float metalWeight = 0.0f;
     float opaqueDielWeight = 1.0f;
     float glassWeight = 0.0f;
@@ -1174,9 +1333,12 @@ struct BsdfState {
     bool isSmoothGlass = false;
     bool isInternalGlass = false;
     bool enableReflections = true;
+    bool hasSheen = false;
+    bool hasIridescence = false;
 
     // Normalized lobe selection probabilities (sum to 1.0 when valid == true)
     float pCoat = 0.0f;
+    float pSheen = 0.0f;
     float pSpec = 0.0f;
     float pDiff = 0.0f;
     float pGlass = 0.0f;
@@ -1197,8 +1359,10 @@ struct BsdfSample {
 [[nodiscard]] BsdfState buildBsdfState(const glm::vec3& baseColor, float metallic,
                                        float rawRoughness, float anisotropy, float clearcoat,
                                        float clearcoatRoughness, float transmission, float ior,
-                                       bool frontFace, bool enableReflections,
-                                       const glm::vec3& woLocal) noexcept {
+                                       const glm::vec3& sheenColor, float sheenRoughness,
+                                       float iridescence, float iridescenceIor,
+                                       float iridescenceThickness, bool frontFace,
+                                       bool enableReflections, const glm::vec3& woLocal) noexcept {
     BsdfState bsdf{};
     bsdf.baseColor = sanitizeClamp01(baseColor);
     bsdf.metallic = std::isfinite(metallic) ? std::clamp(metallic, 0.0f, 1.0f) : 0.0f;
@@ -1229,6 +1393,7 @@ struct BsdfSample {
         bsdf.opaqueDielWeight = 0.0f;
         bsdf.glassWeight = 1.0f;
         bsdf.coatAttenView = 1.0f;
+        bsdf.sheenAttenView = 1.0f;
         bsdf.pGlass = 1.0f;
         bsdf.isInternalGlass = true;
         bsdf.valid = true;
@@ -1246,6 +1411,37 @@ struct BsdfSample {
     const float coatFresnelView = bsdf.clearcoat * fresnelSchlickScalar(cosO, 0.04f);
     bsdf.coatAttenView = std::clamp(1.0f - coatFresnelView, 0.0f, 1.0f);
 
+    // Cloth sheen layer (KHR_materials_sheen): sits beneath Clearcoat and above Base layers.
+    bsdf.sheenColor = glm::clamp(sanitizeNonNegVec3(sheenColor), glm::vec3{0.0f}, glm::vec3{1.0f});
+    const float sheenMax = std::max({bsdf.sheenColor.r, bsdf.sheenColor.g, bsdf.sheenColor.b});
+    bsdf.hasSheen = (sheenMax > 1e-5f);
+    const float safeSheenRough =
+        std::isfinite(sheenRoughness) ? std::clamp(sheenRoughness, 0.01f, 1.0f) : 0.5f;
+    bsdf.alphaSheen = std::clamp(safeSheenRough * safeSheenRough, 0.07f, 1.0f);
+
+    float wSheen = 0.0f;
+    if (bsdf.hasSheen) {
+        const float sheenAlbedoView = evalSheenAlbedo(cosO, bsdf.alphaSheen);
+        bsdf.sheenAttenView = std::clamp(1.0f - sheenMax * sheenAlbedoView, 0.0f, 1.0f);
+        const float sheenLum = std::max(rec709Luminance(bsdf.sheenColor), 0.02f * sheenMax);
+        wSheen = bsdf.coatAttenView * std::max(sheenLum * sheenAlbedoView, 0.05f * sheenLum);
+    } else {
+        bsdf.sheenAttenView = 1.0f;
+    }
+    const float baseAttenView = bsdf.coatAttenView * bsdf.sheenAttenView;
+
+    // Thin-film iridescence parameters (KHR_materials_iridescence).
+    bsdf.iridescence = std::isfinite(iridescence) ? std::clamp(iridescence, 0.0f, 1.0f) : 0.0f;
+    bsdf.iridescenceIor =
+        std::isfinite(iridescenceIor) ? std::clamp(iridescenceIor, 1.0f, 3.0f) : 1.3f;
+    bsdf.iridescenceThickness = std::isfinite(iridescenceThickness)
+                                    ? std::clamp(iridescenceThickness, 0.0f, 2000.0f)
+                                    : 0.0f;
+    bsdf.outsideIor = glm::mix(1.0f, 1.5f, bsdf.clearcoat);
+    const float iorRatio = (safeIor - 1.0f) / (safeIor + 1.0f);
+    bsdf.f0Diel = iorRatio * iorRatio;
+    bsdf.hasIridescence = (bsdf.iridescence > 1e-4f && bsdf.iridescenceThickness > 1e-3f);
+
     // Exact convex partition: metal + opaque dielectric + transmissive dielectric = 1.0
     // (never double-applying `metallic` on partially metallic transmissive materials, C4-021).
     bsdf.metalWeight = bsdf.metallic;
@@ -1253,6 +1449,13 @@ struct BsdfSample {
     bsdf.glassWeight = gWeight;
 
     const float fDielView = fresnelDielectric(cosO, 1.0f, safeIor);
+    glm::vec3 fDielViewVec{fDielView};
+    if (bsdf.hasIridescence && (bsdf.opaqueDielWeight > 1e-4f || bsdf.glassWeight > 1e-4f)) {
+        const glm::vec3 irrDielView =
+            evalIridescence(bsdf.outsideIor, bsdf.iridescenceIor, cosO, bsdf.iridescenceThickness,
+                            glm::vec3{bsdf.f0Diel});
+        fDielViewVec = glm::mix(fDielViewVec, irrDielView, bsdf.iridescence);
+    }
 
     float wCoat = 0.0f;
     if (bsdf.clearcoat > 1e-4f) {
@@ -1261,17 +1464,25 @@ struct BsdfSample {
 
     float wGlass = 0.0f;
     if (bsdf.glassWeight > 1e-4f) {
-        const float glassFactor = enableReflections ? 1.0f : std::max(1.0f - fDielView, 0.05f);
-        wGlass = bsdf.coatAttenView * bsdf.glassWeight * glassFactor;
+        const float fDielViewMin = std::min({fDielViewVec.r, fDielViewVec.g, fDielViewVec.b});
+        const float glassFactor = enableReflections ? 1.0f : std::max(1.0f - fDielViewMin, 0.05f);
+        wGlass = baseAttenView * bsdf.glassWeight * glassFactor;
     }
 
     float wSpec = 0.0f;
     if (enableReflections && (bsdf.metalWeight > 1e-4f || bsdf.opaqueDielWeight > 1e-4f)) {
-        const glm::vec3 fSpecView = bsdf.metalWeight * fresnelSchlick(cosO, bsdf.baseColor) +
-                                    glm::vec3{bsdf.opaqueDielWeight * fDielView};
+        glm::vec3 fMetalView = fresnelSchlick(cosO, bsdf.baseColor);
+        if (bsdf.hasIridescence && bsdf.metalWeight > 1e-4f) {
+            const glm::vec3 irrMetalView =
+                evalIridescence(bsdf.outsideIor, bsdf.iridescenceIor, cosO,
+                                bsdf.iridescenceThickness, bsdf.baseColor);
+            fMetalView = glm::mix(fMetalView, irrMetalView, bsdf.iridescence);
+        }
+        const glm::vec3 fSpecView =
+            bsdf.metalWeight * fMetalView + bsdf.opaqueDielWeight * fDielViewVec;
         const float specMax = std::max({fSpecView.r, fSpecView.g, fSpecView.b});
-        wSpec = bsdf.coatAttenView * std::max({rec709Luminance(fSpecView), 0.02f * specMax,
-                                               0.01f * (bsdf.metalWeight + bsdf.opaqueDielWeight)});
+        wSpec = baseAttenView * std::max({rec709Luminance(fSpecView), 0.02f * specMax,
+                                          0.01f * (bsdf.metalWeight + bsdf.opaqueDielWeight)});
     }
 
     float wDiff = 0.0f;
@@ -1280,23 +1491,26 @@ struct BsdfSample {
         if (diffMax > 1e-5f) {
             // Keep a minimum diffuse sampling share at grazing angles so sampling PDF matches
             // half-vector Fresnel diffuse `(1 - F(H.wo))` without grazing fireflies.
-            wDiff = bsdf.coatAttenView * bsdf.opaqueDielWeight * std::max(1.0f - fDielView, 0.15f) *
+            const float fDielViewMax = std::max({fDielViewVec.r, fDielViewVec.g, fDielViewVec.b});
+            wDiff = baseAttenView * bsdf.opaqueDielWeight * std::max(1.0f - fDielViewMax, 0.15f) *
                     std::max(rec709Luminance(bsdf.baseColor), 0.02f * diffMax);
         }
     }
 
-    const float wSum = wCoat + wSpec + wDiff + wGlass;
+    const float wSum = wCoat + wSheen + wSpec + wDiff + wGlass;
     if (wSum <= 1e-8f) {
         return bsdf;
     }
 
     const float invSum = 1.0f / wSum;
     bsdf.pCoat = wCoat * invSum;
+    bsdf.pSheen = wSheen * invSum;
     bsdf.pSpec = wSpec * invSum;
     bsdf.pDiff = wDiff * invSum;
     bsdf.pGlass = wGlass * invSum;
     bsdf.valid = true;
-    bsdf.hasNonDeltaLobe = (bsdf.pCoat > 0.0f) || (bsdf.pSpec > 0.0f) || (bsdf.pDiff > 0.0f) ||
+    bsdf.hasNonDeltaLobe = (bsdf.pCoat > 0.0f) || (bsdf.pSheen > 0.0f) || (bsdf.pSpec > 0.0f) ||
+                           (bsdf.pDiff > 0.0f) ||
                            (bsdf.pGlass > 0.0f && !bsdf.isSmoothGlass && enableReflections);
     return bsdf;
 }
@@ -1335,7 +1549,33 @@ struct BsdfSample {
         f += glm::vec3{fCoat * dCoat * gCoat * invDenom};
     }
 
+    // Symmetric Charlie cloth sheen layer (beneath Clearcoat, above Base Specular/Diffuse).
+    float sheenAtten = 1.0f;
+    if (bsdf.hasSheen) {
+        const float sheenMax = std::max({bsdf.sheenColor.r, bsdf.sheenColor.g, bsdf.sheenColor.b});
+        const float eSheenO = evalSheenAlbedo(wo.z, bsdf.alphaSheen);
+        const float eSheenI = evalSheenAlbedo(wi.z, bsdf.alphaSheen);
+        sheenAtten = std::clamp(1.0f - sheenMax * std::max(eSheenO, eSheenI), 0.0f, 1.0f);
+        if (bsdf.pSheen > 0.0f) {
+            const float dSheen = charlieD(h.z, bsdf.alphaSheen);
+            const float vSheen = 1.0f / std::max((1.0f + charlieLambda(wo.z, bsdf.alphaSheen) +
+                                                  charlieLambda(wi.z, bsdf.alphaSheen)) *
+                                                     4.0f * wo.z * wi.z,
+                                                 1e-6f);
+            f += coatAtten * bsdf.sheenColor * (dSheen * vSheen);
+        }
+    }
+
+    const float baseAtten = coatAtten * sheenAtten;
     const float fDielH = fresnelDielectric(vDotH, 1.0f, bsdf.ior);
+    glm::vec3 fDielIrr{fDielH};
+    if (bsdf.hasIridescence && (bsdf.opaqueDielWeight > 1e-4f || bsdf.glassWeight > 1e-4f)) {
+        const glm::vec3 irrDiel =
+            evalIridescence(bsdf.outsideIor, bsdf.iridescenceIor, vDotH, bsdf.iridescenceThickness,
+                            glm::vec3{bsdf.f0Diel});
+        fDielIrr = glm::mix(fDielIrr, irrDiel, bsdf.iridescence);
+    }
+
     const bool evalRoughGlassRefl =
         (bsdf.pGlass > 0.0f && !bsdf.isSmoothGlass && bsdf.enableReflections);
 
@@ -1344,13 +1584,19 @@ struct BsdfSample {
         const float gSpec = ggxG2Aniso(wo, wi, bsdf.ax, bsdf.ay);
         const float dgInv = dSpec * gSpec * invDenom;
         if (bsdf.pSpec > 0.0f) {
+            glm::vec3 fMetal = fresnelSchlick(vDotH, bsdf.baseColor);
+            if (bsdf.hasIridescence && bsdf.metalWeight > 1e-4f) {
+                const glm::vec3 irrMetal =
+                    evalIridescence(bsdf.outsideIor, bsdf.iridescenceIor, vDotH,
+                                    bsdf.iridescenceThickness, bsdf.baseColor);
+                fMetal = glm::mix(fMetal, irrMetal, bsdf.iridescence);
+            }
             const glm::vec3 fSpecWeighted =
-                bsdf.metalWeight * fresnelSchlick(vDotH, bsdf.baseColor) +
-                glm::vec3{bsdf.opaqueDielWeight * fDielH};
-            f += coatAtten * fSpecWeighted * dgInv;
+                bsdf.metalWeight * fMetal + bsdf.opaqueDielWeight * fDielIrr;
+            f += baseAtten * fSpecWeighted * dgInv;
         }
         if (evalRoughGlassRefl) {
-            f += glm::vec3{(coatAtten * bsdf.glassWeight) * fDielH * dgInv};
+            f += (baseAtten * bsdf.glassWeight) * fDielIrr * dgInv;
         }
     }
 
@@ -1362,8 +1608,9 @@ struct BsdfSample {
         const float avgAlpha = std::clamp(0.5f * (bsdf.ax + bsdf.ay), 0.0f, 1.0f);
         const float fEffO = fresnelDielectric(glm::mix(wo.z, 0.5f, avgAlpha), 1.0f, bsdf.ior);
         const float fEffI = fresnelDielectric(glm::mix(wi.z, 0.5f, avgAlpha), 1.0f, bsdf.ior);
-        const float fDiffAtten = std::max({fDielH, fEffO, fEffI});
-        f += (coatAtten * bsdf.opaqueDielWeight * std::max(1.0f - fDiffAtten, 0.0f) *
+        const float fDielMax = std::max({fDielIrr.r, fDielIrr.g, fDielIrr.b});
+        const float fDiffAtten = std::max({fDielMax, fEffO, fEffI});
+        f += (baseAtten * bsdf.opaqueDielWeight * std::max(1.0f - fDiffAtten, 0.0f) *
               (1.0f / core::kPi)) *
              bsdf.baseColor;
     }
@@ -1393,6 +1640,10 @@ struct BsdfSample {
                ggxDAniso(h, bsdf.alphaCoat, bsdf.alphaCoat) * invFourCosO;
     }
 
+    if (bsdf.pSheen > 0.0f) {
+        pdf += bsdf.pSheen * (1.0f / core::kTwoPi);
+    }
+
     const bool evalRoughGlassRefl =
         (bsdf.pGlass > 0.0f && !bsdf.isSmoothGlass && bsdf.enableReflections);
     if (bsdf.pSpec > 0.0f || evalRoughGlassRefl) {
@@ -1403,8 +1654,15 @@ struct BsdfSample {
         }
         if (evalRoughGlassRefl) {
             const float vDotH = std::clamp(glm::dot(wo, h), 0.0f, 1.0f);
-            const float fGlass = fresnelDielectric(vDotH, bsdf.etaI, bsdf.etaT);
-            pdf += bsdf.pGlass * fGlass * vndfPdf;
+            float fGlassProb = fresnelDielectric(vDotH, bsdf.etaI, bsdf.etaT);
+            if (bsdf.frontFace && bsdf.hasIridescence) {
+                const glm::vec3 irrDiel =
+                    evalIridescence(bsdf.outsideIor, bsdf.iridescenceIor, vDotH,
+                                    bsdf.iridescenceThickness, glm::vec3{bsdf.f0Diel});
+                const glm::vec3 fRefl = glm::mix(glm::vec3{fGlassProb}, irrDiel, bsdf.iridescence);
+                fGlassProb = std::clamp(std::max({fRefl.r, fRefl.g, fRefl.b}), 0.05f, 0.95f);
+            }
+            pdf += bsdf.pGlass * fGlassProb * vndfPdf;
         }
     }
 
@@ -1450,8 +1708,32 @@ struct BsdfSample {
         return out;
     }
 
-    // 2. Anisotropic GGX metallic/dielectric specular lobe
-    if (uLobe < bsdf.pCoat + bsdf.pSpec) {
+    // 2. Charlie Cloth Sheen lobe (uniform hemisphere sampling avoids 1/wi.z grazing spike)
+    if (bsdf.pSheen > 0.0f && uLobe < bsdf.pCoat + bsdf.pSheen) {
+        const float z = u1;
+        if (z <= 1e-6f) {
+            return out;
+        }
+        const float r = std::sqrt(std::max(0.0f, 1.0f - z * z));
+        const float phi = core::kTwoPi * u2;
+        const glm::vec3 wi{r * std::cos(phi), r * std::sin(phi), z};
+        const float pdf = pdfBsdf(bsdf, wo, wi);
+        if (pdf <= 1e-8f || !std::isfinite(pdf)) {
+            return out;
+        }
+        const glm::vec3 f = evalBsdf(bsdf, wo, wi);
+        out.wiLocal = wi;
+        out.pdf = pdf;
+        out.sampledAlpha = std::max(bsdf.alphaSheen, 0.25f);
+        out.weight = f * (wi.z / pdf);
+        out.isDelta = false;
+        out.isTransmission = false;
+        out.valid = isFiniteVec3(out.weight);
+        return out;
+    }
+
+    // 3. Anisotropic GGX metallic/dielectric specular lobe
+    if (uLobe < bsdf.pCoat + bsdf.pSheen + bsdf.pSpec) {
         const glm::vec3 h = sampleGgxVndfAniso(wo, bsdf.ax, bsdf.ay, u1, u2);
         const glm::vec3 wi = 2.0f * glm::dot(wo, h) * h - wo;
         if (wi.z <= 1e-6f) {
@@ -1472,8 +1754,8 @@ struct BsdfSample {
         return out;
     }
 
-    // 3. Lambertian diffuse lobe
-    if (uLobe < bsdf.pCoat + bsdf.pSpec + bsdf.pDiff) {
+    // 4. Lambertian diffuse lobe
+    if (uLobe < bsdf.pCoat + bsdf.pSheen + bsdf.pSpec + bsdf.pDiff) {
         const glm::vec3 wi = sampleCosineHemisphere(u1, u2);
         if (wi.z <= 1e-6f) {
             return out;
@@ -1493,29 +1775,42 @@ struct BsdfSample {
         return out;
     }
 
-    // 4. Dielectric Transmission / Glass lobe (delta smooth or rough GGX microfacet)
+    // 5. Dielectric Transmission / Glass lobe (delta smooth or rough GGX microfacet)
     if (bsdf.pGlass <= 0.0f) {
         return out;
     }
 
     const float eta = bsdf.etaI / bsdf.etaT;
     const float eta2 = eta * eta; // Radiance transport Jacobian (etaI / etaT)^2 (C4-025)
-    const float lobeScale = (bsdf.coatAttenView * bsdf.glassWeight) / bsdf.pGlass;
+    const float lobeScale =
+        (bsdf.coatAttenView * bsdf.sheenAttenView * bsdf.glassWeight) / bsdf.pGlass;
     const glm::vec3 transTint = bsdf.frontFace ? bsdf.baseColor : glm::vec3{1.0f};
     const float uFresnel = rng.nextFloat();
+    const bool irrGlass = bsdf.frontFace && bsdf.hasIridescence;
 
     if (bsdf.isSmoothGlass) {
         const float cosI = std::clamp(wo.z, 0.0f, 1.0f);
         const float f = fresnelDielectric(cosI, bsdf.etaI, bsdf.etaT);
         const float sin2T = eta2 * std::max(0.0f, 1.0f - cosI * cosI);
 
+        glm::vec3 fRefl{f};
+        float pRefl = f;
+        if (irrGlass) {
+            const glm::vec3 irrDiel =
+                evalIridescence(bsdf.outsideIor, bsdf.iridescenceIor, cosI,
+                                bsdf.iridescenceThickness, glm::vec3{bsdf.f0Diel});
+            fRefl = glm::mix(glm::vec3{f}, irrDiel, bsdf.iridescence);
+            pRefl = std::clamp(std::max({fRefl.r, fRefl.g, fRefl.b}), 0.05f, 0.95f);
+        }
+        const glm::vec3 fTrans = glm::max(glm::vec3{1.0f} - fRefl, glm::vec3{0.0f});
+
         if (!bsdf.enableReflections) {
-            if (sin2T >= 1.0f || f >= 1.0f) {
+            if (sin2T >= 1.0f || std::max({fTrans.r, fTrans.g, fTrans.b}) <= 0.0f) {
                 return out;
             }
             const float cosT = std::sqrt(std::max(0.0f, 1.0f - sin2T));
             out.wiLocal = glm::vec3{-eta * wo.x, -eta * wo.y, -cosT};
-            out.weight = transTint * (lobeScale * (1.0f - f) * eta2);
+            out.weight = transTint * fTrans * (lobeScale * eta2);
             out.pdf = 0.0f;
             out.sampledAlpha = 0.0f;
             out.isDelta = true;
@@ -1524,7 +1819,7 @@ struct BsdfSample {
             return out;
         }
 
-        if (uFresnel < f || sin2T >= 1.0f) {
+        if (sin2T >= 1.0f) {
             out.wiLocal = glm::vec3{-wo.x, -wo.y, wo.z};
             out.weight = glm::vec3{lobeScale};
             out.pdf = 0.0f;
@@ -1534,9 +1829,20 @@ struct BsdfSample {
             out.valid = isFiniteVec3(out.weight);
             return out;
         }
+        if (uFresnel < pRefl) {
+            out.wiLocal = glm::vec3{-wo.x, -wo.y, wo.z};
+            out.weight = irrGlass ? (fRefl * (lobeScale / pRefl)) : glm::vec3{lobeScale};
+            out.pdf = 0.0f;
+            out.sampledAlpha = 0.0f;
+            out.isDelta = true;
+            out.isTransmission = false;
+            out.valid = isFiniteVec3(out.weight);
+            return out;
+        }
         const float cosT = std::sqrt(std::max(0.0f, 1.0f - sin2T));
         out.wiLocal = glm::vec3{-eta * wo.x, -eta * wo.y, -cosT};
-        out.weight = transTint * (lobeScale * eta2);
+        out.weight = irrGlass ? (transTint * fTrans * ((lobeScale * eta2) / (1.0f - pRefl)))
+                              : (transTint * (lobeScale * eta2));
         out.pdf = 0.0f;
         out.sampledAlpha = 0.0f;
         out.isDelta = true;
@@ -1552,8 +1858,19 @@ struct BsdfSample {
     const float sin2T = eta2 * std::max(0.0f, 1.0f - vDotH * vDotH);
     const float glassAlpha = 0.5f * (bsdf.ax + bsdf.ay);
 
+    glm::vec3 fRefl{f};
+    float pRefl = f;
+    if (irrGlass) {
+        const glm::vec3 irrDiel =
+            evalIridescence(bsdf.outsideIor, bsdf.iridescenceIor, vDotH, bsdf.iridescenceThickness,
+                            glm::vec3{bsdf.f0Diel});
+        fRefl = glm::mix(glm::vec3{f}, irrDiel, bsdf.iridescence);
+        pRefl = std::clamp(std::max({fRefl.r, fRefl.g, fRefl.b}), 0.05f, 0.95f);
+    }
+    const glm::vec3 fTrans = glm::max(glm::vec3{1.0f} - fRefl, glm::vec3{0.0f});
+
     if (!bsdf.enableReflections) {
-        if (sin2T >= 1.0f || f >= 1.0f) {
+        if (sin2T >= 1.0f || std::max({fTrans.r, fTrans.g, fTrans.b}) <= 0.0f) {
             return out;
         }
         const float cosT = std::sqrt(std::max(0.0f, 1.0f - sin2T));
@@ -1564,7 +1881,7 @@ struct BsdfSample {
         const float g1 = std::max(ggxG1Aniso(wo, bsdf.ax, bsdf.ay), 1e-6f);
         const float g2 = ggxG2Aniso(wo, wi, bsdf.ax, bsdf.ay);
         out.wiLocal = wi;
-        out.weight = transTint * (lobeScale * (1.0f - f) * (g2 / g1) * eta2);
+        out.weight = transTint * fTrans * (lobeScale * (g2 / g1) * eta2);
         out.pdf = 0.0f;
         out.sampledAlpha = glassAlpha;
         out.isDelta = true;
@@ -1573,7 +1890,7 @@ struct BsdfSample {
         return out;
     }
 
-    if (uFresnel < f) {
+    if (uFresnel < pRefl) {
         const glm::vec3 wi = 2.0f * vDotH * h - wo;
         if (wi.z <= 1e-6f) {
             return out;
@@ -1631,7 +1948,8 @@ struct BsdfSample {
     const float g1 = std::max(ggxG1Aniso(wo, bsdf.ax, bsdf.ay), 1e-6f);
     const float g2 = ggxG2Aniso(wo, wi, bsdf.ax, bsdf.ay);
     out.wiLocal = wi;
-    out.weight = transTint * (lobeScale * (g2 / g1) * eta2);
+    out.weight = irrGlass ? (transTint * fTrans * ((lobeScale * (g2 / g1) * eta2) / (1.0f - pRefl)))
+                          : (transTint * (lobeScale * (g2 / g1) * eta2));
     out.pdf = 0.0f;
     out.sampledAlpha = glassAlpha;
     out.isDelta = true; // Transmitted ray: NEE only samples upper hemisphere -> w_mis = 1.0
@@ -2393,6 +2711,21 @@ struct PathRenderContext {
         float rawRoughness =
             std::isfinite(mat.roughness) ? std::clamp(mat.roughness, 0.0f, 1.0f) : 0.5f;
         float metallic = std::isfinite(mat.metallic) ? std::clamp(mat.metallic, 0.0f, 1.0f) : 0.0f;
+        glm::vec3 sheenColor =
+            glm::clamp(sanitizeNonNegVec3(mat.sheenColor), glm::vec3{0.0f}, glm::vec3{1.0f});
+        float sheenRoughness =
+            std::isfinite(mat.sheenRoughness) ? std::clamp(mat.sheenRoughness, 0.01f, 1.0f) : 0.5f;
+        float iridescence =
+            std::isfinite(mat.iridescence) ? std::clamp(mat.iridescence, 0.0f, 1.0f) : 0.0f;
+        const float iridescenceIor =
+            std::isfinite(mat.iridescenceIor) ? std::clamp(mat.iridescenceIor, 1.0f, 3.0f) : 1.3f;
+        const float thicknessMin = std::isfinite(mat.iridescenceThicknessMin)
+                                       ? std::clamp(mat.iridescenceThicknessMin, 0.0f, 2000.0f)
+                                       : 100.0f;
+        const float thicknessMax = std::isfinite(mat.iridescenceThicknessMax)
+                                       ? std::clamp(mat.iridescenceThicknessMax, 0.0f, 2000.0f)
+                                       : 400.0f;
+        float iridescenceThickness = thicknessMax;
         const float normalStrength =
             std::isfinite(mat.normalStrength) ? std::clamp(mat.normalStrength, 0.0f, 4.0f) : 1.0f;
         glm::vec3 N = hit.normal;
@@ -2420,6 +2753,41 @@ struct PathRenderContext {
                 const float mrB = std::isfinite(mr.b) ? mr.b : 1.0f;
                 rawRoughness = std::clamp(rawRoughness * mrG, 0.0f, 1.0f);
                 metallic = std::clamp(metallic * mrB, 0.0f, 1.0f);
+            }
+            if (obj.sheenColorTexIndex >= 0 &&
+                static_cast<size_t>(obj.sheenColorTexIndex) < texCount) {
+                const glm::vec4 sampled =
+                    snapshot.textures[static_cast<size_t>(obj.sheenColorTexIndex)]->sampleBilinear(
+                        hit.texCoord);
+                sheenColor = glm::clamp(sheenColor * sanitizeNonNegVec3(glm::vec3{sampled}),
+                                        glm::vec3{0.0f}, glm::vec3{1.0f});
+            }
+            if (obj.sheenRoughnessTexIndex >= 0 &&
+                static_cast<size_t>(obj.sheenRoughnessTexIndex) < texCount) {
+                const glm::vec4 sampled =
+                    snapshot.textures[static_cast<size_t>(obj.sheenRoughnessTexIndex)]
+                        ->sampleBilinear(hit.texCoord);
+                const float srA =
+                    std::isfinite(sampled.a) ? std::clamp(sampled.a, 0.0f, 1.0f) : 1.0f;
+                sheenRoughness = std::clamp(sheenRoughness * srA, 0.01f, 1.0f);
+            }
+            if (obj.iridescenceTexIndex >= 0 &&
+                static_cast<size_t>(obj.iridescenceTexIndex) < texCount) {
+                const glm::vec4 sampled =
+                    snapshot.textures[static_cast<size_t>(obj.iridescenceTexIndex)]->sampleBilinear(
+                        hit.texCoord);
+                const float irR =
+                    std::isfinite(sampled.r) ? std::clamp(sampled.r, 0.0f, 1.0f) : 1.0f;
+                iridescence = std::clamp(iridescence * irR, 0.0f, 1.0f);
+            }
+            if (obj.iridescenceThicknessTexIndex >= 0 &&
+                static_cast<size_t>(obj.iridescenceThicknessTexIndex) < texCount) {
+                const glm::vec4 sampled =
+                    snapshot.textures[static_cast<size_t>(obj.iridescenceThicknessTexIndex)]
+                        ->sampleBilinear(hit.texCoord);
+                const float thG =
+                    std::isfinite(sampled.g) ? std::clamp(sampled.g, 0.0f, 1.0f) : 1.0f;
+                iridescenceThickness = glm::mix(thicknessMin, thicknessMax, thG);
             }
             if (obj.normalTexIndex >= 0 && hit.hasTangent &&
                 static_cast<size_t>(obj.normalTexIndex) < texCount) {
@@ -2555,7 +2923,8 @@ struct PathRenderContext {
                                            : mat.clearcoatRoughness;
         const BsdfState bsdf = buildBsdfState(
             baseColor, metallic, regRoughness, mat.anisotropy, mat.clearcoat, regCoatRoughness,
-            effTransmission, mat.ior, hit.frontFace, config.enableReflections, woLocal);
+            effTransmission, mat.ior, sheenColor, sheenRoughness, iridescence, iridescenceIor,
+            iridescenceThickness, hit.frontFace, config.enableReflections, woLocal);
 
         // Self-emission on exterior/non-internal surfaces (evaluated even if albedo is black),
         // weighted by Veach Power-Heuristic MIS when emissive geometry NEE is active.

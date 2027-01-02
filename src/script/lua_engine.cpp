@@ -1135,10 +1135,18 @@ struct LuaEngine::Impl {
                     uint64_t normalTexRaw = 0;
                     uint64_t mrTexRaw = 0;
                     uint64_t emissiveTexRaw = 0;
+                    uint64_t sheenColorTexRaw = 0;
+                    uint64_t sheenRoughnessTexRaw = 0;
+                    uint64_t iridescenceTexRaw = 0;
+                    uint64_t iridescenceThicknessTexRaw = 0;
                     bool albedoTexSet = false;
                     bool normalTexSet = false;
                     bool mrTexSet = false;
                     bool emissiveTexSet = false;
+                    bool sheenColorTexSet = false;
+                    bool sheenRoughnessTexSet = false;
+                    bool iridescenceTexSet = false;
+                    bool iridescenceThicknessTexSet = false;
 
                     if (!readOptionalStringField(L, 1, "name", mat.name, nameSet, err) ||
                         !readOptionalVec3Field(L, 1, "albedo", mat.albedo, err) ||
@@ -1173,6 +1181,17 @@ struct LuaEngine::Impl {
                         !readOptionalFloatField(L, 1, "alphaCutoff", mat.alphaCutoff, err, 0.0f,
                                                 1.0f) ||
                         !readOptionalFloatField(L, 1, "opacity", mat.opacity, err, 0.0f, 1.0f) ||
+                        !readOptionalVec3Field(L, 1, "sheenColor", mat.sheenColor, err) ||
+                        !readOptionalFloatField(L, 1, "sheenRoughness", mat.sheenRoughness, err,
+                                                0.01f, 1.0f) ||
+                        !readOptionalFloatField(L, 1, "iridescence", mat.iridescence, err, 0.0f,
+                                                1.0f) ||
+                        !readOptionalFloatField(L, 1, "iridescenceIor", mat.iridescenceIor, err,
+                                                1.0f, 3.0f) ||
+                        !readOptionalFloatField(L, 1, "iridescenceThicknessMin",
+                                                mat.iridescenceThicknessMin, err, 0.0f, 2000.0f) ||
+                        !readOptionalFloatField(L, 1, "iridescenceThicknessMax",
+                                                mat.iridescenceThicknessMax, err, 0.0f, 2000.0f) ||
                         !readOptionalFloatField(L, 1, "normalStrength", mat.normalStrength, err,
                                                 0.0f, 4.0f) ||
                         !readOptionalUint64Field(L, 1, "albedoTextureId", albedoTexRaw,
@@ -1182,8 +1201,22 @@ struct LuaEngine::Impl {
                         !readOptionalUint64Field(L, 1, "metallicRoughnessTextureId", mrTexRaw,
                                                  mrTexSet, err) ||
                         !readOptionalUint64Field(L, 1, "emissiveTextureId", emissiveTexRaw,
-                                                 emissiveTexSet, err)) {
+                                                 emissiveTexSet, err) ||
+                        !readOptionalUint64Field(L, 1, "sheenColorTextureId", sheenColorTexRaw,
+                                                 sheenColorTexSet, err) ||
+                        !readOptionalUint64Field(L, 1, "sheenRoughnessTextureId",
+                                                 sheenRoughnessTexRaw, sheenRoughnessTexSet, err) ||
+                        !readOptionalUint64Field(L, 1, "iridescenceTextureId", iridescenceTexRaw,
+                                                 iridescenceTexSet, err) ||
+                        !readOptionalUint64Field(L, 1, "iridescenceThicknessTextureId",
+                                                 iridescenceThicknessTexRaw,
+                                                 iridescenceThicknessTexSet, err)) {
                         failed = true;
+                    }
+
+                    if (!failed) {
+                        mat.sheenColor =
+                            glm::clamp(mat.sheenColor, glm::vec3{0.0f}, glm::vec3{1.0f});
                     }
 
                     if (!failed && alphaModeSet) {
@@ -1216,6 +1249,14 @@ struct LuaEngine::Impl {
                                     mat.metallicRoughnessTextureId);
                     bindOptionalTex("emissiveTextureId", emissiveTexRaw, emissiveTexSet,
                                     mat.emissiveTextureId);
+                    bindOptionalTex("sheenColorTextureId", sheenColorTexRaw, sheenColorTexSet,
+                                    mat.sheenColorTextureId);
+                    bindOptionalTex("sheenRoughnessTextureId", sheenRoughnessTexRaw,
+                                    sheenRoughnessTexSet, mat.sheenRoughnessTextureId);
+                    bindOptionalTex("iridescenceTextureId", iridescenceTexRaw, iridescenceTexSet,
+                                    mat.iridescenceTextureId);
+                    bindOptionalTex("iridescenceThicknessTextureId", iridescenceThicknessTexRaw,
+                                    iridescenceThicknessTexSet, mat.iridescenceThicknessTextureId);
                 }
                 if (!failed) {
                     const core::MaterialId id = self->scene.addMaterial(std::move(mat));

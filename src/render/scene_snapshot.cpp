@@ -714,6 +714,18 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
             mat.alphaMode != scene::AlphaMode::Blend) {
             mat.alphaMode = scene::AlphaMode::Opaque;
         }
+        mat.sheenColor = glm::vec3{
+            safeClampFinite(mat.sheenColor.r, 0.0f, 1.0f, 0.0f),
+            safeClampFinite(mat.sheenColor.g, 0.0f, 1.0f, 0.0f),
+            safeClampFinite(mat.sheenColor.b, 0.0f, 1.0f, 0.0f),
+        };
+        mat.sheenRoughness = safeClampFinite(mat.sheenRoughness, 0.01f, 1.0f, 0.5f);
+        mat.iridescence = safeClampFinite(mat.iridescence, 0.0f, 1.0f, 0.0f);
+        mat.iridescenceIor = safeClampFinite(mat.iridescenceIor, 1.0f, 3.0f, 1.3f);
+        mat.iridescenceThicknessMin =
+            safeClampFinite(mat.iridescenceThicknessMin, 0.0f, 2000.0f, 100.0f);
+        mat.iridescenceThicknessMax =
+            safeClampFinite(mat.iridescenceThicknessMax, 0.0f, 2000.0f, 400.0f);
         mat.normalStrength = safeClampFinite(mat.normalStrength, 0.0f, 4.0f, 1.0f);
         const float roundedShininess = std::round(mat.shininess);
         compiled.intShininess = (std::abs(mat.shininess - roundedShininess) < 1e-5f)
@@ -723,6 +735,10 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
         compiled.normalTexIndex = registerTexture(mat.normalTextureId);
         compiled.metallicRoughnessTexIndex = registerTexture(mat.metallicRoughnessTextureId);
         compiled.emissiveTexIndex = registerTexture(mat.emissiveTextureId);
+        compiled.sheenColorTexIndex = registerTexture(mat.sheenColorTextureId);
+        compiled.sheenRoughnessTexIndex = registerTexture(mat.sheenRoughnessTextureId);
+        compiled.iridescenceTexIndex = registerTexture(mat.iridescenceTextureId);
+        compiled.iridescenceThicknessTexIndex = registerTexture(mat.iridescenceThicknessTextureId);
         compiled.material = std::move(mat);
 
         if (compiled.material.transmission > 1e-4f) {

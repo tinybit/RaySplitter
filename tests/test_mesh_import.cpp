@@ -1197,3 +1197,162 @@ f 1/1 2/2 3/3
         REQUIRE_FALSE(res.value().warnings.empty());
     }
 }
+
+TEST_CASE("glTF import loads KHR_materials_sheen and KHR_materials_iridescence extensions",
+          "[io][mesh_import][gltf][sheen][iridescence]") {
+    TempDirGuard tmp("gltf_sheen_iridescence");
+
+    writeTestPng(tmp.dir / "sheen_color.png");
+    writeTestPng(tmp.dir / "sheen_rough.png");
+    writeTestPng(tmp.dir / "irid_factor.png");
+    writeTestPng(tmp.dir / "irid_thick.png");
+
+    std::vector<uint8_t> bin;
+    const std::array<float, 9> pos = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    const std::array<float, 6> uvs = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f};
+    const std::array<uint16_t, 3> idx = {0u, 1u, 2u};
+    const size_t posOff = bin.size();
+    appendBytes(bin, pos.data(), sizeof(pos));
+    const size_t uvOff = bin.size();
+    appendBytes(bin, uvs.data(), sizeof(uvs));
+    const size_t idxOff = bin.size();
+    appendBytes(bin, idx.data(), sizeof(idx));
+    while ((bin.size() % 4u) != 0u) {
+        bin.push_back(0u);
+    }
+    writeBinaryFile(tmp.dir / "tri.bin", bin);
+
+    nlohmann::json gltf = {
+        {"asset", {{"version", "2.0"}}},
+        {"extensionsUsed", {"KHR_materials_sheen", "KHR_materials_iridescence"}},
+        {"scene", 0},
+        {"scenes", nlohmann::json::array({{{"nodes", {0}}}})},
+        {"nodes", nlohmann::json::array({{{"name", "SheenIridTri"}, {"mesh", 0}}})},
+        {"meshes", nlohmann::json::array({{
+                       {"name", "TriMesh"},
+                       {"primitives", nlohmann::json::array({
+                                          {{"attributes", {{"POSITION", 0}, {"TEXCOORD_0", 1}}},
+                                           {"indices", 2},
+                                           {"material", 0}},
+                                          {{"attributes", {{"POSITION", 0}, {"TEXCOORD_0", 1}}},
+                                           {"indices", 2},
+                                           {"material", 1}},
+                                          {{"attributes", {{"POSITION", 0}, {"TEXCOORD_0", 1}}},
+                                           {"indices", 2},
+                                           {"material", 2}},
+                                      })},
+                   }})},
+        {"images", nlohmann::json::array({
+                       {{"uri", "sheen_color.png"}},
+                       {{"uri", "sheen_rough.png"}},
+                       {{"uri", "irid_factor.png"}},
+                       {{"uri", "irid_thick.png"}},
+                   })},
+        {"textures", nlohmann::json::array({
+                         {{"source", 0}},
+                         {{"source", 1}},
+                         {{"source", 2}},
+                         {{"source", 3}},
+                     })},
+        {"materials",
+         nlohmann::json::array({
+             {
+                 {"name", "VelvetSheen"},
+                 {"pbrMetallicRoughness",
+                  {{"baseColorFactor", {0.4, 0.1, 0.15, 1.0}},
+                   {"metallicFactor", 0.0},
+                   {"roughnessFactor", 0.8}}},
+                 {"extensions",
+                  {{"KHR_materials_sheen",
+                    {{"sheenColorFactor", {0.9, 0.5, 0.6}},
+                     {"sheenRoughnessFactor", 0.35},
+                     {"sheenColorTexture", {{"index", 0}}},
+                     {"sheenRoughnessTexture", {{"index", 1}}}}}}},
+             },
+             {
+                 {"name", "BeetleIridescence"},
+                 {"pbrMetallicRoughness",
+                  {{"baseColorFactor", {0.1, 0.25, 0.2, 1.0}},
+                   {"metallicFactor", 0.8},
+                   {"roughnessFactor", 0.2}}},
+                 {"extensions",
+                  {{"KHR_materials_iridescence",
+                    {{"iridescenceFactor", 0.95},
+                     {"iridescenceIor", 1.75},
+                     {"iridescenceThicknessMinimum", 150.0},
+                     {"iridescenceThicknessMaximum", 720.0},
+                     {"iridescenceTexture", {{"index", 2}}},
+                     {"iridescenceThicknessTexture", {{"index", 3}}}}}}},
+             },
+             {
+                 {"name", "ClampedDefaults"},
+                 {"extensions",
+                  {{"KHR_materials_sheen",
+                    {{"sheenColorFactor", {1.5, -0.2, 0.4}}, {"sheenRoughnessFactor", 0.0}}},
+                   {"KHR_materials_iridescence", {{"iridescenceFactor", 1.4}}}}},
+             },
+         })},
+        {"buffers", nlohmann::json::array({{{"uri", "tri.bin"}, {"byteLength", bin.size()}}})},
+        {"bufferViews", nlohmann::json::array({
+                            {{"buffer", 0}, {"byteOffset", posOff}, {"byteLength", sizeof(pos)}},
+                            {{"buffer", 0}, {"byteOffset", uvOff}, {"byteLength", sizeof(uvs)}},
+                            {{"buffer", 0}, {"byteOffset", idxOff}, {"byteLength", sizeof(idx)}},
+                        })},
+        {"accessors",
+         nlohmann::json::array({
+             {{"bufferView", 0}, {"componentType", 5126}, {"count", 3}, {"type", "VEC3"}},
+             {{"bufferView", 1}, {"componentType", 5126}, {"count", 3}, {"type", "VEC2"}},
+             {{"bufferView", 2}, {"componentType", 5123}, {"count", 3}, {"type", "SCALAR"}},
+         })},
+    };
+    const std::filesystem::path gltfPath = tmp.dir / "sheen_irid.gltf";
+    writeTextFile(gltfPath, gltf.dump(2));
+
+    rs::scene::Scene scene;
+    const auto res = rs::io::importModelIntoScene(gltfPath, scene);
+    REQUIRE(res.isOk());
+    REQUIRE(res.value().addedMaterials.size() == 3u);
+
+    const auto* velvet = scene.findMaterial(res.value().addedMaterials[0]);
+    REQUIRE(velvet != nullptr);
+    REQUIRE(velvet->name == "VelvetSheen");
+    REQUIRE(velvet->sheenColor.r == Catch::Approx(0.9f).margin(kEps));
+    REQUIRE(velvet->sheenColor.g == Catch::Approx(0.5f).margin(kEps));
+    REQUIRE(velvet->sheenColor.b == Catch::Approx(0.6f).margin(kEps));
+    REQUIRE(velvet->sheenRoughness == Catch::Approx(0.35f).margin(kEps));
+    REQUIRE(velvet->sheenColorTextureId.valid());
+    REQUIRE(velvet->sheenRoughnessTextureId.valid());
+    const auto scTex = scene.findTexture(velvet->sheenColorTextureId);
+    const auto srTex = scene.findTexture(velvet->sheenRoughnessTextureId);
+    REQUIRE(scTex != nullptr);
+    REQUIRE(srTex != nullptr);
+    REQUIRE(scTex->colorSpace == rs::scene::TextureColorSpace::Srgb);
+    REQUIRE(srTex->colorSpace == rs::scene::TextureColorSpace::Linear);
+
+    const auto* beetle = scene.findMaterial(res.value().addedMaterials[1]);
+    REQUIRE(beetle != nullptr);
+    REQUIRE(beetle->name == "BeetleIridescence");
+    REQUIRE(beetle->iridescence == Catch::Approx(0.95f).margin(kEps));
+    REQUIRE(beetle->iridescenceIor == Catch::Approx(1.75f).margin(kEps));
+    REQUIRE(beetle->iridescenceThicknessMin == Catch::Approx(150.0f).margin(kEps));
+    REQUIRE(beetle->iridescenceThicknessMax == Catch::Approx(720.0f).margin(kEps));
+    REQUIRE(beetle->iridescenceTextureId.valid());
+    REQUIRE(beetle->iridescenceThicknessTextureId.valid());
+    const auto irTex = scene.findTexture(beetle->iridescenceTextureId);
+    const auto itTex = scene.findTexture(beetle->iridescenceThicknessTextureId);
+    REQUIRE(irTex != nullptr);
+    REQUIRE(itTex != nullptr);
+    REQUIRE(irTex->colorSpace == rs::scene::TextureColorSpace::Linear);
+    REQUIRE(itTex->colorSpace == rs::scene::TextureColorSpace::Linear);
+
+    const auto* clamped = scene.findMaterial(res.value().addedMaterials[2]);
+    REQUIRE(clamped != nullptr);
+    REQUIRE(clamped->sheenColor.r == Catch::Approx(1.0f).margin(kEps));
+    REQUIRE(clamped->sheenColor.g == Catch::Approx(0.0f).margin(kEps));
+    REQUIRE(clamped->sheenColor.b == Catch::Approx(0.4f).margin(kEps));
+    REQUIRE(clamped->sheenRoughness == Catch::Approx(0.01f).margin(kEps));
+    REQUIRE(clamped->iridescence == Catch::Approx(1.0f).margin(kEps));
+    REQUIRE(clamped->iridescenceIor == Catch::Approx(1.3f).margin(kEps));
+    REQUIRE(clamped->iridescenceThicknessMin == Catch::Approx(100.0f).margin(kEps));
+    REQUIRE(clamped->iridescenceThicknessMax == Catch::Approx(400.0f).margin(kEps));
+}

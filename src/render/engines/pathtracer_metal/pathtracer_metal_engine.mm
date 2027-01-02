@@ -64,8 +64,11 @@ struct alignas(16) GpuPtObject {
     float volumeParams[4];  // rgb = volumeAttenuationColor, w = volumeAttenuationDistance
     int32_t meshAndTex0[4]; // x = meshIndex, y = albedoTex, z = normalTex, w = mrTex
     int32_t primAndTex1[4]; // x = emissiveTex, y = primitiveType, z = emissiveOffset, w = alphaMode
+    float sheenParams[4];   // rgb = sheenColor ([0, 1]), w = sheenRoughness ([0.01, 1])
+    float iridescenceParams[4]; // x = iridescence ([0, 1]), y = iridescenceIor ([1, 3]), z = thickMin ([0, 2000]), w = thickMax ([0, 2000])
+    int32_t tex2[4];        // x = sheenColorTex, y = sheenRoughnessTex, z = iridescenceTex, w = iridescenceThicknessTex
 };
-static_assert(sizeof(GpuPtObject) == 288, "GpuPtObject must match Metal layout (288 bytes)");
+static_assert(sizeof(GpuPtObject) == 336, "GpuPtObject must match Metal layout (336 bytes)");
 
 struct alignas(16) GpuEmissiveEmitter {
     uint32_t objectIndex;
@@ -1319,6 +1322,31 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                                 ? snapshot->emissiveTable.objectOffsets[i]
                                 : -1;
                         dst.primAndTex1[3] = static_cast<int32_t>(alphaModeU32);
+
+                        dst.sheenParams[0] = std::clamp(
+                            sanitizeFinite(src.material.sheenColor.r, 0.0f), 0.0f, 1.0f);
+                        dst.sheenParams[1] = std::clamp(
+                            sanitizeFinite(src.material.sheenColor.g, 0.0f), 0.0f, 1.0f);
+                        dst.sheenParams[2] = std::clamp(
+                            sanitizeFinite(src.material.sheenColor.b, 0.0f), 0.0f, 1.0f);
+                        dst.sheenParams[3] = std::clamp(
+                            sanitizeFinite(src.material.sheenRoughness, 0.5f), 0.01f, 1.0f);
+
+                        dst.iridescenceParams[0] = std::clamp(
+                            sanitizeFinite(src.material.iridescence, 0.0f), 0.0f, 1.0f);
+                        dst.iridescenceParams[1] = std::clamp(
+                            sanitizeFinite(src.material.iridescenceIor, 1.3f), 1.0f, 3.0f);
+                        dst.iridescenceParams[2] = std::clamp(
+                            sanitizeFinite(src.material.iridescenceThicknessMin, 100.0f), 0.0f,
+                            2000.0f);
+                        dst.iridescenceParams[3] = std::clamp(
+                            sanitizeFinite(src.material.iridescenceThicknessMax, 400.0f), 0.0f,
+                            2000.0f);
+
+                        dst.tex2[0] = src.sheenColorTexIndex;
+                        dst.tex2[1] = src.sheenRoughnessTexIndex;
+                        dst.tex2[2] = src.iridescenceTexIndex;
+                        dst.tex2[3] = src.iridescenceThicknessTexIndex;
                     }
 
                     // 1b. Pack Lights (Point, Directional, Rectangular Area).

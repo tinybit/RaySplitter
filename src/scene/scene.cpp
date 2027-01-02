@@ -475,6 +475,18 @@ bool Scene::removeTexture(core::TextureId id) {
             if (mat.emissiveTextureId == id) {
                 mat.emissiveTextureId = core::TextureId{};
             }
+            if (mat.sheenColorTextureId == id) {
+                mat.sheenColorTextureId = core::TextureId{};
+            }
+            if (mat.sheenRoughnessTextureId == id) {
+                mat.sheenRoughnessTextureId = core::TextureId{};
+            }
+            if (mat.iridescenceTextureId == id) {
+                mat.iridescenceTextureId = core::TextureId{};
+            }
+            if (mat.iridescenceThicknessTextureId == id) {
+                mat.iridescenceThicknessTextureId = core::TextureId{};
+            }
         }
         if (m_renderSettings.environmentTextureId == id) {
             m_renderSettings.environmentTextureId = core::TextureId{};
@@ -688,8 +700,11 @@ void Scene::syncIdCounters() noexcept {
         }
     }
     for (const Material& mat : m_materials) {
-        maxTexture = std::max({maxTexture, mat.albedoTextureId.value, mat.normalTextureId.value,
-                               mat.metallicRoughnessTextureId.value, mat.emissiveTextureId.value});
+        maxTexture =
+            std::max({maxTexture, mat.albedoTextureId.value, mat.normalTextureId.value,
+                      mat.metallicRoughnessTextureId.value, mat.emissiveTextureId.value,
+                      mat.sheenColorTextureId.value, mat.sheenRoughnessTextureId.value,
+                      mat.iridescenceTextureId.value, mat.iridescenceThicknessTextureId.value});
     }
     maxTexture = std::max(maxTexture, m_renderSettings.environmentTextureId.value);
     m_nextTextureId = std::max(m_nextTextureId, saturatingNextId(maxTexture));
@@ -713,7 +728,7 @@ size_t Scene::pruneUnreferencedAssets() {
     }
 
     std::unordered_set<uint64_t> usedTextures;
-    usedTextures.reserve(m_materials.size() * 4u + 1u);
+    usedTextures.reserve(m_materials.size() * 8u + 1u);
     for (const Material& mat : m_materials) {
         if (mat.albedoTextureId.valid()) {
             usedTextures.insert(mat.albedoTextureId.value);
@@ -726,6 +741,18 @@ size_t Scene::pruneUnreferencedAssets() {
         }
         if (mat.emissiveTextureId.valid()) {
             usedTextures.insert(mat.emissiveTextureId.value);
+        }
+        if (mat.sheenColorTextureId.valid()) {
+            usedTextures.insert(mat.sheenColorTextureId.value);
+        }
+        if (mat.sheenRoughnessTextureId.valid()) {
+            usedTextures.insert(mat.sheenRoughnessTextureId.value);
+        }
+        if (mat.iridescenceTextureId.valid()) {
+            usedTextures.insert(mat.iridescenceTextureId.value);
+        }
+        if (mat.iridescenceThicknessTextureId.valid()) {
+            usedTextures.insert(mat.iridescenceThicknessTextureId.value);
         }
     }
     if (m_renderSettings.environmentTextureId.valid()) {

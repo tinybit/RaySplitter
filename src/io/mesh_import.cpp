@@ -2335,6 +2335,39 @@ struct GltfPrimitiveKeyHash {
                                             ? attDist
                                             : 0.0f;
     }
+    if (gltfMat->has_sheen) {
+        mat.sheenColor =
+            clampFiniteVec3(gltfMat->sheen.sheen_color_factor, 0.0f, 1.0f, glm::vec3{0.0f});
+        mat.sheenRoughness = clampFinite(gltfMat->sheen.sheen_roughness_factor, 0.01f, 1.0f, 0.5f);
+        if (gltfMat->sheen.sheen_color_texture.texture != nullptr) {
+            mat.sheenColorTextureId = loadGltfTexture(
+                data, gltfMat->sheen.sheen_color_texture.texture, scene::TextureColorSpace::Srgb,
+                baseDir, scene, imageCache, fileCache, summary);
+        }
+        if (gltfMat->sheen.sheen_roughness_texture.texture != nullptr) {
+            mat.sheenRoughnessTextureId = loadGltfTexture(
+                data, gltfMat->sheen.sheen_roughness_texture.texture,
+                scene::TextureColorSpace::Linear, baseDir, scene, imageCache, fileCache, summary);
+        }
+    }
+    if (gltfMat->has_iridescence) {
+        mat.iridescence = clampFinite(gltfMat->iridescence.iridescence_factor, 0.0f, 1.0f, 0.0f);
+        mat.iridescenceIor = clampFinite(gltfMat->iridescence.iridescence_ior, 1.0f, 3.0f, 1.3f);
+        mat.iridescenceThicknessMin =
+            clampFinite(gltfMat->iridescence.iridescence_thickness_min, 0.0f, 2000.0f, 100.0f);
+        mat.iridescenceThicknessMax =
+            clampFinite(gltfMat->iridescence.iridescence_thickness_max, 0.0f, 2000.0f, 400.0f);
+        if (gltfMat->iridescence.iridescence_texture.texture != nullptr) {
+            mat.iridescenceTextureId = loadGltfTexture(
+                data, gltfMat->iridescence.iridescence_texture.texture,
+                scene::TextureColorSpace::Linear, baseDir, scene, imageCache, fileCache, summary);
+        }
+        if (gltfMat->iridescence.iridescence_thickness_texture.texture != nullptr) {
+            mat.iridescenceThicknessTextureId = loadGltfTexture(
+                data, gltfMat->iridescence.iridescence_thickness_texture.texture,
+                scene::TextureColorSpace::Linear, baseDir, scene, imageCache, fileCache, summary);
+        }
+    }
 
     const core::MaterialId matId = scene.addMaterial(std::move(mat));
     summary.addedMaterials.push_back(matId);

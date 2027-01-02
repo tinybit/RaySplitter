@@ -1328,6 +1328,12 @@ buildStudioJson(const scene::Scene& scene, const GlbExportResult& glbRes,
         const scene::AlphaMode alphaMode = srcMat ? srcMat->alphaMode : scene::AlphaMode::Opaque;
         const float alphaCutoff = srcMat ? srcMat->alphaCutoff : 0.5f;
         const float opacity = srcMat ? srcMat->opacity : 1.0f;
+        const glm::vec3 sheenColor = srcMat ? srcMat->sheenColor : glm::vec3{0.0f, 0.0f, 0.0f};
+        const float sheenRoughness = srcMat ? srcMat->sheenRoughness : 0.5f;
+        const float iridescence = srcMat ? srcMat->iridescence : 0.0f;
+        const float iridescenceIor = srcMat ? srcMat->iridescenceIor : 1.3f;
+        const float iridescenceThicknessMin = srcMat ? srcMat->iridescenceThicknessMin : 100.0f;
+        const float iridescenceThicknessMax = srcMat ? srcMat->iridescenceThicknessMax : 400.0f;
         const float normalStrength = srcMat ? srcMat->normalStrength : 1.0f;
 
         auto albedoRes = vec3ToJson(albedo, joinContext(ctx, "albedo"));
@@ -1406,6 +1412,33 @@ buildStudioJson(const scene::Scene& scene, const GlbExportResult& glbRes,
         if (!opacityRes) {
             return core::Result<std::string>::err(opacityRes.error());
         }
+        auto sheenColorRes = vec3ToJson(sheenColor, joinContext(ctx, "sheenColor"));
+        if (!sheenColorRes) {
+            return core::Result<std::string>::err(sheenColorRes.error());
+        }
+        auto sheenRoughRes = finiteFloatToJson(sheenRoughness, joinContext(ctx, "sheenRoughness"));
+        if (!sheenRoughRes) {
+            return core::Result<std::string>::err(sheenRoughRes.error());
+        }
+        auto iridescenceRes = finiteFloatToJson(iridescence, joinContext(ctx, "iridescence"));
+        if (!iridescenceRes) {
+            return core::Result<std::string>::err(iridescenceRes.error());
+        }
+        auto iridescenceIorRes =
+            finiteFloatToJson(iridescenceIor, joinContext(ctx, "iridescenceIor"));
+        if (!iridescenceIorRes) {
+            return core::Result<std::string>::err(iridescenceIorRes.error());
+        }
+        auto iridescenceThickMinRes =
+            finiteFloatToJson(iridescenceThicknessMin, joinContext(ctx, "iridescenceThicknessMin"));
+        if (!iridescenceThickMinRes) {
+            return core::Result<std::string>::err(iridescenceThickMinRes.error());
+        }
+        auto iridescenceThickMaxRes =
+            finiteFloatToJson(iridescenceThicknessMax, joinContext(ctx, "iridescenceThicknessMax"));
+        if (!iridescenceThickMaxRes) {
+            return core::Result<std::string>::err(iridescenceThickMaxRes.error());
+        }
         auto normStrRes = finiteFloatToJson(normalStrength, joinContext(ctx, "normalStrength"));
         if (!normStrRes) {
             return core::Result<std::string>::err(normStrRes.error());
@@ -1433,6 +1466,12 @@ buildStudioJson(const scene::Scene& scene, const GlbExportResult& glbRes,
         item["alphaMode"] = alphaModeToString(alphaMode);
         item["alphaCutoff"] = alphaCutoffRes.value();
         item["opacity"] = opacityRes.value();
+        item["sheenColor"] = std::move(sheenColorRes).value();
+        item["sheenRoughness"] = sheenRoughRes.value();
+        item["iridescence"] = iridescenceRes.value();
+        item["iridescenceIor"] = iridescenceIorRes.value();
+        item["iridescenceThicknessMin"] = iridescenceThickMinRes.value();
+        item["iridescenceThicknessMax"] = iridescenceThickMaxRes.value();
         item["normalStrength"] = normStrRes.value();
         if (srcMat != nullptr) {
             item["albedoTextureId"] = resolveValidCatalogTexId(srcMat->albedoTextureId);
@@ -1440,6 +1479,12 @@ buildStudioJson(const scene::Scene& scene, const GlbExportResult& glbRes,
             item["metallicRoughnessTextureId"] =
                 resolveValidCatalogTexId(srcMat->metallicRoughnessTextureId);
             item["emissiveTextureId"] = resolveValidCatalogTexId(srcMat->emissiveTextureId);
+            item["sheenColorTextureId"] = resolveValidCatalogTexId(srcMat->sheenColorTextureId);
+            item["sheenRoughnessTextureId"] =
+                resolveValidCatalogTexId(srcMat->sheenRoughnessTextureId);
+            item["iridescenceTextureId"] = resolveValidCatalogTexId(srcMat->iridescenceTextureId);
+            item["iridescenceThicknessTextureId"] =
+                resolveValidCatalogTexId(srcMat->iridescenceThicknessTextureId);
         }
         materialsJson.push_back(std::move(item));
     }
@@ -2202,11 +2247,21 @@ struct MaterialOverride {
     std::optional<scene::AlphaMode> alphaMode;
     std::optional<float> alphaCutoff;
     std::optional<float> opacity;
+    std::optional<glm::vec3> sheenColor;
+    std::optional<float> sheenRoughness;
+    std::optional<float> iridescence;
+    std::optional<float> iridescenceIor;
+    std::optional<float> iridescenceThicknessMin;
+    std::optional<float> iridescenceThicknessMax;
     std::optional<float> normalStrength;
     std::optional<core::TextureId> albedoTextureId;
     std::optional<core::TextureId> normalTextureId;
     std::optional<core::TextureId> metallicRoughnessTextureId;
     std::optional<core::TextureId> emissiveTextureId;
+    std::optional<core::TextureId> sheenColorTextureId;
+    std::optional<core::TextureId> sheenRoughnessTextureId;
+    std::optional<core::TextureId> iridescenceTextureId;
+    std::optional<core::TextureId> iridescenceThicknessTextureId;
 };
 
 struct ObjectOverride {
@@ -2434,6 +2489,46 @@ struct LightOverride {
     if (ov.opacity.has_value()) {
         ov.opacity = std::clamp(*ov.opacity, 0.0f, 1.0f);
     }
+    if (auto res = readOptionalOptVec3(obj, "sheenColor", ov.sheenColor, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (ov.sheenColor.has_value()) {
+        ov.sheenColor = glm::clamp(*ov.sheenColor, glm::vec3{0.0f}, glm::vec3{1.0f});
+    }
+    if (auto res = readOptionalOptFloat(obj, "sheenRoughness", ov.sheenRoughness, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (ov.sheenRoughness.has_value()) {
+        ov.sheenRoughness = std::clamp(*ov.sheenRoughness, 0.01f, 1.0f);
+    }
+    if (auto res = readOptionalOptFloat(obj, "iridescence", ov.iridescence, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (ov.iridescence.has_value()) {
+        ov.iridescence = std::clamp(*ov.iridescence, 0.0f, 1.0f);
+    }
+    if (auto res = readOptionalOptFloat(obj, "iridescenceIor", ov.iridescenceIor, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (ov.iridescenceIor.has_value()) {
+        ov.iridescenceIor = std::clamp(*ov.iridescenceIor, 1.0f, 3.0f);
+    }
+    if (auto res =
+            readOptionalOptFloat(obj, "iridescenceThicknessMin", ov.iridescenceThicknessMin, ctx);
+        !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (ov.iridescenceThicknessMin.has_value()) {
+        ov.iridescenceThicknessMin = std::clamp(*ov.iridescenceThicknessMin, 0.0f, 2000.0f);
+    }
+    if (auto res =
+            readOptionalOptFloat(obj, "iridescenceThicknessMax", ov.iridescenceThicknessMax, ctx);
+        !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (ov.iridescenceThicknessMax.has_value()) {
+        ov.iridescenceThicknessMax = std::clamp(*ov.iridescenceThicknessMax, 0.0f, 2000.0f);
+    }
     if (auto res = readOptionalOptFloat(obj, "normalStrength", ov.normalStrength, ctx); !res) {
         return core::Result<MaterialOverride>::err(res.error());
     }
@@ -2449,6 +2544,24 @@ struct LightOverride {
         return core::Result<MaterialOverride>::err(res.error());
     }
     if (auto res = readOptionalOptTexId(obj, "emissiveTextureId", ov.emissiveTextureId, ctx);
+        !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptTexId(obj, "sheenColorTextureId", ov.sheenColorTextureId, ctx);
+        !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res =
+            readOptionalOptTexId(obj, "sheenRoughnessTextureId", ov.sheenRoughnessTextureId, ctx);
+        !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptTexId(obj, "iridescenceTextureId", ov.iridescenceTextureId, ctx);
+        !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (auto res = readOptionalOptTexId(obj, "iridescenceThicknessTextureId",
+                                        ov.iridescenceThicknessTextureId, ctx);
         !res) {
         return core::Result<MaterialOverride>::err(res.error());
     }
@@ -3598,6 +3711,58 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
                                                     ? attDist
                                                     : 0.0f;
             }
+            const cgltf_texture* gltfSheenColorTex = nullptr;
+            const cgltf_texture* gltfSheenRoughTex = nullptr;
+            if (gltfMat.has_sheen != 0) {
+                mat.sheenColor =
+                    clampFiniteVec3(gltfMat.sheen.sheen_color_factor, 0.0f, 1.0f, glm::vec3{0.0f});
+                mat.sheenRoughness =
+                    clampFinite(gltfMat.sheen.sheen_roughness_factor, 0.01f, 1.0f, 0.5f);
+                gltfSheenColorTex = gltfMat.sheen.sheen_color_texture.texture;
+                gltfSheenRoughTex = gltfMat.sheen.sheen_roughness_texture.texture;
+            }
+            if (auto res = resolveMaterialTextureSlot(
+                    ov ? ov->sheenColorTextureId : std::nullopt, gltfSheenColorTex,
+                    scene::TextureColorSpace::Srgb, mat.sheenColorTextureId, "sheenColorTextureId");
+                !res) {
+                return core::Result<scene::Scene>::err(res.error());
+            }
+            if (auto res = resolveMaterialTextureSlot(
+                    ov ? ov->sheenRoughnessTextureId : std::nullopt, gltfSheenRoughTex,
+                    scene::TextureColorSpace::Linear, mat.sheenRoughnessTextureId,
+                    "sheenRoughnessTextureId");
+                !res) {
+                return core::Result<scene::Scene>::err(res.error());
+            }
+
+            const cgltf_texture* gltfIridTex = nullptr;
+            const cgltf_texture* gltfIridThickTex = nullptr;
+            if (gltfMat.has_iridescence != 0) {
+                mat.iridescence =
+                    clampFinite(gltfMat.iridescence.iridescence_factor, 0.0f, 1.0f, 0.0f);
+                mat.iridescenceIor =
+                    clampFinite(gltfMat.iridescence.iridescence_ior, 1.0f, 3.0f, 1.3f);
+                mat.iridescenceThicknessMin = clampFinite(
+                    gltfMat.iridescence.iridescence_thickness_min, 0.0f, 2000.0f, 100.0f);
+                mat.iridescenceThicknessMax = clampFinite(
+                    gltfMat.iridescence.iridescence_thickness_max, 0.0f, 2000.0f, 400.0f);
+                gltfIridTex = gltfMat.iridescence.iridescence_texture.texture;
+                gltfIridThickTex = gltfMat.iridescence.iridescence_thickness_texture.texture;
+            }
+            if (auto res =
+                    resolveMaterialTextureSlot(ov ? ov->iridescenceTextureId : std::nullopt,
+                                               gltfIridTex, scene::TextureColorSpace::Linear,
+                                               mat.iridescenceTextureId, "iridescenceTextureId");
+                !res) {
+                return core::Result<scene::Scene>::err(res.error());
+            }
+            if (auto res = resolveMaterialTextureSlot(
+                    ov ? ov->iridescenceThicknessTextureId : std::nullopt, gltfIridThickTex,
+                    scene::TextureColorSpace::Linear, mat.iridescenceThicknessTextureId,
+                    "iridescenceThicknessTextureId");
+                !res) {
+                return core::Result<scene::Scene>::err(res.error());
+            }
 
             if (ov != nullptr) {
                 mat.id = ov->id;
@@ -3651,6 +3816,24 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
                 }
                 if (ov->opacity.has_value()) {
                     mat.opacity = *ov->opacity;
+                }
+                if (ov->sheenColor.has_value()) {
+                    mat.sheenColor = *ov->sheenColor;
+                }
+                if (ov->sheenRoughness.has_value()) {
+                    mat.sheenRoughness = *ov->sheenRoughness;
+                }
+                if (ov->iridescence.has_value()) {
+                    mat.iridescence = *ov->iridescence;
+                }
+                if (ov->iridescenceIor.has_value()) {
+                    mat.iridescenceIor = *ov->iridescenceIor;
+                }
+                if (ov->iridescenceThicknessMin.has_value()) {
+                    mat.iridescenceThicknessMin = *ov->iridescenceThicknessMin;
+                }
+                if (ov->iridescenceThicknessMax.has_value()) {
+                    mat.iridescenceThicknessMax = *ov->iridescenceThicknessMax;
                 }
                 if (ov->normalStrength.has_value()) {
                     mat.normalStrength = *ov->normalStrength;
