@@ -1421,3 +1421,105 @@ TEST_CASE("LuaEngine exposes, validates, and persists PathTracer ReSTIR DI setti
     INFO((res.isErr() ? res.error() : std::string{}));
     REQUIRE(res.isOk());
 }
+
+TEST_CASE("LuaEngine exposes, validates, and persists PathTracer online path guiding settings",
+          "[lua][script][path_guiding]") {
+    TempDirGuard tmp("lua_path_guiding_pt");
+    const std::string projPath = rs::io::pathToUtf8Safe(tmp.dir / "path_guiding.raysplitter");
+
+    rs::scene::Scene scene = rs::scene::Scene::createDefaultScene();
+    rs::script::LuaEngine engine(scene);
+
+    const std::string script = "local projPath = [[" + projPath + "]]\n" +
+                               R"lua(
+        -- 1. Verify safe defaults before any mutation
+        local def = rs.scene.renderSettings().pathTracer
+        assert(def.enablePathGuiding == false)
+        assert(math.abs(def.guidingProbability - 0.5) < 1e-4)
+        assert(def.guidingTrainingSpp == 4)
+
+        -- 2. Set all 3 path guiding fields and verify getter + .raysplitter persistence
+        rs.scene.setRenderSettings({
+            pathTracer = {
+                enablePathGuiding = true,
+                guidingProbability = 0.65,
+                guidingTrainingSpp = 8,
+            },
+        })
+
+        local pt0 = rs.scene.renderSettings().pathTracer
+        assert(pt0.enablePathGuiding == true)
+        assert(math.abs(pt0.guidingProbability - 0.65) < 1e-4)
+        assert(pt0.guidingTrainingSpp == 8)
+
+        rs.scene.save(projPath)
+        rs.scene.reset()
+        rs.scene.load(projPath)
+
+        local pt1 = rs.scene.renderSettings().pathTracer
+        assert(pt1.enablePathGuiding == true)
+        assert(math.abs(pt1.guidingProbability - 0.65) < 1e-4)
+        assert(pt1.guidingTrainingSpp == 8)
+
+        -- 3. Valid boundary values succeed cleanly
+        rs.scene.setRenderSettings({
+            pathTracer = {
+                guidingProbability = 0.1,
+                guidingTrainingSpp = 1,
+            },
+        })
+        local ptMin = rs.scene.renderSettings().pathTracer
+        assert(math.abs(ptMin.guidingProbability - 0.1) < 1e-4)
+        assert(ptMin.guidingTrainingSpp == 1)
+
+        rs.scene.setRenderSettings({
+            pathTracer = {
+                guidingProbability = 0.85,
+                guidingTrainingSpp = 16,
+            },
+        })
+        local ptMax = rs.scene.renderSettings().pathTracer
+        assert(math.abs(ptMax.guidingProbability - 0.85) < 1e-4)
+        assert(ptMax.guidingTrainingSpp == 16)
+
+        -- 4. Out-of-range, non-finite, non-integer, and wrong-type values must fail cleanly
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { enablePathGuiding = "yes" } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { enablePathGuiding = 1 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { guidingProbability = 0.09 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { guidingProbability = 0.86 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { guidingProbability = 0/0 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { guidingProbability = math.huge } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { guidingProbability = "0.5" } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { guidingTrainingSpp = 0 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { guidingTrainingSpp = 17 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { guidingTrainingSpp = 4.5 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { guidingTrainingSpp = "4" } }))
+
+        -- 5. rs.render.render supports path guiding overrides and rejects invalid inputs
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, pathGuiding = "yes" }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, pathGuiding = 1 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, guidingProbability = 0.05 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, guidingProbability = 0.9 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, guidingProbability = 0/0 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, guidingTrainingSpp = 0 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, guidingTrainingSpp = 17 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, guidingTrainingSpp = 2.5 }))
+
+        local guidedImg = rs.render.render({
+            engine = "pathtracer_cpu",
+            width = 16,
+            height = 16,
+            spp = 1,
+            bounces = 2,
+            pathGuiding = true,
+            guidingProbability = 0.6,
+            guidingTrainingSpp = 2,
+        })
+        assert(guidedImg:width() == 16 and guidedImg:height() == 16)
+        assert(guidedImg:stats().nanInfPixels == 0)
+    )lua";
+
+    const auto res = engine.runString(script);
+    INFO((res.isErr() ? res.error() : std::string{}));
+    REQUIRE(res.isOk());
+}

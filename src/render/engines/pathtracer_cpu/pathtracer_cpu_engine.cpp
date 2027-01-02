@@ -3,6 +3,7 @@
 #include "core/math.hpp"
 #include "core/simd.hpp"
 #include "render/caustic_photon_map.hpp"
+#include "render/path_guiding.hpp"
 
 #include <algorithm>
 #include <array>
@@ -690,6 +691,54 @@ struct SkyLut {
     const float pdf = pDiscrete * static_cast<float>(table.width) *
                       static_cast<float>(table.height) / (2.0f * core::kPi * core::kPi * sinTheta);
     return (std::isfinite(pdf) && pdf > 0.0f) ? pdf : 0.0f;
+}
+
+/// Looks up the spatial-hash directional guiding cell (Issue #82) at `worldPos`, returning
+/// `nullptr` when out of finite range or when the hashed bucket collected no guiding radiance.
+[[nodiscard]] inline const GuidingCell* lookupGuidingCell(const PathGuidingField& field,
+                                                          const glm::vec3& worldPos) noexcept {
+    constexpr float kMaxGridCoord = 2.0e9f;
+    if (field.cells.size() != kGuidingCellCount || !isFiniteVec3(worldPos)) {
+        return nullptr;
+    }
+    const glm::vec3 rel = (worldPos - field.origin) * field.invCellSize;
+    if (!isFiniteVec3(rel) || maxAbsComponent(rel) > kMaxGridCoord) {
+        return nullptr;
+    }
+    const int32_t ix = static_cast<int32_t>(std::floor(rel.x));
+    const int32_t iy = static_cast<int32_t>(std::floor(rel.y));
+    const int32_t iz = static_cast<int32_t>(std::floor(rel.z));
+    const GuidingCell& c = field.cells[PathGuidingField::hashCell(ix, iy, iz)];
+    return (c.valid != 0u) ? &c : nullptr;
+}
+
+/// Evaluates the exact solid-angle PDF of sampling `worldDir` from `cell` over the 64 equal-area
+/// spherical bins (exact constant solid angle per bin = `4*pi / 64 = pi / 16`).
+[[nodiscard]] inline float evalGuidingPdf(const GuidingCell& cell,
+                                          const glm::vec3& worldDir) noexcept {
+    const uint32_t bin = PathGuidingField::dirToBin(worldDir);
+    const float pmf = std::max(0.0f, cell.cdf[bin + 1u] - cell.cdf[bin]);
+    const float pdf = pmf * (16.0f / core::kPi);
+    return (std::isfinite(pdf) && pdf > 0.0f) ? pdf : 0.0f;
+}
+
+/// Importance-samples a unit world direction from `cell`'s 64-bin equal-area spherical CDF and
+/// writes its exact solid-angle PDF (`pmf * 16 / pi`) to `outPdf`.
+[[nodiscard]] inline glm::vec3 sampleGuidingDirection(const GuidingCell& cell, float uPick,
+                                                      float u1, float u2, float& outPdf) noexcept {
+    const float uClamped = std::clamp(uPick, 0.0f, 0.99999994f);
+    float unusedSub = 0.5f;
+    const uint32_t bin = sampleCdfIndex(cell.cdf, kGuidingBinCount, uClamped, unusedSub);
+    const float pmf = std::max(0.0f, cell.cdf[bin + 1u] - cell.cdf[bin]);
+    const uint32_t bx = bin % kGuidingGridDim;
+    const uint32_t by = bin / kGuidingGridDim;
+    const glm::vec2 uv{
+        (static_cast<float>(bx) + u1) / static_cast<float>(kGuidingGridDim),
+        (static_cast<float>(by) + u2) / static_cast<float>(kGuidingGridDim),
+    };
+    const float pdf = pmf * (16.0f / core::kPi);
+    outPdf = (std::isfinite(pdf) && pdf > 0.0f) ? pdf : 0.0f;
+    return PathGuidingField::equalAreaUvToDir(uv);
 }
 
 // ============================================================================
@@ -2301,6 +2350,7 @@ struct PathRenderContext {
     const SkyLut* skyLut = nullptr;
     const std::vector<size_t>* areaLightIndices = nullptr;
     const CausticPhotonMap* causticMap = nullptr;
+    const PathGuidingField* guidingField = nullptr;
     SamplerGrid samplerGrid{};
 
     uint32_t spp = 1;
@@ -2319,6 +2369,7 @@ struct PathRenderContext {
     uint32_t maxVolumeBounces = 4u;
 
     bool causticsActive = false;
+    bool guidingActive = false;
 
     bool restirDiActive = false;
     uint32_t restirCandidates = 16u;
@@ -2351,12 +2402,12 @@ struct PathRenderContext {
 
 /// Evaluates Next-Event Estimation (direct lighting with Power-Heuristic MIS) for one explicit
 /// `CompiledLight`.
-[[nodiscard]] glm::vec3 evalDirectLightSample(const PathRenderContext& ctx, const SceneHit& hit,
-                                              const BsdfState& bsdf, const glm::vec3& T,
-                                              const glm::vec3& B, const glm::vec3& N,
-                                              const glm::vec3& woLocal, size_t lightIndex,
-                                              float pSelect, float rayBias, bool isTerminalBounce,
-                                              Pcg32Rng& rng, uint64_t& rayCount) noexcept {
+[[nodiscard]] glm::vec3
+evalDirectLightSample(const PathRenderContext& ctx, const SceneHit& hit, const BsdfState& bsdf,
+                      const glm::vec3& T, const glm::vec3& B, const glm::vec3& N,
+                      const glm::vec3& woLocal, size_t lightIndex, float pSelect, float rayBias,
+                      bool isTerminalBounce, Pcg32Rng& rng, uint64_t& rayCount,
+                      const GuidingCell* guidingCell = nullptr, float alphaGuide = 0.0f) noexcept {
     const SceneSnapshot& snapshot = *ctx.snapshot;
     const RenderConfig& config = *ctx.config;
     const CompiledLight& light = snapshot.compiledLights[lightIndex];
@@ -2492,7 +2543,11 @@ struct PathRenderContext {
     float misW = 1.0f;
     if (isAreaLight && !isTerminalBounce && config.enableShadows) {
         const float pBsdf = pdfBsdf(bsdf, woLocal, wiLocal);
-        misW = misPowerHeuristic(areaLightSolidAnglePdf, pBsdf);
+        const float pMix =
+            (guidingCell != nullptr && alphaGuide > 0.0f)
+                ? ((1.0f - alphaGuide) * pBsdf + alphaGuide * evalGuidingPdf(*guidingCell, wiWorld))
+                : pBsdf;
+        misW = misPowerHeuristic(areaLightSolidAnglePdf, pMix);
     }
 
     const glm::vec3 contrib = f * lightRadiance * (wiLocal.z * geomWeight * misW * shadowTrans);
@@ -2817,12 +2872,12 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
 
 /// Evaluates Next-Event Estimation (power-weighted CDF + Veach Power-Heuristic MIS) for all
 /// visible emissive scene geometry (mesh triangles and analytic primitives).
-[[nodiscard]] glm::vec3 evalEmissiveGeometryNee(const PathRenderContext& ctx, const SceneHit& hit,
-                                                const BsdfState& bsdf, const glm::vec3& T,
-                                                const glm::vec3& B, const glm::vec3& N,
-                                                const glm::vec3& woLocal, float rayBias,
-                                                bool isTerminalBounce, Pcg32Rng& rng,
-                                                uint64_t& rayCount) noexcept {
+[[nodiscard]] glm::vec3
+evalEmissiveGeometryNee(const PathRenderContext& ctx, const SceneHit& hit, const BsdfState& bsdf,
+                        const glm::vec3& T, const glm::vec3& B, const glm::vec3& N,
+                        const glm::vec3& woLocal, float rayBias, bool isTerminalBounce,
+                        Pcg32Rng& rng, uint64_t& rayCount, const GuidingCell* guidingCell = nullptr,
+                        float alphaGuide = 0.0f) noexcept {
     constexpr float kMinEmissiveCosLight = 1e-4f;
     constexpr float kMinEmissiveDistSq = 1e-8f;
     const SceneSnapshot& snapshot = *ctx.snapshot;
@@ -2920,7 +2975,11 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
     float misW = 1.0f;
     if (!isTerminalBounce && config.enableShadows) {
         const float pBsdf = pdfBsdf(bsdf, woLocal, wiLocal);
-        misW = misPowerHeuristic(pNee, pBsdf);
+        const float pMix =
+            (guidingCell != nullptr && alphaGuide > 0.0f)
+                ? ((1.0f - alphaGuide) * pBsdf + alphaGuide * evalGuidingPdf(*guidingCell, wiWorld))
+                : pBsdf;
+        misW = misPowerHeuristic(pNee, pMix);
     }
 
     const glm::vec3 contrib = f * lightRadiance * ((wiLocal.z / pNee) * misW * shadowTrans);
@@ -2932,8 +2991,9 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
 [[nodiscard]] glm::vec3 evalHdriNee(const PathRenderContext& ctx, const SceneHit& hit,
                                     const BsdfState& bsdf, const glm::vec3& T, const glm::vec3& B,
                                     const glm::vec3& N, const glm::vec3& woLocal, float rayBias,
-                                    bool isTerminalBounce, Pcg32Rng& rng,
-                                    uint64_t& rayCount) noexcept {
+                                    bool isTerminalBounce, Pcg32Rng& rng, uint64_t& rayCount,
+                                    const GuidingCell* guidingCell = nullptr,
+                                    float alphaGuide = 0.0f) noexcept {
     const SceneSnapshot& snapshot = *ctx.snapshot;
     const RenderConfig& config = *ctx.config;
     const auto& areaLights = *ctx.areaLightIndices;
@@ -2959,10 +3019,16 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
                 }
                 if (shadowTrans > 0.0f) {
                     const glm::vec3 envRad = sampleEnvironmentRadiance(snapshot, config, wiWorld);
-                    const float wMis =
-                        (isTerminalBounce || !config.enableShadows)
-                            ? 1.0f
-                            : misPowerHeuristic(envPdf, pdfBsdf(bsdf, woLocal, wiLocal));
+                    float wMis = 1.0f;
+                    if (!isTerminalBounce && config.enableShadows) {
+                        const float pBsdf = pdfBsdf(bsdf, woLocal, wiLocal);
+                        const float pMix =
+                            (guidingCell != nullptr && alphaGuide > 0.0f)
+                                ? ((1.0f - alphaGuide) * pBsdf +
+                                   alphaGuide * evalGuidingPdf(*guidingCell, wiWorld))
+                                : pBsdf;
+                        wMis = misPowerHeuristic(envPdf, pMix);
+                    }
                     const glm::vec3 envContrib =
                         f * envRad * ((wiLocal.z / envPdf) * wMis * shadowTrans);
                     if (isFiniteVec3(envContrib)) {
@@ -2977,12 +3043,12 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
 
 /// Evaluates full Next-Event Estimation (explicit lights, emissive geometry, and importance-sampled
 /// HDRI environment) with Veach Power-Heuristic MIS at a non-delta exterior surface vertex.
-[[nodiscard]] glm::vec3 evalNextEventEstimation(const PathRenderContext& ctx, const SceneHit& hit,
-                                                const BsdfState& bsdf, const glm::vec3& T,
-                                                const glm::vec3& B, const glm::vec3& N,
-                                                const glm::vec3& woLocal, float rayBias,
-                                                bool isTerminalBounce, Pcg32Rng& rng,
-                                                uint64_t& rayCount) noexcept {
+[[nodiscard]] glm::vec3
+evalNextEventEstimation(const PathRenderContext& ctx, const SceneHit& hit, const BsdfState& bsdf,
+                        const glm::vec3& T, const glm::vec3& B, const glm::vec3& N,
+                        const glm::vec3& woLocal, float rayBias, bool isTerminalBounce,
+                        Pcg32Rng& rng, uint64_t& rayCount, const GuidingCell* guidingCell = nullptr,
+                        float alphaGuide = 0.0f) noexcept {
     const SceneSnapshot& snapshot = *ctx.snapshot;
     glm::vec3 direct{0.0f};
 
@@ -2990,8 +3056,9 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
         const size_t lightCount = snapshot.compiledLights.size();
         if (lightCount <= kDirectLightLoopCutoff) {
             for (size_t i = 0; i < lightCount; ++i) {
-                const glm::vec3 c = evalDirectLightSample(ctx, hit, bsdf, T, B, N, woLocal, i, 1.0f,
-                                                          rayBias, isTerminalBounce, rng, rayCount);
+                const glm::vec3 c =
+                    evalDirectLightSample(ctx, hit, bsdf, T, B, N, woLocal, i, 1.0f, rayBias,
+                                          isTerminalBounce, rng, rayCount, guidingCell, alphaGuide);
                 if (isFiniteVec3(c)) {
                     direct += glm::max(c, glm::vec3{0.0f});
                 }
@@ -3000,9 +3067,9 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
             const size_t picked =
                 std::min(static_cast<size_t>(rng.nextFloat() * static_cast<float>(lightCount)),
                          lightCount - 1u);
-            const glm::vec3 c =
-                evalDirectLightSample(ctx, hit, bsdf, T, B, N, woLocal, picked, ctx.lightSelectPdf,
-                                      rayBias, isTerminalBounce, rng, rayCount);
+            const glm::vec3 c = evalDirectLightSample(ctx, hit, bsdf, T, B, N, woLocal, picked,
+                                                      ctx.lightSelectPdf, rayBias, isTerminalBounce,
+                                                      rng, rayCount, guidingCell, alphaGuide);
             if (isFiniteVec3(c)) {
                 direct += glm::max(c, glm::vec3{0.0f});
             }
@@ -3010,16 +3077,17 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
     }
 
     if (ctx.neeEmissiveActive) {
-        const glm::vec3 c = evalEmissiveGeometryNee(ctx, hit, bsdf, T, B, N, woLocal, rayBias,
-                                                    isTerminalBounce, rng, rayCount);
+        const glm::vec3 c =
+            evalEmissiveGeometryNee(ctx, hit, bsdf, T, B, N, woLocal, rayBias, isTerminalBounce,
+                                    rng, rayCount, guidingCell, alphaGuide);
         if (isFiniteVec3(c)) {
             direct += glm::max(c, glm::vec3{0.0f});
         }
     }
 
     if (ctx.neeHdriActive) {
-        direct +=
-            evalHdriNee(ctx, hit, bsdf, T, B, N, woLocal, rayBias, isTerminalBounce, rng, rayCount);
+        direct += evalHdriNee(ctx, hit, bsdf, T, B, N, woLocal, rayBias, isTerminalBounce, rng,
+                              rayCount, guidingCell, alphaGuide);
     }
 
     return direct;
@@ -4707,6 +4775,20 @@ runRestirSpatialReusePixel(const PathRenderContext& ctx, const std::vector<Resti
         const float rayBias = kBaseRayBias * posScale;
         const bool isTerminalBounce = (bounce >= ctx.maxBounces);
 
+        // Lookup spatial-hash Path Guiding cell once per eligible diffuse/rough exterior vertex
+        // (Issue #82) so NEE Veach MIS and bounce One-Sample MIS share the exact same mixture.
+        const GuidingCell* guidingCell = nullptr;
+        float alphaGuide = 0.0f;
+        if (!isTerminalBounce && ctx.guidingActive && ctx.guidingField != nullptr &&
+            !bsdf.isInternalGlass && bsdf.diffWeight > 0.05f && regRoughness > 0.15f) {
+            guidingCell = lookupGuidingCell(*ctx.guidingField, hit.position);
+            if (guidingCell != nullptr) {
+                alphaGuide = std::isfinite(ctx.guidingField->guidingProbability)
+                                 ? std::clamp(ctx.guidingField->guidingProbability, 0.1f, 0.85f)
+                                 : 0.5f;
+            }
+        }
+
         // Next-Event Estimation (NEE) + Power-Heuristic MIS for non-delta exterior hits, or
         // ReSTIR DI reservoir resampling at bounce 0 when enabled (Issue #81).
         // (At terminal vertex `bounce == maxBounces`, MIS weight is 1.0 because no BSDF
@@ -4743,14 +4825,16 @@ runRestirSpatialReusePixel(const PathRenderContext& ctx, const std::vector<Resti
                 // Evaluate 2D-CDF HDRI NEE independently (ReSTIR DI handles explicit + emissive
                 // lights; HDRI already has exact 2D-CDF MIS).
                 if (ctx.neeHdriActive) {
-                    const glm::vec3 hdriDirect = evalHdriNee(
-                        ctx, hit, bsdf, T, B, N, woLocal, rayBias, isTerminalBounce, rng, rayCount);
+                    const glm::vec3 hdriDirect =
+                        evalHdriNee(ctx, hit, bsdf, T, B, N, woLocal, rayBias, isTerminalBounce,
+                                    rng, rayCount, guidingCell, alphaGuide);
                     addRadiance(throughput * hdriDirect, bounce);
                 }
                 usedRestirThisBounce = true;
             } else {
-                const glm::vec3 direct = evalNextEventEstimation(
-                    ctx, hit, bsdf, T, B, N, woLocal, rayBias, isTerminalBounce, rng, rayCount);
+                const glm::vec3 direct = evalNextEventEstimation(ctx, hit, bsdf, T, B, N, woLocal,
+                                                                 rayBias, isTerminalBounce, rng,
+                                                                 rayCount, guidingCell, alphaGuide);
                 addRadiance(throughput * direct, bounce);
             }
         }
@@ -4773,8 +4857,58 @@ runRestirSpatialReusePixel(const PathRenderContext& ctx, const std::vector<Resti
             break;
         }
 
-        // Sample BSDF for next path segment.
-        const BsdfSample sample = sampleBsdf(bsdf, woLocal, rng);
+        // Sample BSDF (or One-Sample MIS mixture with learned Path Guiding field, Issue #82)
+        // for the next path segment.
+        BsdfSample sample{};
+        if (guidingCell != nullptr) {
+            const float uGuide = rng.nextFloat();
+            if (uGuide < alphaGuide) {
+                const float uPick = rng.nextFloat();
+                const float u1 = rng.nextFloat();
+                const float u2 = rng.nextFloat();
+                float pGuide = 0.0f;
+                const glm::vec3 guidedDir =
+                    sampleGuidingDirection(*guidingCell, uPick, u1, u2, pGuide);
+                const glm::vec3 wiLocal{glm::dot(guidedDir, T), glm::dot(guidedDir, B),
+                                        glm::dot(guidedDir, N)};
+                if (glm::dot(guidedDir, hit.geometricNormal) > 1e-5f && wiLocal.z > 1e-5f &&
+                    pGuide > 1e-12f) {
+                    const glm::vec3 f = evalBsdf(bsdf, woLocal, wiLocal);
+                    const float pBsdf = pdfBsdf(bsdf, woLocal, wiLocal);
+                    const float pMix = (1.0f - alphaGuide) * pBsdf + alphaGuide * pGuide;
+                    if (pMix > 0.0f && std::isfinite(pMix)) {
+                        sample.wiLocal = wiLocal;
+                        sample.weight = f * (wiLocal.z / pMix);
+                        sample.pdf = pMix;
+                        sample.isDelta = false;
+                        sample.isTransmission = false;
+                        sample.sampledAlpha = 0.5f;
+                        sample.valid = isFiniteVec3(sample.weight);
+                    }
+                }
+            } else {
+                sample = sampleBsdf(bsdf, woLocal, rng);
+                if (!sample.isDelta && !sample.isTransmission && !sample.isSubsurface &&
+                    sample.valid && sample.pdf > 1e-12f) {
+                    const glm::vec3 sampledWorld = safeNormalize(
+                        T * sample.wiLocal.x + B * sample.wiLocal.y + N * sample.wiLocal.z, N);
+                    const float pGuide = evalGuidingPdf(*guidingCell, sampledWorld);
+                    const float pMix = (1.0f - alphaGuide) * sample.pdf + alphaGuide * pGuide;
+                    if (pMix > 0.0f && std::isfinite(pMix)) {
+                        sample.weight *= (sample.pdf / pMix);
+                        sample.pdf = pMix;
+                        sample.valid = isFiniteVec3(sample.weight);
+                    } else {
+                        sample.valid = false;
+                    }
+                } else if (sample.valid) {
+                    sample.weight /= (1.0f - alphaGuide);
+                    sample.valid = isFiniteVec3(sample.weight);
+                }
+            }
+        } else {
+            sample = sampleBsdf(bsdf, woLocal, rng);
+        }
         if (!sample.valid) {
             captureHitAov();
             break;
@@ -5316,6 +5450,11 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                     causticMap = buildCausticPhotonMap(*snap, cfg);
                 }
 
+                PathGuidingField guidingField{};
+                if (cfg.ptEnablePathGuiding && !m_cancelRequested.load(std::memory_order_acquire)) {
+                    guidingField = buildPathGuidingField(*snap, cfg);
+                }
+
                 std::vector<size_t> areaLightIndices;
                 for (size_t i = 0; i < snap->compiledLights.size(); ++i) {
                     const CompiledLight& cl = snap->compiledLights[i];
@@ -5331,6 +5470,7 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                 ctx.skyLut = &skyLut;
                 ctx.areaLightIndices = &areaLightIndices;
                 ctx.causticMap = &causticMap;
+                ctx.guidingField = &guidingField;
                 ctx.spp = clampedSpp;
                 ctx.maxBounces = std::min(cfg.pathTracerBounces, kHardMaxBounces);
                 ctx.rrDepth = std::clamp(cfg.russianRouletteDepth, 1u, kHardMaxBounces);
@@ -5361,6 +5501,7 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                                            : 0.0f;
                 ctx.maxVolumeBounces = std::clamp(cfg.ptMaxVolumeBounces, 1u, kHardMaxBounces);
                 ctx.causticsActive = causticMap.valid();
+                ctx.guidingActive = guidingField.valid();
                 ctx.restirDiActive = cfg.ptEnableRestirDi && cfg.enableNextEventEstimation &&
                                      (!snap->compiledLights.empty() || snap->emissiveTable.valid());
                 ctx.restirCandidates =

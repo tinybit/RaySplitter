@@ -3647,3 +3647,145 @@ TEST_CASE(
         }
     }
 }
+
+TEST_CASE("PathTracer Online Path Guiding reduces occluded indirect interior variance unbiasedly "
+          "with CPU/Metal parity",
+          "[render][pathtracer][guiding]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+
+    auto renderWith = [](std::string_view engId, const std::shared_ptr<const SceneSnapshot>& snap,
+                         const RenderConfig& cfg, Framebuffer& fb) {
+        auto engRes = rs::render::createRenderEngine(engId);
+        REQUIRE(engRes.isOk());
+        REQUIRE(engRes.value()->startRender(snap, cfg, fb).isOk());
+        engRes.value()->wait();
+        REQUIRE(engRes.value()->progress().state == RenderState::Completed);
+    };
+
+    std::vector<std::string> engines = {"pathtracer_cpu"};
+    if (rs::render::createRenderEngine("pathtracer_metal_gpu").isOk()) {
+        engines.emplace_back("pathtracer_metal_gpu");
+    }
+
+    // Classic Müller 2017 Small-Window Dark Interior Box:
+    // Dark interior room (x in [-2, 1.5], y in [0, 3], z in [-2, 2]) lit ONLY by indirect bounce
+    // light passing through a small 0.6m x 0.8m window opening on the right partition wall!
+    Scene scene;
+    Material wallMat{};
+    wallMat.albedo = glm::vec3{0.42f, 0.42f, 0.45f};
+    wallMat.roughness = 0.92f;
+    const auto wallId = scene.addMaterial(wallMat);
+
+    Material bounceWallMat{};
+    bounceWallMat.albedo = glm::vec3{0.95f, 0.85f, 0.65f};
+    bounceWallMat.roughness = 0.90f;
+    const auto bounceId = scene.addMaterial(bounceWallMat);
+
+    auto addWall = [&](const char* name, glm::vec3 pos, glm::vec3 scale, rs::core::MaterialId mid) {
+        Transform xf{};
+        xf.position = pos;
+        xf.scale = scale;
+        scene.addObject(PrimitiveType::Box, name, xf, mid);
+    };
+
+    // Main dark room floor, ceiling, back, front, left wall
+    addWall("Floor", {0.5f, -0.05f, 0.0f}, {7.0f, 0.1f, 5.0f}, wallId);
+    addWall("Ceiling", {0.5f, 3.05f, 0.0f}, {7.0f, 0.1f, 5.0f}, wallId);
+    addWall("BackWall", {0.5f, 1.5f, -2.05f}, {7.0f, 3.2f, 0.1f}, wallId);
+    addWall("FrontWall", {0.5f, 1.5f, 2.05f}, {7.0f, 3.2f, 0.1f}, wallId);
+    addWall("LeftWall", {-2.05f, 1.5f, 0.0f}, {0.1f, 3.2f, 4.2f}, wallId);
+    // Right partition wall at x = +1.5 with small 0.6m x 0.8m window (y in [1.1, 1.9], z in [-0.3,
+    // 0.3])
+    addWall("PartitionBack", {1.5f, 1.5f, -1.2f}, {0.15f, 3.2f, 1.8f}, wallId);
+    addWall("PartitionFront", {1.5f, 1.5f, 1.2f}, {0.15f, 3.2f, 1.8f}, wallId);
+    addWall("PartitionBot", {1.5f, 0.55f, 0.0f}, {0.15f, 1.1f, 0.7f}, wallId);
+    addWall("PartitionTop", {1.5f, 2.45f, 0.0f}, {0.15f, 1.1f, 0.7f}, wallId);
+    // Outer bright bounce wall at x = +3.2 (hidden behind partition, illuminated by hidden lamp!)
+    addWall("BrightBounceWall", {3.2f, 1.5f, 0.0f}, {0.15f, 3.2f, 4.2f}, bounceId);
+
+    // Hidden point light in the outer chamber (x = +2.6, z = -1.3): NEVER directly visible from
+    // inside the dark room -> 100% pure occluded indirect bounce lighting through the small window!
+    Transform lxf{};
+    lxf.position = glm::vec3{2.6f, 2.4f, -1.3f};
+    const auto lid = scene.addLight(LightType::Point, "HiddenRoomLamp", lxf);
+    auto* l = scene.findLight(lid);
+    l->color = glm::vec3{1.0f, 0.92f, 0.80f};
+    l->intensity = 220.0f;
+    l->radius = 0.20f;
+
+    scene.renderCamera().position = glm::vec3{-0.5f, 1.2f, 1.6f};
+    scene.renderCamera().target = glm::vec3{-0.8f, 0.9f, -1.2f};
+    scene.renderCamera().fovYDeg = 50.0f;
+
+    const auto snap = SceneSnapshot::buildFromScene(scene);
+
+    RenderConfig refCfg{};
+    refCfg.width = 48;
+    refCfg.height = 36;
+    refCfg.samplesPerPixel = 256;
+    refCfg.samplePattern = rs::scene::SamplePattern::Random; // 100% decorrelated PCG stream vs R2
+    refCfg.pathTracerBounces = 5;
+    refCfg.fireflyClamp = 0.0f;
+    refCfg.useSkyGradient = false;
+    refCfg.backgroundColor = glm::vec3{0.0f};
+    refCfg.acesToneMap = false;
+    refCfg.ptEnablePathGuiding = false;
+
+    Framebuffer fbRef;
+    renderWith("pathtracer_cpu", snap, refCfg, fbRef);
+    const float refLum = luminance(averageRegion(fbRef, 6, 6, 41, 29));
+    REQUIRE(refLum > 0.03f);
+
+    auto regionMseVsRef = [&](const Framebuffer& fb) {
+        double sumSq = 0.0;
+        uint32_t count = 0u;
+        for (uint32_t y = 6u; y <= 29u; ++y) {
+            for (uint32_t x = 6u; x <= 41u; ++x) {
+                const auto p = fb.sampleLinearPixel(x, y);
+                const auto r = fbRef.sampleLinearPixel(x, y);
+                REQUIRE(p.has_value());
+                REQUIRE(r.has_value());
+                const float lp = luminance(*p);
+                const float lr = luminance(*r);
+                const double d =
+                    static_cast<double>(lp / (1.0f + lp)) - static_cast<double>(lr / (1.0f + lr));
+                sumSq += d * d;
+                ++count;
+            }
+        }
+        return static_cast<float>(sumSq / static_cast<double>(std::max(1u, count)));
+    };
+
+    RenderConfig unguided32 = refCfg;
+    unguided32.samplesPerPixel = 32;
+    unguided32.samplePattern = rs::scene::SamplePattern::R2QuasiRandom;
+    Framebuffer fbUnguided;
+    renderWith("pathtracer_cpu", snap, unguided32, fbUnguided);
+    const float mseUnguided = regionMseVsRef(fbUnguided);
+
+    for (const std::string& engId : engines) {
+        INFO("Engine: " << engId);
+        RenderConfig guided32 = unguided32;
+        guided32.ptEnablePathGuiding = true;
+        guided32.ptGuidingProbability = 0.60f;
+        guided32.ptGuidingTrainingSpp = 8u;
+
+        Framebuffer fbGuided;
+        renderWith(engId, snap, guided32, fbGuided);
+        const float guidedLum = luminance(averageRegion(fbGuided, 6, 6, 41, 29));
+        const float mseGuided = regionMseVsRef(fbGuided);
+
+        // Strictly unbiased mean convergence matching 256-SPP reference
+        CHECK(guidedLum == Catch::Approx(refLum).epsilon(0.15f));
+        // Measurable indirect-GI MSE reduction vs unguided path tracing at equal SPP
+        CHECK(mseGuided < mseUnguided * 0.85f);
+    }
+}

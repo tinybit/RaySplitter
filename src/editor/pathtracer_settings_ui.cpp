@@ -772,6 +772,87 @@ void trackLazy(RenderSettingsUiContext& ctx, bool editedThisFrame, const char* l
     return mutated;
 }
 
+[[nodiscard]] bool drawPathGuidingSection(RenderSettingsUiContext& ctx,
+                                          scene::PathTracerSettings& pt, float ptLabelW) {
+    bool mutated = false;
+    if (!ImGui::CollapsingHeader("Online Path Guiding (Indirect GI)")) {
+        return false;
+    }
+
+    ImGui::BeginDisabled(ctx.isRendering);
+    if (beginRenderSettingsTable("##PathTracerPathGuidingProps", ptLabelW)) {
+        renderSettingsPropertyRow(
+            "Enable Path Guiding",
+            "Online spatial-hash octahedral radiance field guiding for occluded indirect global "
+            "illumination");
+        {
+            bool pathGuiding = pt.enablePathGuiding;
+            if (ImGui::Checkbox("##PtPathGuiding", &pathGuiding)) {
+                flushUndo(ctx);
+                ctx.undoStack.pushUndoState(ctx.scene, pathGuiding ? "Enable Path Guiding"
+                                                                   : "Disable Path Guiding");
+                pt.enablePathGuiding = pathGuiding;
+                mutated = true;
+            }
+        }
+
+        if (pt.enablePathGuiding) {
+            renderSettingsPropertyRow(
+                "Guiding Probability",
+                "MIS sampling probability for guided indirect directions (0.10-0.85; preserves at "
+                "least a 15% BSDF sampling floor)");
+            {
+                const float prevProb = pt.guidingProbability;
+                float prob = sanitizeRenderSettingFloat(pt.guidingProbability, 0.1f, 0.85f, 0.5f);
+                const bool edited = ImGui::SliderFloat("##PtGuidingProbability", &prob, 0.10f,
+                                                       0.85f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
+                if (edited) {
+                    const float sanitized = sanitizeRenderSettingFloat(prob, 0.1f, 0.85f, prevProb);
+                    if (sanitized != pt.guidingProbability) {
+                        pt.guidingProbability = sanitized;
+                        changed = true;
+                        mutated = true;
+                    }
+                }
+                trackLazy(ctx, changed, "Edit Path Guiding Probability",
+                          [prevProb](scene::Scene& snap) {
+                              snap.renderSettings().pathTracer.guidingProbability = prevProb;
+                          });
+            }
+
+            renderSettingsPropertyRow(
+                "Training Budget",
+                "Pre-pass training sample budget multiplier (1-16; higher = denser directional "
+                "radiance estimates before final rendering)");
+            {
+                const uint32_t prevTraining = pt.guidingTrainingSpp;
+                int trainingSpp = clampUintToInt(pt.guidingTrainingSpp, 1, 16);
+                const bool edited = ImGui::SliderInt("##PtGuidingTrainingSpp", &trainingSpp, 1, 16,
+                                                     "%d", ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
+                if (edited) {
+                    const uint32_t clamped = static_cast<uint32_t>(std::clamp(trainingSpp, 1, 16));
+                    if (clamped != pt.guidingTrainingSpp) {
+                        pt.guidingTrainingSpp = clamped;
+                        changed = true;
+                        mutated = true;
+                    }
+                }
+                trackLazy(ctx, changed, "Edit Path Guiding Training Budget",
+                          [prevTraining](scene::Scene& snap) {
+                              snap.renderSettings().pathTracer.guidingTrainingSpp = prevTraining;
+                          });
+            }
+        }
+
+        ImGui::EndTable();
+    }
+    ImGui::EndDisabled();
+    ImGui::Spacing();
+    return mutated;
+}
+
 } // namespace
 
 bool drawPathTracerEngineSettingsUi(RenderSettingsUiContext& ctx) {
@@ -785,6 +866,7 @@ bool drawPathTracerEngineSettingsUi(RenderSettingsUiContext& ctx) {
     mutated |= drawVolumetricSection(ctx, pt, uiScale, ptLabelW);
     mutated |= drawCausticsSection(ctx, pt, ptLabelW);
     mutated |= drawRestirDiSection(ctx, pt, ptLabelW);
+    mutated |= drawPathGuidingSection(ctx, pt, ptLabelW);
     mutated |= drawDenoiserSection(ctx, pt, ptLabelW);
     ImGui::PopID();
     return mutated;

@@ -717,6 +717,9 @@ TEST_CASE(".raysplitter archive lossless round-trip survives complete source del
     rsCfg.pathTracer.enableRestirDi = true;
     rsCfg.pathTracer.restirCandidates = 32u;
     rsCfg.pathTracer.restirSpatialPasses = 2u;
+    rsCfg.pathTracer.enablePathGuiding = true;
+    rsCfg.pathTracer.guidingProbability = 0.65f;
+    rsCfg.pathTracer.guidingTrainingSpp = 8u;
 
     // Save to project.raysplitter
     const auto saveRes = rs::io::saveProjectToFile(original, archivePath);
@@ -975,6 +978,9 @@ TEST_CASE(".raysplitter archive lossless round-trip survives complete source del
     REQUIRE(loadedCfg.pathTracer.enableRestirDi == true);
     REQUIRE(loadedCfg.pathTracer.restirCandidates == 32u);
     REQUIRE(loadedCfg.pathTracer.restirSpatialPasses == 2u);
+    REQUIRE(loadedCfg.pathTracer.enablePathGuiding == true);
+    REQUIRE(loadedCfg.pathTracer.guidingProbability == Catch::Approx(0.65f).margin(kStrictEps));
+    REQUIRE(loadedCfg.pathTracer.guidingTrainingSpp == 8u);
 
     // Verify ID high-water marks synced (no collisions when adding new entities)
     const auto newObjId = loaded.addObject(rs::scene::PrimitiveType::Cone, "Post-Load Cone");
@@ -3142,5 +3148,156 @@ TEST_CASE(".raysplitter archive round-trips, defaults, clamps, and validates Pat
         writeZipWithEntries(badPassesPath,
                             {{"scene.glb", glbStr}, {"studio.json", badPassesStudio.dump()}});
         REQUIRE(rs::io::loadSceneArchiveFromFile(badPassesPath).isErr());
+    }
+}
+
+TEST_CASE(".raysplitter archive round-trips, defaults, clamps, and validates PathTracer "
+          "online path guiding fields",
+          "[io][scene_archive][path_guiding]") {
+    TempDirGuard tmp("pt_path_guiding_roundtrip");
+
+    rs::scene::Scene original;
+    original.addObject(rs::scene::PrimitiveType::Sphere, "S");
+    auto& pt = original.renderSettings().pathTracer;
+    pt.enablePathGuiding = true;
+    pt.guidingProbability = 0.65f;
+    pt.guidingTrainingSpp = 8u;
+
+    const auto glbRes = rs::io::serializeSceneToGlb(original);
+    REQUIRE(glbRes.isOk());
+    const std::string glbStr(reinterpret_cast<const char*>(glbRes.value().glbBytes.data()),
+                             glbRes.value().glbBytes.size());
+
+    // 1. Full archive round-trip preserves all 3 path guiding fields losslessly.
+    {
+        const std::filesystem::path archivePath = tmp.dir / "pt_path_guiding_full.raysplitter";
+        REQUIRE(rs::io::saveSceneArchiveToFile(original, archivePath).isOk());
+
+        const auto loadedRes = rs::io::loadSceneArchiveFromFile(archivePath);
+        REQUIRE(loadedRes.isOk());
+        const auto& lpt = loadedRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.enablePathGuiding == true);
+        REQUIRE(lpt.guidingProbability == Catch::Approx(0.65f).margin(kStrictEps));
+        REQUIRE(lpt.guidingTrainingSpp == 8u);
+    }
+
+    // 2. Older archive omitting path guiding fields under pathTracer loads with exact safe
+    // defaults.
+    {
+        const std::string legacyStudio =
+            R"({"archiveVersion":1,"renderSettings":{"enablePathGuiding":true,"pathTracer":{"samplesPerPixel":64}},"objects":[],"lights":[]})";
+        const std::filesystem::path legacyPath = tmp.dir / "pt_path_guiding_omitted.raysplitter";
+        writeZipWithEntries(legacyPath, {{"scene.glb", glbStr}, {"studio.json", legacyStudio}});
+
+        const auto loadedRes = rs::io::loadSceneArchiveFromFile(legacyPath);
+        REQUIRE(loadedRes.isOk());
+        const rs::scene::PathTracerSettings defaults{};
+        const auto& lpt = loadedRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.enablePathGuiding == defaults.enablePathGuiding);
+        REQUIRE(lpt.guidingProbability ==
+                Catch::Approx(defaults.guidingProbability).margin(kStrictEps));
+        REQUIRE(lpt.guidingTrainingSpp == defaults.guidingTrainingSpp);
+    }
+
+    // 3. Out-of-range path guiding values clamp safely and bad types fail cleanly.
+    {
+        const nlohmann::json highStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings",
+             {{"pathTracer",
+               {{"enablePathGuiding", true},
+                {"guidingProbability", 2.5},
+                {"guidingTrainingSpp", 64}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path highPath = tmp.dir / "pt_path_guiding_clamp_high.raysplitter";
+        writeZipWithEntries(highPath, {{"scene.glb", glbStr}, {"studio.json", highStudio.dump()}});
+
+        const auto highRes = rs::io::loadSceneArchiveFromFile(highPath);
+        REQUIRE(highRes.isOk());
+        const auto& hpt = highRes.value().renderSettings().pathTracer;
+        REQUIRE(hpt.enablePathGuiding == true);
+        REQUIRE(hpt.guidingProbability == Catch::Approx(0.85f).margin(kStrictEps));
+        REQUIRE(hpt.guidingTrainingSpp == 16u);
+
+        const nlohmann::json lowStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings",
+             {{"pathTracer", {{"guidingProbability", -0.5}, {"guidingTrainingSpp", 0}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path lowPath = tmp.dir / "pt_path_guiding_clamp_low.raysplitter";
+        writeZipWithEntries(lowPath, {{"scene.glb", glbStr}, {"studio.json", lowStudio.dump()}});
+
+        const auto lowRes = rs::io::loadSceneArchiveFromFile(lowPath);
+        REQUIRE(lowRes.isOk());
+        const auto& lpt = lowRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.guidingProbability == Catch::Approx(0.1f).margin(kStrictEps));
+        REQUIRE(lpt.guidingTrainingSpp == 1u);
+
+        const nlohmann::json badTypeStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings", {{"pathTracer", {{"enablePathGuiding", "yes"}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path badTypePath = tmp.dir / "pt_path_guiding_bad_type.raysplitter";
+        writeZipWithEntries(badTypePath,
+                            {{"scene.glb", glbStr}, {"studio.json", badTypeStudio.dump()}});
+        REQUIRE(rs::io::loadSceneArchiveFromFile(badTypePath).isErr());
+
+        const nlohmann::json badProbStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings", {{"pathTracer", {{"guidingProbability", "0.5"}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path badProbPath = tmp.dir / "pt_path_guiding_bad_prob.raysplitter";
+        writeZipWithEntries(badProbPath,
+                            {{"scene.glb", glbStr}, {"studio.json", badProbStudio.dump()}});
+        REQUIRE(rs::io::loadSceneArchiveFromFile(badProbPath).isErr());
+
+        const nlohmann::json badSppNegStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings", {{"pathTracer", {{"guidingTrainingSpp", -2}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path badSppNegPath =
+            tmp.dir / "pt_path_guiding_bad_spp_neg.raysplitter";
+        writeZipWithEntries(badSppNegPath,
+                            {{"scene.glb", glbStr}, {"studio.json", badSppNegStudio.dump()}});
+        REQUIRE(rs::io::loadSceneArchiveFromFile(badSppNegPath).isErr());
+
+        const nlohmann::json badSppFloatStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings", {{"pathTracer", {{"guidingTrainingSpp", 2.5}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path badSppFloatPath =
+            tmp.dir / "pt_path_guiding_bad_spp_float.raysplitter";
+        writeZipWithEntries(badSppFloatPath,
+                            {{"scene.glb", glbStr}, {"studio.json", badSppFloatStudio.dump()}});
+        REQUIRE(rs::io::loadSceneArchiveFromFile(badSppFloatPath).isErr());
+    }
+
+    // 4. Non-finite path guiding values fail archive serialization cleanly.
+    {
+        rs::scene::Scene badScene;
+        badScene.renderSettings().pathTracer.guidingProbability = std::nanf("");
+        REQUIRE(
+            rs::io::saveSceneArchiveToFile(badScene, tmp.dir / "pt_path_guiding_nan.raysplitter")
+                .isErr());
+    }
+    {
+        rs::scene::Scene badScene;
+        badScene.renderSettings().pathTracer.guidingProbability =
+            std::numeric_limits<float>::infinity();
+        REQUIRE(
+            rs::io::saveSceneArchiveToFile(badScene, tmp.dir / "pt_path_guiding_inf.raysplitter")
+                .isErr());
     }
 }

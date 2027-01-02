@@ -1675,6 +1675,11 @@ struct LuaEngine::Impl {
         setIntField(L, "restirCandidates", static_cast<lua_Integer>(s.pathTracer.restirCandidates));
         setIntField(L, "restirSpatialPasses",
                     static_cast<lua_Integer>(s.pathTracer.restirSpatialPasses));
+        setBoolField(L, "enablePathGuiding", s.pathTracer.enablePathGuiding);
+        setNumberField(L, "guidingProbability",
+                       static_cast<double>(s.pathTracer.guidingProbability));
+        setIntField(L, "guidingTrainingSpp",
+                    static_cast<lua_Integer>(s.pathTracer.guidingTrainingSpp));
         lua_setfield(L, -2, "pathTracer");
 
         lua_newtable(L);
@@ -1790,7 +1795,13 @@ struct LuaEngine::Impl {
                             !readOptionalUintField(L, ptIdx, "restirCandidates",
                                                    pt.restirCandidates, err, 4u, 64u) ||
                             !readOptionalUintField(L, ptIdx, "restirSpatialPasses",
-                                                   pt.restirSpatialPasses, err, 0u, 3u)) {
+                                                   pt.restirSpatialPasses, err, 0u, 3u) ||
+                            !readOptionalBoolFieldStrict(L, ptIdx, "enablePathGuiding",
+                                                         pt.enablePathGuiding, err) ||
+                            !readOptionalFloatField(L, ptIdx, "guidingProbability",
+                                                    pt.guidingProbability, err, 0.1f, 0.85f) ||
+                            !readOptionalUintField(L, ptIdx, "guidingTrainingSpp",
+                                                   pt.guidingTrainingSpp, err, 1u, 16u)) {
                             failed = true;
                         }
                         if (!failed) {
@@ -2401,6 +2412,12 @@ struct LuaEngine::Impl {
                                                err, 4u, 64u) ||
                         !readOptionalUintField(L, 1, "restirSpatialPasses",
                                                cfg.ptRestirSpatialPasses, err, 0u, 3u) ||
+                        !readOptionalBoolFieldStrict(L, 1, "pathGuiding", cfg.ptEnablePathGuiding,
+                                                     err) ||
+                        !readOptionalFloatField(L, 1, "guidingProbability",
+                                                cfg.ptGuidingProbability, err, 0.1f, 0.85f) ||
+                        !readOptionalUintField(L, 1, "guidingTrainingSpp", cfg.ptGuidingTrainingSpp,
+                                               err, 1u, 16u) ||
                         !readOptionalFloatField(L, 1, "exposure", cfg.exposure, err, 1e-4f, 1e4f) ||
                         !readOptionalBoolFieldStrict(L, 1, "acesToneMap", cfg.acesToneMap, err) ||
                         !readOptionalUintField(L, 1, "threads", cfg.threadCount, err, 0u, 256u)) {

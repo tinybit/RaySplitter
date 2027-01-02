@@ -58,6 +58,15 @@ struct GpuCausticPhoton {
 static_assert(sizeof(GpuCausticPhoton) == 48,
               "GpuCausticPhoton must match C++ CausticPhoton layout (48 bytes)");
 
+struct GpuGuidingCell {
+    float cdf[65]; // monotonic in [0, 1], cdf[0] = 0, cdf[64] = 1
+    uint valid;    // 1 iff cell collected positive indirect radiance
+    uint pad0;
+    uint pad1;
+};
+static_assert(sizeof(GpuGuidingCell) == 272,
+              "GpuGuidingCell must match C++ GuidingCell layout (272 bytes)");
+
 struct GpuPtLight {
     float4 posAndType;       // xyz = position, w = type (0 = Point, 1 = Directional, 2 = Area)
     float4 dirAndRadius;     // xyz = dirToLight (Dir) / emitNormal (Area), w = radius (Point) / angularRadiusRad (Dir)
@@ -174,11 +183,13 @@ struct GpuPtRenderParams {
     float4 volumeHeteroParams;    // x = heightFalloff, y = baseHeight, z = noiseStrength, w = noiseScale
     float4 volumeExtraParams;     // x = float(ptMaxVolumeBounces), y = causticGatherRadius, z = causticIntensity, w = float(causticHashMask)
     uint4 restirParams;           // x = enableRestirDi, y = restirCandidates, z = restirSpatialPasses, w = restirSpatialIter
+    float4 guidingOriginAndInvSize; // xyz = field.origin, w = guidingValid ? field.invCellSize : 0.0f
+    float4 guidingExtra;            // x = guidingValid ? field.guidingProbability : 0.0f, y/z/w = 0
 };
 static_assert(__builtin_offsetof(GpuPtRenderParams, backgroundColor) == 192,
               "GpuPtRenderParams float4 block must start on a 16-byte boundary matching C++");
-static_assert(sizeof(GpuPtRenderParams) == 400,
-              "GpuPtRenderParams must match C++ layout (400 bytes)");
+static_assert(sizeof(GpuPtRenderParams) == 432,
+              "GpuPtRenderParams must match C++ layout (432 bytes)");
 static_assert(sizeof(GpuPtRenderParams) % 16 == 0, "GpuPtRenderParams must be 16-byte aligned");
 
 // Issue #81: ReSTIR DI Combined Per-Pixel Primary Surface + Direct-Lighting Reservoir (240 bytes)
@@ -245,9 +256,9 @@ struct TextureBuffers {
 };
 
 struct HdriCdfBuffers {
-    const device float* marginalCdf;
-    const device float* conditionalCdf;
-    const device float* pixelPdf;
+    const device float* data;
+    uint condOffset;
+    uint pdfOffset;
 };
 
 struct EmissiveBuffers {
@@ -324,6 +335,12 @@ constant float kRestirSpatialRadiusPx = 12.0f;
 constant float kRestirDepthThreshold = 0.10f;
 constant float kRestirNormalDotMin = 0.85f;
 constant uint kRestirSampleCountCapFactor = 20u;
+
+// Issue #82: Online Directional Path Guiding constants (matching path_guiding.hpp 100%)
+constant uint kGuidingGridDim = 8u;
+constant uint kGuidingBinCount = 64u;
+constant uint kGuidingCellMask = 4095u;
+constant float kGuidingInvBinSolidAngle = 16.0f / 3.14159265358979323846f; // 64 / (4 * pi)
 
 constant float kPi = 3.14159265358979323846f;
 constant float kTwoPi = 6.28318530717958647692f;
@@ -1741,7 +1758,7 @@ static inline float evalHdriPdf(float3 worldDir, constant GpuPtRenderParams& par
     uint h = params.hdriCdfHeight;
     uint x = min(uint(u * float(w)), w - 1u);
     uint y = min(uint(v * float(h)), h - 1u);
-    float pDiscrete = hdri.pixelPdf[y * w + x];
+    float pDiscrete = hdri.data[hdri.pdfOffset + y * w + x];
     return (pDiscrete * float(w) * float(h)) / (kTwoPiSq * sinTheta);
 }
 
@@ -1757,17 +1774,17 @@ static inline bool sampleHdriDirection(float r1, float r2, constant GpuPtRenderP
     uint w = params.hdriCdfWidth;
     uint h = params.hdriCdfHeight;
 
-    uint y = binarySearchCdf(hdri.marginalCdf, 0u, h, r1);
-    float y0 = hdri.marginalCdf[y];
-    float y1 = hdri.marginalCdf[y + 1u];
+    uint y = binarySearchCdf(hdri.data, 0u, h, r1);
+    float y0 = hdri.data[y];
+    float y1 = hdri.data[y + 1u];
     float dy = y1 - y0;
     float vFrac = (dy > 1e-12f) ? clamp((r1 - y0) / dy, 0.0f, 0.99999994f) : 0.5f;
     float v = (float(y) + vFrac) / float(h);
 
-    uint rowOffset = y * (w + 1u);
-    uint x = binarySearchCdf(hdri.conditionalCdf, rowOffset, w, r2);
-    float x0 = hdri.conditionalCdf[rowOffset + x];
-    float x1 = hdri.conditionalCdf[rowOffset + x + 1u];
+    uint rowOffset = hdri.condOffset + y * (w + 1u);
+    uint x = binarySearchCdf(hdri.data, rowOffset, w, r2);
+    float x0 = hdri.data[rowOffset + x];
+    float x1 = hdri.data[rowOffset + x + 1u];
     float dx = x1 - x0;
     float uFrac = (dx > 1e-12f) ? clamp((r2 - x0) / dx, 0.0f, 0.99999994f) : 0.5f;
     float u = (float(x) + uFrac) / float(w);
@@ -1781,7 +1798,7 @@ static inline bool sampleHdriDirection(float r1, float r2, constant GpuPtRenderP
     float phi = (u - 0.5f - rotOffset) * kTwoPi;
 
     float3 dir = float3(sinThetaRaw * cos(phi), cos(theta), sinThetaRaw * sin(phi));
-    float pDiscrete = hdri.pixelPdf[y * w + x];
+    float pDiscrete = hdri.data[hdri.pdfOffset + y * w + x];
     float pdf = (pDiscrete * float(w) * float(h)) / (kTwoPiSq * sinThetaPdf);
     if (pdf <= 1e-12f || !isFiniteFloat(pdf)) {
         return false;
@@ -3412,11 +3429,187 @@ __attribute__((noinline)) static bool sampleVolumeScatterDistance(constant GpuPt
     return false;
 }
 
+// -----------------------------------------------------------------------------
+// Issue #82: Online Directional Path Guiding (Spatial-Hash 8x8 Equal-Area Sphere
+//            CDF + Defensive One-Sample MIS — 100% CPU/GPU Parity)
+// -----------------------------------------------------------------------------
+
+static inline uint hashGuidingCell(int ix, int iy, int iz) {
+    uint ux = uint(ix) * 73856093u;
+    uint uy = uint(iy) * 19349663u;
+    uint uz = uint(iz) * 83492791u;
+    return (ux ^ uy ^ uz) & kGuidingCellMask;
+}
+
+static inline uint lookupGuidingCellIndex(float3 worldPos, constant GpuPtRenderParams& params,
+                                          thread bool& outOk) {
+    outOk = false;
+    float invCellSize = params.guidingOriginAndInvSize.w;
+    if (!(invCellSize > 0.0f) || !isFiniteFloat(invCellSize) || !isFiniteVec3(worldPos)) {
+        return 0u;
+    }
+    float3 rel = (worldPos - params.guidingOriginAndInvSize.xyz) * invCellSize;
+    if (!isFiniteVec3(rel) || maxAbsComponent(rel) > 1e8f) {
+        return 0u;
+    }
+    int ix = int(floor(rel.x));
+    int iy = int(floor(rel.y));
+    int iz = int(floor(rel.z));
+    outOk = true;
+    return hashGuidingCell(ix, iy, iz);
+}
+
+static inline uint dirToGuidingBin(float3 d) {
+    float azimuth = (d.x == 0.0f && d.z == 0.0f) ? 0.0f : atan2(d.z, d.x);
+    float u = azimuth * kInvTwoPi + 0.5f;
+    u = u - floor(u);
+    if (u >= 1.0f || u < 0.0f || !isFiniteFloat(u)) {
+        u = 0.0f;
+    }
+    float v = clamp(0.5f * (1.0f - clamp(d.y, -1.0f, 1.0f)), 0.0f, 0.999999f);
+    uint bx = min(uint(u * float(kGuidingGridDim)), kGuidingGridDim - 1u);
+    uint by = min(uint(v * float(kGuidingGridDim)), kGuidingGridDim - 1u);
+    return by * kGuidingGridDim + bx;
+}
+
+static inline float3 equalAreaUvToDir(float2 uv) {
+    float y = clamp(1.0f - 2.0f * uv.y, -1.0f, 1.0f);
+    float r = sqrt(max(0.0f, 1.0f - y * y));
+    float phi = (uv.x - 0.5f) * kTwoPi;
+    return float3(r * cos(phi), y, r * sin(phi));
+}
+
+__attribute__((noinline)) static float evalGuidingPdf(const device GpuGuidingCell& cell,
+                                                      float3 worldDir) {
+    if (cell.valid == 0u) {
+        return 0.0f;
+    }
+    float3 d = safeNormalize(worldDir, float3(0.0f, 1.0f, 0.0f));
+    uint bin = dirToGuidingBin(d);
+    float pmf = cell.cdf[bin + 1u] - cell.cdf[bin];
+    if (!(pmf > 0.0f) || !isFiniteFloat(pmf)) {
+        return 0.0f;
+    }
+    float pdf = pmf * kGuidingInvBinSolidAngle;
+    return (isFiniteFloat(pdf) && pdf > 0.0f) ? pdf : 0.0f;
+}
+
+__attribute__((noinline)) static bool sampleGuidingDirection(const device GpuGuidingCell& cell,
+                                                             thread PcgRng& rng,
+                                                             thread float3& outDir,
+                                                             thread float& outPdf) {
+    outDir = float3(0.0f, 1.0f, 0.0f);
+    outPdf = 0.0f;
+    if (cell.valid == 0u) {
+        return false;
+    }
+
+    float uBin = rngNextFloat(rng);
+    float uSubX = clamp(rngNextFloat(rng), 0.0f, 0.999999f);
+    float uSubY = clamp(rngNextFloat(rng), 0.0f, 0.999999f);
+
+    uint bin = binarySearchCdf(cell.cdf, 0u, kGuidingBinCount, uBin);
+    float pmf = cell.cdf[bin + 1u] - cell.cdf[bin];
+    if (!(pmf > 1e-12f) || !isFiniteFloat(pmf)) {
+        return false;
+    }
+
+    float pdf = pmf * kGuidingInvBinSolidAngle;
+    if (!isFiniteFloat(pdf) || !(pdf > 1e-12f)) {
+        return false;
+    }
+
+    uint bx = bin & (kGuidingGridDim - 1u);
+    uint by = bin / kGuidingGridDim;
+    float invDim = 1.0f / float(kGuidingGridDim);
+    float2 uv = float2((float(bx) + uSubX) * invDim, (float(by) + uSubY) * invDim);
+    float3 dir = equalAreaUvToDir(uv);
+    if (!isFiniteVec3(dir)) {
+        return false;
+    }
+    outDir = safeNormalize(dir, float3(0.0f, 1.0f, 0.0f));
+    outPdf = pdf;
+    return true;
+}
+
+__attribute__((noinline)) static BsdfSample sampleGuidedFrontBsdf(
+    BsdfMaterial mat, float3 woLocal, float3 geomN, float3 T, float3 B, float3 N,
+    const device GpuGuidingCell& cell, float alphaGuide, thread PcgRng& rng) {
+    float oneMinusAlpha = 1.0f - alphaGuide;
+    if (rngNextFloat(rng) < alphaGuide) {
+        BsdfSample out;
+        out.valid = false;
+        out.isDelta = false;
+        out.isTransmission = false;
+        out.isSubsurface = false;
+        out.isRoughBounce = true;
+        out.nextMinRoughness = clamp(max(mat.roughness, 0.5f) * 0.70f, 0.30f, 0.65f);
+        out.etaScaleFactor = 1.0f;
+        out.wi = float3(0.0f, 0.0f, 1.0f);
+        out.weight = float3(0.0f);
+        out.pdf = 0.0f;
+
+        float3 dirWorld = float3(0.0f, 1.0f, 0.0f);
+        float pGuide = 0.0f;
+        if (!sampleGuidingDirection(cell, rng, dirWorld, pGuide)) {
+            return out;
+        }
+        if (dot(dirWorld, geomN) <= 1e-5f) {
+            return out;
+        }
+        float3 wiLocal = float3(dot(dirWorld, T), dot(dirWorld, B), dot(dirWorld, N));
+        if (wiLocal.z <= 1e-5f) {
+            return out;
+        }
+        float pBsdf = 0.0f;
+        float3 f = evalReflectionBsdf(mat, woLocal, wiLocal, pBsdf);
+        float pMix = oneMinusAlpha * pBsdf + alphaGuide * pGuide;
+        if (!(pMix > 1e-12f) || !isFiniteFloat(pMix) || maxComp(f) <= 1e-12f) {
+            return out;
+        }
+        float3 w = f * (wiLocal.z / pMix);
+        if (!isFiniteVec3(w)) {
+            return out;
+        }
+        out.valid = true;
+        out.wi = wiLocal;
+        out.pdf = pMix;
+        out.weight = w;
+        return out;
+    }
+
+    BsdfSample bsdf = sampleFrontBsdf(mat, woLocal, rng);
+    if (!bsdf.valid || !isFiniteVec3(bsdf.weight)) {
+        return bsdf;
+    }
+    if (bsdf.isDelta || bsdf.isTransmission || bsdf.isSubsurface) {
+        bsdf.weight /= oneMinusAlpha;
+        bsdf.valid = isFiniteVec3(bsdf.weight);
+        return bsdf;
+    }
+    if (!(bsdf.pdf > 1e-12f) || !isFiniteFloat(bsdf.pdf)) {
+        bsdf.valid = false;
+        return bsdf;
+    }
+    float3 wiWorld = safeNormalize(bsdf.wi.x * T + bsdf.wi.y * B + bsdf.wi.z * N, N);
+    float pGuide = evalGuidingPdf(cell, wiWorld);
+    float pMix = oneMinusAlpha * bsdf.pdf + alphaGuide * pGuide;
+    if (!(pMix > 1e-12f) || !isFiniteFloat(pMix)) {
+        bsdf.valid = false;
+        return bsdf;
+    }
+    bsdf.weight *= (bsdf.pdf / pMix);
+    bsdf.pdf = pMix;
+    bsdf.valid = isFiniteVec3(bsdf.weight);
+    return bsdf;
+}
+
 __attribute__((noinline)) static float3 evaluateSingleLightNee(
     const device GpuPtLight* lights, uint lightIdx, float pSelect, float3 hitPos, float3 geomN,
     float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat, float rayBias,
     bool isTerminalBounce, const device GpuPtObject* objects, const device GpuBvhNode* bvhNodes,
     const device uint* bvhPrims, MeshBuffers meshes, TextureBuffers textures,
+    const device GpuGuidingCell* guidingCells, uint guidingCellIdx, float vertexAlphaGuide,
     constant GpuPtRenderParams& params, thread PcgRng& rng,
     thread uint& rayCount RS_HWRT_PARAMS) {
     const device GpuPtLight& light = lights[lightIdx];
@@ -3549,7 +3742,15 @@ __attribute__((noinline)) static float3 evaluateSingleLightNee(
     }
 
     // Terminal vertex traces no continuation BSDF ray -> MIS weight = 1.0 (C4-005).
-    float misW = (useMis && !isTerminalBounce) ? powerHeuristic(pdfLight, pdfBsdf) : 1.0f;
+    float misW = 1.0f;
+    if (useMis && !isTerminalBounce) {
+        float pdfScatter = pdfBsdf;
+        if (vertexAlphaGuide > 0.0f) {
+            float pdfGuide = evalGuidingPdf(guidingCells[guidingCellIdx], L);
+            pdfScatter = (1.0f - vertexAlphaGuide) * pdfBsdf + vertexAlphaGuide * pdfGuide;
+        }
+        misW = powerHeuristic(pdfLight, pdfScatter);
+    }
     return effectiveLi * f * (ndotl * misW * shadowTrans);
 }
 
@@ -3780,6 +3981,7 @@ __attribute__((noinline)) static float3 evaluateEmissiveGeometryNee(
     float rayBias, bool isTerminalBounce, const device GpuPtObject* objects,
     const device GpuPtLight* lights, const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
     MeshBuffers meshes, TextureBuffers textures, EmissiveBuffers emissives,
+    const device GpuGuidingCell* guidingCells, uint guidingCellIdx, float vertexAlphaGuide,
     constant GpuPtRenderParams& params, thread PcgRng& rng,
     thread uint& rayCount RS_HWRT_PARAMS) {
     const float kMinEmissiveCosLight = 1e-4f;
@@ -3900,9 +4102,15 @@ __attribute__((noinline)) static float3 evaluateEmissiveGeometryNee(
         }
     }
 
-    float misW = (!isTerminalBounce && params.enableShadows != 0u)
-                     ? powerHeuristic(pNee, pdfBsdf)
-                     : 1.0f;
+    float misW = 1.0f;
+    if (!isTerminalBounce && params.enableShadows != 0u) {
+        float pdfScatter = pdfBsdf;
+        if (vertexAlphaGuide > 0.0f) {
+            float pdfGuide = evalGuidingPdf(guidingCells[guidingCellIdx], L);
+            pdfScatter = (1.0f - vertexAlphaGuide) * pdfBsdf + vertexAlphaGuide * pdfGuide;
+        }
+        misW = powerHeuristic(pNee, pdfScatter);
+    }
     float3 contrib = lightRadiance * f * ((ndotl * misW * shadowTrans) / pNee);
     return isFiniteVec3(contrib) ? max(contrib, float3(0.0f)) : float3(0.0f);
 }
@@ -3912,6 +4120,7 @@ __attribute__((noinline)) static float3 evaluateHdriDirectLighting(
     float rayBias, bool isTerminalBounce, const device GpuPtObject* objects,
     const device GpuPtLight* lights, const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
     MeshBuffers meshes, TextureBuffers textures, HdriCdfBuffers hdri,
+    const device GpuGuidingCell* guidingCells, uint guidingCellIdx, float vertexAlphaGuide,
     constant GpuPtRenderParams& params, thread PcgRng& rng,
     thread uint& rayCount RS_HWRT_PARAMS) {
     float3 envDir = float3(0.0f, 1.0f, 0.0f);
@@ -3947,7 +4156,15 @@ __attribute__((noinline)) static float3 evaluateHdriDirectLighting(
     if (shadowTrans <= 0.0f) {
         return float3(0.0f);
     }
-    float misW = isTerminalBounce ? 1.0f : powerHeuristic(pdfEnv, pdfBsdf);
+    float misW = 1.0f;
+    if (!isTerminalBounce) {
+        float pdfScatter = pdfBsdf;
+        if (vertexAlphaGuide > 0.0f) {
+            float pdfGuide = evalGuidingPdf(guidingCells[guidingCellIdx], envDir);
+            pdfScatter = (1.0f - vertexAlphaGuide) * pdfBsdf + vertexAlphaGuide * pdfGuide;
+        }
+        misW = powerHeuristic(pdfEnv, pdfScatter);
+    }
     float3 contrib = envRad * f * ((ndotl * misW * shadowTrans) / pdfEnv);
     return isFiniteVec3(contrib) ? max(contrib, float3(0.0f)) : float3(0.0f);
 }
@@ -3957,6 +4174,7 @@ __attribute__((noinline)) static float3 evaluateDirectLighting(
     float rayBias, bool isTerminalBounce, const device GpuPtObject* objects,
     const device GpuPtLight* lights, const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
     MeshBuffers meshes, TextureBuffers textures, HdriCdfBuffers hdri, EmissiveBuffers emissives,
+    const device GpuGuidingCell* guidingCells, uint guidingCellIdx, float vertexAlphaGuide,
     constant GpuPtRenderParams& params, bool hdriNeeActive, thread PcgRng& rng,
     thread uint& rayCount RS_HWRT_PARAMS) {
 
@@ -3968,7 +4186,8 @@ __attribute__((noinline)) static float3 evaluateDirectLighting(
             for (uint li = 0u; li < params.lightCount; ++li) {
                 direct += evaluateSingleLightNee(lights, li, 1.0f, hitPos, geomN, T, B, N, woLocal,
                                                  mat, rayBias, isTerminalBounce, objects, bvhNodes,
-                                                 bvhPrims, meshes, textures, params, rng,
+                                                 bvhPrims, meshes, textures, guidingCells,
+                                                 guidingCellIdx, vertexAlphaGuide, params, rng,
                                                  rayCount RS_HWRT_ARGS);
             }
         } else {
@@ -3977,7 +4196,8 @@ __attribute__((noinline)) static float3 evaluateDirectLighting(
             float pSelect = 1.0f / float(params.lightCount);
             direct += evaluateSingleLightNee(lights, li, pSelect, hitPos, geomN, T, B, N, woLocal,
                                              mat, rayBias, isTerminalBounce, objects, bvhNodes,
-                                             bvhPrims, meshes, textures, params, rng,
+                                             bvhPrims, meshes, textures, guidingCells,
+                                             guidingCellIdx, vertexAlphaGuide, params, rng,
                                              rayCount RS_HWRT_ARGS);
         }
     }
@@ -3986,14 +4206,16 @@ __attribute__((noinline)) static float3 evaluateDirectLighting(
     if (params.emissiveCount > 0u) {
         direct += evaluateEmissiveGeometryNee(
             hitPos, geomN, T, B, N, woLocal, mat, rayBias, isTerminalBounce, objects, lights,
-            bvhNodes, bvhPrims, meshes, textures, emissives, params, rng, rayCount RS_HWRT_ARGS);
+            bvhNodes, bvhPrims, meshes, textures, emissives, guidingCells, guidingCellIdx,
+            vertexAlphaGuide, params, rng, rayCount RS_HWRT_ARGS);
     }
 
     // 3. 2D CDF HDRI Environment Importance Sampling + Power-Heuristic MIS
     if (hdriNeeActive) {
         direct += evaluateHdriDirectLighting(
             hitPos, geomN, T, B, N, woLocal, mat, rayBias, isTerminalBounce, objects, lights,
-            bvhNodes, bvhPrims, meshes, textures, hdri, params, rng, rayCount RS_HWRT_ARGS);
+            bvhNodes, bvhPrims, meshes, textures, hdri, guidingCells, guidingCellIdx,
+            vertexAlphaGuide, params, rng, rayCount RS_HWRT_ARGS);
     }
 
     return direct;
@@ -5136,6 +5358,7 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
                                const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
                                MeshBuffers meshes, TextureBuffers textures, HdriCdfBuffers hdri,
                                EmissiveBuffers emissives, CausticBuffers caustics,
+                               const device GpuGuidingCell* guidingCells,
                                constant GpuPtRenderParams& params, Ray ray, thread PcgRng& rng,
                                thread uint& rayCount, thread PrimaryAov& outAov,
                                device GpuRestirPixel* restirOutBuf,
@@ -5181,6 +5404,14 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
     bool causticsActive = (params.volumeExtraParams.w > 0.5f && causticGatherRadius > 1e-4f &&
                            causticIntensity > 0.0f);
     uint causticHashMask = causticsActive ? uint(rint(params.volumeExtraParams.w)) : 0u;
+
+    float guidingInvCellSize = params.guidingOriginAndInvSize.w;
+    float alphaGuide =
+        (isFiniteFloat(params.guidingExtra.x) && params.guidingExtra.x > 0.0f)
+            ? clamp(params.guidingExtra.x, 0.1f, 0.85f)
+            : 0.0f;
+    bool guidingActive =
+        (isFiniteFloat(guidingInvCellSize) && guidingInvCellSize > 0.0f && alphaGuide > 0.0f);
 
     bool hdriNeeActive = (params.enableNee != 0u && params.enableHdriImportance != 0u &&
                           params.hdriCdfValid != 0u && params.environmentTexIndex >= 0 &&
@@ -5747,13 +5978,33 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
 
         // Magnitude-scaled ray origin bias matching coordinate ULP scale (C4-028).
         float rayBias = kBaseRayBias * max(1.0f, maxAbsComponent(hit.position));
+        bool isTerminalBounce = (bounce >= params.maxBounces);
+
+        // Issue #82: Resolve spatial-hash directional guiding cell once per exterior rough/diffuse
+        // hit so surface NEE Veach MIS and continuation bounce sampling share the exact same
+        // one-sample mixture PDF `pMix = (1 - alpha) * pBsdf + alpha * pGuide`.
+        float sssBlend = (mat.subsurfaceWeight > 1e-4f)
+                             ? clamp(mat.subsurfaceWeight, 0.0f, 1.0f)
+                             : 0.0f;
+        float diffWeight =
+            (1.0f - mat.metallic) * (1.0f - mat.transmission) * (1.0f - sssBlend);
+        uint guidingCellIdx = 0u;
+        float vertexAlphaGuide = 0.0f;
+        if (!isTerminalBounce && guidingActive && !isInternalExit && diffWeight > 0.05f &&
+            regRoughness > 0.15f) {
+            bool cellOk = false;
+            uint cellIdx = lookupGuidingCellIndex(hit.position, params, cellOk);
+            if (cellOk && guidingCells[cellIdx].valid != 0u) {
+                guidingCellIdx = cellIdx;
+                vertexAlphaGuide = alphaGuide;
+            }
+        }
 
         // Next-Event Estimation on exterior surfaces (evaluated on bounce = 0..maxBounces; uses
         // MIS weight = 1.0 on terminal vertex bounce == maxBounces — C4-004, C4-005).
         // Issue #81: At bounce == 0 when ReSTIR DI is active, explicit lights + emissive geometry
         // are resampled via M-candidate RIS (inline or deferred spatial reuse) while HDRI NEE
         // continues using 2D-CDF importance sampling + Veach MIS.
-        bool isTerminalBounce = (bounce >= params.maxBounces);
         bool ranRestirThisBounce = false;
         if (!isInternalExit && params.enableNee != 0u) {
             if (bounce == 0u && restirActive) {
@@ -5774,50 +6025,44 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
                 if (hdriNeeActive) {
                     float3 hdriDirect = evaluateHdriDirectLighting(
                         hit.position, geomN, T, B, N, woLocal, mat, rayBias, isTerminalBounce,
-                        objects, lights, bvhNodes, bvhPrims, meshes, textures, hdri, params, rng,
-                        rayCount RS_HWRT_ARGS);
+                        objects, lights, bvhNodes, bvhPrims, meshes, textures, hdri, guidingCells,
+                        guidingCellIdx, vertexAlphaGuide, params, rng, rayCount RS_HWRT_ARGS);
                     addPathRadiance(radiance, throughput * hdriDirect, bounce, params.fireflyClamp);
                 }
                 ranRestirThisBounce = true;
             } else {
                 float3 direct = evaluateDirectLighting(
                     hit.position, geomN, T, B, N, woLocal, mat, rayBias, isTerminalBounce, objects,
-                    lights, bvhNodes, bvhPrims, meshes, textures, hdri, emissives, params,
-                    hdriNeeActive, rng, rayCount RS_HWRT_ARGS);
+                    lights, bvhNodes, bvhPrims, meshes, textures, hdri, emissives, guidingCells,
+                    guidingCellIdx, vertexAlphaGuide, params, hdriNeeActive, rng,
+                    rayCount RS_HWRT_ARGS);
                 addPathRadiance(radiance, throughput * direct, bounce, params.fireflyClamp);
             }
         }
 
         // Caustic Photon Map density estimation (Issue #80 — `L S+ D` transport on exterior
         // diffuse/rough surfaces, evaluated on bounce = 0..maxBounces including terminal vertex).
-        if (causticsActive && !isInternalExit && regRoughness > 0.15f) {
-            float sssBlend = (mat.subsurfaceWeight > 1e-4f)
-                                 ? clamp(mat.subsurfaceWeight, 0.0f, 1.0f)
-                                 : 0.0f;
-            float diffWeight =
-                (1.0f - mat.metallic) * (1.0f - mat.transmission) * (1.0f - sssBlend);
-            if (diffWeight > 0.05f) {
-                float3 causticIrr =
-                    evalCausticIrradiance(caustics, causticGatherRadius, causticIntensity,
-                                          causticHashMask, hit.position, geomN);
-                if (maxComp(causticIrr) > 0.0f) {
-                    float cosV = clamp(woLocal.z, 1e-4f, 1.0f);
-                    float coatAttenView =
-                        (mat.enableSpecular && mat.clearcoat > 1e-4f)
-                            ? clamp(1.0f - mat.clearcoat * fresnelSchlickScalar(cosV, 0.04f),
-                                    0.0f, 1.0f)
-                            : 1.0f;
-                    float sheenMax = maxComp(mat.sheenColor);
-                    float sheenAttenView =
-                        (sheenMax > 1e-5f)
-                            ? clamp(1.0f - sheenMax * evalSheenAlbedo(cosV, mat.sheenAlpha),
-                                    0.0f, 1.0f)
-                            : 1.0f;
-                    float3 causticRad = throughput *
-                                        (coatAttenView * sheenAttenView * diffWeight * kInvPi) *
-                                        albedo * causticIrr;
-                    addPathRadiance(radiance, causticRad, bounce, params.fireflyClamp);
-                }
+        if (causticsActive && !isInternalExit && regRoughness > 0.15f && diffWeight > 0.05f) {
+            float3 causticIrr =
+                evalCausticIrradiance(caustics, causticGatherRadius, causticIntensity,
+                                      causticHashMask, hit.position, geomN);
+            if (maxComp(causticIrr) > 0.0f) {
+                float cosV = clamp(woLocal.z, 1e-4f, 1.0f);
+                float coatAttenView =
+                    (mat.enableSpecular && mat.clearcoat > 1e-4f)
+                        ? clamp(1.0f - mat.clearcoat * fresnelSchlickScalar(cosV, 0.04f),
+                                0.0f, 1.0f)
+                        : 1.0f;
+                float sheenMax = maxComp(mat.sheenColor);
+                float sheenAttenView =
+                    (sheenMax > 1e-5f)
+                        ? clamp(1.0f - sheenMax * evalSheenAlbedo(cosV, mat.sheenAlpha),
+                                0.0f, 1.0f)
+                        : 1.0f;
+                float3 causticRad = throughput *
+                                    (coatAttenView * sheenAttenView * diffWeight * kInvPi) *
+                                    albedo * causticIrr;
+                addPathRadiance(radiance, causticRad, bounce, params.fireflyClamp);
             }
         }
 
@@ -5826,9 +6071,16 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
             break;
         }
 
-        // Sample next path direction from Principled BSDF
-        BsdfSample bsdf = isInternalExit ? sampleInternalDielectric(mat, woLocal, rng)
-                                         : sampleFrontBsdf(mat, woLocal, rng);
+        // Sample next path direction from Principled BSDF (or One-Sample MIS Path Guiding — #82).
+        BsdfSample bsdf;
+        if (isInternalExit) {
+            bsdf = sampleInternalDielectric(mat, woLocal, rng);
+        } else if (vertexAlphaGuide > 0.0f) {
+            bsdf = sampleGuidedFrontBsdf(mat, woLocal, geomN, T, B, N,
+                                         guidingCells[guidingCellIdx], vertexAlphaGuide, rng);
+        } else {
+            bsdf = sampleFrontBsdf(mat, woLocal, rng);
+        }
         if (!bsdf.valid || !isFiniteVec3(bsdf.weight)) {
             break;
         }
@@ -5947,7 +6199,8 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
                         float3 exitDirect = evaluateDirectLighting(
                             exitPos, exitN, eT, eB, exitN, float3(0.0f, 0.0f, 1.0f), exitMat,
                             exitBias, false, objects, lights, bvhNodes, bvhPrims, meshes, textures,
-                            hdri, emissives, params, hdriNeeActive, rng, rayCount RS_HWRT_ARGS);
+                            hdri, emissives, guidingCells, 0u, 0.0f, params, hdriNeeActive, rng,
+                            rayCount RS_HWRT_ARGS);
                         addPathRadiance(radiance, throughput * exitDirect, bounce,
                                         params.fireflyClamp);
                     }
@@ -6118,7 +6371,7 @@ static inline uchar4 encodeRgba8(float3 linearRgb, float exposure, uint aces) {
 }
 
 // -----------------------------------------------------------------------------
-// Main Progressive Path-Tracing + Inline Resolve Kernel (29..31 Buffer Bindings)
+// Main Progressive Path-Tracing + Inline Resolve Kernel (28..30 Buffer Bindings)
 // -----------------------------------------------------------------------------
 
 kernel void pathtracePassKernel(
@@ -6139,9 +6392,8 @@ kernel void pathtracePassKernel(
     const device GpuTextureDesc* texDescs [[buffer(14)]],
     const device uint* texLdrPixels [[buffer(15)]],
     const device float4* texHdrPixels [[buffer(16)]],
-    const device float* hdriMarginalCdf [[buffer(17)]],
-    const device float* hdriConditionalCdf [[buffer(18)]],
-    const device float* hdriPixelPdf [[buffer(19)]],
+    const device float* hdriCdfBuf [[buffer(17)]],
+    const device GpuGuidingCell* guidingCells [[buffer(18)]],
     device float4* auxAlbedoAccumBuf [[buffer(20)]],
     device float4* auxNormalAccumBuf [[buffer(21)]],
 #if defined(RS_METAL_HAS_HW_RT) && RS_METAL_HAS_HW_RT
@@ -6160,7 +6412,9 @@ kernel void pathtracePassKernel(
 
     MeshBuffers meshes{meshDescs, meshVertices, meshIndices, blasNodes, blasPrims};
     TextureBuffers textures{texDescs, texLdrPixels, texHdrPixels};
-    HdriCdfBuffers hdri{hdriMarginalCdf, hdriConditionalCdf, hdriPixelPdf};
+    uint hdriCondOffset = params.hdriCdfHeight + 1u;
+    uint hdriPdfOffset = hdriCondOffset + params.hdriCdfHeight * (params.hdriCdfWidth + 1u);
+    HdriCdfBuffers hdri{hdriCdfBuf, hdriCondOffset, hdriPdfOffset};
     EmissiveBuffers emissives{emissiveEmitters, emissiveCdf};
     CausticBuffers caustics{causticPhotons, causticCellOffsets};
 
@@ -6252,8 +6506,8 @@ kernel void pathtracePassKernel(
 
             PrimaryAov sampleAov{float3(0.0f), float3(0.0f)};
             float3 sampleColor = tracePath(objects, lights, bvhNodes, bvhPrims, meshes, textures,
-                                           hdri, emissives, caustics, params, primary, rng,
-                                           localRays, sampleAov, restirOutBuf,
+                                           hdri, emissives, caustics, guidingCells, params, primary,
+                                           rng, localRays, sampleAov, restirOutBuf,
                                            fullIdx RS_HWRT_ARGS);
             ++localSamples;
 

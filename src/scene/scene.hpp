@@ -116,6 +116,11 @@ struct PathTracerSettings {
     uint32_t restirCandidates = 16u;   // [4, 64] initial RIS light candidates M per pixel
     uint32_t restirSpatialPasses = 1u; // [0, 3] unbiased spatial neighbor reuse iterations
 
+    // Online Directional Path Guiding (Spatial-Hash Octahedral Radiance Field — Issue #82)
+    bool enablePathGuiding = false;
+    float guidingProbability = 0.5f;  // [0.1, 0.85] MIS guiding mix (BSDF floor >= 15%)
+    uint32_t guidingTrainingSpp = 4u; // [1, 16] pre-pass training budget multiplier
+
     [[nodiscard]] bool operator==(const PathTracerSettings&) const noexcept = default;
 };
 
