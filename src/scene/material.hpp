@@ -66,6 +66,11 @@ struct Material {
     float dispersion = 0.0f;    // [0, 5.0] glTF 2.0 dispersion = 20 / V_d (0 = non-dispersive)
     int32_t mediumPriority = 0; // [-100, 100] nested dielectric priority (higher wins on overlap)
 
+    // Random-Walk Subsurface Scattering (SSS — Issue #78)
+    float subsurfaceWeight = 0.0f;                // [0, 1] diffuse -> volumetric SSS blend weight
+    glm::vec3 subsurfaceRadius{1.0f, 0.2f, 0.1f}; // [0.001, 100] RGB mean free path (meters)
+    float subsurfaceAnisotropy = 0.0f;            // [-0.9, 0.9] Henyey-Greenstein phase g
+
     // Epic 3 & 4 surface texture asset slots (invalid TextureId = unset / constant factor only)
     core::TextureId albedoTextureId{};
     core::TextureId normalTextureId{};

@@ -1154,6 +1154,21 @@ materialToJson(const scene::Material& material, size_t index,
     if (!dispersionRes) {
         return core::Result<Json>::err(dispersionRes.error());
     }
+    auto subsurfaceWeightRes =
+        finiteFloatToJson(material.subsurfaceWeight, joinContext(ctx, "subsurfaceWeight"));
+    if (!subsurfaceWeightRes) {
+        return core::Result<Json>::err(subsurfaceWeightRes.error());
+    }
+    auto subsurfaceRadiusRes =
+        vec3ToJson(material.subsurfaceRadius, joinContext(ctx, "subsurfaceRadius"));
+    if (!subsurfaceRadiusRes) {
+        return subsurfaceRadiusRes;
+    }
+    auto subsurfaceAnisotropyRes =
+        finiteFloatToJson(material.subsurfaceAnisotropy, joinContext(ctx, "subsurfaceAnisotropy"));
+    if (!subsurfaceAnisotropyRes) {
+        return core::Result<Json>::err(subsurfaceAnisotropyRes.error());
+    }
     auto normalStrengthRes =
         finiteFloatToJson(material.normalStrength, joinContext(ctx, "normalStrength"));
     if (!normalStrengthRes) {
@@ -1194,6 +1209,9 @@ materialToJson(const scene::Material& material, size_t index,
     out["iridescenceThicknessMax"] = iridescenceThickMaxRes.value();
     out["dispersion"] = dispersionRes.value();
     out["mediumPriority"] = material.mediumPriority;
+    out["subsurfaceWeight"] = subsurfaceWeightRes.value();
+    out["subsurfaceRadius"] = std::move(subsurfaceRadiusRes).value();
+    out["subsurfaceAnisotropy"] = subsurfaceAnisotropyRes.value();
     out["albedoTextureId"] = sanitizeTexId(material.albedoTextureId);
     out["normalTextureId"] = sanitizeTexId(material.normalTextureId);
     out["metallicRoughnessTextureId"] = sanitizeTexId(material.metallicRoughnessTextureId);
@@ -2297,6 +2315,23 @@ parseWhittedSettings(const Json& obj, scene::WhittedSettings& whitted, std::stri
         return core::Result<scene::Material>::err(res.error());
     }
     material.mediumPriority = std::clamp(material.mediumPriority, -100, 100);
+    if (auto res = readOptionalFloat(obj, "subsurfaceWeight", material.subsurfaceWeight, ctx);
+        !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    material.subsurfaceWeight = std::clamp(material.subsurfaceWeight, 0.0f, 1.0f);
+    if (auto res = readOptionalVec3(obj, "subsurfaceRadius", material.subsurfaceRadius, ctx);
+        !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    material.subsurfaceRadius =
+        glm::clamp(material.subsurfaceRadius, glm::vec3{0.001f}, glm::vec3{100.0f});
+    if (auto res =
+            readOptionalFloat(obj, "subsurfaceAnisotropy", material.subsurfaceAnisotropy, ctx);
+        !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    material.subsurfaceAnisotropy = std::clamp(material.subsurfaceAnisotropy, -0.9f, 0.9f);
     if (auto res = readOptionalTextureId(obj, "albedoTextureId", material.albedoTextureId, ctx);
         !res) {
         return core::Result<scene::Material>::err(res.error());

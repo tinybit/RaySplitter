@@ -21,7 +21,7 @@ struct GpuPtObject {
     float4 invRow2;           // xyz = invLinear row 2, w = invTranslation.z
     float4 normRow0;          // xyz = normalMatrix row 0, w = opacity
     float4 normRow1;          // xyz = normalMatrix row 1, w = alphaCutoff
-    float4 normRow2;          // xyz = normalMatrix row 2, w = 0
+    float4 normRow2;          // xyz = normalMatrix row 2, w = subsurfaceAnisotropy ([-0.9, 0.9])
     float4 modelRow0;         // xyz = modelMatrix row 0 (for local->world tangent transform)
     float4 modelRow1;         // xyz = modelMatrix row 1
     float4 modelRow2;         // xyz = modelMatrix row 2
@@ -37,8 +37,9 @@ struct GpuPtObject {
     float4 sheenParams;       // rgb = sheenColor ([0, 1]), w = sheenRoughness ([0.01, 1])
     float4 iridescenceParams; // x = iridescence ([0, 1]), y = iridescenceIor ([1, 3]), z = thickMin ([0, 2000]), w = thickMax ([0, 2000])
     int4 tex2;                // x = sheenColorTex, y = sheenRoughnessTex, z = iridescenceTex, w = iridescenceThicknessTex
+    float4 sssParams;         // xyz = subsurfaceRadius ([0.001, 100]), w = subsurfaceWeight ([0, 1])
 };
-static_assert(sizeof(GpuPtObject) == 336, "GpuPtObject must match C++ layout (336 bytes)");
+static_assert(sizeof(GpuPtObject) == 352, "GpuPtObject must match C++ layout (352 bytes)");
 
 struct GpuEmissiveEmitter {
     uint objectIndex;
@@ -231,6 +232,7 @@ constant uint kAlphaMask = 1u;
 constant uint kAlphaBlend = 2u;
 constant uint kMaxAlphaPassThroughs = 32u;
 constant uint kMaxFalseBoundaryPassThroughs = 16u;
+constant uint kMaxSssWalkSteps = 48u;
 
 constant float kMaxRayT = 1e30f; // Finite ray-bound sentinel (safe under all FP modes)
 constant float kBaseRayBias = 1e-4f;
@@ -2584,6 +2586,7 @@ struct BsdfMaterial {
     float iridescence;
     float iridescenceIor;
     float iridescenceThickness;
+    float subsurfaceWeight;
     bool enableSpecular;
 };
 
@@ -2593,6 +2596,7 @@ struct LobeProbs {
     float pSpec;
     float pDiff;
     float pTrans;
+    float pSss;
 };
 
 static inline LobeProbs computeLobeProbs(BsdfMaterial mat, float3 wo) {
@@ -2618,6 +2622,9 @@ static inline LobeProbs computeLobeProbs(BsdfMaterial mat, float3 wo) {
 
     float baseAttenView = coatAtten * sheenAttenView;
     float opaqueDielWeight = (1.0f - mat.metallic) * (1.0f - mat.transmission);
+    float sssBlend = (mat.subsurfaceWeight > 1e-4f) ? clamp(mat.subsurfaceWeight, 0.0f, 1.0f) : 0.0f;
+    float diffWeight = opaqueDielWeight * (1.0f - sssBlend);
+    float sssWeight = opaqueDielWeight * sssBlend;
 
     float fDielV = fresnelDielectric(cosV, mat.etaI, mat.etaT);
     float3 fDielVVec = float3(fDielV);
@@ -2657,19 +2664,25 @@ static inline LobeProbs computeLobeProbs(BsdfMaterial mat, float3 wo) {
     float albedoMax = maxComp(mat.albedo);
     float diffFresnelTerm =
         hasIridescence ? max(1.0f - fDielVMax, 0.15f) : max(1.0f - fDielVMax, 0.0f);
-    float wDiff = baseAttenView * opaqueDielWeight * diffFresnelTerm * albedoMax;
+    float wDiff = baseAttenView * diffWeight * diffFresnelTerm * albedoMax;
+
+    float wSss = 0.0f;
+    if (sssWeight > 1e-4f) {
+        float albedoLum = dot(mat.albedo, float3(0.2126f, 0.7152f, 0.0722f));
+        wSss = baseAttenView * sssWeight * max(1.0f - fDielVMax, 0.15f) * max(albedoLum, 0.05f);
+    }
 
     float transTerm = smoothGlass ? max(1.0f - fDielVMax, 0.0f) : max(1.0f - fDielVMax, 0.05f);
     float wTrans = baseAttenView * (1.0f - mat.metallic) * mat.transmission * transTerm;
 
-    float sum = wCoat + wSheen + wSpec + wDiff + wTrans;
+    float sum = wCoat + wSheen + wSpec + wDiff + wTrans + wSss;
     if (sum <= 1e-8f) {
-        return mat.enableSpecular ? LobeProbs{0.0f, 0.0f, 1.0f, 0.0f, 0.0f}
-                                  : LobeProbs{0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+        return mat.enableSpecular ? LobeProbs{0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f}
+                                  : LobeProbs{0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
     }
     float invSum = 1.0f / sum;
     return LobeProbs{wCoat * invSum, wSheen * invSum, wSpec * invSum, wDiff * invSum,
-                     wTrans * invSum};
+                     wTrans * invSum, wSss * invSum};
 }
 
 static inline float3 evalReflectionBsdf(BsdfMaterial mat, float3 wo, float3 wi,
@@ -2730,7 +2743,8 @@ static inline float3 evalReflectionBsdf(BsdfMaterial mat, float3 wo, float3 wi,
     }
 
     float baseAtten = coatAtten * sheenAtten;
-    float diffScale = (1.0f - mat.metallic) * (1.0f - mat.transmission);
+    float sssBlend = (mat.subsurfaceWeight > 1e-4f) ? clamp(mat.subsurfaceWeight, 0.0f, 1.0f) : 0.0f;
+    float diffScale = (1.0f - mat.metallic) * (1.0f - mat.transmission) * (1.0f - sssBlend);
 
     // 3. Base Anisotropic GGX Specular lobe (with Belcour-Barla Airy Thin-Film Iridescence)
     float fDielH = fresnelDielectric(voh, mat.etaI, mat.etaT);
@@ -2782,6 +2796,7 @@ struct BsdfSample {
     bool valid;
     bool isDelta;
     bool isTransmission;
+    bool isSubsurface;
     bool isRoughBounce;
     float nextMinRoughness;
     float etaScaleFactor;
@@ -2795,6 +2810,7 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
     out.valid = false;
     out.isDelta = false;
     out.isTransmission = false;
+    out.isSubsurface = false;
     out.isRoughBounce = false;
     out.nextMinRoughness = 0.0f;
     out.etaScaleFactor = 1.0f;
@@ -2897,7 +2913,50 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
         return out;
     }
 
-    // Branch 5: Dielectric Glass Transmission (smooth Snell or rough Walter VNDF)
+    // Branch 5: Random-Walk Subsurface Scattering entry (cosine hemisphere inward)
+    if (lp.pSss > 1e-8f &&
+        (lp.pTrans <= 1e-8f || uSelect < lp.pCoat + lp.pSheen + lp.pSpec + lp.pDiff + lp.pSss)) {
+        float3 wi = sampleCosineHemisphere(u1, u2);
+        if (wi.z <= 1e-6f) {
+            return out;
+        }
+        float cosV = max(wo.z, 1e-4f);
+        float fCoatV = fresnelSchlickScalar(cosV, 0.04f);
+        float coatAtten = (mat.enableSpecular && mat.clearcoat > 1e-4f)
+                              ? max(1.0f - mat.clearcoat * fCoatV, 0.0f)
+                              : 1.0f;
+        float sheenMax = maxComp(mat.sheenColor);
+        float sheenAttenView =
+            (sheenMax > 1e-5f)
+                ? clamp(1.0f - sheenMax * evalSheenAlbedo(cosV, mat.sheenAlpha), 0.0f, 1.0f)
+                : 1.0f;
+        float baseAttenView = coatAtten * sheenAttenView;
+        float sssWeight =
+            (1.0f - mat.metallic) * (1.0f - mat.transmission) * clamp(mat.subsurfaceWeight, 0.0f, 1.0f);
+
+        float fDielV = fresnelDielectric(cosV, mat.etaI, mat.etaT);
+        float3 fDielVVec = float3(fDielV);
+        if (mat.iridescence > 1e-4f && mat.iridescenceThickness > 1e-3f &&
+            1.0f - mat.metallic > 1e-4f && fDielV < 0.999999f) {
+            float outsideIor = mix(mat.etaI, 1.5f, mat.enableSpecular ? mat.clearcoat : 0.0f);
+            float dielF0 = iorToF0Scalar(mat.etaT, mat.etaI);
+            float3 iridDielV = evalIridescence(outsideIor, mat.iridescenceIor, cosV,
+                                               mat.iridescenceThickness, float3(dielF0));
+            fDielVVec = mix(fDielVVec, iridDielV, mat.iridescence);
+        }
+        float fDielVMax = maxComp(fDielVVec);
+
+        out.valid = true;
+        out.isSubsurface = true;
+        out.isRoughBounce = true;
+        out.nextMinRoughness = 0.5f;
+        out.wi = wi;
+        out.weight = float3((baseAttenView * sssWeight * max(1.0f - fDielVMax, 0.0f)) / lp.pSss);
+        out.pdf = wi.z * kInvPi;
+        return out;
+    }
+
+    // Branch 6: Dielectric Glass Transmission (smooth Snell or rough Walter VNDF)
     if (lp.pTrans <= 1e-8f) {
         return out;
     }
@@ -2963,6 +3022,7 @@ static inline BsdfSample sampleInternalDielectric(BsdfMaterial mat, float3 wo, t
     out.valid = false;
     out.isDelta = true;
     out.isTransmission = false;
+    out.isSubsurface = false;
     out.isRoughBounce = false;
     out.nextMinRoughness = 0.0f;
     out.etaScaleFactor = 1.0f;
@@ -3777,6 +3837,36 @@ static inline bool popMediumByObject(thread DielectricMedium* stack, thread int&
 }
 
 // -----------------------------------------------------------------------------
+// Random-Walk Subsurface Scattering (Chiang et al. 2016 + Henyey-Greenstein — Issue #78)
+// -----------------------------------------------------------------------------
+
+static inline float3 sssAlbedoToSingleScatter(float3 albedo, float g) {
+    float3 a = clamp(albedo, float3(0.0f), float3(0.9999f));
+    float3 s = float3(4.09712f) + 4.20863f * a -
+               sqrt(max(float3(0.0f), float3(9.59217f) + 41.6808f * a + 17.7126f * a * a));
+    float3 s2 = s * s;
+    float3 num = max(float3(1.0f) - s2, float3(0.0f));
+    float3 den = max(float3(1.0f) - g * s2, float3(1e-4f));
+    return clamp(num / den, float3(0.0f), float3(0.9999f));
+}
+
+static inline float3 sampleHenyeyGreenstein(float3 dir, float g, float u1, float u2) {
+    float3 w = safeNormalize(dir, float3(0.0f, 1.0f, 0.0f));
+    float cosTheta;
+    if (abs(g) < 1e-3f) {
+        cosTheta = 2.0f * u1 - 1.0f;
+    } else {
+        float sqTerm = (1.0f - g * g) / max(1.0f - g + 2.0f * g * u1, 1e-6f);
+        cosTheta = clamp((1.0f + g * g - sqTerm * sqTerm) / (2.0f * g), -1.0f, 1.0f);
+    }
+    float sinTheta = sqrt(max(0.0f, 1.0f - cosTheta * cosTheta));
+    float phi = kTwoPi * u2;
+    float3 T = makeFallbackTangent(w);
+    float3 B = cross(w, T);
+    return safeNormalize(sinTheta * (cos(phi) * T + sin(phi) * B) + cosTheta * w, w);
+}
+
+// -----------------------------------------------------------------------------
 // Unidirectional Monte Carlo Path Integrator (Full PBR + MIS + Volume + RR)
 // -----------------------------------------------------------------------------
 
@@ -4032,6 +4122,9 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
         float iridescenceThickMin = clamp(obj.iridescenceParams.z, 0.0f, 2000.0f);
         float iridescenceThickMax = clamp(obj.iridescenceParams.w, 0.0f, 2000.0f);
         float iridescenceThickness = iridescenceThickMax;
+
+        float subsurfaceWeight =
+            isFiniteFloat(obj.sssParams.w) ? clamp(obj.sssParams.w, 0.0f, 1.0f) : 0.0f;
 
         int albedoTexIdx = obj.meshAndTex0.y;
         int normalTexIdx = obj.meshAndTex0.z;
@@ -4291,6 +4384,7 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
         mat.iridescence = iridescence;
         mat.iridescenceIor = iridescenceIor;
         mat.iridescenceThickness = iridescenceThickness;
+        mat.subsurfaceWeight = subsurfaceWeight;
         mat.enableSpecular = (params.enableReflections != 0u);
 
         // Magnitude-scaled ray origin bias matching coordinate ULP scale (C4-028).
@@ -4317,6 +4411,164 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
                                          : sampleFrontBsdf(mat, woLocal, rng);
         if (!bsdf.valid || !isFiniteVec3(bsdf.weight)) {
             break;
+        }
+
+        // Random-Walk Subsurface Scattering internal volume transport + exit-point NEE (Issue #78)
+        if (bsdf.isSubsurface) {
+            throughput *= max(bsdf.weight, float3(0.0f));
+            float maxTp = maxComp(throughput);
+            if (!isFiniteVec3(throughput) || maxTp <= 0.0f) {
+                break;
+            }
+
+            if (bounce >= params.russianRouletteDepth) {
+                float rrTp = maxTp / max(etaScale, 1e-4f);
+                float pSurvive = clamp(rrTp, 0.05f, 0.95f);
+                if (rngNextFloat(rng) >= pSurvive) {
+                    break;
+                }
+                throughput /= pSurvive;
+            }
+
+            float3 rawRadius =
+                isFiniteVec3(obj.sssParams.xyz) ? obj.sssParams.xyz : float3(1.0f, 0.2f, 0.1f);
+            float3 sssRadius = clamp(rawRadius, float3(0.001f), float3(100.0f));
+            float3 sigmaT = float3(1.0f) / sssRadius;
+            float sssG = isFiniteFloat(obj.normRow2.w) ? clamp(obj.normRow2.w, -0.9f, 0.9f) : 0.0f;
+            float3 alphaS = sssAlbedoToSingleScatter(albedo, sssG);
+            float3 sigmaS = alphaS * sigmaT;
+
+            float3 walkDir = safeNormalize(bsdf.wi.x * T + bsdf.wi.y * B - bsdf.wi.z * N, -geomN);
+            float walkGeomDot = dot(walkDir, geomN);
+            if (walkGeomDot >= -1e-4f) {
+                walkDir = safeNormalize(walkDir - (walkGeomDot + 1e-3f) * geomN, -geomN);
+            }
+            float3 walkOrigin = hit.position - geomN * rayBias;
+            float3 walkTp = float3(1.0f);
+            bool exited = false;
+
+            for (uint step = 0u; step < kMaxSssWalkSteps; ++step) {
+                float tpSum = walkTp.r + walkTp.g + walkTp.b;
+                if (!isFiniteFloat(tpSum) || tpSum <= 1e-12f) {
+                    break;
+                }
+                float3 pCh = walkTp / tpSum;
+
+                float uCh = rngNextFloat(rng);
+                float sigmaTCh;
+                if (uCh < pCh.r) {
+                    sigmaTCh = sigmaT.r;
+                } else if (uCh < pCh.r + pCh.g) {
+                    sigmaTCh = sigmaT.g;
+                } else if (pCh.b > 0.0f) {
+                    sigmaTCh = sigmaT.b;
+                } else if (pCh.g > 0.0f) {
+                    sigmaTCh = sigmaT.g;
+                } else {
+                    sigmaTCh = sigmaT.r;
+                }
+
+                float tSample = -log(max(1.0f - rngNextFloat(rng), 1e-7f)) / sigmaTCh;
+
+                LocalHitInfo localHit;
+                bool hitFound = false;
+                if (tSample > kBiasedRayTMin) {
+                    ++rayCount;
+                    hitFound = intersectCompiledObject(obj, meshes, params.meshCount,
+                                                       Ray{walkOrigin, walkDir}, kBiasedRayTMin,
+                                                       tSample, localHit);
+                }
+
+                if (hitFound) {
+                    float3 exitPos = walkOrigin + walkDir * localHit.t;
+                    float3 exitN = safeNormalize(
+                        float3(dot(obj.normRow0.xyz, localHit.geometricNormal),
+                               dot(obj.normRow1.xyz, localHit.geometricNormal),
+                               dot(obj.normRow2.xyz, localHit.geometricNormal)),
+                        walkDir);
+                    if (dot(exitN, walkDir) < 0.0f) {
+                        exitN = -exitN;
+                    }
+
+                    float3 trans = exp(-sigmaT * localHit.t);
+                    float pdfSurf = dot(pCh, trans);
+                    walkTp *= trans / max(pdfSurf, 1e-12f);
+
+                    throughput *= walkTp;
+                    if (!isFiniteVec3(throughput) || maxComp(throughput) <= 0.0f) {
+                        break;
+                    }
+
+                    float exitBias = kBaseRayBias * max(1.0f, maxAbsComponent(exitPos));
+                    float3 eT = makeFallbackTangent(exitN);
+                    float3 eB = cross(exitN, eT);
+
+                    BsdfMaterial exitMat;
+                    exitMat.albedo = float3(1.0f);
+                    exitMat.metallic = 0.0f;
+                    exitMat.roughness = 1.0f;
+                    exitMat.transmission = 0.0f;
+                    exitMat.ior = 1.0001f;
+                    exitMat.etaI = 1.0f;
+                    exitMat.etaT = 1.0001f;
+                    exitMat.ax = 1.0f;
+                    exitMat.ay = 1.0f;
+                    exitMat.clearcoat = 0.0f;
+                    exitMat.coatAlpha = 1.0f;
+                    exitMat.sheenColor = float3(0.0f);
+                    exitMat.sheenAlpha = 1.0f;
+                    exitMat.iridescence = 0.0f;
+                    exitMat.iridescenceIor = 1.3f;
+                    exitMat.iridescenceThickness = 0.0f;
+                    exitMat.subsurfaceWeight = 0.0f;
+                    exitMat.enableSpecular = false;
+
+                    if (params.enableNee != 0u) {
+                        float3 exitDirect = evaluateDirectLighting(
+                            exitPos, exitN, eT, eB, exitN, float3(0.0f, 0.0f, 1.0f), exitMat,
+                            exitBias, false, objects, lights, bvhNodes, bvhPrims, meshes, textures,
+                            hdri, emissives, params, hdriNeeActive, rng, rayCount RS_HWRT_ARGS);
+                        addPathRadiance(radiance, throughput * exitDirect, bounce,
+                                        params.fireflyClamp);
+                    }
+
+                    float3 exitLocal = sampleCosineHemisphere(rngNextFloat(rng), rngNextFloat(rng));
+                    if (exitLocal.z <= 1e-6f) {
+                        break;
+                    }
+                    float3 exitWorldDir = safeNormalize(
+                        exitLocal.x * eT + exitLocal.y * eB + exitLocal.z * exitN, exitN);
+                    ray.origin = exitPos + exitN * exitBias;
+                    ray.dir = exitWorldDir;
+                    prevWasDelta = false;
+                    prevBsdfPdf = exitLocal.z * kInvPi;
+                    pathMinRoughness = max(pathMinRoughness, 0.5f);
+                    exited = true;
+                    break;
+                } else {
+                    walkOrigin = walkOrigin + walkDir * tSample;
+                    float3 trans = exp(-sigmaT * tSample);
+                    float pdfVol = dot(pCh, sigmaT * trans);
+                    walkTp *= (sigmaS * trans) / max(pdfVol, 1e-12f);
+                    if (!isFiniteVec3(walkTp) || maxComp(walkTp) <= 0.0f) {
+                        break;
+                    }
+                    walkDir = sampleHenyeyGreenstein(walkDir, sssG, rngNextFloat(rng),
+                                                     rngNextFloat(rng));
+                    if (step >= 8u) {
+                        float pSurv = clamp(maxComp(walkTp), 0.1f, 0.95f);
+                        if (rngNextFloat(rng) >= pSurv) {
+                            break;
+                        }
+                        walkTp /= pSurv;
+                    }
+                }
+            }
+
+            if (!exited) {
+                break;
+            }
+            continue;
         }
 
         float3 nextDir = safeNormalize(bsdf.wi.x * T + bsdf.wi.y * B + bsdf.wi.z * N, N);
