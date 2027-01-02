@@ -691,6 +691,87 @@ void trackLazy(RenderSettingsUiContext& ctx, bool editedThisFrame, const char* l
     return mutated;
 }
 
+[[nodiscard]] bool drawRestirDiSection(RenderSettingsUiContext& ctx, scene::PathTracerSettings& pt,
+                                       float ptLabelW) {
+    bool mutated = false;
+    if (!ImGui::CollapsingHeader("ReSTIR DI (Many-Light Reservoir Resampling)")) {
+        return false;
+    }
+
+    ImGui::BeginDisabled(ctx.isRendering);
+    if (beginRenderSettingsTable("##PathTracerRestirDiProps", ptLabelW)) {
+        renderSettingsPropertyRow(
+            "Enable ReSTIR DI",
+            "Spatiotemporal Resampled Importance Sampling for direct lighting across many "
+            "analytic & emissive lights");
+        {
+            bool restir = pt.enableRestirDi;
+            if (ImGui::Checkbox("##PtRestirDi", &restir)) {
+                flushUndo(ctx);
+                ctx.undoStack.pushUndoState(ctx.scene,
+                                            restir ? "Enable ReSTIR DI" : "Disable ReSTIR DI");
+                pt.enableRestirDi = restir;
+                mutated = true;
+            }
+        }
+
+        if (pt.enableRestirDi) {
+            renderSettingsPropertyRow(
+                "RIS Candidates (M)",
+                "Initial Resampled Importance Sampling light candidates evaluated per pixel "
+                "(4-64; higher = better light selection in many-light scenes)");
+            {
+                const uint32_t prevCandidates = pt.restirCandidates;
+                int candidates = clampUintToInt(pt.restirCandidates, 4, 64);
+                const bool edited = ImGui::SliderInt("##PtRestirCandidates", &candidates, 4, 64,
+                                                     "%d", ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
+                if (edited) {
+                    const uint32_t clamped = static_cast<uint32_t>(std::clamp(candidates, 4, 64));
+                    if (clamped != pt.restirCandidates) {
+                        pt.restirCandidates = clamped;
+                        changed = true;
+                        mutated = true;
+                    }
+                }
+                trackLazy(ctx, changed, "Edit ReSTIR RIS Candidates",
+                          [prevCandidates](scene::Scene& snap) {
+                              snap.renderSettings().pathTracer.restirCandidates = prevCandidates;
+                          });
+            }
+
+            renderSettingsPropertyRow(
+                "Spatial Reuse Passes",
+                "Unbiased spatial neighbor reservoir reuse iterations (0 = RIS only, 1-3 = "
+                "multi-pass spatial sharing)");
+            {
+                const uint32_t prevPasses = pt.restirSpatialPasses;
+                int passes = clampUintToInt(pt.restirSpatialPasses, 0, 3);
+                const bool edited = ImGui::SliderInt("##PtRestirSpatialPasses", &passes, 0, 3, "%d",
+                                                     ImGuiSliderFlags_AlwaysClamp);
+                bool changed = false;
+                if (edited) {
+                    const uint32_t clamped = static_cast<uint32_t>(std::clamp(passes, 0, 3));
+                    if (clamped != pt.restirSpatialPasses) {
+                        pt.restirSpatialPasses = clamped;
+                        changed = true;
+                        mutated = true;
+                    }
+                }
+                trackLazy(ctx, changed, "Edit ReSTIR Spatial Reuse Passes",
+                          [prevPasses](scene::Scene& snap) {
+                              snap.renderSettings().pathTracer.restirSpatialPasses = prevPasses;
+                          });
+            }
+        }
+
+        ImGui::EndTable();
+    }
+    ImGui::EndDisabled();
+    ImGui::Spacing();
+    return mutated;
+}
+
 } // namespace
 
 bool drawPathTracerEngineSettingsUi(RenderSettingsUiContext& ctx) {
@@ -703,6 +784,7 @@ bool drawPathTracerEngineSettingsUi(RenderSettingsUiContext& ctx) {
     mutated |= drawMonteCarloGiSection(ctx, pt, uiScale, ptLabelW);
     mutated |= drawVolumetricSection(ctx, pt, uiScale, ptLabelW);
     mutated |= drawCausticsSection(ctx, pt, ptLabelW);
+    mutated |= drawRestirDiSection(ctx, pt, ptLabelW);
     mutated |= drawDenoiserSection(ctx, pt, ptLabelW);
     ImGui::PopID();
     return mutated;

@@ -173,12 +173,54 @@ struct GpuPtRenderParams {
     float4 volumeScatterAndAniso; // rgb = ptVolumeScatterAlbedo, w = ptVolumeAnisotropy
     float4 volumeHeteroParams;    // x = heightFalloff, y = baseHeight, z = noiseStrength, w = noiseScale
     float4 volumeExtraParams;     // x = float(ptMaxVolumeBounces), y = causticGatherRadius, z = causticIntensity, w = float(causticHashMask)
+    uint4 restirParams;           // x = enableRestirDi, y = restirCandidates, z = restirSpatialPasses, w = restirSpatialIter
 };
 static_assert(__builtin_offsetof(GpuPtRenderParams, backgroundColor) == 192,
               "GpuPtRenderParams float4 block must start on a 16-byte boundary matching C++");
-static_assert(sizeof(GpuPtRenderParams) == 384,
-              "GpuPtRenderParams must match C++ layout (384 bytes)");
+static_assert(sizeof(GpuPtRenderParams) == 400,
+              "GpuPtRenderParams must match C++ layout (400 bytes)");
 static_assert(sizeof(GpuPtRenderParams) % 16 == 0, "GpuPtRenderParams must be 16-byte aligned");
+
+// Issue #81: ReSTIR DI Combined Per-Pixel Primary Surface + Direct-Lighting Reservoir (240 bytes)
+struct GpuRestirSample {
+    packed_float3 posOrDir; // samplePos (Point/Area/Emissive) or sampleDir (Directional)
+    uint kindAndFlags;      // bits 0..1: kind, bit 2: twoSided, bit 3: valid
+    packed_float3 normal;   // outward light normal (Area/Emissive)
+    uint areaLightIdx;      // Area light index for shadow self-exclusion (0xFFFFFFFFu otherwise)
+    float4 radianceAndPad;  // rgb = lightRadiance, w = 0.0f
+};
+static_assert(sizeof(GpuRestirSample) == 48, "GpuRestirSample must be 48 bytes");
+
+struct GpuRestirReservoir {
+    GpuRestirSample sample; // 48 bytes
+    float W;                // unbiased contribution weight
+    float targetPdf;        // unshadowed pHat at owner surface (0 when occluded/empty)
+    uint M;                 // confidence / candidate count
+    float shadowTrans;      // cached geometric/alpha shadow transmittance in [0, 1]
+};
+static_assert(sizeof(GpuRestirReservoir) == 64, "GpuRestirReservoir must be 64 bytes");
+
+struct GpuRestirSurface {
+    float4 posAndDepth;             // xyz = hitPos, w = primary hit.t
+    float4 geomNAndEtaI;            // xyz = geomN, w = mat.etaI
+    float4 shadeNAndEtaT;           // xyz = N, w = mat.etaT
+    packed_float3 tangentT;         // orthonormal tangent T
+    uint flags;                     // bit 0 = surfaceValid, bit 1 = baseValid
+    float4 woAndHand;               // xyz = woLocal, w = tangent handedness (+1 or -1)
+    float4 albedoMetallic;          // rgb = mat.albedo, w = mat.metallic
+    float4 matParams0;              // x = roughness, y = transmission, z = ax, w = ay
+    float4 matParams1;              // x = clearcoat, y = coatAlpha, z = subsurfaceWeight, w = iridescence
+    float4 sheenParams;             // rgb = sheenColor, w = sheenAlpha
+    float4 baseRadAndIridIor;       // rgb = non-ReSTIR sample radiance, w = iridescenceIor
+    float4 directScaleAndIridThick; // rgb = throughput * primaryFogTrans, w = iridescenceThickness
+};
+static_assert(sizeof(GpuRestirSurface) == 176, "GpuRestirSurface must be 176 bytes");
+
+struct GpuRestirPixel {
+    GpuRestirSurface surface; // 176 bytes
+    GpuRestirReservoir res;   // 64 bytes
+};
+static_assert(sizeof(GpuRestirPixel) == 240, "GpuRestirPixel must be 240 bytes");
 
 struct GpuPtCounters {
     atomic_uint passRaysLo;
@@ -267,6 +309,21 @@ constant float kSmoothGlassRoughnessCutoff = 0.03f;
 constant float kMaxSampleRadiance = 1e6f;
 constant uint kLensSeedOffset = 9973u;
 constant uint kMaxDirectLoopLights = 8u;
+
+// Issue #81: ReSTIR DI constants (matching PathTracerCpuEngine 100%)
+constant uint kRestirLightPoint = 0u;
+constant uint kRestirLightDirectional = 1u;
+constant uint kRestirLightArea = 2u;
+constant uint kRestirLightEmissive = 3u;
+constant uint kRestirFlagTwoSided = 4u;
+constant uint kRestirFlagValid = 8u;
+constant uint kRestirSurfValid = 1u;
+constant uint kRestirBaseValid = 2u;
+constant uint kRestirSpatialNeighbors = 5u;
+constant float kRestirSpatialRadiusPx = 12.0f;
+constant float kRestirDepthThreshold = 0.10f;
+constant float kRestirNormalDotMin = 0.85f;
+constant uint kRestirSampleCountCapFactor = 20u;
 
 constant float kPi = 3.14159265358979323846f;
 constant float kTwoPi = 6.28318530717958647692f;
@@ -3850,6 +3907,51 @@ __attribute__((noinline)) static float3 evaluateEmissiveGeometryNee(
     return isFiniteVec3(contrib) ? max(contrib, float3(0.0f)) : float3(0.0f);
 }
 
+__attribute__((noinline)) static float3 evaluateHdriDirectLighting(
+    float3 hitPos, float3 geomN, float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat,
+    float rayBias, bool isTerminalBounce, const device GpuPtObject* objects,
+    const device GpuPtLight* lights, const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
+    MeshBuffers meshes, TextureBuffers textures, HdriCdfBuffers hdri,
+    constant GpuPtRenderParams& params, thread PcgRng& rng,
+    thread uint& rayCount RS_HWRT_PARAMS) {
+    float3 envDir = float3(0.0f, 1.0f, 0.0f);
+    float3 envRad = float3(0.0f);
+    float pdfEnv = 0.0f;
+    float r1 = rngNextFloat(rng);
+    float r2 = rngNextFloat(rng);
+    if (!sampleHdriDirection(r1, r2, params, hdri, textures, envDir, envRad, pdfEnv)) {
+        return float3(0.0f);
+    }
+    float ndotl = dot(N, envDir);
+    if (ndotl <= 1e-6f || dot(geomN, envDir) <= 1e-6f || !isFiniteVec3(envRad) ||
+        max(envRad.r, max(envRad.g, envRad.b)) <= 1e-9f) {
+        return float3(0.0f);
+    }
+    float3 wiLocal = float3(dot(envDir, T), dot(envDir, B), ndotl);
+    float pdfBsdf = 0.0f;
+    float3 f = evalReflectionBsdf(mat, woLocal, wiLocal, pdfBsdf);
+    if (max(f.r, max(f.g, f.b)) <= 1e-12f) {
+        return float3(0.0f);
+    }
+    float shadowTrans = 1.0f;
+    float3 shadowOrigin = offsetOriginForDir(hitPos, geomN, rayBias, envDir, true);
+    if (params.enableShadows != 0u) {
+        shadowTrans = traceShadowTransmittance(
+            objects, lights, bvhNodes, bvhPrims, meshes, textures, params,
+            Ray{shadowOrigin, envDir}, kMaxRayT, 0xFFFFFFFFu, rayCount RS_HWRT_ARGS);
+    }
+    if (shadowTrans > 0.0f && params.enableVolumetricFog != 0u) {
+        shadowTrans *=
+            evalVolumeTransmittance(params, Ray{shadowOrigin, envDir}, kMaxVolumeDist, rng);
+    }
+    if (shadowTrans <= 0.0f) {
+        return float3(0.0f);
+    }
+    float misW = isTerminalBounce ? 1.0f : powerHeuristic(pdfEnv, pdfBsdf);
+    float3 contrib = envRad * f * ((ndotl * misW * shadowTrans) / pdfEnv);
+    return isFiniteVec3(contrib) ? max(contrib, float3(0.0f)) : float3(0.0f);
+}
+
 __attribute__((noinline)) static float3 evaluateDirectLighting(
     float3 hitPos, float3 geomN, float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat,
     float rayBias, bool isTerminalBounce, const device GpuPtObject* objects,
@@ -3889,42 +3991,562 @@ __attribute__((noinline)) static float3 evaluateDirectLighting(
 
     // 3. 2D CDF HDRI Environment Importance Sampling + Power-Heuristic MIS
     if (hdriNeeActive) {
-        float3 envDir = float3(0.0f, 1.0f, 0.0f);
-        float3 envRad = float3(0.0f);
-        float pdfEnv = 0.0f;
-        float r1 = rngNextFloat(rng);
-        float r2 = rngNextFloat(rng);
-        if (sampleHdriDirection(r1, r2, params, hdri, textures, envDir, envRad, pdfEnv)) {
-            float ndotl = dot(N, envDir);
-            if (ndotl > 1e-6f && dot(geomN, envDir) > 1e-6f && isFiniteVec3(envRad) &&
-                max(envRad.r, max(envRad.g, envRad.b)) > 1e-9f) {
-                float3 wiLocal = float3(dot(envDir, T), dot(envDir, B), ndotl);
-                float pdfBsdf = 0.0f;
-                float3 f = evalReflectionBsdf(mat, woLocal, wiLocal, pdfBsdf);
-                if (max(f.r, max(f.g, f.b)) > 1e-12f) {
-                    float shadowTrans = 1.0f;
-                    float3 shadowOrigin =
-                        offsetOriginForDir(hitPos, geomN, rayBias, envDir, true);
-                    if (params.enableShadows != 0u) {
-                        shadowTrans = traceShadowTransmittance(
-                            objects, lights, bvhNodes, bvhPrims, meshes, textures, params,
-                            Ray{shadowOrigin, envDir}, kMaxRayT, 0xFFFFFFFFu,
-                            rayCount RS_HWRT_ARGS);
-                    }
-                    if (shadowTrans > 0.0f && params.enableVolumetricFog != 0u) {
-                        shadowTrans *= evalVolumeTransmittance(
-                            params, Ray{shadowOrigin, envDir}, kMaxVolumeDist, rng);
-                    }
-                    if (shadowTrans > 0.0f) {
-                        float misW = isTerminalBounce ? 1.0f : powerHeuristic(pdfEnv, pdfBsdf);
-                        direct += envRad * f * ((ndotl * misW * shadowTrans) / pdfEnv);
+        direct += evaluateHdriDirectLighting(
+            hitPos, geomN, T, B, N, woLocal, mat, rayBias, isTerminalBounce, objects, lights,
+            bvhNodes, bvhPrims, meshes, textures, hdri, params, rng, rayCount RS_HWRT_ARGS);
+    }
+
+    return direct;
+}
+
+// -----------------------------------------------------------------------------
+// ReSTIR DI: Direct-Lighting Reservoir Resampling (Bitterli 2020 + 2021 Pairwise MIS — Issue #81)
+// -----------------------------------------------------------------------------
+
+static inline float rec709Luminance(float3 c) {
+    return 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
+}
+
+static inline float pairwiseMisFrac(float mA, float pA, float mB, float pB) {
+    float pScale = max(pA, pB);
+    if (!isFiniteFloat(pScale) || pScale <= 0.0f) {
+        return 0.0f;
+    }
+    float a = mA * (pA / pScale);
+    float b = mB * (pB / pScale);
+    float denom = a + b;
+    return (denom > 0.0f && isFiniteFloat(denom)) ? (a / denom) : 0.0f;
+}
+
+struct RestirEvalSurface {
+    float3 pos;
+    float3 geomN;
+    float3 N;
+    float3 T;
+    float3 B;
+    float3 woLocal;
+    BsdfMaterial mat;
+};
+
+static inline GpuRestirSample makeZeroRestirSample() {
+    GpuRestirSample s;
+    s.posOrDir = packed_float3(float3(0.0f));
+    s.kindAndFlags = 0u;
+    s.normal = packed_float3(float3(0.0f));
+    s.areaLightIdx = 0xFFFFFFFFu;
+    s.radianceAndPad = float4(0.0f);
+    return s;
+}
+
+static inline GpuRestirReservoir makeZeroRestirReservoir() {
+    GpuRestirReservoir r;
+    r.sample = makeZeroRestirSample();
+    r.W = 0.0f;
+    r.targetPdf = 0.0f;
+    r.M = 0u;
+    r.shadowTrans = 0.0f;
+    return r;
+}
+
+static inline GpuRestirPixel makeZeroRestirPixel() {
+    GpuRestirPixel px;
+    px.surface.posAndDepth = float4(0.0f);
+    px.surface.geomNAndEtaI = float4(0.0f, 1.0f, 0.0f, 1.0f);
+    px.surface.shadeNAndEtaT = float4(0.0f, 1.0f, 0.0f, 1.5f);
+    px.surface.tangentT = packed_float3(float3(1.0f, 0.0f, 0.0f));
+    px.surface.flags = 0u;
+    px.surface.woAndHand = float4(0.0f, 0.0f, 1.0f, 1.0f);
+    px.surface.albedoMetallic = float4(0.0f);
+    px.surface.matParams0 = float4(0.0f);
+    px.surface.matParams1 = float4(0.0f);
+    px.surface.sheenParams = float4(0.0f);
+    px.surface.baseRadAndIridIor = float4(0.0f, 0.0f, 0.0f, 1.3f);
+    px.surface.directScaleAndIridThick = float4(1.0f, 1.0f, 1.0f, 0.0f);
+    px.res = makeZeroRestirReservoir();
+    return px;
+}
+
+static inline RestirEvalSurface unpackRestirSurface(GpuRestirSurface s, bool enableSpecular) {
+    RestirEvalSurface out;
+    out.pos = s.posAndDepth.xyz;
+    out.geomN = s.geomNAndEtaI.xyz;
+    out.N = s.shadeNAndEtaT.xyz;
+    out.T = float3(s.tangentT);
+    float hand = (s.woAndHand.w < 0.0f) ? -1.0f : 1.0f;
+    out.B = cross(out.N, out.T) * hand;
+    out.woLocal = s.woAndHand.xyz;
+
+    out.mat.albedo = s.albedoMetallic.rgb;
+    out.mat.metallic = s.albedoMetallic.w;
+    out.mat.roughness = s.matParams0.x;
+    out.mat.transmission = s.matParams0.y;
+    out.mat.ior = s.shadeNAndEtaT.w;
+    out.mat.etaI = s.geomNAndEtaI.w;
+    out.mat.etaT = s.shadeNAndEtaT.w;
+    out.mat.ax = s.matParams0.z;
+    out.mat.ay = s.matParams0.w;
+    out.mat.clearcoat = s.matParams1.x;
+    out.mat.coatAlpha = s.matParams1.y;
+    out.mat.sheenColor = s.sheenParams.rgb;
+    out.mat.sheenAlpha = s.sheenParams.w;
+    out.mat.iridescence = s.matParams1.w;
+    out.mat.iridescenceIor = s.baseRadAndIridIor.w;
+    out.mat.iridescenceThickness = s.directScaleAndIridThick.w;
+    out.mat.subsurfaceWeight = s.matParams1.z;
+    out.mat.enableSpecular = enableSpecular;
+    return out;
+}
+
+/// Evaluates the unshadowed direct-lighting integrand `contribVec(surf, sample)` in measure `dmu`
+/// (counting measure for Point/Directional lights, world area measure `dA(y)` for Area/Emissive).
+__attribute__((noinline)) static float3 evalRestirContrib(RestirEvalSurface surf,
+                                                          GpuRestirSample sample) {
+    if ((sample.kindAndFlags & kRestirFlagValid) == 0u) {
+        return float3(0.0f);
+    }
+    float3 lightRad = sample.radianceAndPad.rgb;
+    if (!isFiniteVec3(lightRad) || maxComp(lightRad) <= 1e-9f) {
+        return float3(0.0f);
+    }
+
+    uint kind = sample.kindAndFlags & 3u;
+    bool twoSided = (sample.kindAndFlags & kRestirFlagTwoSided) != 0u;
+    float3 L;
+    float geomWeight = 1.0f;
+
+    if (kind == kRestirLightDirectional) {
+        L = float3(sample.posOrDir);
+        geomWeight = 1.0f;
+    } else {
+        float3 toLight = float3(sample.posOrDir) - surf.pos;
+        float distSq = dot(toLight, toLight);
+        float minDistSq = (kind == kRestirLightEmissive) ? 1e-8f : 1e-10f;
+        if (!(distSq > minDistSq) || !isFiniteFloat(distSq)) {
+            return float3(0.0f);
+        }
+        L = toLight * rsqrt(distSq);
+
+        if (kind == kRestirLightPoint) {
+            geomWeight = 1.0f / max(distSq, 1e-4f);
+        } else {
+            float minCos = (kind == kRestirLightEmissive) ? 1e-4f : 1e-6f;
+            float rawCosLight = dot(float3(sample.normal), -L);
+            if (!twoSided && rawCosLight <= minCos) {
+                return float3(0.0f);
+            }
+            float cosLight = twoSided ? abs(rawCosLight) : rawCosLight;
+            if (!(cosLight > minCos)) {
+                return float3(0.0f);
+            }
+            geomWeight = cosLight / distSq;
+        }
+    }
+
+    float ndotl = dot(surf.N, L);
+    if (!(ndotl > 1e-6f) || !(dot(surf.geomN, L) > 1e-6f)) {
+        return float3(0.0f);
+    }
+
+    float3 wiLocal = float3(dot(L, surf.T), dot(L, surf.B), ndotl);
+    float pdfBsdf = 0.0f;
+    float3 f = evalReflectionBsdf(surf.mat, surf.woLocal, wiLocal, pdfBsdf);
+    if (!isFiniteVec3(f) || maxComp(f) <= 1e-12f) {
+        return float3(0.0f);
+    }
+
+    float3 contrib = lightRad * f * (ndotl * geomWeight);
+    return isFiniteVec3(contrib) ? max(contrib, float3(0.0f)) : float3(0.0f);
+}
+
+/// Evaluates geometric + alpha-cutout/blend shadow transmittance in `[0, 1]` from `surfPos` to
+/// `sample` across all 4 ReSTIR emitter kinds (matching `evaluateSingleLightNee` and
+/// `evaluateEmissiveGeometryNee` shadow ray biasing identically).
+__attribute__((noinline)) static float evalRestirGeomShadowTrans(
+    float3 surfPos, float3 surfGeomN, GpuRestirSample sample,
+    const device GpuPtObject* objects, const device GpuPtLight* lights,
+    const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
+    MeshBuffers meshes, TextureBuffers textures, constant GpuPtRenderParams& params,
+    thread uint& rayCount RS_HWRT_PARAMS) {
+    if (params.enableShadows == 0u) {
+        return 1.0f;
+    }
+    if ((sample.kindAndFlags & kRestirFlagValid) == 0u) {
+        return 0.0f;
+    }
+
+    uint kind = sample.kindAndFlags & 3u;
+    float rayBias = kBaseRayBias * max(1.0f, maxAbsComponent(surfPos));
+
+    if (kind == kRestirLightEmissive) {
+        float3 samplePos = float3(sample.posOrDir);
+        float3 toLight = samplePos - surfPos;
+        float distSq = dot(toLight, toLight);
+        if (!(distSq > 1e-8f) || !isFiniteFloat(distSq)) {
+            return 0.0f;
+        }
+        float3 L = toLight * rsqrt(distSq);
+        float3 outwardWorldN = float3(sample.normal);
+        float cosLightRaw = dot(outwardWorldN, -L);
+        float3 shadowOrigin = surfPos + surfGeomN * rayBias;
+        float3 facingLightN = (cosLightRaw >= 0.0f) ? outwardWorldN : -outwardWorldN;
+        float sampleBias = kBaseRayBias * max(1.0f, maxAbsComponent(samplePos));
+        float3 shadowTarget = samplePos + facingLightN * sampleBias;
+        float3 shadowDelta = shadowTarget - shadowOrigin;
+        float shadowDistSq = dot(shadowDelta, shadowDelta);
+        if (dot(shadowDelta, L) > 0.0f && shadowDistSq > kBiasedRayTMin * kBiasedRayTMin &&
+            isFiniteFloat(shadowDistSq)) {
+            float shadowDist = sqrt(shadowDistSq);
+            Ray shadowRay{shadowOrigin, shadowDelta / shadowDist};
+            float shadowMaxT = shadowDist * (1.0f - 1e-5f);
+            if (shadowMaxT > kBiasedRayTMin) {
+                return traceShadowTransmittance(
+                    objects, lights, bvhNodes, bvhPrims, meshes, textures, params,
+                    shadowRay, shadowMaxT, 0xFFFFFFFFu, rayCount RS_HWRT_ARGS);
+            }
+        }
+        return 1.0f;
+    }
+
+    float3 L;
+    float shadowMaxT = kMaxRayT;
+    uint excludeAreaLightIdx = 0xFFFFFFFFu;
+    if (kind == kRestirLightDirectional) {
+        L = float3(sample.posOrDir);
+        shadowMaxT = kMaxRayT;
+    } else {
+        float3 toLight = float3(sample.posOrDir) - surfPos;
+        float distSq = dot(toLight, toLight);
+        if (!(distSq > 1e-10f) || !isFiniteFloat(distSq)) {
+            return 0.0f;
+        }
+        float dist = sqrt(distSq);
+        L = toLight / dist;
+        shadowMaxT = dist - 2.0f * rayBias;
+        if (kind == kRestirLightArea) {
+            excludeAreaLightIdx = sample.areaLightIdx;
+        }
+    }
+
+    if (shadowMaxT <= kBiasedRayTMin) {
+        return 1.0f;
+    }
+    float3 shadowOrigin = offsetOriginForDir(surfPos, surfGeomN, rayBias, L, true);
+    return traceShadowTransmittance(
+        objects, lights, bvhNodes, bvhPrims, meshes, textures, params,
+        Ray{shadowOrigin, L}, shadowMaxT, excludeAreaLightIdx, rayCount RS_HWRT_ARGS);
+}
+
+static inline float evalRestirVolumeTrans(float3 surfPos, float3 surfGeomN, GpuRestirSample sample,
+                                          constant GpuPtRenderParams& params, thread PcgRng& rng) {
+    if (params.enableVolumetricFog == 0u) {
+        return 1.0f;
+    }
+    uint kind = sample.kindAndFlags & 3u;
+    if (kind == kRestirLightDirectional && !(params.volumeHeteroParams.x > 1e-5f)) {
+        return 1.0f;
+    }
+    float rayBias = kBaseRayBias * max(1.0f, maxAbsComponent(surfPos));
+    float3 L;
+    float lightDist = kMaxVolumeDist;
+    if (kind == kRestirLightDirectional) {
+        L = float3(sample.posOrDir);
+    } else {
+        float3 toLight = float3(sample.posOrDir) - surfPos;
+        float distSq = dot(toLight, toLight);
+        if (!(distSq > 1e-10f) || !isFiniteFloat(distSq)) {
+            return 1.0f;
+        }
+        lightDist = sqrt(distSq);
+        L = toLight / lightDist;
+    }
+    float3 shadowOrigin = (kind == kRestirLightEmissive)
+                              ? (surfPos + surfGeomN * rayBias)
+                              : offsetOriginForDir(surfPos, surfGeomN, rayBias, L, true);
+    return evalVolumeTransmittance(params, Ray{shadowOrigin, L}, lightDist, rng);
+}
+
+/// Samples one candidate from the unified `(compiledLights + emissiveTable)` ReSTIR proposal
+/// (`pExpGroup = 0.5 / 1.0`, `pEmGroup = 0.5 / 1.0`), returning its exact proposal PDF `q(y)`
+/// w.r.t. the sample measure `dmu` (counting measure for Point/Dir, area measure for Area/Emissive).
+__attribute__((noinline)) static bool sampleRestirCandidate(
+    float3 surfacePos, const device GpuPtObject* objects, const device GpuPtLight* lights,
+    MeshBuffers meshes, TextureBuffers textures, EmissiveBuffers emissives,
+    constant GpuPtRenderParams& params, thread PcgRng& rng,
+    thread GpuRestirSample& outSample, thread float& outProposalPdf) {
+    outProposalPdf = 0.0f;
+    bool hasExp = (params.lightCount > 0u);
+    bool hasEm = (params.emissiveCount > 0u);
+    if (!hasExp && !hasEm) {
+        return false;
+    }
+
+    float pExpGroup = (hasExp && hasEm) ? 0.5f : (hasExp ? 1.0f : 0.0f);
+    float pEmGroup = (hasExp && hasEm) ? 0.5f : (hasEm ? 1.0f : 0.0f);
+    bool pickExplicit = hasExp && (!hasEm || rngNextFloat(rng) < pExpGroup);
+
+    if (pickExplicit) {
+        uint li = min(uint(rngNextFloat(rng) * float(params.lightCount)), params.lightCount - 1u);
+        float pLight = pExpGroup / float(params.lightCount);
+        const device GpuPtLight& light = lights[li];
+        uint ltype = uint(light.posAndType.w + 0.5f);
+        float3 lightRad = light.radianceAndFlags.rgb;
+        if (!isFiniteVec3(lightRad) || maxComp(lightRad) <= 1e-9f) {
+            return false;
+        }
+
+        if (ltype == kLightPoint) {
+            float3 lightPos = light.posAndType.xyz;
+            float lightRadius = light.dirAndRadius.w;
+            float3 samplePos = lightPos;
+            if (lightRadius > 1e-5f) {
+                float3 toCenter = lightPos - surfacePos;
+                float centerDistSq = dot(toCenter, toCenter);
+                if (centerDistSq > lightRadius * lightRadius) {
+                    float3 diskN = -toCenter * rsqrt(centerDistSq);
+                    float3 dT = makeFallbackTangent(diskN);
+                    float3 dB = cross(diskN, dT);
+                    float2 disk =
+                        sampleConcentricDisk(float2(rngNextFloat(rng), rngNextFloat(rng))) *
+                        lightRadius;
+                    samplePos = lightPos + dT * disk.x + dB * disk.y;
+                }
+            }
+            outSample.posOrDir = packed_float3(samplePos);
+            outSample.kindAndFlags = kRestirLightPoint | kRestirFlagValid;
+            outSample.normal = packed_float3(float3(0.0f));
+            outSample.areaLightIdx = 0xFFFFFFFFu;
+            outSample.radianceAndPad = float4(lightRad, 0.0f);
+            outProposalPdf = pLight;
+            return (pLight > 1e-20f && isFiniteFloat(pLight));
+        }
+
+        if (ltype == kLightDirectional) {
+            float3 dirToLight = safeNormalize(light.dirAndRadius.xyz, float3(0.0f, 1.0f, 0.0f));
+            float angRad = light.dirAndRadius.w;
+            float3 sampleDir = dirToLight;
+            if (angRad > 1e-5f) {
+                float cosMax = cos(angRad);
+                float cosTheta = mix(cosMax, 1.0f, rngNextFloat(rng));
+                float sinTheta = sqrt(max(0.0f, 1.0f - cosTheta * cosTheta));
+                float phi = kTwoPi * rngNextFloat(rng);
+                float3 dT = makeFallbackTangent(dirToLight);
+                float3 dB = cross(dirToLight, dT);
+                sampleDir = safeNormalize(
+                    sinTheta * (cos(phi) * dT + sin(phi) * dB) + cosTheta * dirToLight,
+                    dirToLight);
+            }
+            outSample.posOrDir = packed_float3(sampleDir);
+            outSample.kindAndFlags = kRestirLightDirectional | kRestirFlagValid;
+            outSample.normal = packed_float3(float3(0.0f));
+            outSample.areaLightIdx = 0xFFFFFFFFu;
+            outSample.radianceAndPad = float4(lightRad, 0.0f);
+            outProposalPdf = pLight;
+            return (pLight > 1e-20f && isFiniteFloat(pLight));
+        }
+
+        // Rectangular Area light (uniform area measure dA)
+        float width = max(light.axisUAndWidth.w, 1e-4f);
+        float height = max(light.axisVAndHeight.w, 1e-4f);
+        float area = width * height;
+        float su = (rngNextFloat(rng) - 0.5f) * width;
+        float sv = (rngNextFloat(rng) - 0.5f) * height;
+        float3 samplePos =
+            light.posAndType.xyz + light.axisUAndWidth.xyz * su + light.axisVAndHeight.xyz * sv;
+        bool doubleSided = (light.radianceAndFlags.w > 0.5f);
+        float qArea = pLight / max(area, 1e-12f);
+        if (!(qArea > 1e-20f) || !isFiniteFloat(qArea)) {
+            return false;
+        }
+        outSample.posOrDir = packed_float3(samplePos);
+        outSample.kindAndFlags =
+            kRestirLightArea | kRestirFlagValid | (doubleSided ? kRestirFlagTwoSided : 0u);
+        outSample.normal =
+            packed_float3(safeNormalize(light.dirAndRadius.xyz, float3(0.0f, -1.0f, 0.0f)));
+        outSample.areaLightIdx = li;
+        outSample.radianceAndPad = float4(lightRad, 0.0f);
+        outProposalPdf = qArea;
+        return true;
+    }
+
+    // Power-weighted Emissive Geometry emitter (exact world area measure dA)
+    EmissivePointSample sp = sampleEmissiveGeometryPoint(objects, meshes, emissives, params, rng);
+    if (!sp.valid) {
+        return false;
+    }
+
+    GpuEmissiveEmitter emitter = sp.emitter;
+    const device GpuPtObject& emObj = objects[emitter.objectIndex];
+
+    float3 lightRadiance =
+        max(emObj.emissionRoughness.rgb, float3(0.0f)) * max(emObj.coatParams.w, 0.0f);
+    int emissiveTexIdx = emObj.primAndTex1.x;
+    if (sp.hasSampleUv && emissiveTexIdx >= 0 && uint(emissiveTexIdx) < params.textureCount) {
+        float4 s = sampleTextureBilinear(emissiveTexIdx, sp.sampleUv, textures, params.textureCount);
+        lightRadiance *= max(s.rgb, float3(0.0f));
+    }
+    uint emAlphaMode = uint(emObj.primAndTex1.w);
+    if (emAlphaMode != kAlphaOpaque) {
+        float emAlpha =
+            evalSurfaceAlpha(emObj, sp.sampleUv, sp.hasSampleUv, textures, params.textureCount);
+        if (emAlphaMode == kAlphaMask) {
+            float emCutoff = clamp(emObj.normRow1.w, 0.0f, 1.0f);
+            if (emAlpha < emCutoff) {
+                return false;
+            }
+        } else if (emAlphaMode == kAlphaBlend) {
+            if (emAlpha <= 1e-6f) {
+                return false;
+            }
+            lightRadiance *= emAlpha;
+        }
+    }
+    if (!isFiniteVec3(lightRadiance) || maxComp(lightRadiance) <= 1e-9f) {
+        return false;
+    }
+
+    float lightMetallic = clamp(emObj.albedoMetallic.w, 0.0f, 1.0f);
+    int mrTexIdx = emObj.meshAndTex0.w;
+    if (sp.hasSampleUv && mrTexIdx >= 0 && uint(mrTexIdx) < params.textureCount) {
+        float4 mr = sampleTextureBilinear(mrTexIdx, sp.sampleUv, textures, params.textureCount);
+        lightMetallic = clamp(lightMetallic * mr.b, 0.0f, 1.0f);
+    }
+    float lightTrans =
+        (params.enableRefractions != 0u) ? clamp(emObj.pbrParams.x, 0.0f, 1.0f) : 0.0f;
+    bool lightIsDielectric = ((1.0f - lightMetallic) * lightTrans) > 1e-4f;
+
+    float pA = evalEmissiveAreaPdf(emObj, emitter, sp.outwardWorldN);
+    if (!(pA > 0.0f)) {
+        return false;
+    }
+    float qArea = pEmGroup * emitter.pmf * pA;
+    if (!(qArea > 1e-20f) || !isFiniteFloat(qArea)) {
+        return false;
+    }
+
+    bool twoSided = !lightIsDielectric;
+    outSample.posOrDir = packed_float3(sp.samplePos);
+    outSample.kindAndFlags =
+        kRestirLightEmissive | kRestirFlagValid | (twoSided ? kRestirFlagTwoSided : 0u);
+    outSample.normal = packed_float3(sp.outwardWorldN);
+    outSample.areaLightIdx = 0xFFFFFFFFu;
+    outSample.radianceAndPad = float4(lightRadiance, 0.0f);
+    outProposalPdf = qArea;
+    return true;
+}
+
+/// Runs initial M-candidate Resampled Importance Sampling (RIS) + 1 visibility validation ray
+/// (Bitterli et al. 2020 Alg. 4), producing a visibility-validated unbiased reservoir.
+__attribute__((noinline)) static GpuRestirReservoir runRestirInitialRis(
+    RestirEvalSurface surf, const device GpuPtObject* objects, const device GpuPtLight* lights,
+    const device GpuBvhNode* bvhNodes, const device uint* bvhPrims, MeshBuffers meshes,
+    TextureBuffers textures, EmissiveBuffers emissives, constant GpuPtRenderParams& params,
+    thread PcgRng& rng, thread uint& rayCount,
+    thread float3& outWinningContrib RS_HWRT_PARAMS) {
+    GpuRestirReservoir res = makeZeroRestirReservoir();
+    outWinningContrib = float3(0.0f);
+
+    uint candCount = clamp(params.restirParams.y, 4u, 64u);
+    float wSum = 0.0f;
+    float winTargetPdf = 0.0f;
+    GpuRestirSample winSample = makeZeroRestirSample();
+    float3 winContrib = float3(0.0f);
+
+    for (uint c = 0u; c < candCount; ++c) {
+        GpuRestirSample cand = makeZeroRestirSample();
+        float qPdf = 0.0f;
+        if (sampleRestirCandidate(surf.pos, objects, lights, meshes, textures, emissives, params,
+                                  rng, cand, qPdf)) {
+            float3 contrib = evalRestirContrib(surf, cand);
+            float pHat = rec709Luminance(contrib);
+            if (isFiniteFloat(pHat) && pHat > 1e-20f && qPdf > 1e-20f) {
+                float w = pHat / qPdf;
+                if (isFiniteFloat(w) && w > 0.0f) {
+                    wSum += w;
+                    if (winTargetPdf <= 0.0f || rngNextFloat(rng) * wSum < w) {
+                        winSample = cand;
+                        winTargetPdf = pHat;
+                        winContrib = contrib;
                     }
                 }
             }
         }
     }
 
-    return direct;
+    res.M = candCount;
+    if (winTargetPdf > 1e-20f && wSum > 0.0f && isFiniteFloat(wSum)) {
+        float W = wSum / (float(candCount) * winTargetPdf);
+        if (isFiniteFloat(W) && W > 0.0f) {
+            float shadowTrans = evalRestirGeomShadowTrans(
+                surf.pos, surf.geomN, winSample, objects, lights, bvhNodes, bvhPrims, meshes,
+                textures, params, rayCount RS_HWRT_ARGS);
+            if (shadowTrans > 0.0f && isFiniteFloat(shadowTrans)) {
+                res.sample = winSample;
+                res.W = W;
+                res.targetPdf = winTargetPdf;
+                res.shadowTrans = shadowTrans;
+                outWinningContrib = winContrib;
+            }
+        }
+    }
+    return res;
+}
+
+/// Case A (`restirSpatialPasses == 0`): Inline M-candidate RIS + 1 visibility ray at bounce == 0.
+__attribute__((noinline)) static float3 evaluateRestirInlineRis(
+    float3 hitPos, float3 geomN, float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat,
+    const device GpuPtObject* objects, const device GpuPtLight* lights,
+    const device GpuBvhNode* bvhNodes, const device uint* bvhPrims, MeshBuffers meshes,
+    TextureBuffers textures, EmissiveBuffers emissives, constant GpuPtRenderParams& params,
+    thread PcgRng& rng, thread uint& rayCount RS_HWRT_PARAMS) {
+    RestirEvalSurface surf{hitPos, geomN, N, T, B, woLocal, mat};
+    float3 winContrib = float3(0.0f);
+    GpuRestirReservoir res = runRestirInitialRis(
+        surf, objects, lights, bvhNodes, bvhPrims, meshes, textures, emissives, params, rng,
+        rayCount, winContrib RS_HWRT_ARGS);
+    if (!(res.W > 0.0f) || !(res.shadowTrans > 0.0f)) {
+        return float3(0.0f);
+    }
+    float volTrans = evalRestirVolumeTrans(hitPos, geomN, res.sample, params, rng);
+    if (!(volTrans > 0.0f)) {
+        return float3(0.0f);
+    }
+    float3 direct = winContrib * (res.W * res.shadowTrans * volTrans);
+    return isFiniteVec3(direct) ? max(direct, float3(0.0f)) : float3(0.0f);
+}
+
+/// Case B (`restirSpatialPasses >= 1`): Runs initial RIS + visibility validation and writes the
+/// combined primary surface + reservoir directly into `restirOutBuf[pixelFullIdx]` (zero stack
+/// overhead when ReSTIR spatial reuse is inactive).
+__attribute__((noinline)) static void buildAndStoreRestirPrimary(
+    device GpuRestirPixel* restirOutBuf, uint pixelFullIdx, float3 hitPos, float hitT,
+    float3 geomN, float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat,
+    float3 directScale, const device GpuPtObject* objects, const device GpuPtLight* lights,
+    const device GpuBvhNode* bvhNodes, const device uint* bvhPrims, MeshBuffers meshes,
+    TextureBuffers textures, EmissiveBuffers emissives, constant GpuPtRenderParams& params,
+    thread PcgRng& rng, thread uint& rayCount RS_HWRT_PARAMS) {
+    RestirEvalSurface surf{hitPos, geomN, N, T, B, woLocal, mat};
+    float3 unusedContrib = float3(0.0f);
+    GpuRestirReservoir res = runRestirInitialRis(
+        surf, objects, lights, bvhNodes, bvhPrims, meshes, textures, emissives, params, rng,
+        rayCount, unusedContrib RS_HWRT_ARGS);
+
+    float hand = (dot(cross(N, T), B) < 0.0f) ? -1.0f : 1.0f;
+    GpuRestirPixel px;
+    px.surface.posAndDepth = float4(hitPos, hitT);
+    px.surface.geomNAndEtaI = float4(geomN, mat.etaI);
+    px.surface.shadeNAndEtaT = float4(N, mat.etaT);
+    px.surface.tangentT = packed_float3(T);
+    px.surface.flags = kRestirSurfValid;
+    px.surface.woAndHand = float4(woLocal, hand);
+    px.surface.albedoMetallic = float4(mat.albedo, mat.metallic);
+    px.surface.matParams0 = float4(mat.roughness, mat.transmission, mat.ax, mat.ay);
+    px.surface.matParams1 =
+        float4(mat.clearcoat, mat.coatAlpha, mat.subsurfaceWeight, mat.iridescence);
+    px.surface.sheenParams = float4(mat.sheenColor, mat.sheenAlpha);
+    px.surface.baseRadAndIridIor = float4(0.0f, 0.0f, 0.0f, mat.iridescenceIor);
+    px.surface.directScaleAndIridThick = float4(directScale, mat.iridescenceThickness);
+    px.res = res;
+    restirOutBuf[pixelFullIdx] = px;
 }
 
 __attribute__((noinline)) static float3 evaluateSingleLightVolumeNee(
@@ -4515,7 +5137,9 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
                                MeshBuffers meshes, TextureBuffers textures, HdriCdfBuffers hdri,
                                EmissiveBuffers emissives, CausticBuffers caustics,
                                constant GpuPtRenderParams& params, Ray ray, thread PcgRng& rng,
-                               thread uint& rayCount, thread PrimaryAov& outAov RS_HWRT_PARAMS) {
+                               thread uint& rayCount, thread PrimaryAov& outAov,
+                               device GpuRestirPixel* restirOutBuf,
+                               uint pixelFullIdx RS_HWRT_PARAMS) {
     float3 radiance = float3(0.0f);
     float3 throughput = float3(1.0f);
     float etaScale = 1.0f;
@@ -4524,8 +5148,12 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
     bool aovCaptured = (params.enableAuxAov == 0u);
 
     bool prevWasDelta = true;
+    bool prevWasRestir = false;
     bool seenDiffuse = false;
     float prevBsdfPdf = 0.0f;
+    bool restirActive = (params.restirParams.x != 0u && params.enableNee != 0u);
+    bool restirSpatialMode = (restirActive && params.restirParams.z > 0u);
+    bool wroteRestirPrimary = false;
     // Path-space roughness regularization (Filter Glossy, Kaplanyan & Dachsbacher 2013):
     // floors indirect GGX roughness ONLY after rough/diffuse bounces (alpha > 0.15), keeping
     // smooth mirrors, clearcoats, and crystal-clear glass reflections/refractions sharp (C4-006).
@@ -4738,6 +5366,7 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
                     sampleHenyeyGreenstein(ray.dir, volG, rngNextFloat(rng), rngNextFloat(rng));
                 prevBsdfPdf = evalHenyeyGreenstein(dot(ray.dir, nextDir), volG);
                 prevWasDelta = false;
+                prevWasRestir = false;
                 ray.origin = scatterPos;
                 ray.dir = nextDir;
                 ++volumeBounces;
@@ -4781,10 +5410,14 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
                 float3 emitRad = light.radianceAndFlags.rgb;
                 float misW = 1.0f;
                 if (bounce > 0u && !prevWasDelta && params.enableNee != 0u) {
-                    float area = max(light.axisUAndWidth.w * light.axisVAndHeight.w, 1e-6f);
-                    float pdfLight = pSelectArea * (areaTotalT * areaTotalT) /
-                                     max(area * areaHit.cosLight, 1e-12f);
-                    misW = powerHeuristic(prevBsdfPdf, pdfLight);
+                    if (bounce == 1u && prevWasRestir) {
+                        misW = 0.0f;
+                    } else {
+                        float area = max(light.axisUAndWidth.w * light.axisVAndHeight.w, 1e-6f);
+                        float pdfLight = pSelectArea * (areaTotalT * areaTotalT) /
+                                         max(area * areaHit.cosLight, 1e-12f);
+                        misW = powerHeuristic(prevBsdfPdf, pdfLight);
+                    }
                 }
                 addPathRadiance(radiance, throughput * emitRad * misW, bounce, params.fireflyClamp);
             }
@@ -5003,7 +5636,9 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
                 float misW = 1.0f;
                 if (bounce > 0u && !prevWasDelta && params.enableNee != 0u &&
                     params.emissiveCount > 0u) {
-                    if (params.enableShadows == 0u) {
+                    if (bounce == 1u && prevWasRestir && obj.primAndTex1.z >= 0) {
+                        misW = 0.0f;
+                    } else if (params.enableShadows == 0u) {
                         misW = 0.0f;
                     } else {
                         float cosLight = abs(dot(hit.geometricNormal, -ray.dir));
@@ -5115,13 +5750,42 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
 
         // Next-Event Estimation on exterior surfaces (evaluated on bounce = 0..maxBounces; uses
         // MIS weight = 1.0 on terminal vertex bounce == maxBounces — C4-004, C4-005).
+        // Issue #81: At bounce == 0 when ReSTIR DI is active, explicit lights + emissive geometry
+        // are resampled via M-candidate RIS (inline or deferred spatial reuse) while HDRI NEE
+        // continues using 2D-CDF importance sampling + Veach MIS.
         bool isTerminalBounce = (bounce >= params.maxBounces);
+        bool ranRestirThisBounce = false;
         if (!isInternalExit && params.enableNee != 0u) {
-            float3 direct = evaluateDirectLighting(
-                hit.position, geomN, T, B, N, woLocal, mat, rayBias, isTerminalBounce, objects,
-                lights, bvhNodes, bvhPrims, meshes, textures, hdri, emissives, params,
-                hdriNeeActive, rng, rayCount RS_HWRT_ARGS);
-            addPathRadiance(radiance, throughput * direct, bounce, params.fireflyClamp);
+            if (bounce == 0u && restirActive) {
+                if (restirSpatialMode) {
+                    buildAndStoreRestirPrimary(
+                        restirOutBuf, pixelFullIdx, hit.position, hit.t, geomN, T, B, N, woLocal,
+                        mat, throughput, objects, lights, bvhNodes, bvhPrims, meshes, textures,
+                        emissives, params, rng, rayCount RS_HWRT_ARGS);
+                    wroteRestirPrimary = true;
+                } else {
+                    float3 restirDirect = evaluateRestirInlineRis(
+                        hit.position, geomN, T, B, N, woLocal, mat, objects, lights, bvhNodes,
+                        bvhPrims, meshes, textures, emissives, params, rng,
+                        rayCount RS_HWRT_ARGS);
+                    addPathRadiance(radiance, throughput * restirDirect, bounce,
+                                    params.fireflyClamp);
+                }
+                if (hdriNeeActive) {
+                    float3 hdriDirect = evaluateHdriDirectLighting(
+                        hit.position, geomN, T, B, N, woLocal, mat, rayBias, isTerminalBounce,
+                        objects, lights, bvhNodes, bvhPrims, meshes, textures, hdri, params, rng,
+                        rayCount RS_HWRT_ARGS);
+                    addPathRadiance(radiance, throughput * hdriDirect, bounce, params.fireflyClamp);
+                }
+                ranRestirThisBounce = true;
+            } else {
+                float3 direct = evaluateDirectLighting(
+                    hit.position, geomN, T, B, N, woLocal, mat, rayBias, isTerminalBounce, objects,
+                    lights, bvhNodes, bvhPrims, meshes, textures, hdri, emissives, params,
+                    hdriNeeActive, rng, rayCount RS_HWRT_ARGS);
+                addPathRadiance(radiance, throughput * direct, bounce, params.fireflyClamp);
+            }
         }
 
         // Caustic Photon Map density estimation (Issue #80 — `L S+ D` transport on exterior
@@ -5297,6 +5961,7 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
                     ray.origin = exitPos + exitN * exitBias;
                     ray.dir = exitWorldDir;
                     prevWasDelta = false;
+                    prevWasRestir = false;
                     prevBsdfPdf = exitLocal.z * kInvPi;
                     pathMinRoughness = max(pathMinRoughness, 0.5f);
                     exited = true;
@@ -5372,6 +6037,7 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
         }
 
         prevWasDelta = bsdf.isDelta;
+        prevWasRestir = ranRestirThisBounce;
         prevBsdfPdf = bsdf.pdf;
         if (!bsdf.isDelta && !bsdf.isTransmission && bsdf.isRoughBounce) {
             seenDiffuse = true;
@@ -5389,13 +6055,30 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
     // Exponential distance fog applied strictly to primary camera rays (`bounce == 0`, excluding
     // internal dielectric exits) with orthographic `orthoNear` offset subtraction (C4-003).
     // Disabled when unbiased volumetric path tracing (Issue #79) is active.
+    float primaryFogTrans = 1.0f;
     if (applyPrimaryFog && fogActive && params.enableVolumetricFog == 0u) {
         float fogDist = primaryHitT;
         if (params.isPerspective == 0u && params.orthoNear < 0.0f) {
             fogDist = max(0.0f, primaryHitT + params.orthoNear);
         }
-        float fogTrans = clamp(exp(-max(0.0f, fogDist * params.fogDensity)), 0.0f, 1.0f);
-        radiance = mix(params.fogColor.rgb, radiance, fogTrans);
+        primaryFogTrans = clamp(exp(-max(0.0f, fogDist * params.fogDensity)), 0.0f, 1.0f);
+        radiance = mix(params.fogColor.rgb, radiance, primaryFogTrans);
+    }
+
+    if (restirSpatialMode) {
+        if (wroteRestirPrimary) {
+            if (primaryFogTrans < 1.0f) {
+                float savedIridThick =
+                    restirOutBuf[pixelFullIdx].surface.directScaleAndIridThick.w;
+                float3 scaled =
+                    restirOutBuf[pixelFullIdx].surface.directScaleAndIridThick.rgb *
+                    primaryFogTrans;
+                restirOutBuf[pixelFullIdx].surface.directScaleAndIridThick =
+                    float4(scaled, savedIridThick);
+            }
+        } else {
+            restirOutBuf[pixelFullIdx] = makeZeroRestirPixel();
+        }
     }
 
     return radiance;
@@ -5435,7 +6118,7 @@ static inline uchar4 encodeRgba8(float3 linearRgb, float exposure, uint aces) {
 }
 
 // -----------------------------------------------------------------------------
-// Main Progressive Path-Tracing + Inline Resolve Kernel (28..30 Buffer Bindings)
+// Main Progressive Path-Tracing + Inline Resolve Kernel (29..31 Buffer Bindings)
 // -----------------------------------------------------------------------------
 
 kernel void pathtracePassKernel(
@@ -5471,6 +6154,7 @@ kernel void pathtracePassKernel(
     const device float* emissiveCdf [[buffer(27)]],
     const device GpuCausticPhoton* causticPhotons [[buffer(28)]],
     const device uint* causticCellOffsets [[buffer(29)]],
+    device GpuRestirPixel* restirOutBuf [[buffer(30)]],
     uint2 gid [[thread_position_in_grid]],
     uint simdLane [[thread_index_in_simdgroup]]) {
 
@@ -5509,9 +6193,14 @@ kernel void pathtracePassKernel(
         float2 lensShift = float2(uintToUnitFloat(hLens0), uintToUnitFloat(hLens1));
 
         uint fullIdx = py * params.width + px;
-        float4 prev = (params.sampleOffset == 0u) ? float4(0.0f) : accumBuf[fullIdx];
+        bool restirSpatialMode =
+            (params.restirParams.x != 0u && params.enableNee != 0u && params.restirParams.z > 0u);
+
+        float4 prev =
+            (!restirSpatialMode && params.sampleOffset != 0u) ? accumBuf[fullIdx] : float4(0.0f);
         float welfordCount = prev.w;
-        float2 welfordState = (params.enableAuxAov != 0u && params.sampleOffset != 0u)
+        float2 welfordState = (!restirSpatialMode && params.enableAuxAov != 0u &&
+                               params.sampleOffset != 0u)
                                   ? auxMomentBuf[fullIdx]
                                   : float2(0.0f);
 
@@ -5522,7 +6211,7 @@ kernel void pathtracePassKernel(
         float passAovValid = 0.0f;
 
         bool singleCenterRay = (params.totalSpp == 1u && params.dofActive == 0u);
-        uint batchCount = params.samplesPerPass;
+        uint batchCount = restirSpatialMode ? 1u : params.samplesPerPass;
         for (uint s = 0u; s < batchCount; ++s) {
             uint globalS = params.sampleOffset + s;
             PcgRng rng = makeRng(px, py, globalS);
@@ -5564,10 +6253,19 @@ kernel void pathtracePassKernel(
             PrimaryAov sampleAov{float3(0.0f), float3(0.0f)};
             float3 sampleColor = tracePath(objects, lights, bvhNodes, bvhPrims, meshes, textures,
                                            hdri, emissives, caustics, params, primary, rng,
-                                           localRays, sampleAov RS_HWRT_ARGS);
+                                           localRays, sampleAov, restirOutBuf,
+                                           fullIdx RS_HWRT_ARGS);
             ++localSamples;
 
-            if (isFiniteVec3(sampleColor)) {
+            if (restirSpatialMode) {
+                bool baseValid = isFiniteVec3(sampleColor);
+                float3 safeBase = baseValid ? max(sampleColor, float3(0.0f)) : float3(0.0f);
+                float savedIridIor = restirOutBuf[fullIdx].surface.baseRadAndIridIor.w;
+                restirOutBuf[fullIdx].surface.baseRadAndIridIor = float4(safeBase, savedIridIor);
+                if (baseValid) {
+                    restirOutBuf[fullIdx].surface.flags |= kRestirBaseValid;
+                }
+            } else if (isFiniteVec3(sampleColor)) {
                 float3 clampedColor = clamp(sampleColor, float3(0.0f), float3(kMaxSampleRadiance));
                 passSum += clampedColor;
                 passValid += 1.0f;
@@ -5591,28 +6289,40 @@ kernel void pathtracePassKernel(
             }
         }
 
-        float3 newSum = prev.rgb + passSum;
-        float newCount = prev.w + passValid;
-        accumBuf[fullIdx] = float4(newSum, newCount);
+        if (restirSpatialMode) {
+            if (params.enableAuxAov != 0u) {
+                float4 prevAlb =
+                    (params.sampleOffset == 0u) ? float4(0.0f) : auxAlbedoAccumBuf[fullIdx];
+                float4 prevNrm =
+                    (params.sampleOffset == 0u) ? float4(0.0f) : auxNormalAccumBuf[fullIdx];
+                auxAlbedoAccumBuf[fullIdx] =
+                    float4(prevAlb.rgb + passAlbedoSum, prevAlb.w + passAovValid);
+                auxNormalAccumBuf[fullIdx] = float4(prevNrm.rgb + passNormalSum, prevNrm.w);
+            }
+        } else {
+            float3 newSum = prev.rgb + passSum;
+            float newCount = prev.w + passValid;
+            accumBuf[fullIdx] = float4(newSum, newCount);
 
-        if (params.enableAuxAov != 0u) {
-            float4 prevAlb =
-                (params.sampleOffset == 0u) ? float4(0.0f) : auxAlbedoAccumBuf[fullIdx];
-            float4 prevNrm =
-                (params.sampleOffset == 0u) ? float4(0.0f) : auxNormalAccumBuf[fullIdx];
-            auxAlbedoAccumBuf[fullIdx] =
-                float4(prevAlb.rgb + passAlbedoSum, prevAlb.w + passAovValid);
-            // Store exact valid-radiance sample count (`newCount`) in `auxNormalAccumBuf.w` so
-            // the host resolves unbiased Welford variance `m2Y / (N * (N - 1))` without reading
-            // private `accumBuf` (`auxAlbedoAccumBuf.w` holds valid AOV count for albedo/normal).
-            auxNormalAccumBuf[fullIdx] = float4(prevNrm.rgb + passNormalSum, newCount);
-            auxMomentBuf[fullIdx] = welfordState;
+            if (params.enableAuxAov != 0u) {
+                float4 prevAlb =
+                    (params.sampleOffset == 0u) ? float4(0.0f) : auxAlbedoAccumBuf[fullIdx];
+                float4 prevNrm =
+                    (params.sampleOffset == 0u) ? float4(0.0f) : auxNormalAccumBuf[fullIdx];
+                auxAlbedoAccumBuf[fullIdx] =
+                    float4(prevAlb.rgb + passAlbedoSum, prevAlb.w + passAovValid);
+                // Store exact valid-radiance sample count (`newCount`) in `auxNormalAccumBuf.w` so
+                // the host resolves unbiased Welford variance `m2Y / (N * (N - 1))` without reading
+                // private `accumBuf` (`auxAlbedoAccumBuf.w` holds valid AOV count for albedo/normal).
+                auxNormalAccumBuf[fullIdx] = float4(prevNrm.rgb + passNormalSum, newCount);
+                auxMomentBuf[fullIdx] = welfordState;
+            }
+
+            float3 avgLinear = (newCount > 0.0f) ? (newSum / newCount) : float3(0.0f);
+            uint stripIdx = gid.y * params.width + px;
+            linearOutBuf[stripIdx] = packed_float3(avgLinear);
+            rgba8OutBuf[stripIdx] = encodeRgba8(avgLinear, params.exposure, params.acesToneMap);
         }
-
-        float3 avgLinear = (newCount > 0.0f) ? (newSum / newCount) : float3(0.0f);
-        uint stripIdx = gid.y * params.width + px;
-        linearOutBuf[stripIdx] = packed_float3(avgLinear);
-        rgba8OutBuf[stripIdx] = encodeRgba8(avgLinear, params.exposure, params.acesToneMap);
     }
 
     // Reduce ray & sample counters across the 32-wide Apple Silicon SIMD-group into 64-bit lo/hi
@@ -5635,4 +6345,314 @@ kernel void pathtracePassKernel(
             }
         }
     }
+}
+
+// -----------------------------------------------------------------------------
+// Issue #81: ReSTIR DI Spatial Reuse Kernel (Exact Bitterli 2021 Pairwise MIS)
+// -----------------------------------------------------------------------------
+
+kernel void restirSpatialReuseKernel(
+    const device GpuPtObject* objects [[buffer(0)]],
+    const device GpuPtLight* lights [[buffer(1)]],
+    const device GpuBvhNode* bvhNodes [[buffer(2)]],
+    const device uint* bvhPrims [[buffer(3)]],
+    constant GpuPtRenderParams& params [[buffer(4)]],
+    const device GpuRestirPixel* restirInBuf [[buffer(5)]],
+    device GpuRestirPixel* restirOutBuf [[buffer(6)]],
+    device GpuPtCounters* counters [[buffer(7)]],
+    const device GpuMeshDesc* meshDescs [[buffer(8)]],
+    const device GpuMeshVertex* meshVertices [[buffer(9)]],
+    const device uint* meshIndices [[buffer(10)]],
+    const device GpuBvhNode* blasNodes [[buffer(11)]],
+    const device uint* blasPrims [[buffer(12)]],
+    const device GpuTextureDesc* texDescs [[buffer(13)]],
+    const device uint* texLdrPixels [[buffer(14)]],
+    const device float4* texHdrPixels [[buffer(15)]],
+#if defined(RS_METAL_HAS_HW_RT) && RS_METAL_HAS_HW_RT
+    instance_acceleration_structure hwTlas [[buffer(16)]],
+    const device uint* hwInstanceToObj [[buffer(17)]],
+#endif
+    uint2 gid [[thread_position_in_grid]],
+    uint simdLane [[thread_index_in_simdgroup]]) {
+
+    MeshBuffers meshes{meshDescs, meshVertices, meshIndices, blasNodes, blasPrims};
+    TextureBuffers textures{texDescs, texLdrPixels, texHdrPixels};
+
+    uint localRays = 0u;
+
+    if (gid.x < params.width && gid.y < params.stripHeight) {
+        uint px = gid.x;
+        uint py = params.stripY + gid.y;
+        uint fullIdx = py * params.width + px;
+
+        GpuRestirPixel center = restirInBuf[fullIdx];
+        if ((center.surface.flags & kRestirSurfValid) == 0u) {
+            restirOutBuf[fullIdx] = center;
+        } else {
+            uint spatialIter = params.restirParams.w;
+            PcgRng rng = makeRng(px, py, params.sampleOffset * 7u + 0x51A7u + spatialIter * 1013u);
+
+            float centerDepth = center.surface.posAndDepth.w;
+            float3 centerN = center.surface.shadeNAndEtaT.xyz;
+            float maxDepthDiff = kRestirDepthThreshold * max(centerDepth, 1e-4f);
+
+            uint validNbrIdx[kRestirSpatialNeighbors];
+            uint kValid = 0u;
+            uint mNbrSum = 0u;
+
+            for (uint ni = 0u; ni < kRestirSpatialNeighbors; ++ni) {
+                float2 disk = sampleConcentricDisk(float2(rngNextFloat(rng), rngNextFloat(rng))) *
+                              kRestirSpatialRadiusPx;
+                int nx = int(px) + int(rint(disk.x));
+                int ny = int(py) + int(rint(disk.y));
+                if (nx < 0 || ny < 0 || uint(nx) >= params.width || uint(ny) >= params.height) {
+                    continue;
+                }
+                if (uint(nx) == px && uint(ny) == py) {
+                    continue;
+                }
+                uint nbrIdx = uint(ny) * params.width + uint(nx);
+
+                bool dup = false;
+                for (uint prev = 0u; prev < kValid; ++prev) {
+                    if (validNbrIdx[prev] == nbrIdx) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) {
+                    continue;
+                }
+
+                const device GpuRestirPixel& nbrRef = restirInBuf[nbrIdx];
+                if ((nbrRef.surface.flags & kRestirSurfValid) == 0u) {
+                    continue;
+                }
+                float nbrDepth = nbrRef.surface.posAndDepth.w;
+                if (abs(nbrDepth - centerDepth) > maxDepthDiff) {
+                    continue;
+                }
+                float3 nbrN = nbrRef.surface.shadeNAndEtaT.xyz;
+                if (dot(centerN, nbrN) < kRestirNormalDotMin) {
+                    continue;
+                }
+                uint nbrM = nbrRef.res.M;
+                if (nbrM == 0u) {
+                    continue;
+                }
+
+                validNbrIdx[kValid++] = nbrIdx;
+                mNbrSum += nbrM;
+            }
+
+            if (kValid == 0u || mNbrSum == 0u) {
+                restirOutBuf[fullIdx] = center;
+            } else {
+                uint mCenter = center.res.M;
+                float mCenterF = float(mCenter);
+                float mNbrSumF = float(mNbrSum);
+                bool enableSpec = (params.enableReflections != 0u);
+                RestirEvalSurface centerSurf = unpackRestirSurface(center.surface, enableSpec);
+
+                bool centerHasSample =
+                    (center.res.W > 0.0f && center.res.targetPdf > 1e-20f &&
+                     center.res.shadowTrans > 0.0f &&
+                     (center.res.sample.kindAndFlags & kRestirFlagValid) != 0u);
+                float pHatCAtYc = centerHasSample ? center.res.targetPdf : 0.0f;
+
+                float mCanonical = 0.0f;
+                float outWSum = 0.0f;
+                GpuRestirSample outSample = makeZeroRestirSample();
+                float outTargetPdf = 0.0f;
+                float outShadowTrans = 0.0f;
+
+                for (uint i = 0u; i < kValid; ++i) {
+                    GpuRestirPixel nbr = restirInBuf[validNbrIdx[i]];
+                    float mIF = float(nbr.res.M);
+                    float nbrShare = mIF / mNbrSumF;
+                    RestirEvalSurface nbrSurf = unpackRestirSurface(nbr.surface, enableSpec);
+
+                    // 1. Canonical pairwise MIS contribution for center's own sample at neighbor i
+                    if (centerHasSample) {
+                        float3 contribIAtYc = evalRestirContrib(nbrSurf, center.res.sample);
+                        float pHatIAtYc = rec709Luminance(contribIAtYc);
+                        if (!isFiniteFloat(pHatIAtYc) || pHatIAtYc <= 1e-20f) {
+                            pHatIAtYc = 0.0f;
+                        } else if (params.enableShadows != 0u) {
+                            float visI = evalRestirGeomShadowTrans(
+                                nbrSurf.pos, nbrSurf.geomN, center.res.sample, objects, lights,
+                                bvhNodes, bvhPrims, meshes, textures, params,
+                                localRays RS_HWRT_ARGS);
+                            if (visI <= 0.0f) {
+                                pHatIAtYc = 0.0f;
+                            }
+                        }
+                        float pairMc = pairwiseMisFrac(mCenterF, pHatCAtYc, mNbrSumF, pHatIAtYc);
+                        mCanonical += nbrShare * pairMc;
+                    }
+
+                    // 2. Neighbor i's sample evaluated & visibility-validated at center pixel
+                    bool nbrHasSample =
+                        (nbr.res.W > 0.0f && nbr.res.targetPdf > 1e-20f &&
+                         nbr.res.shadowTrans > 0.0f &&
+                         (nbr.res.sample.kindAndFlags & kRestirFlagValid) != 0u);
+                    if (nbrHasSample) {
+                        float3 contribCAtYi = evalRestirContrib(centerSurf, nbr.res.sample);
+                        float pHatCAtYi = rec709Luminance(contribCAtYi);
+                        if (isFiniteFloat(pHatCAtYi) && pHatCAtYi > 1e-20f) {
+                            float visTransC = 1.0f;
+                            if (params.enableShadows != 0u) {
+                                visTransC = evalRestirGeomShadowTrans(
+                                    centerSurf.pos, centerSurf.geomN, nbr.res.sample, objects,
+                                    lights, bvhNodes, bvhPrims, meshes, textures, params,
+                                    localRays RS_HWRT_ARGS);
+                            }
+                            if (visTransC > 0.0f && isFiniteFloat(visTransC)) {
+                                float pHatIAtYi = nbr.res.targetPdf;
+                                float mNbr = nbrShare *
+                                             pairwiseMisFrac(mNbrSumF, pHatIAtYi, mCenterF,
+                                                             pHatCAtYi);
+                                float wI = mNbr * pHatCAtYi * nbr.res.W;
+                                if (isFiniteFloat(wI) && wI > 0.0f) {
+                                    outWSum += wI;
+                                    if (outTargetPdf <= 0.0f || rngNextFloat(rng) * outWSum < wI) {
+                                        outSample = nbr.res.sample;
+                                        outTargetPdf = pHatCAtYi;
+                                        outShadowTrans = visTransC;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Stream canonical center sample with accumulated Pairwise MIS weight
+                if (centerHasSample && mCanonical > 0.0f) {
+                    float wC = mCanonical * pHatCAtYc * center.res.W;
+                    if (isFiniteFloat(wC) && wC > 0.0f) {
+                        outWSum += wC;
+                        if (outTargetPdf <= 0.0f || rngNextFloat(rng) * outWSum < wC) {
+                            outSample = center.res.sample;
+                            outTargetPdf = pHatCAtYc;
+                            outShadowTrans = center.res.shadowTrans;
+                        }
+                    }
+                }
+
+                // 4. Finalize unbiased output reservoir (confidence-capped M, zero bias)
+                uint maxM = max(params.restirParams.y, 1u) * kRestirSampleCountCapFactor;
+                GpuRestirPixel outPx = center;
+                outPx.res.sample = outSample;
+                outPx.res.M = min(mCenter + mNbrSum, maxM);
+                if (outTargetPdf > 1e-20f && outWSum > 0.0f && isFiniteFloat(outWSum)) {
+                    float outW = outWSum / outTargetPdf;
+                    if (isFiniteFloat(outW) && outW > 0.0f) {
+                        outPx.res.W = outW;
+                        outPx.res.targetPdf = outTargetPdf;
+                        outPx.res.shadowTrans = outShadowTrans;
+                    } else {
+                        outPx.res.W = 0.0f;
+                        outPx.res.targetPdf = 0.0f;
+                        outPx.res.shadowTrans = 0.0f;
+                    }
+                } else {
+                    outPx.res.W = 0.0f;
+                    outPx.res.targetPdf = 0.0f;
+                    outPx.res.shadowTrans = 0.0f;
+                }
+                restirOutBuf[fullIdx] = outPx;
+            }
+        }
+    }
+
+    uint groupRays = simd_sum(localRays);
+    if (simdLane == 0u && groupRays > 0u) {
+        uint oldRays =
+            atomic_fetch_add_explicit(&counters->passRaysLo, groupRays, memory_order_relaxed);
+        if (oldRays > 0xFFFFFFFFu - groupRays) {
+            atomic_fetch_add_explicit(&counters->passRaysHi, 1u, memory_order_relaxed);
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Issue #81: ReSTIR DI Final Shade, Welford Variance Update & Strip Resolve Kernel
+// -----------------------------------------------------------------------------
+
+kernel void restirShadeKernel(
+    constant GpuPtRenderParams& params [[buffer(0)]],
+    const device GpuRestirPixel* restirFinalBuf [[buffer(1)]],
+    device float4* accumBuf [[buffer(2)]],
+    device packed_float3* linearOutBuf [[buffer(3)]],
+    device uchar4* rgba8OutBuf [[buffer(4)]],
+    device float4* auxNormalAccumBuf [[buffer(5)]],
+    device float2* auxMomentBuf [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]) {
+
+    if (gid.x >= params.width || gid.y >= params.stripHeight) {
+        return;
+    }
+
+    uint px = gid.x;
+    uint py = params.stripY + gid.y;
+    uint fullIdx = py * params.width + px;
+
+    GpuRestirPixel pxData = restirFinalBuf[fullIdx];
+    GpuRestirSurface pxSurf = pxData.surface;
+
+    float3 direct = float3(0.0f);
+    if ((pxSurf.flags & kRestirSurfValid) != 0u && pxData.res.W > 0.0f &&
+        pxData.res.shadowTrans > 0.0f &&
+        (pxData.res.sample.kindAndFlags & kRestirFlagValid) != 0u) {
+        RestirEvalSurface surf = unpackRestirSurface(pxSurf, params.enableReflections != 0u);
+        float3 contrib = evalRestirContrib(surf, pxData.res.sample);
+        float volTrans = 1.0f;
+        if (params.enableVolumetricFog != 0u) {
+            PcgRng rng = makeRng(px, py, params.sampleOffset * 13u + 0x7F4Au);
+            volTrans =
+                evalRestirVolumeTrans(surf.pos, surf.geomN, pxData.res.sample, params, rng);
+        }
+        float3 rawDirect = contrib * (pxData.res.W * pxData.res.shadowTrans * volTrans);
+        if (isFiniteVec3(rawDirect)) {
+            direct = max(rawDirect, float3(0.0f));
+        }
+    }
+
+    bool baseValid = (pxSurf.flags & kRestirBaseValid) != 0u;
+    float3 baseRad = pxSurf.baseRadAndIridIor.rgb;
+    float3 directScale = max(pxSurf.directScaleAndIridThick.rgb, float3(0.0f));
+    float3 sampleColor = baseRad + directScale * direct;
+
+    float4 prev = (params.sampleOffset == 0u) ? float4(0.0f) : accumBuf[fullIdx];
+    float2 welfordState = (params.enableAuxAov != 0u && params.sampleOffset != 0u)
+                              ? auxMomentBuf[fullIdx]
+                              : float2(0.0f);
+
+    float3 newSum = prev.rgb;
+    float newCount = prev.w;
+    if (baseValid && isFiniteVec3(sampleColor)) {
+        float3 clampedColor = clamp(sampleColor, float3(0.0f), float3(kMaxSampleRadiance));
+        newSum += clampedColor;
+        newCount += 1.0f;
+        if (params.enableAuxAov != 0u) {
+            float lum = rec709Luminance(clampedColor);
+            float y = sqrt(lum / (1.0f + lum));
+            float delta = y - welfordState.x;
+            welfordState.x += delta / newCount;
+            float delta2 = y - welfordState.x;
+            welfordState.y += delta * delta2;
+        }
+    }
+
+    accumBuf[fullIdx] = float4(newSum, newCount);
+    if (params.enableAuxAov != 0u) {
+        auxMomentBuf[fullIdx] = welfordState;
+        float4 curNrm = auxNormalAccumBuf[fullIdx];
+        auxNormalAccumBuf[fullIdx] = float4(curNrm.rgb, newCount);
+    }
+
+    float3 avgLinear = (newCount > 0.0f) ? (newSum / newCount) : float3(0.0f);
+    uint stripIdx = gid.y * params.width + px;
+    linearOutBuf[stripIdx] = packed_float3(avgLinear);
+    rgba8OutBuf[stripIdx] = encodeRgba8(avgLinear, params.exposure, params.acesToneMap);
 }

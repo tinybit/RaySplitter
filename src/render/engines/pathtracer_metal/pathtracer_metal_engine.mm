@@ -33,6 +33,10 @@ constexpr uint32_t kMaxBounces = 32;
 constexpr uint32_t kMinRrDepth = 1;
 constexpr uint32_t kMaxRrDepth = 32;
 constexpr uint32_t kMaxDirectLoopLights = 8;
+constexpr uint32_t kRestirMinCandidates = 4u;
+constexpr uint32_t kRestirMaxCandidates = 64u;
+constexpr uint32_t kRestirMaxSpatialPasses = 3u;
+constexpr size_t kGpuRestirPixelBytes = 240u;
 constexpr float kMinFocusDistance = 0.05f;
 constexpr float kMaxAperture = 5.0f;
 constexpr uint64_t kMaxFramebufferBytes = 8ull * 1024ull * 1024ull * 1024ull;
@@ -202,11 +206,12 @@ struct alignas(16) GpuPtRenderParams {
     float volumeScatterAndAniso[4]; // rgb = ptVolumeScatterAlbedo, w = ptVolumeAnisotropy
     float volumeHeteroParams[4];    // x = heightFalloff, y = baseHeight, z = noiseStrength, w = noiseScale
     float volumeExtraParams[4];     // x = float(ptMaxVolumeBounces), y = causticGatherRadius, z = causticIntensity, w = float(causticHashMask)
+    uint32_t restirParams[4];       // x = enableRestirDi, y = restirCandidates, z = restirSpatialPasses, w = restirSpatialIter
 };
 static_assert(offsetof(GpuPtRenderParams, backgroundColor) == 192,
               "GpuPtRenderParams float4 block must start on a 16-byte boundary matching MSL");
-static_assert(sizeof(GpuPtRenderParams) == 384,
-              "GpuPtRenderParams must match Metal layout (384 bytes)");
+static_assert(sizeof(GpuPtRenderParams) == 400,
+              "GpuPtRenderParams must match Metal layout (400 bytes)");
 static_assert(sizeof(GpuPtRenderParams) % 16 == 0, "GpuPtRenderParams must be 16-byte aligned");
 
 struct alignas(16) GpuPtCounters {
@@ -400,7 +405,10 @@ using MtlUnretainedResource = __unsafe_unretained id<MTLResource>;
                                                   bool emissiveNeeActive,
                                                   bool hasSssObjects,
                                                   bool volumetricActive,
-                                                  bool causticsActive) noexcept {
+                                                  bool causticsActive,
+                                                  bool restirDiActive,
+                                                  uint32_t restirCandidates,
+                                                  uint32_t restirSpatialPasses) noexcept {
     const uint64_t vertices = static_cast<uint64_t>(maxBounces) + 1ull;
     uint64_t neeChecks = 0ull;
     if (enableNee) {
@@ -416,8 +424,14 @@ using MtlUnretainedResource = __unsafe_unretained id<MTLResource>;
     const uint64_t sssOverhead = hasSssObjects ? 6ull : 0ull;
     const uint64_t volOverhead = volumetricActive ? 4ull : 0ull;
     const uint64_t causticOverhead = causticsActive ? 4ull : 0ull;
+    const uint64_t restirOverhead =
+        restirDiActive ? (static_cast<uint64_t>(restirCandidates) / 4ull +
+                          static_cast<uint64_t>(restirSpatialPasses) * 10ull)
+                       : 0ull;
     const uint64_t workPerPath = std::max<uint64_t>(
-        1ull, vertices * (1ull + neeChecks + sssOverhead + volOverhead + causticOverhead));
+        1ull,
+        vertices * (1ull + neeChecks + sssOverhead + volOverhead + causticOverhead) +
+            restirOverhead);
     return std::clamp<uint64_t>(kTargetRayUnitsPerDispatch / workPerPath, kMinPathsPerDispatch,
                                 kTargetPathsPerDispatch);
 }
@@ -490,6 +504,8 @@ struct SharedPathTracerMetalRuntime {
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLComputePipelineState> passPipeline = nil;
+    id<MTLComputePipelineState> restirSpatialPipeline = nil;
+    id<MTLComputePipelineState> restirShadePipeline = nil;
     id<MTLAccelerationStructure> dummyBlas = nil;
     id<MTLAccelerationStructure> dummyTlas = nil;
 
@@ -893,7 +909,8 @@ struct SharedPathTracerMetalRuntime {
 
     bool ensureInitialized(std::string& outError) {
         std::scoped_lock lock(mutex);
-        if (initialized && device != nil && queue != nil && passPipeline != nil) {
+        if (initialized && device != nil && queue != nil && passPipeline != nil &&
+            restirSpatialPipeline != nil && restirShadePipeline != nil) {
             return true;
         }
 
@@ -972,7 +989,10 @@ struct SharedPathTracerMetalRuntime {
             }
 
             id<MTLFunction> passFn = [library newFunctionWithName:@"pathtracePassKernel"];
-            if (passFn == nil) {
+            id<MTLFunction> restirSpatialFn =
+                [library newFunctionWithName:@"restirSpatialReuseKernel"];
+            id<MTLFunction> restirShadeFn = [library newFunctionWithName:@"restirShadeKernel"];
+            if (passFn == nil || restirSpatialFn == nil || restirShadeFn == nil) {
                 outError = "Missing expected Metal path-tracing compute entry point";
                 return false;
             }
@@ -985,9 +1005,27 @@ struct SharedPathTracerMetalRuntime {
                 return false;
             }
 
+            id<MTLComputePipelineState> spatialPso =
+                [dev newComputePipelineStateWithFunction:restirSpatialFn error:&error];
+            if (spatialPso == nil) {
+                outError = std::string{"Failed to create Metal ReSTIR spatial pipeline: "} +
+                           nsErrorToString(error);
+                return false;
+            }
+
+            id<MTLComputePipelineState> shadePso =
+                [dev newComputePipelineStateWithFunction:restirShadeFn error:&error];
+            if (shadePso == nil) {
+                outError = std::string{"Failed to create Metal ReSTIR shade pipeline: "} +
+                           nsErrorToString(error);
+                return false;
+            }
+
             device = dev;
             queue = q;
             passPipeline = pso;
+            restirSpatialPipeline = spatialPso;
+            restirShadePipeline = shadePso;
             hwRtSupported = detectedHwRt;
             dummyBlas = builtDummyBlas;
             dummyTlas = builtDummyTlas;
@@ -1072,10 +1110,19 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
     // - Denoise phase (after releasing GPU accum/aux buffers): Framebuffer + AOVs (44 B/px) +
     //   denoiser snapshot/guide/ping-pong buffers (~85 B/px) = ~129 B/px peak (C4-010).
     const uint64_t stripPixelCap = std::min(pixelCount64, kMaxPixelsPerSingleStrip);
+    const bool restirSpatialRequested =
+        config.ptEnableRestirDi && config.enableNextEventEstimation &&
+        (std::clamp(config.ptRestirSpatialPasses, 0u, kRestirMaxSpatialPasses) > 0u) &&
+        (!snapshot->compiledLights.empty() || snapshot->emissiveTable.valid());
+    const uint64_t restirBytes =
+        restirSpatialRequested
+            ? (pixelCount64 * 2ull * static_cast<uint64_t>(kGpuRestirPixelBytes))
+            : 0ull;
     const uint64_t estimatedBytes =
         config.enableDenoise
-            ? std::max(pixelCount64 * 100ull + stripPixelCap * 44ull, pixelCount64 * 129ull)
-            : (pixelCount64 * 32ull + stripPixelCap * 16ull);
+            ? std::max(pixelCount64 * 100ull + stripPixelCap * 44ull + restirBytes,
+                       pixelCount64 * 129ull)
+            : (pixelCount64 * 32ull + stripPixelCap * 16ull + restirBytes);
     if (estimatedBytes > kMaxFramebufferBytes) {
         return core::Result<void>::err(
             "Requested resolution exceeds safe 8 GiB unified GPU/CPU memory budget");
@@ -2195,6 +2242,16 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                                                hdriCdfValid && (!fogActive || volumetricActive);
                     const bool emissiveNeeActive =
                         config.enableNextEventEstimation && emissiveTableValid;
+                    const uint32_t restirCandidates =
+                        std::clamp(config.ptRestirCandidates, kRestirMinCandidates,
+                                   kRestirMaxCandidates);
+                    const uint32_t restirSpatialPasses =
+                        std::clamp(config.ptRestirSpatialPasses, 0u, kRestirMaxSpatialPasses);
+                    const bool restirDiActive =
+                        config.ptEnableRestirDi && config.enableNextEventEstimation &&
+                        (lightCount > 0u || emissiveCount > 0u);
+                    const bool restirSpatialMode =
+                        restirDiActive && (restirSpatialPasses > 0u);
 
                     const uint32_t gridDimX =
                         (totalSpp > 1u)
@@ -2234,7 +2291,8 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     const uint64_t maxPathsPerDispatch = computeMaxPathsPerDispatch(
                         clampedMaxBounces, lightCount, config.enableNextEventEstimation,
                         hdriNeeActive, emissiveNeeActive, hasSssObjects, volumetricActive,
-                        causticsValid);
+                        causticsValid, restirDiActive, restirCandidates,
+                        restirSpatialMode ? restirSpatialPasses : 0u);
                     const uint64_t stripPixelLimit =
                         std::min<uint64_t>(kMaxPixelsPerSingleStrip, maxPathsPerDispatch);
                     const uint32_t stripRows =
@@ -2249,6 +2307,7 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
 
                     const bool enableAuxAov = config.enableDenoise;
                     const size_t allocAuxPixels = enableAuxAov ? fullPixels : 1u;
+                    const size_t allocRestirPixels = restirSpatialMode ? fullPixels : 1u;
 
                     MtlBuffer accumBuf = allocTypedBuffer(device, fullPixels, 4u * sizeof(float),
                                                           MTLResourceStorageModePrivate, "accum",
@@ -2283,9 +2342,25 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                             ? allocTypedBuffer(device, allocAuxPixels, 2u * sizeof(float),
                                                MTLResourceStorageModeShared, "auxMoments", bufErr)
                             : nil;
+                    MtlBuffer restirBufA =
+                        (auxMomentBuf != nil)
+                            ? allocTypedBuffer(
+                                  device, allocRestirPixels, kGpuRestirPixelBytes,
+                                  restirSpatialMode ? MTLResourceStorageModePrivate
+                                                    : MTLResourceStorageModeShared,
+                                  "restirBufA", bufErr)
+                            : nil;
+                    MtlBuffer restirBufB =
+                        (restirBufA != nil)
+                            ? allocTypedBuffer(
+                                  device, allocRestirPixels, kGpuRestirPixelBytes,
+                                  restirSpatialMode ? MTLResourceStorageModePrivate
+                                                    : MTLResourceStorageModeShared,
+                                  "restirBufB", bufErr)
+                            : nil;
                     if (accumBuf == nil || linearOutBuf == nil || rgba8OutBuf == nil ||
                         counterBuf == nil || auxAlbedoAccumBuf == nil || auxNormalAccumBuf == nil ||
-                        auxMomentBuf == nil) {
+                        auxMomentBuf == nil || restirBufA == nil || restirBufB == nil) {
                         markFailed(bufErr);
                         return;
                     }
@@ -2294,10 +2369,20 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         std::memset(auxNormalAccumBuf.contents, 0, 4u * sizeof(float));
                         std::memset(auxMomentBuf.contents, 0, 16u);
                     }
+                    if (!restirSpatialMode) {
+                        std::memset(restirBufA.contents, 0, kGpuRestirPixelBytes);
+                        std::memset(restirBufB.contents, 0, kGpuRestirPixelBytes);
+                    }
 
                     // 3. Populate immutable camera & path-tracing render parameters.
-                    const auto schedule = buildProgressiveSchedule(
-                        totalSpp, static_cast<uint64_t>(maxStripPixels), maxPathsPerDispatch);
+                    // When ReSTIR spatial reuse is active, execute strictly 1 SPP per pass so
+                    // per-sample reservoirs share across spatial neighbors before shading.
+                    const std::vector<uint32_t> schedule =
+                        restirSpatialMode
+                            ? std::vector<uint32_t>(totalSpp, 1u)
+                            : buildProgressiveSchedule(
+                                  totalSpp, static_cast<uint64_t>(maxStripPixels),
+                                  maxPathsPerDispatch);
 
                     GpuPtRenderParams params{};
                     params.width = config.width;
@@ -2460,6 +2545,11 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     params.volumeExtraParams[2] = causticIntensity;
                     params.volumeExtraParams[3] = causticHashMaskF;
 
+                    params.restirParams[0] = restirDiActive ? 1u : 0u;
+                    params.restirParams[1] = restirCandidates;
+                    params.restirParams[2] = restirSpatialMode ? restirSpatialPasses : 0u;
+                    params.restirParams[3] = 0u;
+
                     if (isCancelled()) {
                         markCancelled();
                         return;
@@ -2495,6 +2585,167 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     uint32_t workUnitsDone = 0u;
                     uint32_t sampleCursor = 0u;
                     const MTLSize tgSize = chooseThreadgroupSize(rt.passPipeline);
+                    const MTLSize tgSpatialSize = chooseThreadgroupSize(rt.restirSpatialPipeline);
+                    const MTLSize tgShadeSize = chooseThreadgroupSize(rt.restirShadePipeline);
+
+                    auto encodePassKernel = [&](MtlComputeCommandEncoder enc,
+                                                const GpuPtRenderParams& p, uint32_t h) {
+                        [enc setComputePipelineState:rt.passPipeline];
+                        [enc setBuffer:objBuf offset:0 atIndex:0];
+                        [enc setBuffer:lightBuf offset:0 atIndex:1];
+                        [enc setBuffer:bvhNodeBuf offset:0 atIndex:2];
+                        [enc setBuffer:bvhPrimBuf offset:0 atIndex:3];
+                        [enc setBytes:&p length:sizeof(p) atIndex:4];
+                        [enc setBuffer:accumBuf offset:0 atIndex:5];
+                        [enc setBuffer:linearOutBuf offset:0 atIndex:6];
+                        [enc setBuffer:rgba8OutBuf offset:0 atIndex:7];
+                        [enc setBuffer:counterBuf offset:0 atIndex:8];
+                        [enc setBuffer:meshDescBuf offset:0 atIndex:9];
+                        [enc setBuffer:meshVertBuf offset:0 atIndex:10];
+                        [enc setBuffer:meshIdxBuf offset:0 atIndex:11];
+                        [enc setBuffer:blasNodeBuf offset:0 atIndex:12];
+                        [enc setBuffer:blasPrimBuf offset:0 atIndex:13];
+                        [enc setBuffer:texDescBuf offset:0 atIndex:14];
+                        [enc setBuffer:texLdrBuf offset:0 atIndex:15];
+                        [enc setBuffer:texHdrBuf offset:0 atIndex:16];
+                        [enc setBuffer:hdriMarginalBuf offset:0 atIndex:17];
+                        [enc setBuffer:hdriCondBuf offset:0 atIndex:18];
+                        [enc setBuffer:hdriPdfBuf offset:0 atIndex:19];
+                        [enc setBuffer:auxAlbedoAccumBuf offset:0 atIndex:20];
+                        [enc setBuffer:auxNormalAccumBuf offset:0 atIndex:21];
+                        if (rt.hwRtSupported) {
+                            if (@available(macOS 12.0, *)) {
+                                [enc setAccelerationStructure:activeTlas atBufferIndex:22];
+                                [enc setBuffer:hwInstanceObjBuf offset:0 atIndex:23];
+                                if (!activeBlasResources.empty()) {
+                                    [enc useResources:activeBlasResources.data()
+                                                count:static_cast<NSUInteger>(
+                                                          activeBlasResources.size())
+                                                usage:MTLResourceUsageRead];
+                                }
+                            }
+                        }
+                        [enc setBuffer:auxMomentBuf offset:0 atIndex:24];
+                        [enc setBuffer:progressiveCellsBuf offset:0 atIndex:25];
+                        [enc setBuffer:emissiveEmitterBuf offset:0 atIndex:26];
+                        [enc setBuffer:emissiveCdfBuf offset:0 atIndex:27];
+                        [enc setBuffer:causticPhotonBuf offset:0 atIndex:28];
+                        [enc setBuffer:causticCellOffsetsBuf offset:0 atIndex:29];
+                        [enc setBuffer:restirBufA offset:0 atIndex:30];
+
+                        const MTLSize gridSize = MTLSizeMake(config.width, h, 1u);
+                        [enc dispatchThreads:gridSize threadsPerThreadgroup:tgSize];
+                    };
+
+                    auto encodeRestirSpatialKernel = [&](MtlComputeCommandEncoder enc,
+                                                         const GpuPtRenderParams& p,
+                                                         MtlBuffer inBuf, MtlBuffer outBuf,
+                                                         uint32_t h) {
+                        [enc setComputePipelineState:rt.restirSpatialPipeline];
+                        [enc setBuffer:objBuf offset:0 atIndex:0];
+                        [enc setBuffer:lightBuf offset:0 atIndex:1];
+                        [enc setBuffer:bvhNodeBuf offset:0 atIndex:2];
+                        [enc setBuffer:bvhPrimBuf offset:0 atIndex:3];
+                        [enc setBytes:&p length:sizeof(p) atIndex:4];
+                        [enc setBuffer:inBuf offset:0 atIndex:5];
+                        [enc setBuffer:outBuf offset:0 atIndex:6];
+                        [enc setBuffer:counterBuf offset:0 atIndex:7];
+                        [enc setBuffer:meshDescBuf offset:0 atIndex:8];
+                        [enc setBuffer:meshVertBuf offset:0 atIndex:9];
+                        [enc setBuffer:meshIdxBuf offset:0 atIndex:10];
+                        [enc setBuffer:blasNodeBuf offset:0 atIndex:11];
+                        [enc setBuffer:blasPrimBuf offset:0 atIndex:12];
+                        [enc setBuffer:texDescBuf offset:0 atIndex:13];
+                        [enc setBuffer:texLdrBuf offset:0 atIndex:14];
+                        [enc setBuffer:texHdrBuf offset:0 atIndex:15];
+                        if (rt.hwRtSupported) {
+                            if (@available(macOS 12.0, *)) {
+                                [enc setAccelerationStructure:activeTlas atBufferIndex:16];
+                                [enc setBuffer:hwInstanceObjBuf offset:0 atIndex:17];
+                                if (!activeBlasResources.empty()) {
+                                    [enc useResources:activeBlasResources.data()
+                                                count:static_cast<NSUInteger>(
+                                                          activeBlasResources.size())
+                                                usage:MTLResourceUsageRead];
+                                }
+                            }
+                        }
+
+                        const MTLSize gridSize = MTLSizeMake(config.width, h, 1u);
+                        [enc dispatchThreads:gridSize threadsPerThreadgroup:tgSpatialSize];
+                    };
+
+                    auto encodeRestirShadeKernel = [&](MtlComputeCommandEncoder enc,
+                                                       const GpuPtRenderParams& p,
+                                                       MtlBuffer finalBuf, uint32_t h) {
+                        [enc setComputePipelineState:rt.restirShadePipeline];
+                        [enc setBytes:&p length:sizeof(p) atIndex:0];
+                        [enc setBuffer:finalBuf offset:0 atIndex:1];
+                        [enc setBuffer:accumBuf offset:0 atIndex:2];
+                        [enc setBuffer:linearOutBuf offset:0 atIndex:3];
+                        [enc setBuffer:rgba8OutBuf offset:0 atIndex:4];
+                        [enc setBuffer:auxNormalAccumBuf offset:0 atIndex:5];
+                        [enc setBuffer:auxMomentBuf offset:0 atIndex:6];
+
+                        const MTLSize gridSize = MTLSizeMake(config.width, h, 1u);
+                        [enc dispatchThreads:gridSize threadsPerThreadgroup:tgShadeSize];
+                    };
+
+                    auto runSingleStageCmd = [&](auto&& encodeFn, std::string& outErr) -> bool {
+                        bool ok = true;
+                        @autoreleasepool {
+                            MtlCommandBuffer cmd = [queue commandBuffer];
+                            if (cmd == nil) {
+                                ok = false;
+                                outErr = "Metal failed to create path-tracer command buffer";
+                            } else {
+                                MtlComputeCommandEncoder enc = [cmd computeCommandEncoder];
+                                if (enc == nil) {
+                                    ok = false;
+                                    outErr =
+                                        "Metal failed to create path-tracer compute command "
+                                        "encoder";
+                                } else {
+                                    encodeFn(enc);
+                                    [enc endEncoding];
+                                    [cmd commit];
+                                    [cmd waitUntilCompleted];
+                                    if (cmd.status != MTLCommandBufferStatusCompleted) {
+                                        ok = false;
+                                        outErr =
+                                            "Metal GPU path-tracer command buffer did not "
+                                            "complete (status=" +
+                                            std::to_string(
+                                                static_cast<unsigned long>(cmd.status)) +
+                                            ")";
+                                        if (cmd.error != nil) {
+                                            outErr += ": ";
+                                            outErr += nsErrorToString(cmd.error);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        return ok;
+                    };
+
+                    auto* counters = static_cast<GpuPtCounters*>(counterBuf.contents);
+                    auto resetCounters = [&]() {
+                        counters->passRaysLo = 0u;
+                        counters->passRaysHi = 0u;
+                        counters->passSamplesLo = 0u;
+                        counters->passSamplesHi = 0u;
+                    };
+                    auto harvestCounters = [&]() {
+                        const uint64_t stripRays64 =
+                            static_cast<uint64_t>(counters->passRaysLo) |
+                            (static_cast<uint64_t>(counters->passRaysHi) << 32u);
+                        const uint64_t stripSamples64 =
+                            static_cast<uint64_t>(counters->passSamplesLo) |
+                            (static_cast<uint64_t>(counters->passSamplesHi) << 32u);
+                        totalRays += stripRays64;
+                        totalSamples += stripSamples64;
+                    };
 
                     for (size_t passIdx = 0; passIdx < schedule.size(); ++passIdx) {
                         if (isCancelled()) {
@@ -2504,136 +2755,107 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         const uint32_t batchSpp = schedule[passIdx];
                         params.sampleOffset = sampleCursor;
                         params.samplesPerPass = batchSpp;
+                        params.restirParams[3] = 0u;
 
-                        for (uint32_t stripIdx = 0u; stripIdx < stripsPerPass; ++stripIdx) {
-                            if (isCancelled()) {
-                                break;
-                            }
+                        if (restirSpatialMode && stripsPerPass == 1u) {
+                            // Fast single-strip ReSTIR spatial path: encode primary+RIS ->
+                            // spatial reuse ping-pong -> shade+resolve into one command buffer.
+                            params.stripY = 0u;
+                            params.stripHeight = config.height;
+                            resetCounters();
 
-                            const uint32_t y0 = stripIdx * stripRows;
-                            const uint32_t h = std::min(stripRows, config.height - y0);
-                            params.stripY = y0;
-                            params.stripHeight = h;
-
-                            auto* counters = static_cast<GpuPtCounters*>(counterBuf.contents);
-                            counters->passRaysLo = 0u;
-                            counters->passRaysHi = 0u;
-                            counters->passSamplesLo = 0u;
-                            counters->passSamplesHi = 0u;
-
-                            bool stripFailed = false;
-                            std::string stripError;
+                            bool cmdFailed = false;
+                            std::string cmdError;
                             @autoreleasepool {
                                 MtlCommandBuffer cmd = [queue commandBuffer];
                                 if (cmd == nil) {
-                                    stripFailed = true;
-                                    stripError =
-                                        "Metal failed to create path-tracer command buffer";
+                                    cmdFailed = true;
+                                    cmdError =
+                                        "Metal failed to create ReSTIR path-tracer command buffer";
                                 } else {
-                                    MtlComputeCommandEncoder enc = [cmd computeCommandEncoder];
-                                    if (enc == nil) {
-                                        stripFailed = true;
-                                        stripError =
-                                            "Metal failed to create path-tracer compute command "
-                                            "encoder";
+                                    MtlComputeCommandEncoder enc1 = [cmd computeCommandEncoder];
+                                    if (enc1 == nil) {
+                                        cmdFailed = true;
+                                        cmdError =
+                                            "Metal failed to create ReSTIR pass compute encoder";
                                     } else {
-                                        [enc setComputePipelineState:rt.passPipeline];
-                                        [enc setBuffer:objBuf offset:0 atIndex:0];
-                                        [enc setBuffer:lightBuf offset:0 atIndex:1];
-                                        [enc setBuffer:bvhNodeBuf offset:0 atIndex:2];
-                                        [enc setBuffer:bvhPrimBuf offset:0 atIndex:3];
-                                        [enc setBytes:&params length:sizeof(params) atIndex:4];
-                                        [enc setBuffer:accumBuf offset:0 atIndex:5];
-                                        [enc setBuffer:linearOutBuf offset:0 atIndex:6];
-                                        [enc setBuffer:rgba8OutBuf offset:0 atIndex:7];
-                                        [enc setBuffer:counterBuf offset:0 atIndex:8];
-                                        [enc setBuffer:meshDescBuf offset:0 atIndex:9];
-                                        [enc setBuffer:meshVertBuf offset:0 atIndex:10];
-                                        [enc setBuffer:meshIdxBuf offset:0 atIndex:11];
-                                        [enc setBuffer:blasNodeBuf offset:0 atIndex:12];
-                                        [enc setBuffer:blasPrimBuf offset:0 atIndex:13];
-                                        [enc setBuffer:texDescBuf offset:0 atIndex:14];
-                                        [enc setBuffer:texLdrBuf offset:0 atIndex:15];
-                                        [enc setBuffer:texHdrBuf offset:0 atIndex:16];
-                                        [enc setBuffer:hdriMarginalBuf offset:0 atIndex:17];
-                                        [enc setBuffer:hdriCondBuf offset:0 atIndex:18];
-                                        [enc setBuffer:hdriPdfBuf offset:0 atIndex:19];
-                                        [enc setBuffer:auxAlbedoAccumBuf offset:0 atIndex:20];
-                                        [enc setBuffer:auxNormalAccumBuf offset:0 atIndex:21];
-                                        if (rt.hwRtSupported) {
-                                            if (@available(macOS 12.0, *)) {
-                                                [enc setAccelerationStructure:activeTlas
-                                                                atBufferIndex:22];
-                                                [enc setBuffer:hwInstanceObjBuf
-                                                        offset:0
-                                                       atIndex:23];
-                                                if (!activeBlasResources.empty()) {
-                                                    [enc useResources:activeBlasResources.data()
-                                                                count:static_cast<NSUInteger>(
-                                                                          activeBlasResources
-                                                                              .size())
-                                                                usage:MTLResourceUsageRead];
-                                                }
-                                            }
-                                        }
-                                        [enc setBuffer:auxMomentBuf offset:0 atIndex:24];
-                                        [enc setBuffer:progressiveCellsBuf offset:0 atIndex:25];
-                                        [enc setBuffer:emissiveEmitterBuf offset:0 atIndex:26];
-                                        [enc setBuffer:emissiveCdfBuf offset:0 atIndex:27];
-                                        [enc setBuffer:causticPhotonBuf offset:0 atIndex:28];
-                                        [enc setBuffer:causticCellOffsetsBuf offset:0 atIndex:29];
+                                        encodePassKernel(enc1, params, config.height);
+                                        [enc1 endEncoding];
+                                    }
 
-                                        const MTLSize gridSize = MTLSizeMake(config.width, h, 1u);
-                                        [enc dispatchThreads:gridSize threadsPerThreadgroup:tgSize];
-                                        [enc endEncoding];
+                                    MtlBuffer curIn = restirBufA;
+                                    MtlBuffer curOut = restirBufB;
+                                    for (uint32_t iter = 0u;
+                                         !cmdFailed && iter < restirSpatialPasses; ++iter) {
+                                        params.restirParams[3] = iter;
+                                        MtlComputeCommandEncoder encSp =
+                                            [cmd computeCommandEncoder];
+                                        if (encSp == nil) {
+                                            cmdFailed = true;
+                                            cmdError =
+                                                "Metal failed to create ReSTIR spatial compute "
+                                                "encoder";
+                                            break;
+                                        }
+                                        encodeRestirSpatialKernel(encSp, params, curIn, curOut,
+                                                                  config.height);
+                                        [encSp endEncoding];
+                                        std::swap(curIn, curOut);
+                                    }
+
+                                    if (!cmdFailed) {
+                                        params.restirParams[3] = 0u;
+                                        MtlComputeCommandEncoder encSh =
+                                            [cmd computeCommandEncoder];
+                                        if (encSh == nil) {
+                                            cmdFailed = true;
+                                            cmdError =
+                                                "Metal failed to create ReSTIR shade compute "
+                                                "encoder";
+                                        } else {
+                                            encodeRestirShadeKernel(encSh, params, curIn,
+                                                                    config.height);
+                                            [encSh endEncoding];
+                                        }
+                                    }
+
+                                    if (!cmdFailed) {
                                         [cmd commit];
                                         [cmd waitUntilCompleted];
-
                                         if (cmd.status != MTLCommandBufferStatusCompleted) {
-                                            stripFailed = true;
-                                            stripError =
-                                                "Metal GPU path-tracer command buffer did not "
-                                                "complete (status=" +
+                                            cmdFailed = true;
+                                            cmdError =
+                                                "Metal GPU ReSTIR command buffer did not complete "
+                                                "(status=" +
                                                 std::to_string(
                                                     static_cast<unsigned long>(cmd.status)) +
                                                 ")";
                                             if (cmd.error != nil) {
-                                                stripError += ": ";
-                                                stripError += nsErrorToString(cmd.error);
+                                                cmdError += ": ";
+                                                cmdError += nsErrorToString(cmd.error);
                                             }
                                         }
                                     }
                                 }
                             }
 
-                            if (stripFailed) {
-                                markFailed(stripError);
+                            if (cmdFailed) {
+                                markFailed(cmdError);
                                 return;
                             }
 
-                            const size_t stripPixelCount =
-                                static_cast<size_t>(config.width) * static_cast<size_t>(h);
                             framebuffer->writePreResolvedStrip(
-                                y0, h,
+                                0u, config.height,
                                 std::span<const glm::vec3>(
                                     static_cast<const glm::vec3*>(linearOutBuf.contents),
-                                    stripPixelCount),
+                                    fullPixels),
                                 std::span<const uint8_t>(
                                     static_cast<const uint8_t*>(rgba8OutBuf.contents),
-                                    stripPixelCount * 4u),
+                                    fullPixels * 4u),
                                 config.width);
 
-                            const uint64_t stripRays64 =
-                                static_cast<uint64_t>(counters->passRaysLo) |
-                                (static_cast<uint64_t>(counters->passRaysHi) << 32u);
-                            const uint64_t stripSamples64 =
-                                static_cast<uint64_t>(counters->passSamplesLo) |
-                                (static_cast<uint64_t>(counters->passSamplesHi) << 32u);
-                            totalRays += stripRays64;
-                            totalSamples += stripSamples64;
-                            pixelsDone = std::min<uint64_t>(
-                                static_cast<uint64_t>(fullPixels),
-                                pixelsDone + static_cast<uint64_t>(stripPixelCount));
+                            harvestCounters();
+                            pixelsDone = static_cast<uint64_t>(fullPixels);
                             workUnitsDone = static_cast<uint32_t>(std::min<uint64_t>(
                                 static_cast<uint64_t>(tilesTotal),
                                 static_cast<uint64_t>(workUnitsDone) +
@@ -2651,6 +2873,172 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                             m_progress.pixelsCompleted = pixelsDone;
                             m_progress.elapsedMs =
                                 std::chrono::duration<double, std::milli>(now - startClock).count();
+                        } else if (restirSpatialMode) {
+                            // Multi-strip ReSTIR spatial path: finish all strips of each stage
+                            // before the next so 12 px spatial reuse is 100% seam-free across
+                            // strip boundaries while respecting the macOS GPU watchdog.
+                            std::string stripError;
+
+                            // Stage 1: Primary + indirect GI + initial RIS into full-frame bufA.
+                            for (uint32_t stripIdx = 0u; stripIdx < stripsPerPass; ++stripIdx) {
+                                if (isCancelled()) {
+                                    break;
+                                }
+                                const uint32_t y0 = stripIdx * stripRows;
+                                const uint32_t h = std::min(stripRows, config.height - y0);
+                                params.stripY = y0;
+                                params.stripHeight = h;
+                                params.restirParams[3] = 0u;
+                                resetCounters();
+                                if (!runSingleStageCmd(
+                                        [&](MtlComputeCommandEncoder enc) {
+                                            encodePassKernel(enc, params, h);
+                                        },
+                                        stripError)) {
+                                    markFailed(stripError);
+                                    return;
+                                }
+                                harvestCounters();
+                            }
+
+                            // Stage 2: Spatial reuse ping-pong (`restirBufA <-> restirBufB`).
+                            MtlBuffer curIn = restirBufA;
+                            MtlBuffer curOut = restirBufB;
+                            for (uint32_t iter = 0u;
+                                 !isCancelled() && iter < restirSpatialPasses; ++iter) {
+                                params.restirParams[3] = iter;
+                                for (uint32_t stripIdx = 0u; stripIdx < stripsPerPass; ++stripIdx) {
+                                    if (isCancelled()) {
+                                        break;
+                                    }
+                                    const uint32_t y0 = stripIdx * stripRows;
+                                    const uint32_t h = std::min(stripRows, config.height - y0);
+                                    params.stripY = y0;
+                                    params.stripHeight = h;
+                                    resetCounters();
+                                    if (!runSingleStageCmd(
+                                            [&](MtlComputeCommandEncoder enc) {
+                                                encodeRestirSpatialKernel(enc, params, curIn,
+                                                                          curOut, h);
+                                            },
+                                            stripError)) {
+                                        markFailed(stripError);
+                                        return;
+                                    }
+                                    harvestCounters();
+                                }
+                                std::swap(curIn, curOut);
+                            }
+
+                            // Stage 3: Final shade + accumulate + Welford + strip resolve.
+                            params.restirParams[3] = 0u;
+                            for (uint32_t stripIdx = 0u;
+                                 !isCancelled() && stripIdx < stripsPerPass; ++stripIdx) {
+                                const uint32_t y0 = stripIdx * stripRows;
+                                const uint32_t h = std::min(stripRows, config.height - y0);
+                                params.stripY = y0;
+                                params.stripHeight = h;
+                                if (!runSingleStageCmd(
+                                        [&](MtlComputeCommandEncoder enc) {
+                                            encodeRestirShadeKernel(enc, params, curIn, h);
+                                        },
+                                        stripError)) {
+                                    markFailed(stripError);
+                                    return;
+                                }
+
+                                const size_t stripPixelCount =
+                                    static_cast<size_t>(config.width) * static_cast<size_t>(h);
+                                framebuffer->writePreResolvedStrip(
+                                    y0, h,
+                                    std::span<const glm::vec3>(
+                                        static_cast<const glm::vec3*>(linearOutBuf.contents),
+                                        stripPixelCount),
+                                    std::span<const uint8_t>(
+                                        static_cast<const uint8_t*>(rgba8OutBuf.contents),
+                                        stripPixelCount * 4u),
+                                    config.width);
+
+                                pixelsDone = std::min<uint64_t>(
+                                    static_cast<uint64_t>(fullPixels),
+                                    pixelsDone + static_cast<uint64_t>(stripPixelCount));
+                                workUnitsDone = static_cast<uint32_t>(std::min<uint64_t>(
+                                    static_cast<uint64_t>(tilesTotal),
+                                    static_cast<uint64_t>(workUnitsDone) +
+                                        static_cast<uint64_t>(batchSpp)));
+
+                                m_raysCast.store(totalRays, std::memory_order_release);
+                                m_samplesEvaluated.store(totalSamples, std::memory_order_release);
+                                m_pixelsCompleted.store(pixelsDone, std::memory_order_release);
+
+                                const auto now = std::chrono::steady_clock::now();
+                                std::scoped_lock lock(m_stateMutex);
+                                m_progress.tilesCompleted = workUnitsDone;
+                                m_progress.raysCast = totalRays;
+                                m_progress.samplesEvaluated = totalSamples;
+                                m_progress.pixelsCompleted = pixelsDone;
+                                m_progress.elapsedMs =
+                                    std::chrono::duration<double, std::milli>(now - startClock)
+                                        .count();
+                            }
+                        } else {
+                            // Standard path tracer (or Case A Inline RIS with 0 spatial passes).
+                            for (uint32_t stripIdx = 0u; stripIdx < stripsPerPass; ++stripIdx) {
+                                if (isCancelled()) {
+                                    break;
+                                }
+
+                                const uint32_t y0 = stripIdx * stripRows;
+                                const uint32_t h = std::min(stripRows, config.height - y0);
+                                params.stripY = y0;
+                                params.stripHeight = h;
+
+                                resetCounters();
+                                std::string stripError;
+                                if (!runSingleStageCmd(
+                                        [&](MtlComputeCommandEncoder enc) {
+                                            encodePassKernel(enc, params, h);
+                                        },
+                                        stripError)) {
+                                    markFailed(stripError);
+                                    return;
+                                }
+
+                                const size_t stripPixelCount =
+                                    static_cast<size_t>(config.width) * static_cast<size_t>(h);
+                                framebuffer->writePreResolvedStrip(
+                                    y0, h,
+                                    std::span<const glm::vec3>(
+                                        static_cast<const glm::vec3*>(linearOutBuf.contents),
+                                        stripPixelCount),
+                                    std::span<const uint8_t>(
+                                        static_cast<const uint8_t*>(rgba8OutBuf.contents),
+                                        stripPixelCount * 4u),
+                                    config.width);
+
+                                harvestCounters();
+                                pixelsDone = std::min<uint64_t>(
+                                    static_cast<uint64_t>(fullPixels),
+                                    pixelsDone + static_cast<uint64_t>(stripPixelCount));
+                                workUnitsDone = static_cast<uint32_t>(std::min<uint64_t>(
+                                    static_cast<uint64_t>(tilesTotal),
+                                    static_cast<uint64_t>(workUnitsDone) +
+                                        static_cast<uint64_t>(batchSpp)));
+
+                                m_raysCast.store(totalRays, std::memory_order_release);
+                                m_samplesEvaluated.store(totalSamples, std::memory_order_release);
+                                m_pixelsCompleted.store(pixelsDone, std::memory_order_release);
+
+                                const auto now = std::chrono::steady_clock::now();
+                                std::scoped_lock lock(m_stateMutex);
+                                m_progress.tilesCompleted = workUnitsDone;
+                                m_progress.raysCast = totalRays;
+                                m_progress.samplesEvaluated = totalSamples;
+                                m_progress.pixelsCompleted = pixelsDone;
+                                m_progress.elapsedMs =
+                                    std::chrono::duration<double, std::milli>(now - startClock)
+                                        .count();
+                            }
                         }
 
                         if (isCancelled()) {
@@ -2668,6 +3056,8 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     linearOutBuf = nil;
                     rgba8OutBuf = nil;
                     counterBuf = nil;
+                    restirBufA = nil;
+                    restirBufB = nil;
                     objBuf = nil;
                     lightBuf = nil;
                     bvhNodeBuf = nil;

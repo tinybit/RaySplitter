@@ -1307,3 +1307,117 @@ TEST_CASE("LuaEngine exposes, validates, and persists PathTracer caustic photon 
     INFO((res.isErr() ? res.error() : std::string{}));
     REQUIRE(res.isOk());
 }
+
+TEST_CASE("LuaEngine exposes, validates, and persists PathTracer ReSTIR DI settings",
+          "[lua][script][restir]") {
+    TempDirGuard tmp("lua_restir_di_pt");
+    const std::string projPath = rs::io::pathToUtf8Safe(tmp.dir / "restir_di.raysplitter");
+
+    rs::scene::Scene scene = rs::scene::Scene::createDefaultScene();
+    rs::script::LuaEngine engine(scene);
+
+    const std::string script = "local projPath = [[" + projPath + "]]\n" +
+                               R"lua(
+        -- 1. Verify safe defaults before any mutation
+        local def = rs.scene.renderSettings().pathTracer
+        assert(def.enableRestirDi == false)
+        assert(def.restirCandidates == 16)
+        assert(def.restirSpatialPasses == 1)
+
+        -- 2. Set all 3 ReSTIR DI fields and verify getter + .raysplitter persistence
+        rs.scene.setRenderSettings({
+            pathTracer = {
+                enableRestirDi = true,
+                restirCandidates = 32,
+                restirSpatialPasses = 2,
+            },
+        })
+
+        local pt0 = rs.scene.renderSettings().pathTracer
+        assert(pt0.enableRestirDi == true)
+        assert(pt0.restirCandidates == 32)
+        assert(pt0.restirSpatialPasses == 2)
+
+        rs.scene.save(projPath)
+        rs.scene.reset()
+        rs.scene.load(projPath)
+
+        local pt1 = rs.scene.renderSettings().pathTracer
+        assert(pt1.enableRestirDi == true)
+        assert(pt1.restirCandidates == 32)
+        assert(pt1.restirSpatialPasses == 2)
+
+        -- 3. Valid boundary values succeed cleanly
+        rs.scene.setRenderSettings({
+            pathTracer = {
+                restirCandidates = 4,
+                restirSpatialPasses = 0,
+            },
+        })
+        local ptMin = rs.scene.renderSettings().pathTracer
+        assert(ptMin.restirCandidates == 4)
+        assert(ptMin.restirSpatialPasses == 0)
+
+        rs.scene.setRenderSettings({
+            pathTracer = {
+                restirCandidates = 64,
+                restirSpatialPasses = 3,
+            },
+        })
+        local ptMax = rs.scene.renderSettings().pathTracer
+        assert(ptMax.restirCandidates == 64)
+        assert(ptMax.restirSpatialPasses == 3)
+
+        -- 4. Out-of-range, non-integer, and wrong-type values must fail cleanly
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { enableRestirDi = "yes" } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { enableRestirDi = 1 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { restirCandidates = 3 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { restirCandidates = 65 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { restirCandidates = 16.5 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { restirCandidates = "16" } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { restirSpatialPasses = -1 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { restirSpatialPasses = 4 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { restirSpatialPasses = 1.5 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { restirSpatialPasses = "1" } }))
+
+        -- 5. rs.render.render supports ReSTIR DI overrides and rejects invalid inputs
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, restirDi = "yes" }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, restirDi = 1 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, restirCandidates = 3 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, restirCandidates = 65 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, restirCandidates = 8.5 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, restirSpatialPasses = -1 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, restirSpatialPasses = 4 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, restirSpatialPasses = 1.5 }))
+
+        local restirImg = rs.render.render({
+            engine = "pathtracer_cpu",
+            width = 16,
+            height = 16,
+            spp = 1,
+            bounces = 2,
+            restirDi = true,
+            restirCandidates = 8,
+            restirSpatialPasses = 1,
+        })
+        assert(restirImg:width() == 16 and restirImg:height() == 16)
+        assert(restirImg:stats().nanInfPixels == 0)
+
+        local risOnlyImg = rs.render.render({
+            engine = "pathtracer_cpu",
+            width = 16,
+            height = 16,
+            spp = 1,
+            bounces = 2,
+            restirDi = true,
+            restirCandidates = 4,
+            restirSpatialPasses = 0,
+        })
+        assert(risOnlyImg:width() == 16 and risOnlyImg:height() == 16)
+        assert(risOnlyImg:stats().nanInfPixels == 0)
+    )lua";
+
+    const auto res = engine.runString(script);
+    INFO((res.isErr() ? res.error() : std::string{}));
+    REQUIRE(res.isOk());
+}
