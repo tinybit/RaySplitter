@@ -259,6 +259,30 @@ struct HdriImportanceTable {
     }
 };
 
+/// Precompiled emissive geometry emitter entry (one entry per emissive analytic primitive, or one
+/// entry per triangle of an emissive triangle mesh) for power-weighted NEE + Veach MIS.
+/// Strictly 16 bytes so it uploads directly to Metal compute shaders without repacking.
+struct EmissiveEmitter {
+    uint32_t objectIndex = 0u;   // Index into SceneSnapshot::objects
+    uint32_t triangleIndex = 0u; // Triangle index within mesh (0 for analytic primitives)
+    float pmf = 0.0f;            // Exact quantized float32 selection probability from CDF
+    float invAreaOrScale = 0.0f; // 1/worldArea (Mesh/Plane/Box) or 1/(A_local * |det(L)|)
+};
+
+/// Power-weighted (`flux = area * emissiveLuminance`) 1D CDF over all visible emissive scene
+/// geometry (analytic primitives and mesh triangles) with O(1) `(objectIndex, triIndex)` lookup
+/// for exact BSDF-hit Veach MIS PDF evaluation.
+struct EmissiveTable {
+    std::vector<EmissiveEmitter> emitters;
+    std::vector<float> cdf;             // size == emitters.size() + 1, monotonic in [0, 1]
+    std::vector<int32_t> objectOffsets; // 1:1 parallel to SceneSnapshot::objects (-1 = none)
+    float totalWeight = 0.0f;
+
+    [[nodiscard]] bool valid() const noexcept {
+        return !emitters.empty() && totalWeight > 0.0f && cdf.size() == emitters.size() + 1u;
+    }
+};
+
 /// Immutable, self-contained render scene frozen when clicking Render.
 /// Safe to read concurrently across worker threads while the user continues browsing the editor.
 struct SceneSnapshot {
@@ -269,6 +293,7 @@ struct SceneSnapshot {
     std::vector<std::shared_ptr<const scene::Texture>> textures;
     int32_t environmentTexIndex = -1; // Index into `textures` (-1 = procedural sky/bg)
     HdriImportanceTable hdriImportance{};
+    EmissiveTable emissiveTable{};
     std::vector<core::Aabb> worldAabbs;         // Contiguous copy of objects[i].worldAabb
     std::vector<core::simd::Aabb4Block> aabb4s; // 4-wide SoA AABB blocks for SIMD small-scene scan
     std::vector<scene::Light> lights;

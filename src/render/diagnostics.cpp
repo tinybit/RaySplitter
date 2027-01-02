@@ -1208,6 +1208,225 @@ namespace {
                         (albedo * (diffuseWeight / core::kPi)) * light.radiance * (nDotL * atten);
                 }
             }
+
+            // Include a direct diagnostic NEE sample toward emissive scene geometry when present.
+            if (snap.emissiveTable.valid()) {
+                const auto& emTable = snap.emissiveTable;
+                const uint32_t emCount = static_cast<uint32_t>(emTable.emitters.size());
+                const float uPick = std::clamp(rng.nextFloat(), 0.0f, 0.99999994f);
+                uint32_t lo = 0u;
+                uint32_t hi = emCount;
+                while (lo + 1u < hi) {
+                    const uint32_t mid = lo + ((hi - lo) >> 1u);
+                    if (emTable.cdf[mid] <= uPick) {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                const EmissiveEmitter& emitter = emTable.emitters[std::min(lo, emCount - 1u)];
+                if (emitter.pmf > 0.0f && emitter.invAreaOrScale > 0.0f &&
+                    emitter.objectIndex < snap.objects.size()) {
+                    const CompiledObject& emObj = snap.objects[emitter.objectIndex];
+                    const scene::Material& emMat = emObj.material;
+                    glm::vec3 samplePos{0.0f};
+                    glm::vec3 outwardN{0.0f, 1.0f, 0.0f};
+                    glm::vec2 sampleUv{0.0f};
+                    bool hasUv = false;
+                    bool validSample = false;
+                    const glm::vec2 uSurf = rng.next2D();
+                    if (emObj.primitive == scene::PrimitiveType::Mesh && emObj.meshIndex >= 0 &&
+                        static_cast<size_t>(emObj.meshIndex) < snap.meshes.size()) {
+                        const auto& meshPtr = snap.meshes[static_cast<size_t>(emObj.meshIndex)];
+                        if (meshPtr && emitter.triangleIndex < meshPtr->triangleCount()) {
+                            const size_t base = static_cast<size_t>(emitter.triangleIndex) * 3u;
+                            const uint32_t i0 = meshPtr->indices[base + 0u];
+                            const uint32_t i1 = meshPtr->indices[base + 1u];
+                            const uint32_t i2 = meshPtr->indices[base + 2u];
+                            if (i0 < meshPtr->positions.size() && i1 < meshPtr->positions.size() &&
+                                i2 < meshPtr->positions.size()) {
+                                const float su0 = std::sqrt(std::max(0.0f, uSurf.x));
+                                const float b0 = 1.0f - su0;
+                                const float b1 = uSurf.y * su0;
+                                const float b2 = 1.0f - b0 - b1;
+                                const glm::vec3& p0 = meshPtr->positions[i0];
+                                const glm::vec3& p1 = meshPtr->positions[i1];
+                                const glm::vec3& p2 = meshPtr->positions[i2];
+                                samplePos = glm::vec3{emObj.modelMatrix *
+                                                      glm::vec4{p0 * b0 + p1 * b1 + p2 * b2, 1.0f}};
+                                outwardN = safeNormalize(
+                                    emObj.normalMatrix * safeNormalize(glm::cross(p1 - p0, p2 - p0),
+                                                                       glm::vec3{0.0f, 1.0f, 0.0f}),
+                                    glm::vec3{0.0f, 1.0f, 0.0f});
+                                if (meshPtr->hasTexCoords && i0 < meshPtr->texCoords.size() &&
+                                    i1 < meshPtr->texCoords.size() &&
+                                    i2 < meshPtr->texCoords.size()) {
+                                    sampleUv = meshPtr->texCoords[i0] * b0 +
+                                               meshPtr->texCoords[i1] * b1 +
+                                               meshPtr->texCoords[i2] * b2;
+                                    hasUv = true;
+                                }
+                                validSample = true;
+                            }
+                        }
+                    } else if (emObj.primitive != scene::PrimitiveType::Mesh) {
+                        const float uPart = rng.nextFloat();
+                        glm::vec3 pLocal{0.0f};
+                        glm::vec3 nLocal{0.0f, 1.0f, 0.0f};
+                        switch (emObj.primitive) {
+                        case scene::PrimitiveType::Plane: {
+                            pLocal = glm::vec3{uSurf.x - 0.5f, 0.0f, uSurf.y - 0.5f};
+                            nLocal = glm::vec3{0.0f, 1.0f, 0.0f};
+                            break;
+                        }
+                        case scene::PrimitiveType::Box: {
+                            const glm::vec3 c0{emObj.modelMatrix[0]};
+                            const glm::vec3 c1{emObj.modelMatrix[1]};
+                            const glm::vec3 c2{emObj.modelMatrix[2]};
+                            const float aX = glm::length(glm::cross(c1, c2));
+                            const float aY = glm::length(glm::cross(c2, c0));
+                            const float aZ = glm::length(glm::cross(c0, c1));
+                            const float halfSum = aX + aY + aZ;
+                            if (halfSum > 1e-12f && std::isfinite(halfSum)) {
+                                const float pick = uPart * halfSum;
+                                if (pick < aX) {
+                                    const float sign = (pick < 0.5f * aX) ? -1.0f : 1.0f;
+                                    pLocal = glm::vec3{0.5f * sign, uSurf.x - 0.5f, uSurf.y - 0.5f};
+                                    nLocal = glm::vec3{sign, 0.0f, 0.0f};
+                                } else if (pick < aX + aY) {
+                                    const float sign = ((pick - aX) < 0.5f * aY) ? -1.0f : 1.0f;
+                                    pLocal = glm::vec3{uSurf.x - 0.5f, 0.5f * sign, uSurf.y - 0.5f};
+                                    nLocal = glm::vec3{0.0f, sign, 0.0f};
+                                } else {
+                                    const float sign =
+                                        ((pick - aX - aY) < 0.5f * aZ) ? -1.0f : 1.0f;
+                                    pLocal = glm::vec3{uSurf.x - 0.5f, uSurf.y - 0.5f, 0.5f * sign};
+                                    nLocal = glm::vec3{0.0f, 0.0f, sign};
+                                }
+                                validSample = true;
+                            }
+                            break;
+                        }
+                        case scene::PrimitiveType::Sphere: {
+                            const float z = 1.0f - 2.0f * uSurf.x;
+                            const float r = std::sqrt(std::max(0.0f, 1.0f - z * z));
+                            const float phi = core::kTwoPi * uSurf.y;
+                            nLocal = glm::vec3{r * std::cos(phi), z, r * std::sin(phi)};
+                            pLocal = 0.5f * nLocal;
+                            validSample = true;
+                            break;
+                        }
+                        case scene::PrimitiveType::Cylinder: {
+                            if (uPart < (2.0f / 3.0f)) {
+                                const float phi = core::kTwoPi * uSurf.x;
+                                const float cp = std::cos(phi);
+                                const float sp = std::sin(phi);
+                                pLocal = glm::vec3{0.5f * cp, uSurf.y - 0.5f, 0.5f * sp};
+                                nLocal = glm::vec3{cp, 0.0f, sp};
+                            } else {
+                                const float sign = (uPart < (5.0f / 6.0f)) ? 1.0f : -1.0f;
+                                const float r = 0.5f * std::sqrt(std::max(0.0f, uSurf.x));
+                                const float phi = core::kTwoPi * uSurf.y;
+                                pLocal =
+                                    glm::vec3{r * std::cos(phi), 0.5f * sign, r * std::sin(phi)};
+                                nLocal = glm::vec3{0.0f, sign, 0.0f};
+                            }
+                            validSample = true;
+                            break;
+                        }
+                        case scene::PrimitiveType::Cone: {
+                            constexpr float kConeSideFrac = 0.6909830056f;
+                            constexpr float kConeNormalY = 0.4472135955f;
+                            constexpr float kConeRadialScale = 0.8944271910f;
+                            if (uPart < kConeSideFrac) {
+                                const float s = std::sqrt(std::max(0.0f, uSurf.x));
+                                const float phi = core::kTwoPi * uSurf.y;
+                                const float cp = std::cos(phi);
+                                const float sp = std::sin(phi);
+                                const float r = 0.5f * s;
+                                pLocal = glm::vec3{r * cp, 0.5f - s, r * sp};
+                                nLocal = glm::vec3{kConeRadialScale * cp, kConeNormalY,
+                                                   kConeRadialScale * sp};
+                            } else {
+                                const float r = 0.5f * std::sqrt(std::max(0.0f, uSurf.x));
+                                const float phi = core::kTwoPi * uSurf.y;
+                                pLocal = glm::vec3{r * std::cos(phi), -0.5f, r * std::sin(phi)};
+                                nLocal = glm::vec3{0.0f, -1.0f, 0.0f};
+                            }
+                            validSample = true;
+                            break;
+                        }
+                        case scene::PrimitiveType::Mesh:
+                            break;
+                        }
+                        if (emObj.primitive == scene::PrimitiveType::Plane) {
+                            validSample = true;
+                        }
+                        if (validSample) {
+                            samplePos = glm::vec3{emObj.modelMatrix * glm::vec4{pLocal, 1.0f}};
+                            outwardN = safeNormalize(emObj.normalMatrix * nLocal,
+                                                     glm::vec3{0.0f, 1.0f, 0.0f});
+                        }
+                    }
+
+                    if (validSample) {
+                        const glm::vec3 delta = samplePos - hit.position;
+                        const float distSq = glm::dot(delta, delta);
+                        if (distSq > 1e-8f && std::isfinite(distSq)) {
+                            const float dist = std::sqrt(distSq);
+                            const glm::vec3 toLight = delta / dist;
+                            const float nDotL = glm::dot(hit.shadingN, toLight);
+                            const float gDotL = glm::dot(hit.geomN, toLight);
+                            const float cosL = std::abs(glm::dot(outwardN, -toLight));
+                            if (nDotL > 0.0f && gDotL > 0.0f && cosL > 1e-4f) {
+                                glm::vec3 emRad = glm::max(emMat.emission, glm::vec3{0.0f}) *
+                                                  std::max(0.0f, emMat.emissiveStrength);
+                                if (hasUv && emObj.emissiveTexIndex >= 0 &&
+                                    static_cast<size_t>(emObj.emissiveTexIndex) <
+                                        snap.textures.size() &&
+                                    snap.textures[static_cast<size_t>(emObj.emissiveTexIndex)]) {
+                                    emRad *= glm::vec3(
+                                        snap.textures[static_cast<size_t>(emObj.emissiveTexIndex)]
+                                            ->sampleBilinear(sampleUv));
+                                }
+                                float pA = emitter.invAreaOrScale;
+                                if (emObj.primitive != scene::PrimitiveType::Mesh &&
+                                    emObj.primitive != scene::PrimitiveType::Plane &&
+                                    emObj.primitive != scene::PrimitiveType::Box) {
+                                    const glm::vec3 c0{emObj.modelMatrix[0]};
+                                    const glm::vec3 c1{emObj.modelMatrix[1]};
+                                    const glm::vec3 c2{emObj.modelMatrix[2]};
+                                    const glm::vec3 ltN{glm::dot(c0, outwardN),
+                                                        glm::dot(c1, outwardN),
+                                                        glm::dot(c2, outwardN)};
+                                    pA *= glm::length(ltN);
+                                }
+                                const float pNee = (emitter.pmf * pA * distSq) / cosL;
+                                if (pNee > 1e-12f && std::isfinite(pNee)) {
+                                    const glm::vec3 facingN = (glm::dot(outwardN, -toLight) >= 0.0f)
+                                                                  ? outwardN
+                                                                  : -outwardN;
+                                    const glm::vec3 shadowOrigin =
+                                        hit.position + hit.geomN * rayBias;
+                                    const glm::vec3 shadowTarget =
+                                        samplePos + facingN * computeScaleAwareBias(samplePos);
+                                    const glm::vec3 shadowDelta = shadowTarget - shadowOrigin;
+                                    const float shadowDist = glm::length(shadowDelta);
+                                    const bool occluded =
+                                        config.enableShadows && shadowDist > kBiasedRayTMin &&
+                                        isShadowOccluded(
+                                            snap, core::Ray{shadowOrigin, shadowDelta / shadowDist},
+                                            kBiasedRayTMin, shadowDist * (1.0f - 1e-5f));
+                                    if (!occluded) {
+                                        direct += (albedo * (diffuseWeight / core::kPi)) * emRad *
+                                                  (nDotL / pNee);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         b.directRadiance = direct;
