@@ -2,14 +2,23 @@
 
 #include "core/ids.hpp"
 
+#include <cstdint>
 #include <glm/glm.hpp>
 #include <string>
 
 namespace rs::scene {
 
+/// glTF 2.0 / PBR surface alpha compositing mode.
+enum class AlphaMode : uint8_t {
+    Opaque = 0, // Fully opaque surface (alpha channel ignored)
+    Mask = 1,   // Hard alpha cutout: passes ray through when `opacity * tex.a < alphaCutoff`
+    Blend = 2,  // Stochastic transparency: passes ray through with probability `1 - opacity * tex.a`
+};
+
 /// Forward-compatible physically-based material definition (linear RGB throughout).
 /// Supports Epic 2 Whitted/Blinn-Phong and Epic 3-4 glTF 2.0 PBR + KHR_materials_* extensions
-/// (metallic-roughness, anisotropy, clearcoat, transmission, IOR, Beer-Lambert volume, emissive).
+/// (metallic-roughness, anisotropy, clearcoat, transmission, IOR, Beer-Lambert volume, emissive,
+/// alpha cutout & opacity).
 struct Material {
     core::MaterialId id{};
     std::string name = "Material";
@@ -37,6 +46,11 @@ struct Material {
     float clearcoatRoughness = 0.05f;   // [0.01, 1] top coat microfacet roughness
     glm::vec3 volumeAttenuationColor{1.0f, 1.0f, 1.0f}; // Beer-Lambert tint inside glass
     float volumeAttenuationDistance = 0.0f; // <= 0 = clear (no absorption), > 0 = meters
+
+    // glTF 2.0 Alpha Cutout & Opacity (Issue #75)
+    AlphaMode alphaMode = AlphaMode::Opaque;
+    float alphaCutoff = 0.5f; // [0, 1] hard cutout threshold when alphaMode == AlphaMode::Mask
+    float opacity = 1.0f;     // [0, 1] scalar base-color alpha multiplier (baseColorFactor[3])
 
     // Epic 3 surface texture asset slots (invalid TextureId = unset / constant factor only)
     core::TextureId albedoTextureId{};

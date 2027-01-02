@@ -95,8 +95,8 @@ struct alignas(16) MetalMeshObjectUniforms {
     float albedoAndShininess[4];
     float specularAndHasTex[4];
     float emissionAndTexSrgb[4];
-    float wireframeColorAndPad[4];
-    float flags[4]; // x = selected, y = wireframeOverlay
+    float wireframeColorAndPad[4]; // xyz = wireframeColor, w = opacity [0, 1]
+    float flags[4]; // x = selected, y = wireframeOverlay, z = alphaMode (0/1/2), w = alphaCutoff
 };
 static_assert(sizeof(MetalMeshObjectUniforms) == 192,
               "MetalMeshObjectUniforms must match MSL MeshObjectUniforms (192 bytes)");
@@ -403,9 +403,11 @@ struct MetalBackend::Impl {
 
     // Viewport render pipelines & state objects
     id<MTLRenderPipelineState> meshPipeline = nil;
+    id<MTLRenderPipelineState> meshBlendPipeline = nil;
     id<MTLRenderPipelineState> linePipeline = nil;
     id<MTLRenderPipelineState> thickLinePipeline = nil;
     id<MTLDepthStencilState> depthLessWrite = nil;
+    id<MTLDepthStencilState> depthLessReadOnly = nil;
     id<MTLDepthStencilState> depthLessEqualWrite = nil;
     id<MTLDepthStencilState> depthDisabled = nil;
     id<MTLSamplerState> albedoSampler = nil;
@@ -1189,6 +1191,23 @@ struct MetalBackend::Impl {
                                            formatNsError(error));
         }
 
+        // 1b. Alpha-blended Shaded 3D Mesh pipeline (AlphaMode::Blend preview)
+        meshPipeDesc.colorAttachments[0].blendingEnabled = YES;
+        meshPipeDesc.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
+        meshPipeDesc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        meshPipeDesc.colorAttachments[0].destinationRGBBlendFactor =
+            MTLBlendFactorOneMinusSourceAlpha;
+        meshPipeDesc.colorAttachments[0].alphaBlendOperation = MTLBlendOperationAdd;
+        meshPipeDesc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorZero;
+        meshPipeDesc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
+
+        meshBlendPipeline = [device newRenderPipelineStateWithDescriptor:meshPipeDesc
+                                                                   error:&error];
+        if (meshBlendPipeline == nil) {
+            return core::Result<void>::err(
+                "Failed to create Metal blended mesh render pipeline: " + formatNsError(error));
+        }
+
         // 2. Thin Line pipeline
         MTLVertexDescriptor* lineVtxDesc = [MTLVertexDescriptor vertexDescriptor];
         lineVtxDesc.attributes[0].format = MTLVertexFormatFloat3;
@@ -1234,6 +1253,10 @@ struct MetalBackend::Impl {
         dsDesc.depthWriteEnabled = YES;
         depthLessWrite = [device newDepthStencilStateWithDescriptor:dsDesc];
 
+        dsDesc.depthCompareFunction = MTLCompareFunctionLess;
+        dsDesc.depthWriteEnabled = NO;
+        depthLessReadOnly = [device newDepthStencilStateWithDescriptor:dsDesc];
+
         dsDesc.depthCompareFunction = MTLCompareFunctionLessEqual;
         dsDesc.depthWriteEnabled = YES;
         depthLessEqualWrite = [device newDepthStencilStateWithDescriptor:dsDesc];
@@ -1242,7 +1265,8 @@ struct MetalBackend::Impl {
         dsDesc.depthWriteEnabled = NO;
         depthDisabled = [device newDepthStencilStateWithDescriptor:dsDesc];
 
-        if (depthLessWrite == nil || depthLessEqualWrite == nil || depthDisabled == nil) {
+        if (depthLessWrite == nil || depthLessReadOnly == nil || depthLessEqualWrite == nil ||
+            depthDisabled == nil) {
             return core::Result<void>::err("Failed to create Metal depth-stencil states");
         }
 
@@ -1811,9 +1835,11 @@ void MetalBackend::shutdown() {
         m_impl->drawList.clear();
 
         m_impl->meshPipeline = nil;
+        m_impl->meshBlendPipeline = nil;
         m_impl->linePipeline = nil;
         m_impl->thickLinePipeline = nil;
         m_impl->depthLessWrite = nil;
+        m_impl->depthLessReadOnly = nil;
         m_impl->depthLessEqualWrite = nil;
         m_impl->depthDisabled = nil;
         m_impl->albedoSampler = nil;
@@ -2307,6 +2333,78 @@ ViewportTexture MetalBackend::renderViewport(const scene::Scene& scene,
                     copyVec3WithW(frameUniforms.lightColorIntensity[i], pl.colorIntensity, 0.0f);
                 }
 
+                const auto drawSingleMeshItem = [&](const MeshDrawItem& item, bool wireframePass,
+                                                    bool overlayOnShaded) {
+                    const MetalMeshBuffers* meshBufs = nullptr;
+                    if (item.primitive == scene::PrimitiveType::Mesh) {
+                        if (!item.mesh || item.mesh->empty()) {
+                            return;
+                        }
+                        const CachedMetalMesh* cached = m_impl->findCachedMesh(item.mesh);
+                        if (cached == nullptr || !cached->buffers.valid()) {
+                            return;
+                        }
+                        meshBufs = &cached->buffers;
+                    } else {
+                        const auto primIdx = static_cast<size_t>(item.primitive);
+                        if (primIdx >= m_impl->primitiveMeshes.size() ||
+                            !m_impl->primitiveMeshes[primIdx].valid()) {
+                            return;
+                        }
+                        meshBufs = &m_impl->primitiveMeshes[primIdx];
+                    }
+
+                    // Odd negative scale flips screen-space triangle winding; match front-
+                    // facing winding so MSL [[front_facing]] agrees with outward normalMatrix
+                    // directions.
+                    [encoder setFrontFacingWinding:(item.negativeDeterminant
+                                                        ? MTLWindingClockwise
+                                                        : MTLWindingCounterClockwise)];
+
+                    id<MTLTexture> boundTex = m_impl->whiteFallbackTexture;
+                    float hasAlbedoTex = 0.0f;
+                    float albedoTexIsSrgb = 0.0f;
+                    if (!wireframePass && item.albedoTexture) {
+                        if (const CachedMetalTexture* cachedTex =
+                                m_impl->findCachedTexture(item.albedoTexture);
+                            cachedTex != nullptr && cachedTex->texture != nil) {
+                            boundTex = cachedTex->texture;
+                            hasAlbedoTex = 1.0f;
+                            // Hardware-sRGB textures decode to linear automatically on sample;
+                            // only request shader-side sRGB decode if stored as linear unorm.
+                            albedoTexIsSrgb =
+                                (item.albedoTextureIsSrgb && !cachedTex->isSrgb) ? 1.0f : 0.0f;
+                        }
+                    }
+
+                    MetalMeshObjectUniforms objUniforms{};
+                    copyMat4(objUniforms.model, item.modelMatrix);
+                    copyVec3WithW(objUniforms.normalCol0, item.normalMatrix[0], 0.0f);
+                    copyVec3WithW(objUniforms.normalCol1, item.normalMatrix[1], 0.0f);
+                    copyVec3WithW(objUniforms.normalCol2, item.normalMatrix[2], 0.0f);
+                    copyVec3WithW(objUniforms.albedoAndShininess, item.albedo, item.shininess);
+                    copyVec3WithW(objUniforms.specularAndHasTex, item.specular, hasAlbedoTex);
+                    copyVec3WithW(objUniforms.emissionAndTexSrgb, item.emission, albedoTexIsSrgb);
+                    const glm::vec3 wireColor =
+                        overlayOnShaded ? item.wireframeOverlayColor : item.wireframeColor;
+                    copyVec3WithW(objUniforms.wireframeColorAndPad, wireColor, item.opacity);
+                    objUniforms.flags[0] = item.selected ? 1.0f : 0.0f;
+                    objUniforms.flags[1] = wireframePass ? 1.0f : 0.0f;
+                    objUniforms.flags[2] =
+                        static_cast<float>(static_cast<uint8_t>(item.alphaMode));
+                    objUniforms.flags[3] = item.alphaCutoff;
+
+                    [encoder setVertexBuffer:meshBufs->vertexBuffer offset:0 atIndex:0];
+                    [encoder setVertexBytes:&objUniforms length:sizeof(objUniforms) atIndex:2];
+                    [encoder setFragmentBytes:&objUniforms length:sizeof(objUniforms) atIndex:2];
+                    [encoder setFragmentTexture:boundTex atIndex:0];
+                    [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
+                                        indexCount:meshBufs->indexCount
+                                         indexType:MTLIndexTypeUInt32
+                                       indexBuffer:meshBufs->indexBuffer
+                                 indexBufferOffset:0];
+                };
+
                 const auto drawMeshPass = [&](bool wireframePass, bool overlayOnShaded) {
                     [encoder setRenderPipelineState:m_impl->meshPipeline];
                     [encoder setDepthStencilState:m_impl->depthLessWrite];
@@ -2323,77 +2421,52 @@ ViewportTexture MetalBackend::renderViewport(const scene::Scene& scene,
                                       atIndex:1];
                     [encoder setFragmentSamplerState:m_impl->albedoSampler atIndex:0];
 
-                    for (const MeshDrawItem& item : m_impl->drawList.meshItems) {
-                        const MetalMeshBuffers* meshBufs = nullptr;
-                        if (item.primitive == scene::PrimitiveType::Mesh) {
-                            if (!item.mesh || item.mesh->empty()) {
-                                continue;
-                            }
-                            const CachedMetalMesh* cached = m_impl->findCachedMesh(item.mesh);
-                            if (cached == nullptr || !cached->buffers.valid()) {
-                                continue;
-                            }
-                            meshBufs = &cached->buffers;
-                        } else {
-                            const auto primIdx = static_cast<size_t>(item.primitive);
-                            if (primIdx >= m_impl->primitiveMeshes.size() ||
-                                !m_impl->primitiveMeshes[primIdx].valid()) {
-                                continue;
-                            }
-                            meshBufs = &m_impl->primitiveMeshes[primIdx];
+                    if (wireframePass) {
+                        for (const MeshDrawItem& item : m_impl->drawList.meshItems) {
+                            drawSingleMeshItem(item, true, overlayOnShaded);
                         }
+                        return;
+                    }
 
-                        // Odd negative scale flips screen-space triangle winding; match front-
-                        // facing winding so MSL [[front_facing]] agrees with outward normalMatrix
-                        // directions.
-                        [encoder setFrontFacingWinding:(item.negativeDeterminant
-                                                            ? MTLWindingClockwise
-                                                            : MTLWindingCounterClockwise)];
+                    struct BlendDrawEntry {
+                        float depth = 0.0f;
+                        size_t index = 0u;
+                    };
+                    std::vector<BlendDrawEntry> blendItems;
 
-                        id<MTLTexture> boundTex = m_impl->whiteFallbackTexture;
-                        float hasAlbedoTex = 0.0f;
-                        float albedoTexIsSrgb = 0.0f;
-                        if (!wireframePass && item.albedoTexture) {
-                            if (const CachedMetalTexture* cachedTex =
-                                    m_impl->findCachedTexture(item.albedoTexture);
-                                cachedTex != nullptr && cachedTex->texture != nil) {
-                                boundTex = cachedTex->texture;
-                                hasAlbedoTex = 1.0f;
-                                // Hardware-sRGB textures decode to linear automatically on sample;
-                                // only request shader-side sRGB decode if stored as linear unorm.
-                                albedoTexIsSrgb =
-                                    (item.albedoTextureIsSrgb && !cachedTex->isSrgb) ? 1.0f : 0.0f;
-                            }
+                    for (size_t idx = 0; idx < m_impl->drawList.meshItems.size(); ++idx) {
+                        const MeshDrawItem& item = m_impl->drawList.meshItems[idx];
+                        if (item.alphaMode == scene::AlphaMode::Blend) {
+                            const glm::vec3 localCenter =
+                                (item.primitive == scene::PrimitiveType::Mesh && item.mesh &&
+                                 item.mesh->localBounds.valid())
+                                    ? item.mesh->localBounds.center()
+                                    : glm::vec3{0.0f};
+                            const glm::vec3 worldCenter =
+                                glm::vec3{item.modelMatrix * glm::vec4{localCenter, 1.0f}};
+                            const float rawDepth =
+                                glm::dot(worldCenter - m_impl->drawList.cameraPos,
+                                         m_impl->drawList.cameraForward);
+                            const float safeDepth = std::isfinite(rawDepth) ? rawDepth : 0.0f;
+                            blendItems.push_back(BlendDrawEntry{safeDepth, idx});
+                            continue;
                         }
+                        drawSingleMeshItem(item, false, false);
+                    }
 
-                        MetalMeshObjectUniforms objUniforms{};
-                        copyMat4(objUniforms.model, item.modelMatrix);
-                        copyVec3WithW(objUniforms.normalCol0, item.normalMatrix[0], 0.0f);
-                        copyVec3WithW(objUniforms.normalCol1, item.normalMatrix[1], 0.0f);
-                        copyVec3WithW(objUniforms.normalCol2, item.normalMatrix[2], 0.0f);
-                        copyVec3WithW(objUniforms.albedoAndShininess, item.albedo, item.shininess);
-                        copyVec3WithW(objUniforms.specularAndHasTex, item.specular, hasAlbedoTex);
-                        copyVec3WithW(objUniforms.emissionAndTexSrgb, item.emission,
-                                      albedoTexIsSrgb);
-                        const glm::vec3 wireColor =
-                            overlayOnShaded ? item.wireframeOverlayColor : item.wireframeColor;
-                        copyVec3WithW(objUniforms.wireframeColorAndPad, wireColor, 0.0f);
-                        objUniforms.flags[0] = item.selected ? 1.0f : 0.0f;
-                        objUniforms.flags[1] = wireframePass ? 1.0f : 0.0f;
-                        objUniforms.flags[2] = 0.0f;
-                        objUniforms.flags[3] = 0.0f;
-
-                        [encoder setVertexBuffer:meshBufs->vertexBuffer offset:0 atIndex:0];
-                        [encoder setVertexBytes:&objUniforms length:sizeof(objUniforms) atIndex:2];
-                        [encoder setFragmentBytes:&objUniforms
-                                           length:sizeof(objUniforms)
-                                          atIndex:2];
-                        [encoder setFragmentTexture:boundTex atIndex:0];
-                        [encoder drawIndexedPrimitives:MTLPrimitiveTypeTriangle
-                                            indexCount:meshBufs->indexCount
-                                             indexType:MTLIndexTypeUInt32
-                                           indexBuffer:meshBufs->indexBuffer
-                                     indexBufferOffset:0];
+                    if (!blendItems.empty()) {
+                        if (blendItems.size() > 1u) {
+                            std::stable_sort(blendItems.begin(), blendItems.end(),
+                                             [](const BlendDrawEntry& a, const BlendDrawEntry& b) {
+                                                 return a.depth > b.depth;
+                                             });
+                        }
+                        [encoder setRenderPipelineState:m_impl->meshBlendPipeline];
+                        [encoder setDepthStencilState:m_impl->depthLessReadOnly];
+                        for (const BlendDrawEntry& entry : blendItems) {
+                            drawSingleMeshItem(m_impl->drawList.meshItems[entry.index], false,
+                                               false);
+                        }
                     }
                 };
 

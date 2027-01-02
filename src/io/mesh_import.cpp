@@ -543,6 +543,77 @@ using FileTextureCache =
     return packed;
 }
 
+[[nodiscard]] uint8_t linearToSrgbByte(float c) noexcept {
+    const float clamped = std::clamp(std::isfinite(c) ? c : 0.0f, 0.0f, 1.0f);
+    const float srgb = (clamped <= 0.0031308f) ? (clamped * 12.92f)
+                                               : (1.055f * std::pow(clamped, 1.0f / 2.4f) - 0.055f);
+    return static_cast<uint8_t>(std::lround(std::clamp(srgb, 0.0f, 1.0f) * 255.0f));
+}
+
+/// Packs an OBJ `map_d` opacity map's luminance into the alpha channel of an sRGB RGBA8
+/// albedo/opacity texture (combining with `albedoTex` RGB if present, or solid white RGB).
+[[nodiscard]] scene::Texture packObjAlbedoOpacityTexture(const scene::Texture* albedoTex,
+                                                         const scene::Texture& opacityTex,
+                                                         std::string_view materialName) {
+    const uint32_t outW = std::max(albedoTex ? albedoTex->width : 0u, opacityTex.width);
+    const uint32_t outH = std::max(albedoTex ? albedoTex->height : 0u, opacityTex.height);
+
+    scene::Texture packed;
+    packed.name = materialName.empty() ? std::string("OBJ AlbedoOpacity")
+                                       : (sanitizeUtf8(materialName) + " (Albedo+Opacity)");
+    packed.colorSpace = scene::TextureColorSpace::Srgb;
+    if (outW == 0u || outH == 0u) {
+        return packed;
+    }
+    packed.width = outW;
+    packed.height = outH;
+    packed.rgba8.resize(static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u, 255u);
+
+    const bool albedoDirectCopy = albedoTex != nullptr && !albedoTex->isHdr() &&
+                                  albedoTex->valid() && albedoTex->width == outW &&
+                                  albedoTex->height == outH;
+    const bool opacityDirectCopy = !opacityTex.isHdr() && opacityTex.valid() &&
+                                   opacityTex.width == outW && opacityTex.height == outH;
+
+    for (uint32_t y = 0; y < outH; ++y) {
+        const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(outH);
+        for (uint32_t x = 0; x < outW; ++x) {
+            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(outW);
+            const size_t base =
+                (static_cast<size_t>(y) * static_cast<size_t>(outW) + static_cast<size_t>(x)) * 4u;
+
+            if (albedoDirectCopy) {
+                packed.rgba8[base + 0u] = albedoTex->rgba8[base + 0u];
+                packed.rgba8[base + 1u] = albedoTex->rgba8[base + 1u];
+                packed.rgba8[base + 2u] = albedoTex->rgba8[base + 2u];
+            } else if (albedoTex != nullptr && albedoTex->valid()) {
+                const glm::vec4 c = albedoTex->sampleBilinear({u, v});
+                packed.rgba8[base + 0u] = linearToSrgbByte(c.r);
+                packed.rgba8[base + 1u] = linearToSrgbByte(c.g);
+                packed.rgba8[base + 2u] = linearToSrgbByte(c.b);
+            } else {
+                packed.rgba8[base + 0u] = 255u;
+                packed.rgba8[base + 1u] = 255u;
+                packed.rgba8[base + 2u] = 255u;
+            }
+
+            float lum = 1.0f;
+            if (opacityDirectCopy) {
+                const float r = static_cast<float>(opacityTex.rgba8[base + 0u]) / 255.0f;
+                const float g = static_cast<float>(opacityTex.rgba8[base + 1u]) / 255.0f;
+                const float b = static_cast<float>(opacityTex.rgba8[base + 2u]) / 255.0f;
+                lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            } else if (opacityTex.valid()) {
+                const glm::vec4 o = opacityTex.sampleBilinear({u, v});
+                lum = 0.2126f * o.r + 0.7152f * o.g + 0.0722f * o.b;
+            }
+            packed.rgba8[base + 3u] = static_cast<uint8_t>(
+                std::lround(std::clamp(std::isfinite(lum) ? lum : 1.0f, 0.0f, 1.0f) * 255.0f));
+        }
+    }
+    return packed;
+}
+
 // =============================================================================
 // Wavefront .obj / .mtl Implementation
 // =============================================================================
@@ -1156,7 +1227,68 @@ convertObjMaterial(const tinyobj::material_t& mtl, size_t mtlIndex,
     }
 
     // Textures (confined strictly inside MTL/OBJ base directory via resolveSafeRelativeAssetPath).
-    if (!mtl.diffuse_texname.empty()) {
+    std::optional<scene::Texture> opacityTex;
+    if (!mtl.alpha_texname.empty()) {
+        const auto texPathRes = resolveObjTextureSafe(mtlDir, objDir, mtl.alpha_texname);
+        if (!texPathRes) {
+            summary.warnings.push_back("Rejected/missing map_d '" +
+                                       sanitizeUtf8(mtl.alpha_texname) +
+                                       "': " + texPathRes.error());
+        } else {
+            auto loaded = loadTextureFromFile(texPathRes.value(), scene::TextureColorSpace::Linear);
+            if (loaded) {
+                opacityTex = std::move(loaded).value();
+            } else {
+                summary.warnings.push_back(sanitizeUtf8(loaded.error()));
+            }
+        }
+    }
+
+    if (opacityTex.has_value()) {
+        std::shared_ptr<const scene::Texture> cachedAlbedo;
+        std::optional<scene::Texture> loadedAlbedo;
+        if (!mtl.diffuse_texname.empty()) {
+            const auto texPathRes = resolveObjTextureSafe(mtlDir, objDir, mtl.diffuse_texname);
+            if (!texPathRes) {
+                summary.warnings.push_back("Rejected/missing map_Kd '" +
+                                           sanitizeUtf8(mtl.diffuse_texname) +
+                                           "': " + texPathRes.error());
+            } else {
+                const FileTextureCacheKey cacheKey{pathToUtf8Safe(texPathRes.value()),
+                                                   scene::TextureColorSpace::Srgb};
+                if (const auto it = texCache.find(cacheKey);
+                    it != texCache.end() && it->second.valid()) {
+                    cachedAlbedo = scene.findTexture(it->second);
+                }
+                if (!cachedAlbedo) {
+                    auto loaded =
+                        loadTextureFromFile(texPathRes.value(), scene::TextureColorSpace::Srgb);
+                    if (loaded) {
+                        loadedAlbedo = std::move(loaded).value();
+                    } else {
+                        summary.warnings.push_back(sanitizeUtf8(loaded.error()));
+                    }
+                }
+            }
+        }
+
+        const scene::Texture* albedoPtr =
+            cachedAlbedo ? cachedAlbedo.get() : (loadedAlbedo ? &(*loadedAlbedo) : nullptr);
+        scene::Texture packed = packObjAlbedoOpacityTexture(albedoPtr, *opacityTex, mat.name);
+        if (packed.valid()) {
+            mat.albedoTextureId = scene.addTexture(std::move(packed));
+            summary.addedTextures.push_back(mat.albedoTextureId);
+            mat.alphaMode = scene::AlphaMode::Mask;
+            mat.alphaCutoff = 0.5f;
+
+            // Default Kd to white ONLY if Kd was omitted in the .mtl (preserve explicit Kd 0 0 0).
+            const bool hadExplicitKd = explicitKdMaterials.contains(mtl.name);
+            if (!hadExplicitKd && mat.albedo.r == 0.0f && mat.albedo.g == 0.0f &&
+                mat.albedo.b == 0.0f) {
+                mat.albedo = glm::vec3{1.0f};
+            }
+        }
+    } else if (!mtl.diffuse_texname.empty()) {
         const auto texPathRes = resolveObjTextureSafe(mtlDir, objDir, mtl.diffuse_texname);
         if (!texPathRes) {
             summary.warnings.push_back("Rejected/missing map_Kd '" +
@@ -2102,6 +2234,7 @@ struct GltfPrimitiveKeyHash {
     if (gltfMat->has_pbr_metallic_roughness) {
         const cgltf_pbr_metallic_roughness& pbr = gltfMat->pbr_metallic_roughness;
         mat.albedo = clampFiniteVec3(pbr.base_color_factor, 0.0f, 1.0f, glm::vec3{1.0f});
+        mat.opacity = clampFinite(pbr.base_color_factor[3], 0.0f, 1.0f, 1.0f);
         mat.metallic = clampFinite(pbr.metallic_factor, 0.0f, 1.0f, 1.0f);
         mat.roughness = clampFinite(pbr.roughness_factor, 0.0f, 1.0f, 1.0f);
 
@@ -2121,12 +2254,27 @@ struct GltfPrimitiveKeyHash {
                 baseDir, scene, imageCache, fileCache, summary);
         }
     } else {
-        // Per glTF 2.0 spec §5.22: omitted pbrMetallicRoughness defaults to baseColor=(1,1,1),
+        // Per glTF 2.0 spec §5.22: omitted pbrMetallicRoughness defaults to baseColor=(1,1,1,1),
         // metallicFactor=1.0, roughnessFactor=1.0 (C2-023b).
         mat.albedo = glm::vec3{1.0f};
+        mat.opacity = 1.0f;
         mat.metallic = 1.0f;
         mat.roughness = 1.0f;
     }
+
+    switch (gltfMat->alpha_mode) {
+    case cgltf_alpha_mode_mask:
+        mat.alphaMode = scene::AlphaMode::Mask;
+        break;
+    case cgltf_alpha_mode_blend:
+        mat.alphaMode = scene::AlphaMode::Blend;
+        break;
+    case cgltf_alpha_mode_opaque:
+    default:
+        mat.alphaMode = scene::AlphaMode::Opaque;
+        break;
+    }
+    mat.alphaCutoff = clampFinite(gltfMat->alpha_cutoff, 0.0f, 1.0f, 0.5f);
 
     // Derive crisp Whitted Blinn-Phong highlights and reflection from PBR metallic/roughness.
     const float r = std::clamp(mat.roughness, 0.04f, 1.0f);

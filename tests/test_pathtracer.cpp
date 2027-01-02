@@ -2481,3 +2481,220 @@ TEST_CASE("PathTracer Emissive Geometry NEE + Veach MIS reduces variance unbiase
         }
     }
 }
+
+TEST_CASE("PathTracer AlphaMode::Mask and AlphaMode::Blend work across CPU, Metal HW RT & SW BVH",
+          "[render][pathtracer][alpha]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::AlphaMode;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+    using rs::scene::Texture;
+    using rs::scene::TextureColorSpace;
+    using rs::scene::TriangleMesh;
+
+    auto renderWith = [](std::string_view engId, const std::shared_ptr<const SceneSnapshot>& snap,
+                         const RenderConfig& cfg, Framebuffer& fb) {
+        auto engRes = rs::render::createRenderEngine(engId);
+        REQUIRE(engRes.isOk());
+        REQUIRE(engRes.value()->startRender(snap, cfg, fb).isOk());
+        engRes.value()->wait();
+        REQUIRE(engRes.value()->progress().state == RenderState::Completed);
+    };
+
+    std::vector<std::string> engines = {"pathtracer_cpu"};
+    if (rs::render::createRenderEngine("pathtracer_metal_gpu").isOk()) {
+        engines.emplace_back("pathtracer_metal_gpu");
+    }
+
+    auto makeUvQuad = []() {
+        TriangleMesh quad{};
+        quad.name = "AlphaQuad";
+        quad.positions = {
+            glm::vec3{-1.0f, 0.0f, -1.0f},
+            glm::vec3{1.0f, 0.0f, -1.0f},
+            glm::vec3{1.0f, 0.0f, 1.0f},
+            glm::vec3{-1.0f, 0.0f, 1.0f},
+        };
+        quad.texCoords = {
+            glm::vec2{0.0f, 0.0f},
+            glm::vec2{1.0f, 0.0f},
+            glm::vec2{1.0f, 1.0f},
+            glm::vec2{0.0f, 1.0f},
+        };
+        quad.hasTexCoords = true;
+        quad.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+        quad.finalize();
+        return quad;
+    };
+
+    SECTION("AlphaMode::Mask half-transparent texture passes camera & shadow rays cleanly") {
+        Scene scene;
+
+        // 8x8 texture: left half (u < 0.5) opaque red (alpha=255), right half (u >= 0.5) hole (a=0)
+        Texture maskTex{};
+        maskTex.width = 8;
+        maskTex.height = 8;
+        maskTex.colorSpace = TextureColorSpace::Srgb;
+        maskTex.rgba8.resize(8u * 8u * 4u);
+        for (uint32_t y = 0u; y < 8u; ++y) {
+            for (uint32_t x = 0u; x < 8u; ++x) {
+                const size_t off = (static_cast<size_t>(y) * 8u + static_cast<size_t>(x)) * 4u;
+                const bool solid = (x < 4u);
+                maskTex.rgba8[off + 0u] = solid ? 220u : 0u;
+                maskTex.rgba8[off + 1u] = solid ? 40u : 0u;
+                maskTex.rgba8[off + 2u] = solid ? 40u : 0u;
+                maskTex.rgba8[off + 3u] = solid ? 255u : 0u;
+            }
+        }
+        const auto texId = scene.addTexture(std::move(maskTex));
+
+        Material maskMat{};
+        maskMat.name = "HalfMask";
+        maskMat.albedo = glm::vec3{1.0f};
+        maskMat.roughness = 0.8f;
+        maskMat.alphaMode = AlphaMode::Mask;
+        maskMat.alphaCutoff = 0.5f;
+        maskMat.albedoTextureId = texId;
+        const auto maskMatId = scene.addMaterial(maskMat);
+
+        Material floorMat{};
+        floorMat.albedo = glm::vec3{0.85f};
+        floorMat.roughness = 0.9f;
+        const auto floorMatId = scene.addMaterial(floorMat);
+
+        Transform floorXf{};
+        floorXf.scale = glm::vec3{12.0f, 1.0f, 12.0f};
+        scene.addObject(PrimitiveType::Plane, "Floor", floorXf, floorMatId);
+
+        const auto quadId = scene.addMesh(makeUvQuad());
+        Transform maskXf{};
+        maskXf.position = glm::vec3{0.0f, 1.2f, 0.0f};
+        maskXf.scale = glm::vec3{2.0f, 1.0f, 2.0f};
+        scene.addMeshObject(quadId, "MaskQuad", maskXf, maskMatId);
+
+        // Straight-down directional sun casting crisp half-mask shadow onto the floor
+        Transform sunXf{};
+        sunXf.rotationDeg = glm::vec3{0.0f, 0.0f, 0.0f}; // Light default worldDirection = -Y
+        const auto sunId = scene.addLight(LightType::Directional, "OverheadSun", sunXf);
+        auto* sun = scene.findLight(sunId);
+        sun->color = glm::vec3{1.0f};
+        sun->intensity = 4.0f;
+        sun->angularRadiusDeg = 0.0f;
+
+        // Camera looking straight down through the mask quad onto the floor beneath
+        scene.renderCamera().position = glm::vec3{0.0f, 4.5f, 0.01f};
+        scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+        scene.renderCamera().fovYDeg = 42.0f;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+        REQUIRE(snap->hasAlphaObjects);
+
+        for (const std::string& engId : engines) {
+            for (const bool useBvh : {true, false}) {
+                INFO("Engine: " << engId << " useBvh=" << useBvh);
+                RenderConfig cfg{};
+                cfg.width = 40;
+                cfg.height = 40;
+                cfg.samplesPerPixel = 16;
+                cfg.pathTracerBounces = 2;
+                cfg.useBvh = useBvh;
+                cfg.useSkyGradient = false;
+                cfg.backgroundColor = glm::vec3{0.0f};
+                cfg.acesToneMap = false;
+
+                Framebuffer fb;
+                renderWith(engId, snap, cfg, fb);
+
+                // Left side hits solid opaque red mask quad; right side passes straight through
+                // the alpha hole AND sun shadow ray passes through the hole to light the grey floor
+                const glm::vec3 leftAvg = averageRegion(fb, 6, 15, 14, 24);
+                const glm::vec3 rightAvg = averageRegion(fb, 25, 15, 33, 24);
+                CHECK(leftAvg.r > leftAvg.g * 3.0f); // Red opaque mask
+                CHECK(rightAvg.g > 0.4f);            // Bright neutral floor seen through hole
+                CHECK(rightAvg.r == Catch::Approx(rightAvg.b).epsilon(0.08f));
+            }
+        }
+    }
+
+    SECTION("AlphaMode::Blend stacked layers transmit exact (1-a)^2 shadow and unbiased NEE") {
+        Scene scene;
+
+        Material floorMat{};
+        floorMat.albedo = glm::vec3{0.8f};
+        floorMat.roughness = 0.95f;
+        const auto floorMatId = scene.addMaterial(floorMat);
+        Transform floorXf{};
+        floorXf.scale = glm::vec3{12.0f, 1.0f, 12.0f};
+        scene.addObject(PrimitiveType::Plane, "Floor", floorXf, floorMatId);
+
+        // Two stacked horizontal 50% Blend sheets between floor and overhead AreaLight -> 25%
+        // shadow
+        Material veilMat{};
+        veilMat.albedo =
+            glm::vec3{0.0f}; // Pure black absorber so only direct light through veils counts
+        veilMat.roughness = 1.0f;
+        veilMat.alphaMode = AlphaMode::Blend;
+        veilMat.opacity = 0.5f;
+        const auto veilMatId = scene.addMaterial(veilMat);
+
+        const auto quadId = scene.addMesh(makeUvQuad());
+        for (const float y : {1.2f, 1.6f}) {
+            Transform xf{};
+            xf.position = glm::vec3{0.0f, y, 0.0f};
+            xf.scale = glm::vec3{3.0f, 1.0f, 3.0f};
+            scene.addMeshObject(quadId, "Veil", xf, veilMatId);
+        }
+
+        // Overhead glowing emissive plane above both veils
+        Material emMat{};
+        emMat.albedo = glm::vec3{0.0f};
+        emMat.emission = glm::vec3{1.0f};
+        emMat.emissiveStrength = 12.0f;
+        const auto emMatId = scene.addMaterial(emMat);
+        Transform emXf{};
+        emXf.position = glm::vec3{0.0f, 2.8f, 0.0f};
+        emXf.scale = glm::vec3{2.0f, 1.0f, 2.0f};
+        scene.addObject(PrimitiveType::Plane, "CeilingLight", emXf, emMatId);
+
+        // Camera below both veils looking strictly at the floor
+        scene.renderCamera().position = glm::vec3{0.0f, 0.8f, 2.6f};
+        scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+        scene.renderCamera().fovYDeg = 35.0f;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+        REQUIRE(snap->hasAlphaObjects);
+
+        RenderConfig refCfg{};
+        refCfg.width = 32;
+        refCfg.height = 24;
+        refCfg.samplesPerPixel = 256;
+        refCfg.pathTracerBounces = 2;
+        refCfg.fireflyClamp = 0.0f;
+        refCfg.useSkyGradient = false;
+        refCfg.backgroundColor = glm::vec3{0.0f};
+        refCfg.acesToneMap = false;
+        refCfg.enableNextEventEstimation = false;
+
+        Framebuffer fbNoNee;
+        renderWith("pathtracer_cpu", snap, refCfg, fbNoNee);
+        const float refLum = luminance(averageRegion(fbNoNee, 8, 6, 23, 17));
+        REQUIRE(refLum > 0.05f);
+
+        for (const std::string& engId : engines) {
+            INFO("Engine: " << engId);
+            RenderConfig neeCfg = refCfg;
+            neeCfg.samplesPerPixel = 64;
+            neeCfg.enableNextEventEstimation = true;
+            Framebuffer fbNee;
+            renderWith(engId, snap, neeCfg, fbNee);
+            const float neeLum = luminance(averageRegion(fbNee, 8, 6, 23, 17));
+            CHECK(neeLum == Catch::Approx(refLum).epsilon(0.10f));
+        }
+    }
+}

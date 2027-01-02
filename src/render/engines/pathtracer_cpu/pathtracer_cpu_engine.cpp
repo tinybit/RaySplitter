@@ -44,6 +44,7 @@ constexpr float kMinAlpha = 0.002f;
 constexpr float kSmoothGlassRoughnessCutoff = 0.03f;
 constexpr size_t kDirectLightLoopCutoff = 4u;
 constexpr size_t kInvalidLightIndex = std::numeric_limits<size_t>::max();
+constexpr uint32_t kMaxAlphaPassThroughs = 32u;
 
 [[nodiscard]] inline bool isFiniteVec3(const glm::vec3& v) noexcept {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
@@ -956,6 +957,104 @@ intersectAreaLights(const SceneSnapshot& snapshot, const std::vector<size_t>& ar
     return best;
 }
 
+/// Evaluates effective surface alpha in [0, 1] combining scalar `Material::opacity` with the
+/// albedo texture's alpha channel (when UV coordinates and a valid albedo texture are present).
+[[nodiscard]] inline float evalSurfaceAlpha(const SceneSnapshot& snapshot,
+                                            const CompiledObject& obj, const glm::vec2& texCoord,
+                                            bool hasTexCoord) noexcept {
+    const float baseOpacity =
+        std::isfinite(obj.material.opacity) ? std::clamp(obj.material.opacity, 0.0f, 1.0f) : 1.0f;
+    float texAlpha = 1.0f;
+    if (hasTexCoord && obj.albedoTexIndex >= 0 &&
+        static_cast<size_t>(obj.albedoTexIndex) < snapshot.textures.size()) {
+        const auto& albedoTex = snapshot.textures[static_cast<size_t>(obj.albedoTexIndex)];
+        if (albedoTex) {
+            const float sampledA = albedoTex->sampleBilinear(texCoord).a;
+            texAlpha = std::isfinite(sampledA) ? std::clamp(sampledA, 0.0f, 1.0f) : 1.0f;
+        }
+    }
+    const float effAlpha = baseOpacity * texAlpha;
+    return std::isfinite(effAlpha) ? std::clamp(effAlpha, 0.0f, 1.0f) : 1.0f;
+}
+
+/// Evaluates deterministic shadow ray transmittance in [0, 1] along `shadowRay` over
+/// `[tMin, tMax]`, honoring intervening opaque Area lights, `AlphaMode::Mask` cutouts, and
+/// multiplicative `AlphaMode::Blend` attenuation up to `kMaxAlphaPassThroughs` transparent layers.
+[[nodiscard]] float traceShadowTransmittance(const SceneSnapshot& snapshot,
+                                             const std::vector<size_t>& areaLightIndices,
+                                             const core::Ray& shadowRay, float tMin, float tMax,
+                                             bool useBvh, size_t excludeAreaLightIndex,
+                                             uint64_t& rayCount) noexcept {
+    if (tMin >= tMax) {
+        return 1.0f;
+    }
+
+    if (!areaLightIndices.empty()) {
+        const AreaLightHit blocker = intersectAreaLights(snapshot, areaLightIndices, shadowRay,
+                                                         tMin, tMax, excludeAreaLightIndex);
+        if (blocker.hit) {
+            return 0.0f;
+        }
+    }
+
+    if (!snapshot.hasAlphaObjects) {
+        return traceShadowOccluded(snapshot, shadowRay, tMin, tMax, useBvh, rayCount) ? 0.0f : 1.0f;
+    }
+
+    float transmittance = 1.0f;
+    core::Ray curRay = shadowRay;
+    float curTMin = tMin;
+    float remainingT = tMax;
+
+    for (uint32_t step = 0u; step <= kMaxAlphaPassThroughs; ++step) {
+        const SceneHit sh = traceClosest(snapshot, curRay, curTMin, remainingT, useBvh, rayCount);
+        if (!sh.hit || sh.object == nullptr) {
+            return transmittance;
+        }
+
+        const scene::Material& mat = sh.object->material;
+        if (mat.alphaMode == scene::AlphaMode::Opaque) {
+            return 0.0f;
+        }
+
+        const float effAlpha = evalSurfaceAlpha(snapshot, *sh.object, sh.texCoord, sh.hasTexCoord);
+        if (mat.alphaMode == scene::AlphaMode::Mask) {
+            const float cutoff =
+                std::isfinite(mat.alphaCutoff) ? std::clamp(mat.alphaCutoff, 0.0f, 1.0f) : 0.5f;
+            if (effAlpha >= cutoff) {
+                return 0.0f;
+            }
+        } else if (mat.alphaMode == scene::AlphaMode::Blend) {
+            transmittance *= (1.0f - effAlpha);
+            if (transmittance <= 1e-4f) {
+                return 0.0f;
+            }
+        } else {
+            return 0.0f;
+        }
+
+        if (step >= kMaxAlphaPassThroughs) {
+            break;
+        }
+
+        const float hitMaxCoord = maxAbsComponent(sh.position);
+        const float passBias =
+            kBaseRayBias * (std::isfinite(hitMaxCoord) ? std::max(1.0f, hitMaxCoord) : 1.0f);
+        const float forwardAdvance =
+            std::max(0.0f, -glm::dot(sh.geometricNormal, curRay.dir)) * passBias;
+        if (std::isfinite(remainingT)) {
+            remainingT -= (sh.t + forwardAdvance);
+            if (remainingT <= kBiasedRayTMin) {
+                break;
+            }
+        }
+        curRay.origin = sh.position - sh.geometricNormal * passBias;
+        curTMin = kBiasedRayTMin;
+    }
+
+    return transmittance;
+}
+
 // ============================================================================
 // Physically-Based Principled BSDF (Heitz 2018 VNDF Anisotropic GGX, Clearcoat,
 // Smooth & Rough Dielectric Glass, Lambertian Diffuse)
@@ -1702,19 +1801,15 @@ struct PathRenderContext {
         return glm::vec3{0.0f};
     }
 
+    float shadowTrans = 1.0f;
     if (config.enableShadows && shadowMaxT > kBiasedRayTMin) {
         const core::Ray shadowRay{hit.position + hit.geometricNormal * rayBias, wiWorld};
-        if (traceShadowOccluded(snapshot, shadowRay, kBiasedRayTMin, shadowMaxT, config.useBvh,
-                                rayCount)) {
+        const size_t excludeIdx = isAreaLight ? lightIndex : kInvalidLightIndex;
+        shadowTrans =
+            traceShadowTransmittance(snapshot, *ctx.areaLightIndices, shadowRay, kBiasedRayTMin,
+                                     shadowMaxT, config.useBvh, excludeIdx, rayCount);
+        if (shadowTrans <= 0.0f) {
             return glm::vec3{0.0f};
-        }
-        if (!ctx.areaLightIndices->empty()) {
-            const size_t excludeIdx = isAreaLight ? lightIndex : kInvalidLightIndex;
-            const AreaLightHit blocker = intersectAreaLights(
-                snapshot, *ctx.areaLightIndices, shadowRay, kBiasedRayTMin, shadowMaxT, excludeIdx);
-            if (blocker.hit) {
-                return glm::vec3{0.0f};
-            }
         }
     }
 
@@ -1724,7 +1819,7 @@ struct PathRenderContext {
         misW = misPowerHeuristic(areaLightSolidAnglePdf, pBsdf);
     }
 
-    const glm::vec3 contrib = f * lightRadiance * (wiLocal.z * geomWeight * misW);
+    const glm::vec3 contrib = f * lightRadiance * (wiLocal.z * geomWeight * misW * shadowTrans);
     return isFiniteVec3(contrib) ? glm::max(contrib, glm::vec3{0.0f}) : glm::vec3{0.0f};
 }
 
@@ -1987,6 +2082,21 @@ struct PathRenderContext {
                 sampleUv);
         lightRadiance *= sanitizeNonNegVec3(glm::vec3{s});
     }
+    if (emMat.alphaMode != scene::AlphaMode::Opaque) {
+        const float emAlpha = evalSurfaceAlpha(snapshot, emObj, sampleUv, hasSampleUv);
+        if (emMat.alphaMode == scene::AlphaMode::Mask) {
+            const float cutoff =
+                std::isfinite(emMat.alphaCutoff) ? std::clamp(emMat.alphaCutoff, 0.0f, 1.0f) : 0.5f;
+            if (emAlpha < cutoff) {
+                return glm::vec3{0.0f};
+            }
+        } else if (emMat.alphaMode == scene::AlphaMode::Blend) {
+            if (emAlpha <= 1e-6f) {
+                return glm::vec3{0.0f};
+            }
+            lightRadiance *= emAlpha;
+        }
+    }
     if (std::max({lightRadiance.r, lightRadiance.g, lightRadiance.b}) <= 1e-9f) {
         return glm::vec3{0.0f};
     }
@@ -2035,6 +2145,7 @@ struct PathRenderContext {
 
     // PBRT-style endpoint-biased visibility segment (SpawnRayTo) avoids grazing self-intersection
     // on both curved analytic primitives and triangle meshes without per-object exclusion flags.
+    float shadowTrans = 1.0f;
     if (config.enableShadows) {
         const glm::vec3 facingLightN = (cosLightRaw >= 0.0f) ? outwardWorldN : -outwardWorldN;
         const float sampleMaxCoord = maxAbsComponent(samplePos);
@@ -2049,17 +2160,11 @@ struct PathRenderContext {
             const core::Ray shadowRay{shadowOrigin, shadowDelta / shadowDist};
             const float shadowMaxT = shadowDist * (1.0f - 1e-5f);
             if (shadowMaxT > kBiasedRayTMin) {
-                if (traceShadowOccluded(snapshot, shadowRay, kBiasedRayTMin, shadowMaxT,
-                                        config.useBvh, rayCount)) {
+                shadowTrans = traceShadowTransmittance(snapshot, *ctx.areaLightIndices, shadowRay,
+                                                       kBiasedRayTMin, shadowMaxT, config.useBvh,
+                                                       kInvalidLightIndex, rayCount);
+                if (shadowTrans <= 0.0f) {
                     return glm::vec3{0.0f};
-                }
-                if (!ctx.areaLightIndices->empty()) {
-                    const AreaLightHit blocker =
-                        intersectAreaLights(snapshot, *ctx.areaLightIndices, shadowRay,
-                                            kBiasedRayTMin, shadowMaxT, kInvalidLightIndex);
-                    if (blocker.hit) {
-                        return glm::vec3{0.0f};
-                    }
                 }
             }
         }
@@ -2071,7 +2176,7 @@ struct PathRenderContext {
         misW = misPowerHeuristic(pNee, pBsdf);
     }
 
-    const glm::vec3 contrib = f * lightRadiance * ((wiLocal.z / pNee) * misW);
+    const glm::vec3 contrib = f * lightRadiance * ((wiLocal.z / pNee) * misW * shadowTrans);
     return isFiniteVec3(contrib) ? glm::max(contrib, glm::vec3{0.0f}) : glm::vec3{0.0f};
 }
 
@@ -2128,50 +2233,104 @@ struct PathRenderContext {
     };
 
     for (uint32_t bounce = 0u; bounce <= ctx.maxBounces; ++bounce) {
-        const float rayTMin = (bounce == 0u) ? kBaseRayBias : kBiasedRayTMin;
-        const SceneHit hit =
-            traceClosest(snapshot, ray, rayTMin, std::numeric_limits<float>::infinity(),
-                         config.useBvh, rayCount);
+        SceneHit hit{};
+        AreaLightHit lightHit{};
+        float accumT = 0.0f;
+        bool hitAreaLight = false;
+        uint32_t alphaPassThroughs = 0u;
 
-        // Test direct intersection against rectangular Area lights closer than scene geometry.
-        if (!areaLights.empty()) {
-            const float maxLightT = hit.hit ? hit.t : std::numeric_limits<float>::infinity();
-            const AreaLightHit lightHit =
-                intersectAreaLights(snapshot, areaLights, ray, rayTMin, maxLightT);
-            if (lightHit.hit && lightHit.light != nullptr) {
-                if (inMedium) {
-                    applyMediumAbsorption(mediumColor, mediumDist, lightHit.t);
+        for (;;) {
+            const float stepTMin =
+                (bounce == 0u && alphaPassThroughs == 0u) ? kBaseRayBias : kBiasedRayTMin;
+            hit = traceClosest(snapshot, ray, stepTMin, std::numeric_limits<float>::infinity(),
+                               config.useBvh, rayCount);
+
+            // Test direct intersection against rectangular Area lights closer than scene geometry.
+            if (!areaLights.empty()) {
+                const float maxLightT = hit.hit ? hit.t : std::numeric_limits<float>::infinity();
+                lightHit = intersectAreaLights(snapshot, areaLights, ray, stepTMin, maxLightT);
+                if (lightHit.hit && lightHit.light != nullptr) {
+                    hitAreaLight = true;
+                    break;
                 }
-                if (bounce == 0u) {
-                    hitPrimaryFog = true;
-                    primaryHitT = lightHit.t;
-                }
-                if (!aovCaptured) {
-                    const glm::vec3 facingEmitNormal =
-                        (glm::dot(lightHit.light->emitNormal, ray.dir) < 0.0f)
-                            ? lightHit.light->emitNormal
-                            : -lightHit.light->emitNormal;
-                    outPrimaryAov->albedo = sanitizeClamp01(lightHit.light->radiance);
-                    outPrimaryAov->normal = facingEmitNormal;
-                    aovCaptured = true;
-                }
-                float misW = 1.0f;
-                if (bounce > 0u && !prevWasDelta && ctx.neeLightsActive) {
-                    if (!config.enableShadows) {
-                        misW = 0.0f;
-                    } else {
-                        const float safeArea = std::max(
-                            lightHit.light->area, lightHit.light->width * lightHit.light->height);
-                        const float pLight = (lightHit.t * lightHit.t) /
-                                             std::max(safeArea * lightHit.cosLight, 1e-8f);
-                        const float pNee = pLight * ctx.lightSelectPdf;
-                        misW = misPowerHeuristic(prevBsdfPdf, pNee);
-                    }
-                }
-                const glm::vec3 safeLightRad = sanitizeNonNegVec3(lightHit.light->radiance);
-                addRadiance(throughput * safeLightRad * misW, bounce);
+            }
+
+            if (!hit.hit || hit.object == nullptr) {
                 break;
             }
+
+            const scene::Material& hitMat = hit.object->material;
+            if (!snapshot.hasAlphaObjects || hitMat.alphaMode == scene::AlphaMode::Opaque) {
+                break;
+            }
+
+            const float effAlpha =
+                evalSurfaceAlpha(snapshot, *hit.object, hit.texCoord, hit.hasTexCoord);
+            bool passThrough = false;
+            if (hitMat.alphaMode == scene::AlphaMode::Mask) {
+                const float cutoff = std::isfinite(hitMat.alphaCutoff)
+                                         ? std::clamp(hitMat.alphaCutoff, 0.0f, 1.0f)
+                                         : 0.5f;
+                passThrough = (effAlpha < cutoff);
+            } else if (hitMat.alphaMode == scene::AlphaMode::Blend) {
+                passThrough =
+                    (effAlpha <= 0.0f) || (effAlpha < 1.0f && rng.nextFloat() >= effAlpha);
+            }
+
+            if (!passThrough) {
+                break;
+            }
+
+            if (alphaPassThroughs >= kMaxAlphaPassThroughs) {
+                hit = SceneHit{};
+                break;
+            }
+
+            const float passHitMaxCoord = maxAbsComponent(hit.position);
+            const float passBias =
+                kBaseRayBias *
+                (std::isfinite(passHitMaxCoord) ? std::max(1.0f, passHitMaxCoord) : 1.0f);
+            const float forwardAdvance =
+                std::max(0.0f, -glm::dot(hit.geometricNormal, ray.dir)) * passBias;
+            accumT += hit.t + forwardAdvance;
+            ray.origin = hit.position - hit.geometricNormal * passBias;
+            ++alphaPassThroughs;
+        }
+
+        if (hitAreaLight) {
+            const float totalT = accumT + lightHit.t;
+            if (inMedium) {
+                applyMediumAbsorption(mediumColor, mediumDist, totalT);
+            }
+            if (bounce == 0u) {
+                hitPrimaryFog = true;
+                primaryHitT = totalT;
+            }
+            if (!aovCaptured) {
+                const glm::vec3 facingEmitNormal =
+                    (glm::dot(lightHit.light->emitNormal, ray.dir) < 0.0f)
+                        ? lightHit.light->emitNormal
+                        : -lightHit.light->emitNormal;
+                outPrimaryAov->albedo = sanitizeClamp01(lightHit.light->radiance);
+                outPrimaryAov->normal = facingEmitNormal;
+                aovCaptured = true;
+            }
+            float misW = 1.0f;
+            if (bounce > 0u && !prevWasDelta && ctx.neeLightsActive) {
+                if (!config.enableShadows) {
+                    misW = 0.0f;
+                } else {
+                    const float safeArea = std::max(lightHit.light->area,
+                                                    lightHit.light->width * lightHit.light->height);
+                    const float pLight =
+                        (totalT * totalT) / std::max(safeArea * lightHit.cosLight, 1e-8f);
+                    const float pNee = pLight * ctx.lightSelectPdf;
+                    misW = misPowerHeuristic(prevBsdfPdf, pNee);
+                }
+            }
+            const glm::vec3 safeLightRad = sanitizeNonNegVec3(lightHit.light->radiance);
+            addRadiance(throughput * safeLightRad * misW, bounce);
+            break;
         }
 
         if (!hit.hit) {
@@ -2198,6 +2357,8 @@ struct PathRenderContext {
             addRadiance(throughput * envRad * misW, bounce);
             break;
         }
+
+        hit.t = accumT + hit.t;
 
         const CompiledObject& obj = *hit.object;
         const scene::Material& mat = obj.material;
@@ -2473,22 +2634,16 @@ struct PathRenderContext {
                     if (wiLocal.z > 1e-6f) {
                         const glm::vec3 f = evalBsdf(bsdf, woLocal, wiLocal);
                         if (std::max({f.r, f.g, f.b}) > 1e-8f) {
-                            bool occluded = false;
+                            float shadowTrans = 1.0f;
                             if (config.enableShadows) {
                                 const core::Ray shadowRay{
                                     hit.position + hit.geometricNormal * rayBias, wiWorld};
-                                occluded =
-                                    traceShadowOccluded(snapshot, shadowRay, kBiasedRayTMin,
-                                                        std::numeric_limits<float>::infinity(),
-                                                        config.useBvh, rayCount);
-                                if (!occluded && !areaLights.empty()) {
-                                    occluded = intersectAreaLights(
-                                                   snapshot, areaLights, shadowRay, kBiasedRayTMin,
-                                                   std::numeric_limits<float>::infinity())
-                                                   .hit;
-                                }
+                                shadowTrans = traceShadowTransmittance(
+                                    snapshot, areaLights, shadowRay, kBiasedRayTMin,
+                                    std::numeric_limits<float>::infinity(), config.useBvh,
+                                    kInvalidLightIndex, rayCount);
                             }
-                            if (!occluded) {
+                            if (shadowTrans > 0.0f) {
                                 const glm::vec3 envRad =
                                     sampleEnvironmentRadiance(snapshot, config, wiWorld);
                                 const float wMis =
@@ -2497,7 +2652,7 @@ struct PathRenderContext {
                                         : misPowerHeuristic(envPdf,
                                                             pdfBsdf(bsdf, woLocal, wiLocal));
                                 const glm::vec3 envContrib =
-                                    f * envRad * ((wiLocal.z / envPdf) * wMis);
+                                    f * envRad * ((wiLocal.z / envPdf) * wMis * shadowTrans);
                                 if (isFiniteVec3(envContrib)) {
                                     direct += glm::max(envContrib, glm::vec3{0.0f});
                                 }

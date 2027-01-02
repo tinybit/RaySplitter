@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <glad/gl.h>
@@ -169,6 +170,9 @@ uniform vec3 uEmission;
 uniform int uSelected;
 uniform int uWireframeOverlay;
 uniform vec3 uWireframeColor;
+uniform int uAlphaMode;
+uniform float uAlphaCutoff;
+uniform float uOpacity;
 
 uniform int uLightCount;
 uniform int uLightType[8];
@@ -219,12 +223,19 @@ void main() {
     }
 
     vec3 baseAlbedo = uAlbedo;
+    float texAlpha = 1.0;
     if (uHasAlbedoTex != 0) {
         vec4 texSample = texture(uAlbedoTex, vTexCoord);
         // sRGB textures uploaded with GL_SRGB8_ALPHA8 are hardware-decoded to linear RGB
         // before filtering/mipmapping; uAlbedoTexIsSrgb stays 0 unless a linear fallback is used.
         vec3 texRgb = (uAlbedoTexIsSrgb != 0) ? srgbToLinear(texSample.rgb) : texSample.rgb;
         baseAlbedo *= texRgb;
+        texAlpha = texSample.a;
+    }
+
+    float effAlpha = clamp(uOpacity * texAlpha, 0.0, 1.0);
+    if (uAlphaMode == 1 && effAlpha < uAlphaCutoff) {
+        discard;
     }
 
     vec3 N = safeNormalize(vWorldNormal, vec3(0.0, 1.0, 0.0));
@@ -299,7 +310,8 @@ void main() {
         displayLinear = mix(displayLinear, selTint, 0.16) + selTint * (0.55 * fresnel);
     }
 
-    FragColor = vec4(linearToSrgb(displayLinear), 1.0);
+    float outAlpha = (uAlphaMode == 2) ? effAlpha : 1.0;
+    FragColor = vec4(linearToSrgb(displayLinear), outAlpha);
 }
 )GLSL";
 
@@ -963,6 +975,9 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
         const GLint locSelected = glGetUniformLocation(prog, "uSelected");
         const GLint locWireOverlay = glGetUniformLocation(prog, "uWireframeOverlay");
         const GLint locWireColor = glGetUniformLocation(prog, "uWireframeColor");
+        const GLint locAlphaMode = glGetUniformLocation(prog, "uAlphaMode");
+        const GLint locAlphaCutoff = glGetUniformLocation(prog, "uAlphaCutoff");
+        const GLint locOpacity = glGetUniformLocation(prog, "uOpacity");
 
         glUniformMatrix4fv(locViewProj, 1, GL_FALSE, glm::value_ptr(viewProj));
         glUniform3fv(locCameraPos, 1, glm::value_ptr(m_drawList.cameraPos));
@@ -971,6 +986,9 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
         glUniform1i(locAlbedoTex, 0);
         glUniform1i(locHasAlbedoTex, 0);
         glUniform1i(locAlbedoTexIsSrgb, 0);
+        glUniform1i(locAlphaMode, 0);
+        glUniform1f(locAlphaCutoff, 0.5f);
+        glUniform1f(locOpacity, 1.0f);
 
         const auto lightCountGl = static_cast<GLsizei>(lightCount);
         glUniform1i(glGetUniformLocation(prog, "uLightCount"), lightCountGl);
@@ -983,6 +1001,75 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
                          glm::value_ptr(lightColors[0]));
         }
 
+        const auto drawSingleMeshItem = [&](const MeshDrawItem& item, bool wireframePass,
+                                            bool overlayOnShaded) {
+            const CachedGlMesh* cachedMesh = nullptr;
+            size_t primIdx = 0;
+
+            if (item.primitive == scene::PrimitiveType::Mesh) {
+                if (!item.mesh || item.mesh->empty()) {
+                    return;
+                }
+                cachedMesh = getOrUploadMesh(item.mesh);
+                if (cachedMesh == nullptr || !cachedMesh->vao.valid() ||
+                    cachedMesh->indexCount <= 0) {
+                    return;
+                }
+            } else {
+                primIdx = static_cast<size_t>(item.primitive);
+                if (primIdx >= m_primitiveMeshes.size()) {
+                    return;
+                }
+            }
+
+            // Odd negative scale flips triangle winding in screen space; match glFrontFace so
+            // gl_FrontFacing agrees with outward normalMatrix directions.
+            glFrontFace(item.negativeDeterminant ? GL_CW : GL_CCW);
+
+            glUniformMatrix4fv(locModel, 1, GL_FALSE, glm::value_ptr(item.modelMatrix));
+            glUniformMatrix3fv(locNormalMatrix, 1, GL_FALSE, glm::value_ptr(item.normalMatrix));
+            glUniform3fv(locAlbedo, 1, glm::value_ptr(item.albedo));
+            glUniform3fv(locSpecular, 1, glm::value_ptr(item.specular));
+            glUniform1f(locShininess, item.shininess);
+            glUniform3fv(locEmission, 1, glm::value_ptr(item.emission));
+            glUniform1i(locSelected, item.selected ? 1 : 0);
+            glUniform1i(locAlphaMode, static_cast<GLint>(static_cast<uint8_t>(item.alphaMode)));
+            glUniform1f(locAlphaCutoff, item.alphaCutoff);
+            glUniform1f(locOpacity, item.opacity);
+
+            if (wireframePass) {
+                const glm::vec3& wireColor =
+                    overlayOnShaded ? item.wireframeOverlayColor : item.wireframeColor;
+                glUniform3fv(locWireColor, 1, glm::value_ptr(wireColor));
+            } else {
+                GLuint boundTexId = 0;
+                int hasAlbedoTex = 0;
+                int albedoTexIsSrgb = 0;
+                if (cachedMesh != nullptr && item.mesh->hasTexCoords && item.albedoTexture) {
+                    if (const CachedGlTexture* cachedTex = getOrUploadTexture(item.albedoTexture);
+                        cachedTex != nullptr && cachedTex->texture.valid()) {
+                        boundTexId = cachedTex->texture.id();
+                        hasAlbedoTex = 1;
+                        // sRGB textures use GL_SRGB8_ALPHA8 (hardware sRGB decode); only ask
+                        // the fragment shader to decode if the texture was stored linearly.
+                        albedoTexIsSrgb = (item.albedoTextureIsSrgb && !cachedTex->isSrgb) ? 1 : 0;
+                    }
+                }
+                glActiveTexture(GL_TEXTURE0);
+                glBindTexture(GL_TEXTURE_2D, boundTexId);
+                glUniform1i(locHasAlbedoTex, hasAlbedoTex);
+                glUniform1i(locAlbedoTexIsSrgb, albedoTexIsSrgb);
+            }
+
+            if (cachedMesh != nullptr) {
+                glBindVertexArray(cachedMesh->vao.id());
+                glDrawElements(GL_TRIANGLES, cachedMesh->indexCount, GL_UNSIGNED_INT, nullptr);
+                glBindVertexArray(0);
+            } else {
+                m_primitiveMeshes[primIdx].draw();
+            }
+        };
+
         const auto drawMeshItems = [&](bool wireframePass, bool overlayOnShaded) {
             glUniform1i(locWireOverlay, wireframePass ? 1 : 0);
             glActiveTexture(GL_TEXTURE0);
@@ -990,72 +1077,51 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
                 glBindTexture(GL_TEXTURE_2D, 0);
                 glUniform1i(locHasAlbedoTex, 0);
                 glUniform1i(locAlbedoTexIsSrgb, 0);
-            }
+                for (const MeshDrawItem& item : m_drawList.meshItems) {
+                    drawSingleMeshItem(item, true, overlayOnShaded);
+                }
+            } else {
+                struct BlendDrawEntry {
+                    float depth = 0.0f;
+                    size_t index = 0u;
+                };
+                std::vector<BlendDrawEntry> blendItems;
 
-            for (const MeshDrawItem& item : m_drawList.meshItems) {
-                const CachedGlMesh* cachedMesh = nullptr;
-                size_t primIdx = 0;
-
-                if (item.primitive == scene::PrimitiveType::Mesh) {
-                    if (!item.mesh || item.mesh->empty()) {
+                for (size_t idx = 0; idx < m_drawList.meshItems.size(); ++idx) {
+                    const MeshDrawItem& item = m_drawList.meshItems[idx];
+                    if (item.alphaMode == scene::AlphaMode::Blend) {
+                        const glm::vec3 localCenter =
+                            (item.primitive == scene::PrimitiveType::Mesh && item.mesh &&
+                             item.mesh->localBounds.valid())
+                                ? item.mesh->localBounds.center()
+                                : glm::vec3{0.0f};
+                        const glm::vec3 worldCenter =
+                            glm::vec3{item.modelMatrix * glm::vec4{localCenter, 1.0f}};
+                        const float rawDepth =
+                            glm::dot(worldCenter - m_drawList.cameraPos, m_drawList.cameraForward);
+                        const float safeDepth = std::isfinite(rawDepth) ? rawDepth : 0.0f;
+                        blendItems.push_back(BlendDrawEntry{safeDepth, idx});
                         continue;
                     }
-                    cachedMesh = getOrUploadMesh(item.mesh);
-                    if (cachedMesh == nullptr || !cachedMesh->vao.valid() ||
-                        cachedMesh->indexCount <= 0) {
-                        continue;
-                    }
-                } else {
-                    primIdx = static_cast<size_t>(item.primitive);
-                    if (primIdx >= m_primitiveMeshes.size()) {
-                        continue;
-                    }
+                    drawSingleMeshItem(item, false, false);
                 }
 
-                // Odd negative scale flips triangle winding in screen space; match glFrontFace so
-                // gl_FrontFacing agrees with outward normalMatrix directions.
-                glFrontFace(item.negativeDeterminant ? GL_CW : GL_CCW);
-
-                glUniformMatrix4fv(locModel, 1, GL_FALSE, glm::value_ptr(item.modelMatrix));
-                glUniformMatrix3fv(locNormalMatrix, 1, GL_FALSE, glm::value_ptr(item.normalMatrix));
-                glUniform3fv(locAlbedo, 1, glm::value_ptr(item.albedo));
-                glUniform3fv(locSpecular, 1, glm::value_ptr(item.specular));
-                glUniform1f(locShininess, item.shininess);
-                glUniform3fv(locEmission, 1, glm::value_ptr(item.emission));
-                glUniform1i(locSelected, item.selected ? 1 : 0);
-
-                if (wireframePass) {
-                    const glm::vec3& wireColor =
-                        overlayOnShaded ? item.wireframeOverlayColor : item.wireframeColor;
-                    glUniform3fv(locWireColor, 1, glm::value_ptr(wireColor));
-                } else {
-                    GLuint boundTexId = 0;
-                    int hasAlbedoTex = 0;
-                    int albedoTexIsSrgb = 0;
-                    if (cachedMesh != nullptr && item.mesh->hasTexCoords && item.albedoTexture) {
-                        if (const CachedGlTexture* cachedTex =
-                                getOrUploadTexture(item.albedoTexture);
-                            cachedTex != nullptr && cachedTex->texture.valid()) {
-                            boundTexId = cachedTex->texture.id();
-                            hasAlbedoTex = 1;
-                            // sRGB textures use GL_SRGB8_ALPHA8 (hardware sRGB decode); only ask
-                            // the fragment shader to decode if the texture was stored linearly.
-                            albedoTexIsSrgb =
-                                (item.albedoTextureIsSrgb && !cachedTex->isSrgb) ? 1 : 0;
-                        }
+                if (!blendItems.empty()) {
+                    if (blendItems.size() > 1u) {
+                        std::stable_sort(blendItems.begin(), blendItems.end(),
+                                         [](const BlendDrawEntry& a, const BlendDrawEntry& b) {
+                                             return a.depth > b.depth;
+                                         });
                     }
-                    glActiveTexture(GL_TEXTURE0);
-                    glBindTexture(GL_TEXTURE_2D, boundTexId);
-                    glUniform1i(locHasAlbedoTex, hasAlbedoTex);
-                    glUniform1i(locAlbedoTexIsSrgb, albedoTexIsSrgb);
-                }
-
-                if (cachedMesh != nullptr) {
-                    glBindVertexArray(cachedMesh->vao.id());
-                    glDrawElements(GL_TRIANGLES, cachedMesh->indexCount, GL_UNSIGNED_INT, nullptr);
-                    glBindVertexArray(0);
-                } else {
-                    m_primitiveMeshes[primIdx].draw();
+                    glEnable(GL_BLEND);
+                    glBlendEquation(GL_FUNC_ADD);
+                    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+                    glDepthMask(GL_FALSE);
+                    for (const BlendDrawEntry& entry : blendItems) {
+                        drawSingleMeshItem(m_drawList.meshItems[entry.index], false, false);
+                    }
+                    glDepthMask(GL_TRUE);
+                    glDisable(GL_BLEND);
                 }
             }
 
@@ -1117,9 +1183,13 @@ ViewportTexture OpenGLBackend::renderViewport(const scene::Scene& scene,
             glm::vec2{1.0f, 0.0f},
         };
     } catch (const std::bad_alloc&) {
+        glDepthMask(GL_TRUE);
+        glDisable(GL_BLEND);
         glPolygonMode(GL_FRONT_AND_BACK, GL_FILL);
         glDisable(GL_POLYGON_OFFSET_FILL);
         glFrontFace(GL_CCW);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, 0);
         glUseProgram(0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         m_drawList.clear();

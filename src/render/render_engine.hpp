@@ -302,6 +302,7 @@ struct SceneSnapshot {
     scene::Bvh4 bvh4{};
     bool hasTransmissiveObjects = false;
     bool hasAreaLights = false;
+    bool hasAlphaObjects = false;
 
     [[nodiscard]] static std::shared_ptr<const SceneSnapshot>
     buildFromScene(const scene::Scene& scene);

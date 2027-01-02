@@ -138,6 +138,9 @@ void requireSceneEquivalent(const rs::scene::Scene& actual, const rs::scene::Sce
         requireVec3Near(a.emission, e.emission);
         REQUIRE(a.metallic == Catch::Approx(e.metallic).margin(kFloatMargin));
         REQUIRE(a.roughness == Catch::Approx(e.roughness).margin(kFloatMargin));
+        REQUIRE(a.alphaMode == e.alphaMode);
+        REQUIRE(a.alphaCutoff == Catch::Approx(e.alphaCutoff).margin(kFloatMargin));
+        REQUIRE(a.opacity == Catch::Approx(e.opacity).margin(kFloatMargin));
     }
 
     // Objects
@@ -1670,6 +1673,116 @@ TEST_CASE("Modular whitted and pathTracer settings round-trip independently and 
                     .isErr());
         REQUIRE(rs::io::deserializeSceneFromJson(
                     R"({"schemaVersion": 1, "renderSettings": {"pathTracer": []}})")
+                    .isErr());
+    }
+}
+
+TEST_CASE("Material alphaMode, alphaCutoff, and opacity round-trip, default, clamp, and validate",
+          "[io][scene_json][alpha]") {
+    SECTION("All AlphaMode values, alphaCutoff, and opacity round-trip losslessly") {
+        rs::scene::Scene scene;
+
+        rs::scene::Material maskMat{};
+        maskMat.name = "LeafCutout";
+        maskMat.alphaMode = rs::scene::AlphaMode::Mask;
+        maskMat.alphaCutoff = 0.35f;
+        maskMat.opacity = 0.85f;
+        const auto maskId = scene.addMaterial(maskMat);
+
+        rs::scene::Material blendMat{};
+        blendMat.name = "TranslucentVeil";
+        blendMat.alphaMode = rs::scene::AlphaMode::Blend;
+        blendMat.alphaCutoff = 0.25f;
+        blendMat.opacity = 0.45f;
+        const auto blendId = scene.addMaterial(blendMat);
+
+        rs::scene::Material opaqueMat{};
+        opaqueMat.name = "OpaqueRock";
+        opaqueMat.alphaMode = rs::scene::AlphaMode::Opaque;
+        opaqueMat.alphaCutoff = 0.6f;
+        opaqueMat.opacity = 0.9f;
+        const auto opaqueId = scene.addMaterial(opaqueMat);
+
+        const auto serialized = rs::io::serializeSceneToJson(scene);
+        REQUIRE(serialized.isOk());
+        REQUIRE(serialized.value().find("\"alphaMode\": \"mask\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"alphaMode\": \"blend\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"alphaMode\": \"opaque\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"alphaCutoff\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"opacity\"") != std::string::npos);
+
+        const auto loadedRes = rs::io::deserializeSceneFromJson(serialized.value());
+        REQUIRE(loadedRes.isOk());
+        requireSceneEquivalent(loadedRes.value(), scene);
+
+        const auto* loadedMask = loadedRes.value().findMaterial(maskId);
+        REQUIRE(loadedMask != nullptr);
+        REQUIRE(loadedMask->alphaMode == rs::scene::AlphaMode::Mask);
+        REQUIRE(loadedMask->alphaCutoff == Catch::Approx(0.35f).margin(kFloatMargin));
+        REQUIRE(loadedMask->opacity == Catch::Approx(0.85f).margin(kFloatMargin));
+
+        const auto* loadedBlend = loadedRes.value().findMaterial(blendId);
+        REQUIRE(loadedBlend != nullptr);
+        REQUIRE(loadedBlend->alphaMode == rs::scene::AlphaMode::Blend);
+        REQUIRE(loadedBlend->alphaCutoff == Catch::Approx(0.25f).margin(kFloatMargin));
+        REQUIRE(loadedBlend->opacity == Catch::Approx(0.45f).margin(kFloatMargin));
+
+        const auto* loadedOpaque = loadedRes.value().findMaterial(opaqueId);
+        REQUIRE(loadedOpaque != nullptr);
+        REQUIRE(loadedOpaque->alphaMode == rs::scene::AlphaMode::Opaque);
+        REQUIRE(loadedOpaque->alphaCutoff == Catch::Approx(0.6f).margin(kFloatMargin));
+        REQUIRE(loadedOpaque->opacity == Catch::Approx(0.9f).margin(kFloatMargin));
+    }
+
+    SECTION(
+        "Omitted alpha fields default cleanly, case-insensitive modes parse, and bounds clamp") {
+        constexpr std::string_view kJson = R"({
+            "schemaVersion": 1,
+            "materials": [
+                { "id": 1, "name": "LegacyMat" },
+                { "id": 2, "name": "UpperMask", "alphaMode": "MASK", "alphaCutoff": -0.5, "opacity": 2.5 },
+                { "id": 3, "name": "MixedBlend", "alphaMode": "Blend", "alphaCutoff": 1.75, "opacity": -0.25 }
+            ]
+        })";
+        const auto res = rs::io::deserializeSceneFromJson(kJson);
+        REQUIRE(res.isOk());
+
+        const auto* m1 = res.value().findMaterial(rs::core::MaterialId{1});
+        REQUIRE(m1 != nullptr);
+        REQUIRE(m1->alphaMode == rs::scene::AlphaMode::Opaque);
+        REQUIRE(m1->alphaCutoff == Catch::Approx(0.5f).margin(kFloatMargin));
+        REQUIRE(m1->opacity == Catch::Approx(1.0f).margin(kFloatMargin));
+
+        const auto* m2 = res.value().findMaterial(rs::core::MaterialId{2});
+        REQUIRE(m2 != nullptr);
+        REQUIRE(m2->alphaMode == rs::scene::AlphaMode::Mask);
+        REQUIRE(m2->alphaCutoff == Catch::Approx(0.0f).margin(kFloatMargin));
+        REQUIRE(m2->opacity == Catch::Approx(1.0f).margin(kFloatMargin));
+
+        const auto* m3 = res.value().findMaterial(rs::core::MaterialId{3});
+        REQUIRE(m3 != nullptr);
+        REQUIRE(m3->alphaMode == rs::scene::AlphaMode::Blend);
+        REQUIRE(m3->alphaCutoff == Catch::Approx(1.0f).margin(kFloatMargin));
+        REQUIRE(m3->opacity == Catch::Approx(0.0f).margin(kFloatMargin));
+    }
+
+    SECTION("Invalid alphaMode string and bad types are rejected cleanly") {
+        const auto badMode = rs::io::deserializeSceneFromJson(
+            R"({"schemaVersion": 1, "materials": [{"id": 1, "alphaMode": "additive"}]})");
+        REQUIRE(badMode.isErr());
+        REQUIRE_FALSE(badMode.error().empty());
+
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "alphaMode": 1}]})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "alphaCutoff": "0.5"}]})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "opacity": true}]})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "opacity": 1e50}]})")
                     .isErr());
     }
 }

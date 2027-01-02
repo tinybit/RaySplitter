@@ -49,9 +49,9 @@ struct alignas(16) GpuPtObject {
     float invRow0[4];
     float invRow1[4];
     float invRow2[4];
-    float normRow0[4];
-    float normRow1[4];
-    float normRow2[4];
+    float normRow0[4];      // xyz = normalMatrix row 0, w = opacity
+    float normRow1[4];      // xyz = normalMatrix row 1, w = alphaCutoff
+    float normRow2[4];      // xyz = normalMatrix row 2, w = 0
     float modelRow0[4];
     float modelRow1[4];
     float modelRow2[4];
@@ -63,7 +63,7 @@ struct alignas(16) GpuPtObject {
     float coatParams[4];    // x = clearcoat, y = clearcoatRoughness, z = normalStrength, w = emissiveStrength
     float volumeParams[4];  // rgb = volumeAttenuationColor, w = volumeAttenuationDistance
     int32_t meshAndTex0[4]; // x = meshIndex, y = albedoTex, z = normalTex, w = mrTex
-    int32_t primAndTex1[4]; // x = emissiveTex, y = primitiveType, z = emissiveOffset, w = 0
+    int32_t primAndTex1[4]; // x = emissiveTex, y = primitiveType, z = emissiveOffset, w = alphaMode
 };
 static_assert(sizeof(GpuPtObject) == 288, "GpuPtObject must match Metal layout (288 bytes)");
 
@@ -182,7 +182,7 @@ struct alignas(16) GpuPtRenderParams {
 
     uint32_t gridDimY;
     uint32_t emissiveCount;
-    uint32_t pad1;
+    uint32_t hasAlphaObjects;
     uint32_t pad2;
 
     float backgroundColor[4];
@@ -238,6 +238,18 @@ using MtlUnretainedResource = __unsafe_unretained id<MTLResource>;
         return 4u;
     case scene::PrimitiveType::Mesh:
         return 5u;
+    }
+    return 0u;
+}
+
+[[nodiscard]] uint32_t alphaModeToU32(scene::AlphaMode m) noexcept {
+    switch (m) {
+    case scene::AlphaMode::Opaque:
+        return 0u;
+    case scene::AlphaMode::Mask:
+        return 1u;
+    case scene::AlphaMode::Blend:
+        return 2u;
     }
     return 0u;
 }
@@ -1177,9 +1189,14 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     if (objCount == 0u) {
                         std::memset(gpuObjs, 0, sizeof(GpuPtObject));
                     }
+                    bool anyAlphaObjects = snapshot->hasAlphaObjects;
                     for (size_t i = 0; i < objCount; ++i) {
                         const CompiledObject& src = snapshot->objects[i];
                         GpuPtObject& dst = gpuObjs[i];
+                        const uint32_t alphaModeU32 = alphaModeToU32(src.material.alphaMode);
+                        if (alphaModeU32 != 0u) {
+                            anyAlphaObjects = true;
+                        }
 
                         dst.invRow0[0] = src.invLinear[0][0];
                         dst.invRow0[1] = src.invLinear[1][0];
@@ -1199,12 +1216,14 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         dst.normRow0[0] = src.normalMatrix[0][0];
                         dst.normRow0[1] = src.normalMatrix[1][0];
                         dst.normRow0[2] = src.normalMatrix[2][0];
-                        dst.normRow0[3] = 0.0f;
+                        dst.normRow0[3] =
+                            std::clamp(sanitizeFinite(src.material.opacity, 1.0f), 0.0f, 1.0f);
 
                         dst.normRow1[0] = src.normalMatrix[0][1];
                         dst.normRow1[1] = src.normalMatrix[1][1];
                         dst.normRow1[2] = src.normalMatrix[2][1];
-                        dst.normRow1[3] = 0.0f;
+                        dst.normRow1[3] =
+                            std::clamp(sanitizeFinite(src.material.alphaCutoff, 0.5f), 0.0f, 1.0f);
 
                         dst.normRow2[0] = src.normalMatrix[0][2];
                         dst.normRow2[1] = src.normalMatrix[1][2];
@@ -1299,7 +1318,7 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                             (i < snapshot->emissiveTable.objectOffsets.size())
                                 ? snapshot->emissiveTable.objectOffsets[i]
                                 : -1;
-                        dst.primAndTex1[3] = 0;
+                        dst.primAndTex1[3] = static_cast<int32_t>(alphaModeU32);
                     }
 
                     // 1b. Pack Lights (Point, Directional, Rectangular Area).
@@ -2245,7 +2264,7 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     params.orthoNear = orthoNear;
                     params.gridDimY = gridDimY;
                     params.emissiveCount = emissiveCount;
-                    params.pad1 = 0u;
+                    params.hasAlphaObjects = anyAlphaObjects ? 1u : 0u;
                     params.pad2 = 0u;
 
                     params.backgroundColor[0] = safeBgColor.r;

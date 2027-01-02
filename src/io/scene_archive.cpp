@@ -587,6 +587,35 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
         std::string(context) + ": unknown reconstruction filter '" + std::string(text) + "'");
 }
 
+[[nodiscard]] std::string_view alphaModeToString(scene::AlphaMode mode) noexcept {
+    switch (mode) {
+    case scene::AlphaMode::Opaque:
+        return "opaque";
+    case scene::AlphaMode::Mask:
+        return "mask";
+    case scene::AlphaMode::Blend:
+        return "blend";
+    }
+    return "opaque";
+}
+
+[[nodiscard]] core::Result<scene::AlphaMode> alphaModeFromString(std::string_view text,
+                                                                 std::string_view context) {
+    const std::string lower = toLowerAscii(text);
+    if (lower == "opaque") {
+        return core::Result<scene::AlphaMode>::ok(scene::AlphaMode::Opaque);
+    }
+    if (lower == "mask") {
+        return core::Result<scene::AlphaMode>::ok(scene::AlphaMode::Mask);
+    }
+    if (lower == "blend") {
+        return core::Result<scene::AlphaMode>::ok(scene::AlphaMode::Blend);
+    }
+    return core::Result<scene::AlphaMode>::err(std::string(context) + ": unknown alpha mode '" +
+                                               std::string(text) +
+                                               "' (expected opaque, mask, or blend)");
+}
+
 // -----------------------------------------------------------------------------
 // Environment Map Encoders (Radiance RGBE .hdr & In-Memory PNG)
 // -----------------------------------------------------------------------------
@@ -1296,6 +1325,9 @@ buildStudioJson(const scene::Scene& scene, const GlbExportResult& glbRes,
         const glm::vec3 volumeAttColor =
             srcMat ? srcMat->volumeAttenuationColor : glm::vec3{1.0f, 1.0f, 1.0f};
         const float volumeAttDist = srcMat ? srcMat->volumeAttenuationDistance : 0.0f;
+        const scene::AlphaMode alphaMode = srcMat ? srcMat->alphaMode : scene::AlphaMode::Opaque;
+        const float alphaCutoff = srcMat ? srcMat->alphaCutoff : 0.5f;
+        const float opacity = srcMat ? srcMat->opacity : 1.0f;
         const float normalStrength = srcMat ? srcMat->normalStrength : 1.0f;
 
         auto albedoRes = vec3ToJson(albedo, joinContext(ctx, "albedo"));
@@ -1366,6 +1398,14 @@ buildStudioJson(const scene::Scene& scene, const GlbExportResult& glbRes,
         if (!volDistRes) {
             return core::Result<std::string>::err(volDistRes.error());
         }
+        auto alphaCutoffRes = finiteFloatToJson(alphaCutoff, joinContext(ctx, "alphaCutoff"));
+        if (!alphaCutoffRes) {
+            return core::Result<std::string>::err(alphaCutoffRes.error());
+        }
+        auto opacityRes = finiteFloatToJson(opacity, joinContext(ctx, "opacity"));
+        if (!opacityRes) {
+            return core::Result<std::string>::err(opacityRes.error());
+        }
         auto normStrRes = finiteFloatToJson(normalStrength, joinContext(ctx, "normalStrength"));
         if (!normStrRes) {
             return core::Result<std::string>::err(normStrRes.error());
@@ -1390,6 +1430,9 @@ buildStudioJson(const scene::Scene& scene, const GlbExportResult& glbRes,
         item["clearcoatRoughness"] = clearcoatRoughRes.value();
         item["volumeAttenuationColor"] = std::move(volColorRes).value();
         item["volumeAttenuationDistance"] = volDistRes.value();
+        item["alphaMode"] = alphaModeToString(alphaMode);
+        item["alphaCutoff"] = alphaCutoffRes.value();
+        item["opacity"] = opacityRes.value();
         item["normalStrength"] = normStrRes.value();
         if (srcMat != nullptr) {
             item["albedoTextureId"] = resolveValidCatalogTexId(srcMat->albedoTextureId);
@@ -2156,6 +2199,9 @@ struct MaterialOverride {
     std::optional<float> clearcoatRoughness;
     std::optional<glm::vec3> volumeAttenuationColor;
     std::optional<float> volumeAttenuationDistance;
+    std::optional<scene::AlphaMode> alphaMode;
+    std::optional<float> alphaCutoff;
+    std::optional<float> opacity;
     std::optional<float> normalStrength;
     std::optional<core::TextureId> albedoTextureId;
     std::optional<core::TextureId> normalTextureId;
@@ -2363,6 +2409,30 @@ struct LightOverride {
                                         ov.volumeAttenuationDistance, ctx);
         !res) {
         return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (obj.contains("alphaMode")) {
+        const std::string fieldCtx = joinContext(ctx, "alphaMode");
+        auto strRes = parseString(obj.at("alphaMode"), fieldCtx);
+        if (!strRes) {
+            return core::Result<MaterialOverride>::err(strRes.error());
+        }
+        auto modeRes = alphaModeFromString(strRes.value(), fieldCtx);
+        if (!modeRes) {
+            return core::Result<MaterialOverride>::err(modeRes.error());
+        }
+        ov.alphaMode = modeRes.value();
+    }
+    if (auto res = readOptionalOptFloat(obj, "alphaCutoff", ov.alphaCutoff, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (ov.alphaCutoff.has_value()) {
+        ov.alphaCutoff = std::clamp(*ov.alphaCutoff, 0.0f, 1.0f);
+    }
+    if (auto res = readOptionalOptFloat(obj, "opacity", ov.opacity, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (ov.opacity.has_value()) {
+        ov.opacity = std::clamp(*ov.opacity, 0.0f, 1.0f);
     }
     if (auto res = readOptionalOptFloat(obj, "normalStrength", ov.normalStrength, ctx); !res) {
         return core::Result<MaterialOverride>::err(res.error());
@@ -3434,11 +3504,26 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
             if (gltfMat.has_pbr_metallic_roughness != 0) {
                 const cgltf_pbr_metallic_roughness& pbr = gltfMat.pbr_metallic_roughness;
                 mat.albedo = clampFiniteVec3(pbr.base_color_factor, 0.0f, 1.0f, glm::vec3{1.0f});
+                mat.opacity = clampFinite(pbr.base_color_factor[3], 0.0f, 1.0f, 1.0f);
                 mat.metallic = clampFinite(pbr.metallic_factor, 0.0f, 1.0f, 0.0f);
                 mat.roughness = clampFinite(pbr.roughness_factor, 0.0f, 1.0f, 0.5f);
                 gltfBaseColorTex = pbr.base_color_texture.texture;
                 gltfMrTex = pbr.metallic_roughness_texture.texture;
             }
+
+            switch (gltfMat.alpha_mode) {
+            case cgltf_alpha_mode_mask:
+                mat.alphaMode = scene::AlphaMode::Mask;
+                break;
+            case cgltf_alpha_mode_blend:
+                mat.alphaMode = scene::AlphaMode::Blend;
+                break;
+            case cgltf_alpha_mode_opaque:
+            default:
+                mat.alphaMode = scene::AlphaMode::Opaque;
+                break;
+            }
+            mat.alphaCutoff = clampFinite(gltfMat.alpha_cutoff, 0.0f, 1.0f, 0.5f);
 
             if (auto res = resolveMaterialTextureSlot(
                     ov ? ov->albedoTextureId : std::nullopt, gltfBaseColorTex,
@@ -3557,6 +3642,15 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
                 }
                 if (ov->volumeAttenuationDistance.has_value()) {
                     mat.volumeAttenuationDistance = *ov->volumeAttenuationDistance;
+                }
+                if (ov->alphaMode.has_value()) {
+                    mat.alphaMode = *ov->alphaMode;
+                }
+                if (ov->alphaCutoff.has_value()) {
+                    mat.alphaCutoff = *ov->alphaCutoff;
+                }
+                if (ov->opacity.has_value()) {
+                    mat.opacity = *ov->opacity;
                 }
                 if (ov->normalStrength.has_value()) {
                     mat.normalStrength = *ov->normalStrength;

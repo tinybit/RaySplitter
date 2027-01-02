@@ -19,9 +19,9 @@ struct GpuPtObject {
     float4 invRow0;           // xyz = invLinear row 0, w = invTranslation.x
     float4 invRow1;           // xyz = invLinear row 1, w = invTranslation.y
     float4 invRow2;           // xyz = invLinear row 2, w = invTranslation.z
-    float4 normRow0;          // xyz = normalMatrix row 0
-    float4 normRow1;          // xyz = normalMatrix row 1
-    float4 normRow2;          // xyz = normalMatrix row 2
+    float4 normRow0;          // xyz = normalMatrix row 0, w = opacity
+    float4 normRow1;          // xyz = normalMatrix row 1, w = alphaCutoff
+    float4 normRow2;          // xyz = normalMatrix row 2, w = 0
     float4 modelRow0;         // xyz = modelMatrix row 0 (for local->world tangent transform)
     float4 modelRow1;         // xyz = modelMatrix row 1
     float4 modelRow2;         // xyz = modelMatrix row 2
@@ -33,7 +33,7 @@ struct GpuPtObject {
     float4 coatParams;        // x = clearcoat, y = clearcoatRoughness, z = normalStrength, w = emissiveStrength
     float4 volumeParams;      // rgb = volumeAttenuationColor, w = volumeAttenuationDistance
     int4 meshAndTex0;         // x = meshIndex, y = albedoTex, z = normalTex, w = mrTex
-    int4 primAndTex1;         // x = emissiveTex, y = primitiveType, z = emissiveOffset, w = 0
+    int4 primAndTex1;         // x = emissiveTex, y = primitiveType, z = emissiveOffset, w = alphaMode
 };
 static_assert(sizeof(GpuPtObject) == 288, "GpuPtObject must match C++ layout (288 bytes)");
 
@@ -146,7 +146,7 @@ struct GpuPtRenderParams {
 
     uint gridDimY;
     uint emissiveCount;
-    uint pad1;
+    uint hasAlphaObjects;
     uint pad2;
 
     float4 backgroundColor;
@@ -222,6 +222,11 @@ constant uint kPatternR2 = 0u;
 constant uint kPatternStratified = 1u;
 constant uint kPatternUniformGrid = 2u;
 constant uint kPatternRandom = 3u;
+
+constant uint kAlphaOpaque = 0u;
+constant uint kAlphaMask = 1u;
+constant uint kAlphaBlend = 2u;
+constant uint kMaxAlphaPassThroughs = 32u;
 
 constant float kMaxRayT = 1e30f; // Finite ray-bound sentinel (safe under all FP modes)
 constant float kBaseRayBias = 1e-4f;
@@ -1559,6 +1564,20 @@ static inline float4 sampleTextureBilinear(int texIndex, float2 uv, TextureBuffe
     return mix(top, bottom, ty);
 }
 
+static inline float evalSurfaceAlpha(const device GpuPtObject& obj, float2 texCoord,
+                                     bool hasTexCoords, TextureBuffers textures,
+                                     uint textureCount) {
+    float opacity = clamp(obj.normRow0.w, 0.0f, 1.0f);
+    float texAlpha = 1.0f;
+    int albedoTexIdx = obj.meshAndTex0.y;
+    if (hasTexCoords && albedoTexIdx >= 0 && uint(albedoTexIdx) < textureCount) {
+        texAlpha = clamp(
+            sampleTextureBilinear(albedoTexIdx, texCoord, textures, textureCount).a, 0.0f, 1.0f);
+    }
+    float eff = opacity * texAlpha;
+    return isFiniteFloat(eff) ? clamp(eff, 0.0f, 1.0f) : 1.0f;
+}
+
 static inline float3 sampleEnvironmentMap(float3 worldDir, float rotationDeg, int envTexIndex,
                                           float envIntensity, TextureBuffers textures,
                                           uint textureCount) {
@@ -2198,6 +2217,76 @@ static inline AreaLightHit intersectAreaLights(const device GpuPtLight* lights, 
     return res;
 }
 
+static inline float traceShadowTransmittance(
+    const device GpuPtObject* objects, const device GpuPtLight* lights,
+    const device GpuBvhNode* bvhNodes, const device uint* bvhPrims, MeshBuffers meshes,
+    TextureBuffers textures, constant GpuPtRenderParams& params, Ray shadowRay, float tMax,
+    uint excludeAreaLightIdx, thread uint& rayCount RS_HWRT_PARAMS) {
+    if (tMax <= kBiasedRayTMin) {
+        return 1.0f;
+    }
+
+    // Check intervening rectangular Area softbox lights blocking this NEE ray (C4-016).
+    if (params.hasAreaLights != 0u) {
+        AreaLightHit blocker = intersectAreaLights(lights, params.lightCount, shadowRay,
+                                                   kBiasedRayTMin, tMax, excludeAreaLightIdx);
+        if (blocker.hit) {
+            return 0.0f;
+        }
+    }
+
+    // Fast path when scene contains no alpha-cutout or alpha-blend surfaces.
+    if (params.hasAlphaObjects == 0u) {
+        bool occluded = traceOccluded(objects, bvhNodes, bvhPrims, meshes, params, shadowRay, tMax,
+                                      rayCount RS_HWRT_ARGS);
+        return occluded ? 0.0f : 1.0f;
+    }
+
+    float transmittance = 1.0f;
+    Ray curRay = shadowRay;
+    float remainingT = tMax;
+    for (uint step = 0u; step < kMaxAlphaPassThroughs; ++step) {
+        if (remainingT <= kBiasedRayTMin) {
+            break;
+        }
+        SceneHit sh = traceClosest(objects, bvhNodes, bvhPrims, meshes, params, curRay,
+                                   kBiasedRayTMin, remainingT, rayCount RS_HWRT_ARGS);
+        if (!sh.hit) {
+            return transmittance;
+        }
+
+        const device GpuPtObject& hitObj = objects[sh.objIndex];
+        uint alphaMode = uint(hitObj.primAndTex1.w);
+        if (alphaMode == kAlphaOpaque) {
+            return 0.0f;
+        }
+
+        float effAlpha = evalSurfaceAlpha(hitObj, sh.texCoord, sh.hasTexCoords, textures,
+                                          params.textureCount);
+        if (alphaMode == kAlphaMask) {
+            float alphaCutoff = clamp(hitObj.normRow1.w, 0.0f, 1.0f);
+            if (effAlpha >= alphaCutoff) {
+                return 0.0f;
+            }
+        } else if (alphaMode == kAlphaBlend) {
+            transmittance *= (1.0f - effAlpha);
+            if (transmittance <= 1e-4f) {
+                return 0.0f;
+            }
+        } else {
+            return 0.0f;
+        }
+
+        float passBias = kBaseRayBias * max(1.0f, maxAbsComponent(sh.position));
+        curRay.origin = sh.position - sh.geometricNormal * passBias;
+        if (remainingT < kMaxRayT * 0.5f) {
+            float stepAdvance = sh.t + passBias * max(0.0f, -dot(sh.geometricNormal, curRay.dir));
+            remainingT -= stepAdvance;
+        }
+    }
+    return transmittance;
+}
+
 // -----------------------------------------------------------------------------
 // Principled Monte Carlo BSDF (Anisotropic GGX VNDF, Clearcoat, Dielectric Glass)
 // -----------------------------------------------------------------------------
@@ -2742,8 +2831,9 @@ static inline float3 evaluateSingleLightNee(
     const device GpuPtLight* lights, uint lightIdx, float pSelect, float3 hitPos, float3 geomN,
     float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat, float rayBias,
     bool isTerminalBounce, const device GpuPtObject* objects, const device GpuBvhNode* bvhNodes,
-    const device uint* bvhPrims, MeshBuffers meshes, constant GpuPtRenderParams& params,
-    thread PcgRng& rng, thread uint& rayCount RS_HWRT_PARAMS) {
+    const device uint* bvhPrims, MeshBuffers meshes, TextureBuffers textures,
+    constant GpuPtRenderParams& params, thread PcgRng& rng,
+    thread uint& rayCount RS_HWRT_PARAMS) {
     const device GpuPtLight& light = lights[lightIdx];
     uint ltype = uint(light.posAndType.w + 0.5f);
     float3 lightRadiance = light.radianceAndFlags.rgb;
@@ -2851,26 +2941,20 @@ static inline float3 evaluateSingleLightNee(
         return float3(0.0f);
     }
 
+    float shadowTrans = 1.0f;
     if (params.enableShadows != 0u && shadowMaxT > kBiasedRayTMin) {
         float3 shadowOrigin = offsetOriginForDir(hitPos, geomN, rayBias, L, true);
-        if (traceOccluded(objects, bvhNodes, bvhPrims, meshes, params, Ray{shadowOrigin, L},
-                          shadowMaxT, rayCount RS_HWRT_ARGS)) {
+        shadowTrans = traceShadowTransmittance(
+            objects, lights, bvhNodes, bvhPrims, meshes, textures, params, Ray{shadowOrigin, L},
+            shadowMaxT, ignoreLightIdx, rayCount RS_HWRT_ARGS);
+        if (shadowTrans <= 0.0f) {
             return float3(0.0f);
-        }
-        // Check intervening rectangular Area softbox lights blocking this NEE ray (C4-016).
-        if (params.hasAreaLights != 0u) {
-            AreaLightHit blocker =
-                intersectAreaLights(lights, params.lightCount, Ray{shadowOrigin, L}, kBiasedRayTMin,
-                                    shadowMaxT, ignoreLightIdx);
-            if (blocker.hit) {
-                return float3(0.0f);
-            }
         }
     }
 
     // Terminal vertex traces no continuation BSDF ray -> MIS weight = 1.0 (C4-005).
     float misW = (useMis && !isTerminalBounce) ? powerHeuristic(pdfLight, pdfBsdf) : 1.0f;
-    return effectiveLi * f * (ndotl * misW);
+    return effectiveLi * f * (ndotl * misW * shadowTrans);
 }
 
 static inline float evalEmissiveAreaPdf(const device GpuPtObject& obj,
@@ -3104,6 +3188,22 @@ static inline float3 evaluateEmissiveGeometryNee(
         float4 s = sampleTextureBilinear(emissiveTexIdx, sampleUv, textures, params.textureCount);
         lightRadiance *= max(s.rgb, float3(0.0f));
     }
+    uint emAlphaMode = uint(emObj.primAndTex1.w);
+    if (emAlphaMode != kAlphaOpaque) {
+        float emAlpha =
+            evalSurfaceAlpha(emObj, sampleUv, hasSampleUv, textures, params.textureCount);
+        if (emAlphaMode == kAlphaMask) {
+            float emCutoff = clamp(emObj.normRow1.w, 0.0f, 1.0f);
+            if (emAlpha < emCutoff) {
+                return float3(0.0f);
+            }
+        } else if (emAlphaMode == kAlphaBlend) {
+            if (emAlpha <= 1e-6f) {
+                return float3(0.0f);
+            }
+            lightRadiance *= emAlpha;
+        }
+    }
     if (!isFiniteVec3(lightRadiance) ||
         max(lightRadiance.r, max(lightRadiance.g, lightRadiance.b)) <= 1e-9f) {
         return float3(0.0f);
@@ -3144,6 +3244,7 @@ static inline float3 evaluateEmissiveGeometryNee(
         return float3(0.0f);
     }
 
+    float shadowTrans = 1.0f;
     if (params.enableShadows != 0u) {
         float3 facingLightN = (cosLightRaw >= 0.0f) ? outwardWorldN : -outwardWorldN;
         float sampleBias = kBaseRayBias * max(1.0f, maxAbsComponent(samplePos));
@@ -3156,17 +3257,11 @@ static inline float3 evaluateEmissiveGeometryNee(
             Ray shadowRay{shadowOrigin, shadowDelta / shadowDist};
             float shadowMaxT = shadowDist * (1.0f - 1e-5f);
             if (shadowMaxT > kBiasedRayTMin) {
-                if (traceOccluded(objects, bvhNodes, bvhPrims, meshes, params, shadowRay,
-                                  shadowMaxT, rayCount RS_HWRT_ARGS)) {
+                shadowTrans = traceShadowTransmittance(
+                    objects, lights, bvhNodes, bvhPrims, meshes, textures, params, shadowRay,
+                    shadowMaxT, 0xFFFFFFFFu, rayCount RS_HWRT_ARGS);
+                if (shadowTrans <= 0.0f) {
                     return float3(0.0f);
-                }
-                if (params.hasAreaLights != 0u) {
-                    AreaLightHit blocker = intersectAreaLights(
-                        lights, params.lightCount, shadowRay, kBiasedRayTMin, shadowMaxT,
-                        0xFFFFFFFFu);
-                    if (blocker.hit) {
-                        return float3(0.0f);
-                    }
                 }
             }
         }
@@ -3175,7 +3270,7 @@ static inline float3 evaluateEmissiveGeometryNee(
     float misW = (!isTerminalBounce && params.enableShadows != 0u)
                      ? powerHeuristic(pNee, pdfBsdf)
                      : 1.0f;
-    float3 contrib = lightRadiance * f * ((ndotl * misW) / pNee);
+    float3 contrib = lightRadiance * f * ((ndotl * misW * shadowTrans) / pNee);
     return isFiniteVec3(contrib) ? max(contrib, float3(0.0f)) : float3(0.0f);
 }
 
@@ -3195,7 +3290,7 @@ static inline float3 evaluateDirectLighting(
             for (uint li = 0u; li < params.lightCount; ++li) {
                 direct += evaluateSingleLightNee(lights, li, 1.0f, hitPos, geomN, T, B, N, woLocal,
                                                  mat, rayBias, isTerminalBounce, objects, bvhNodes,
-                                                 bvhPrims, meshes, params, rng,
+                                                 bvhPrims, meshes, textures, params, rng,
                                                  rayCount RS_HWRT_ARGS);
             }
         } else {
@@ -3204,7 +3299,8 @@ static inline float3 evaluateDirectLighting(
             float pSelect = 1.0f / float(params.lightCount);
             direct += evaluateSingleLightNee(lights, li, pSelect, hitPos, geomN, T, B, N, woLocal,
                                              mat, rayBias, isTerminalBounce, objects, bvhNodes,
-                                             bvhPrims, meshes, params, rng, rayCount RS_HWRT_ARGS);
+                                             bvhPrims, meshes, textures, params, rng,
+                                             rayCount RS_HWRT_ARGS);
         }
     }
 
@@ -3215,7 +3311,7 @@ static inline float3 evaluateDirectLighting(
             bvhNodes, bvhPrims, meshes, textures, emissives, params, rng, rayCount RS_HWRT_ARGS);
     }
 
-    // 2. 2D CDF HDRI Environment Importance Sampling + Power-Heuristic MIS
+    // 3. 2D CDF HDRI Environment Importance Sampling + Power-Heuristic MIS
     if (hdriNeeActive) {
         float3 envDir = float3(0.0f, 1.0f, 0.0f);
         float3 envRad = float3(0.0f);
@@ -3230,23 +3326,18 @@ static inline float3 evaluateDirectLighting(
                 float pdfBsdf = 0.0f;
                 float3 f = evalReflectionBsdf(mat, woLocal, wiLocal, pdfBsdf);
                 if (max(f.r, max(f.g, f.b)) > 1e-12f) {
-                    bool blocked = false;
+                    float shadowTrans = 1.0f;
                     if (params.enableShadows != 0u) {
                         float3 shadowOrigin =
                             offsetOriginForDir(hitPos, geomN, rayBias, envDir, true);
-                        blocked = traceOccluded(objects, bvhNodes, bvhPrims, meshes, params,
-                                                Ray{shadowOrigin, envDir}, kMaxRayT,
-                                                rayCount RS_HWRT_ARGS);
-                        if (!blocked && params.hasAreaLights != 0u) {
-                            AreaLightHit ah = intersectAreaLights(
-                                lights, params.lightCount, Ray{shadowOrigin, envDir},
-                                kBiasedRayTMin, kMaxRayT, 0xFFFFFFFFu);
-                            blocked = ah.hit;
-                        }
+                        shadowTrans = traceShadowTransmittance(
+                            objects, lights, bvhNodes, bvhPrims, meshes, textures, params,
+                            Ray{shadowOrigin, envDir}, kMaxRayT, 0xFFFFFFFFu,
+                            rayCount RS_HWRT_ARGS);
                     }
-                    if (!blocked) {
+                    if (shadowTrans > 0.0f) {
                         float misW = isTerminalBounce ? 1.0f : powerHeuristic(pdfEnv, pdfBsdf);
-                        direct += envRad * f * ((ndotl * misW) / pdfEnv);
+                        direct += envRad * f * ((ndotl * misW * shadowTrans) / pdfEnv);
                     }
                 }
             }
@@ -3302,43 +3393,91 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
 
     for (uint bounce = 0u; bounce <= params.maxBounces; ++bounce) {
         float rayTMin = (bounce == 0u) ? kBaseRayBias : kBiasedRayTMin;
-        SceneHit hit = traceClosest(objects, bvhNodes, bvhPrims, meshes, params, ray, rayTMin,
-                                    kMaxRayT, rayCount RS_HWRT_ARGS);
+        float accumT = 0.0f;
+        SceneHit hit;
+        hit.hit = false;
+        bool hitAreaLight = false;
+        const uint maxAlphaPassThroughs =
+            (params.hasAlphaObjects != 0u) ? kMaxAlphaPassThroughs : 0u;
 
-        // Check direct intersection against rectangular Area lights in front of closest geometry
-        if (params.hasAreaLights != 0u) {
-            float areaMaxT = hit.hit ? hit.t : kMaxRayT;
-            AreaLightHit areaHit = intersectAreaLights(lights, params.lightCount, ray, rayTMin,
-                                                       areaMaxT, 0xFFFFFFFFu);
-            if (areaHit.hit) {
-                const device GpuPtLight& light = lights[areaHit.lightIndex];
-                if (!aovCaptured) {
-                    float3 safeRad = isFiniteVec3(light.radianceAndFlags.rgb)
-                                         ? light.radianceAndFlags.rgb
-                                         : float3(0.0f);
-                    outAov.albedo = clamp(safeRad, float3(0.0f), float3(1.0f));
-                    float3 emitN = safeNormalize(light.dirAndRadius.xyz, -ray.dir);
-                    outAov.normal = (dot(emitN, ray.dir) < 0.0f) ? emitN : -emitN;
-                    aovCaptured = true;
+        for (uint alphaStep = 0u; alphaStep <= maxAlphaPassThroughs; ++alphaStep) {
+            hit = traceClosest(objects, bvhNodes, bvhPrims, meshes, params, ray, rayTMin, kMaxRayT,
+                               rayCount RS_HWRT_ARGS);
+
+            // Check direct intersection against rectangular Area lights in front of closest
+            // geometry.
+            if (params.hasAreaLights != 0u) {
+                float areaMaxT = hit.hit ? hit.t : kMaxRayT;
+                AreaLightHit areaHit = intersectAreaLights(lights, params.lightCount, ray, rayTMin,
+                                                           areaMaxT, 0xFFFFFFFFu);
+                if (areaHit.hit) {
+                    const device GpuPtLight& light = lights[areaHit.lightIndex];
+                    float totalT = accumT + areaHit.t;
+                    if (!aovCaptured) {
+                        float3 safeRad = isFiniteVec3(light.radianceAndFlags.rgb)
+                                             ? light.radianceAndFlags.rgb
+                                             : float3(0.0f);
+                        outAov.albedo = clamp(safeRad, float3(0.0f), float3(1.0f));
+                        float3 emitN = safeNormalize(light.dirAndRadius.xyz, -ray.dir);
+                        outAov.normal = (dot(emitN, ray.dir) < 0.0f) ? emitN : -emitN;
+                        aovCaptured = true;
+                    }
+                    if (mediumDepth > 0) {
+                        throughput *=
+                            exp(-mediumSigmaStack[mediumDepth - 1] * max(totalT, 0.0f));
+                    }
+                    if (bounce == 0u) {
+                        applyPrimaryFog = true;
+                        primaryHitT = totalT;
+                    }
+                    float3 emitRad = light.radianceAndFlags.rgb;
+                    float misW = 1.0f;
+                    if (bounce > 0u && !prevWasDelta && params.enableNee != 0u) {
+                        float area = max(light.axisUAndWidth.w * light.axisVAndHeight.w, 1e-6f);
+                        float pdfLight = pSelectArea * (totalT * totalT) /
+                                         max(area * areaHit.cosLight, 1e-12f);
+                        misW = powerHeuristic(prevBsdfPdf, pdfLight);
+                    }
+                    addPathRadiance(radiance, throughput * emitRad * misW, bounce,
+                                    params.fireflyClamp);
+                    hitAreaLight = true;
+                    break;
                 }
-                if (mediumDepth > 0) {
-                    throughput *= exp(-mediumSigmaStack[mediumDepth - 1] * max(areaHit.t, 0.0f));
-                }
-                if (bounce == 0u) {
-                    applyPrimaryFog = true;
-                    primaryHitT = areaHit.t;
-                }
-                float3 emitRad = light.radianceAndFlags.rgb;
-                float misW = 1.0f;
-                if (bounce > 0u && !prevWasDelta && params.enableNee != 0u) {
-                    float area = max(light.axisUAndWidth.w * light.axisVAndHeight.w, 1e-6f);
-                    float pdfLight = pSelectArea * (areaHit.t * areaHit.t) /
-                                     max(area * areaHit.cosLight, 1e-12f);
-                    misW = powerHeuristic(prevBsdfPdf, pdfLight);
-                }
-                addPathRadiance(radiance, throughput * emitRad * misW, bounce, params.fireflyClamp);
+            }
+
+            if (!hit.hit) {
                 break;
             }
+
+            if (params.hasAlphaObjects != 0u) {
+                const device GpuPtObject& hitObj = objects[hit.objIndex];
+                uint alphaMode = uint(hitObj.primAndTex1.w);
+                if (alphaMode != kAlphaOpaque) {
+                    float effAlpha = evalSurfaceAlpha(hitObj, hit.texCoord, hit.hasTexCoords,
+                                                      textures, params.textureCount);
+                    float alphaCutoff = clamp(hitObj.normRow1.w, 0.0f, 1.0f);
+                    bool passThrough =
+                        (alphaMode == kAlphaMask && effAlpha < alphaCutoff) ||
+                        (alphaMode == kAlphaBlend &&
+                         (effAlpha <= 0.0f ||
+                          (effAlpha < 1.0f && rngNextFloat(rng) >= effAlpha)));
+                    if (passThrough) {
+                        accumT += hit.t;
+                        float passBias = kBaseRayBias * max(1.0f, maxAbsComponent(hit.position));
+                        ray.origin = hit.position - hit.geometricNormal * passBias;
+                        rayTMin = kBiasedRayTMin;
+                        hit.hit = false;
+                        continue;
+                    }
+                }
+            }
+
+            hit.t = accumT + hit.t;
+            break;
+        }
+
+        if (hitAreaLight) {
+            break;
         }
 
         // Missed all geometry & area lights -> evaluate sky / HDRI environment with MIS
