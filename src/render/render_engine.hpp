@@ -214,10 +214,14 @@ struct CompiledObject {
     glm::mat3 normalMatrix{1.0f};
     core::Aabb worldAabb{};
     scene::Material material{};
-    int32_t albedoTexIndex = -1;            // Index into SceneSnapshot::textures (-1 = unset)
-    int32_t normalTexIndex = -1;            // Index into SceneSnapshot::textures (-1 = unset)
-    int32_t metallicRoughnessTexIndex = -1; // Index into SceneSnapshot::textures (-1 = unset)
-    int32_t emissiveTexIndex = -1;          // Index into SceneSnapshot::textures (-1 = unset)
+    int32_t albedoTexIndex = -1;               // Index into SceneSnapshot::textures (-1 = unset)
+    int32_t normalTexIndex = -1;               // Index into SceneSnapshot::textures (-1 = unset)
+    int32_t metallicRoughnessTexIndex = -1;    // Index into SceneSnapshot::textures (-1 = unset)
+    int32_t emissiveTexIndex = -1;             // Index into SceneSnapshot::textures (-1 = unset)
+    int32_t sheenColorTexIndex = -1;           // Index into SceneSnapshot::textures (-1 = unset)
+    int32_t sheenRoughnessTexIndex = -1;       // Index into SceneSnapshot::textures (-1 = unset)
+    int32_t iridescenceTexIndex = -1;          // Index into SceneSnapshot::textures (-1 = unset)
+    int32_t iridescenceThicknessTexIndex = -1; // Index into SceneSnapshot::textures (-1 = unset)
     uint16_t intShininess = 0; // Non-zero when material.shininess is an exact integer in [2, 512]
 };
 

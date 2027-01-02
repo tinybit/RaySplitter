@@ -52,11 +52,25 @@ struct Material {
     float alphaCutoff = 0.5f; // [0, 1] hard cutout threshold when alphaMode == AlphaMode::Mask
     float opacity = 1.0f;     // [0, 1] scalar base-color alpha multiplier (baseColorFactor[3])
 
-    // Epic 3 surface texture asset slots (invalid TextureId = unset / constant factor only)
+    // glTF 2.0 Cloth Sheen (KHR_materials_sheen — Issue #76)
+    glm::vec3 sheenColor{0.0f, 0.0f, 0.0f}; // Linear RGB grazing microfiber sheen color
+    float sheenRoughness = 0.5f;            // [0.01, 1] Charlie sheen microfacet roughness
+
+    // glTF 2.0 Thin-Film Iridescence (KHR_materials_iridescence — Issue #76)
+    float iridescence = 0.0f;               // [0, 1] thin-film interference blend weight
+    float iridescenceIor = 1.3f;            // [1.0, 3.0] dielectric thin-film refractive index
+    float iridescenceThicknessMin = 100.0f; // [0, 2000] nm (used with thickness texture)
+    float iridescenceThicknessMax = 400.0f; // [0, 2000] nm (constant thickness when no texture)
+
+    // Epic 3 & 4 surface texture asset slots (invalid TextureId = unset / constant factor only)
     core::TextureId albedoTextureId{};
     core::TextureId normalTextureId{};
     core::TextureId metallicRoughnessTextureId{};
     core::TextureId emissiveTextureId{};
+    core::TextureId sheenColorTextureId{};
+    core::TextureId sheenRoughnessTextureId{};
+    core::TextureId iridescenceTextureId{};
+    core::TextureId iridescenceThicknessTextureId{};
     float normalStrength = 1.0f;
 
     [[nodiscard]] bool operator==(const Material&) const noexcept = default;

@@ -1122,6 +1122,34 @@ materialToJson(const scene::Material& material, size_t index,
     if (!opacityRes) {
         return core::Result<Json>::err(opacityRes.error());
     }
+    auto sheenColorRes = vec3ToJson(material.sheenColor, joinContext(ctx, "sheenColor"));
+    if (!sheenColorRes) {
+        return sheenColorRes;
+    }
+    auto sheenRoughRes =
+        finiteFloatToJson(material.sheenRoughness, joinContext(ctx, "sheenRoughness"));
+    if (!sheenRoughRes) {
+        return core::Result<Json>::err(sheenRoughRes.error());
+    }
+    auto iridescenceRes = finiteFloatToJson(material.iridescence, joinContext(ctx, "iridescence"));
+    if (!iridescenceRes) {
+        return core::Result<Json>::err(iridescenceRes.error());
+    }
+    auto iridescenceIorRes =
+        finiteFloatToJson(material.iridescenceIor, joinContext(ctx, "iridescenceIor"));
+    if (!iridescenceIorRes) {
+        return core::Result<Json>::err(iridescenceIorRes.error());
+    }
+    auto iridescenceThickMinRes = finiteFloatToJson(material.iridescenceThicknessMin,
+                                                    joinContext(ctx, "iridescenceThicknessMin"));
+    if (!iridescenceThickMinRes) {
+        return core::Result<Json>::err(iridescenceThickMinRes.error());
+    }
+    auto iridescenceThickMaxRes = finiteFloatToJson(material.iridescenceThicknessMax,
+                                                    joinContext(ctx, "iridescenceThicknessMax"));
+    if (!iridescenceThickMaxRes) {
+        return core::Result<Json>::err(iridescenceThickMaxRes.error());
+    }
     auto normalStrengthRes =
         finiteFloatToJson(material.normalStrength, joinContext(ctx, "normalStrength"));
     if (!normalStrengthRes) {
@@ -1154,10 +1182,20 @@ materialToJson(const scene::Material& material, size_t index,
     out["alphaMode"] = alphaModeToString(material.alphaMode);
     out["alphaCutoff"] = alphaCutoffRes.value();
     out["opacity"] = opacityRes.value();
+    out["sheenColor"] = std::move(sheenColorRes).value();
+    out["sheenRoughness"] = sheenRoughRes.value();
+    out["iridescence"] = iridescenceRes.value();
+    out["iridescenceIor"] = iridescenceIorRes.value();
+    out["iridescenceThicknessMin"] = iridescenceThickMinRes.value();
+    out["iridescenceThicknessMax"] = iridescenceThickMaxRes.value();
     out["albedoTextureId"] = sanitizeTexId(material.albedoTextureId);
     out["normalTextureId"] = sanitizeTexId(material.normalTextureId);
     out["metallicRoughnessTextureId"] = sanitizeTexId(material.metallicRoughnessTextureId);
     out["emissiveTextureId"] = sanitizeTexId(material.emissiveTextureId);
+    out["sheenColorTextureId"] = sanitizeTexId(material.sheenColorTextureId);
+    out["sheenRoughnessTextureId"] = sanitizeTexId(material.sheenRoughnessTextureId);
+    out["iridescenceTextureId"] = sanitizeTexId(material.iridescenceTextureId);
+    out["iridescenceThicknessTextureId"] = sanitizeTexId(material.iridescenceThicknessTextureId);
     out["normalStrength"] = normalStrengthRes.value();
     return core::Result<Json>::ok(std::move(out));
 }
@@ -2184,6 +2222,34 @@ parseWhittedSettings(const Json& obj, scene::WhittedSettings& whitted, std::stri
         return core::Result<scene::Material>::err(res.error());
     }
     material.opacity = std::clamp(material.opacity, 0.0f, 1.0f);
+    if (auto res = readOptionalVec3(obj, "sheenColor", material.sheenColor, ctx); !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    material.sheenColor = glm::clamp(material.sheenColor, glm::vec3{0.0f}, glm::vec3{1.0f});
+    if (auto res = readOptionalFloat(obj, "sheenRoughness", material.sheenRoughness, ctx); !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    material.sheenRoughness = std::clamp(material.sheenRoughness, 0.01f, 1.0f);
+    if (auto res = readOptionalFloat(obj, "iridescence", material.iridescence, ctx); !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    material.iridescence = std::clamp(material.iridescence, 0.0f, 1.0f);
+    if (auto res = readOptionalFloat(obj, "iridescenceIor", material.iridescenceIor, ctx); !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    material.iridescenceIor = std::clamp(material.iridescenceIor, 1.0f, 3.0f);
+    if (auto res = readOptionalFloat(obj, "iridescenceThicknessMin",
+                                     material.iridescenceThicknessMin, ctx);
+        !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    material.iridescenceThicknessMin = std::clamp(material.iridescenceThicknessMin, 0.0f, 2000.0f);
+    if (auto res = readOptionalFloat(obj, "iridescenceThicknessMax",
+                                     material.iridescenceThicknessMax, ctx);
+        !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    material.iridescenceThicknessMax = std::clamp(material.iridescenceThicknessMax, 0.0f, 2000.0f);
     if (auto res = readOptionalTextureId(obj, "albedoTextureId", material.albedoTextureId, ctx);
         !res) {
         return core::Result<scene::Material>::err(res.error());
@@ -2198,6 +2264,26 @@ parseWhittedSettings(const Json& obj, scene::WhittedSettings& whitted, std::stri
         return core::Result<scene::Material>::err(res.error());
     }
     if (auto res = readOptionalTextureId(obj, "emissiveTextureId", material.emissiveTextureId, ctx);
+        !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    if (auto res =
+            readOptionalTextureId(obj, "sheenColorTextureId", material.sheenColorTextureId, ctx);
+        !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    if (auto res = readOptionalTextureId(obj, "sheenRoughnessTextureId",
+                                         material.sheenRoughnessTextureId, ctx);
+        !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    if (auto res =
+            readOptionalTextureId(obj, "iridescenceTextureId", material.iridescenceTextureId, ctx);
+        !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    if (auto res = readOptionalTextureId(obj, "iridescenceThicknessTextureId",
+                                         material.iridescenceThicknessTextureId, ctx);
         !res) {
         return core::Result<scene::Material>::err(res.error());
     }
@@ -3178,6 +3264,10 @@ deserializeSceneFromJsonImpl(std::string_view jsonText, const std::filesystem::p
             scrubTexSlot(mat.normalTextureId, "normalTextureId");
             scrubTexSlot(mat.metallicRoughnessTextureId, "metallicRoughnessTextureId");
             scrubTexSlot(mat.emissiveTextureId, "emissiveTextureId");
+            scrubTexSlot(mat.sheenColorTextureId, "sheenColorTextureId");
+            scrubTexSlot(mat.sheenRoughnessTextureId, "sheenRoughnessTextureId");
+            scrubTexSlot(mat.iridescenceTextureId, "iridescenceTextureId");
+            scrubTexSlot(mat.iridescenceThicknessTextureId, "iridescenceThicknessTextureId");
             scene.addMaterialWithId(std::move(mat));
         }
 

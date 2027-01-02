@@ -1199,6 +1199,84 @@ private:
                 addExtensionUsed("KHR_materials_clearcoat");
             }
 
+            auto sheenColorTexRes = ensureTexture(scene, mat.sheenColorTextureId, result);
+            if (!sheenColorTexRes) {
+                return core::Result<void>::err(sheenColorTexRes.error());
+            }
+            auto sheenRoughTexRes = ensureTexture(scene, mat.sheenRoughnessTextureId, result);
+            if (!sheenRoughTexRes) {
+                return core::Result<void>::err(sheenRoughTexRes.error());
+            }
+            const glm::vec3 cleanSheenColor{
+                clampFinite(mat.sheenColor.r, 0.0f, 1.0f, 0.0f),
+                clampFinite(mat.sheenColor.g, 0.0f, 1.0f, 0.0f),
+                clampFinite(mat.sheenColor.b, 0.0f, 1.0f, 0.0f),
+            };
+            const float maxSheenComp =
+                std::max({cleanSheenColor.r, cleanSheenColor.g, cleanSheenColor.b});
+            if (maxSheenComp > kExtThreshold || sheenColorTexRes.value().has_value() ||
+                sheenRoughTexRes.value().has_value()) {
+                const float sheenRoughness = clampFinite(mat.sheenRoughness, 0.01f, 1.0f, 0.5f);
+                Json ext = Json::object();
+                ext["sheenColorFactor"] = Json::array({
+                    static_cast<double>(cleanSheenColor.r),
+                    static_cast<double>(cleanSheenColor.g),
+                    static_cast<double>(cleanSheenColor.b),
+                });
+                ext["sheenRoughnessFactor"] = static_cast<double>(sheenRoughness);
+                if (sheenColorTexRes.value().has_value()) {
+                    Json texInfo = Json::object();
+                    texInfo["index"] = *sheenColorTexRes.value();
+                    ext["sheenColorTexture"] = std::move(texInfo);
+                    matHasTextures = true;
+                }
+                if (sheenRoughTexRes.value().has_value()) {
+                    Json texInfo = Json::object();
+                    texInfo["index"] = *sheenRoughTexRes.value();
+                    ext["sheenRoughnessTexture"] = std::move(texInfo);
+                    matHasTextures = true;
+                }
+                matExtensions["KHR_materials_sheen"] = std::move(ext);
+                addExtensionUsed("KHR_materials_sheen");
+            }
+
+            auto iridTexRes = ensureTexture(scene, mat.iridescenceTextureId, result);
+            if (!iridTexRes) {
+                return core::Result<void>::err(iridTexRes.error());
+            }
+            auto iridThickTexRes = ensureTexture(scene, mat.iridescenceThicknessTextureId, result);
+            if (!iridThickTexRes) {
+                return core::Result<void>::err(iridThickTexRes.error());
+            }
+            const float iridescence = clampFinite(mat.iridescence, 0.0f, 1.0f, 0.0f);
+            if (iridescence > kExtThreshold || iridTexRes.value().has_value() ||
+                iridThickTexRes.value().has_value()) {
+                const float iridescenceIor = clampFinite(mat.iridescenceIor, 1.0f, 3.0f, 1.3f);
+                const float iridescenceThicknessMin =
+                    clampFinite(mat.iridescenceThicknessMin, 0.0f, 2000.0f, 100.0f);
+                const float iridescenceThicknessMax =
+                    clampFinite(mat.iridescenceThicknessMax, 0.0f, 2000.0f, 400.0f);
+                Json ext = Json::object();
+                ext["iridescenceFactor"] = static_cast<double>(iridescence);
+                ext["iridescenceIor"] = static_cast<double>(iridescenceIor);
+                ext["iridescenceThicknessMinimum"] = static_cast<double>(iridescenceThicknessMin);
+                ext["iridescenceThicknessMaximum"] = static_cast<double>(iridescenceThicknessMax);
+                if (iridTexRes.value().has_value()) {
+                    Json texInfo = Json::object();
+                    texInfo["index"] = *iridTexRes.value();
+                    ext["iridescenceTexture"] = std::move(texInfo);
+                    matHasTextures = true;
+                }
+                if (iridThickTexRes.value().has_value()) {
+                    Json texInfo = Json::object();
+                    texInfo["index"] = *iridThickTexRes.value();
+                    ext["iridescenceThicknessTexture"] = std::move(texInfo);
+                    matHasTextures = true;
+                }
+                matExtensions["KHR_materials_iridescence"] = std::move(ext);
+                addExtensionUsed("KHR_materials_iridescence");
+            }
+
             if (!matExtensions.empty()) {
                 matJson["extensions"] = std::move(matExtensions);
             }

@@ -1543,6 +1543,134 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
             }
 
             ImGui::Spacing();
+            if (ImGui::TreeNodeEx("Sheen (Cloth/Velvet)", ImGuiTreeNodeFlags_SpanAvailWidth)) {
+                {
+                    mutated |=
+                        editColorField("Sheen Color", mat->sheenColor, ImGuiColorEditFlags_None,
+                                       1.0f, m_activeEditSnapshot, m_activeEditIsColorPicker,
+                                       [&](glm::vec3& field, const glm::vec3& prev, bool edited) {
+                                           trackLazyFieldUndo(scene, field, prev, edited, undoStack,
+                                                              "Edit Sheen Color");
+                                       });
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip(
+                            "Grazing microfiber sheen color (velvet, satin, woven fabric)");
+                    }
+                }
+
+                {
+                    const float prev = mat->sheenRoughness;
+                    bool edited = ImGui::SliderFloat("Sheen Roughness", &mat->sheenRoughness, 0.01f,
+                                                     1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                    if (edited) {
+                        mat->sheenRoughness =
+                            sanitizeClampedFloat(mat->sheenRoughness, prev, 0.01f, 1.0f);
+                        if (mat->sheenRoughness != prev) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
+                    }
+                    trackLazyFieldUndo(scene, mat->sheenRoughness, prev, edited, undoStack,
+                                       "Edit Sheen Roughness");
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("Charlie microfiber sheen lobe roughness");
+                    }
+                }
+
+                ImGui::TreePop();
+            }
+
+            ImGui::Spacing();
+            if (ImGui::TreeNodeEx("Thin-Film Iridescence", ImGuiTreeNodeFlags_SpanAvailWidth)) {
+                {
+                    const float prev = mat->iridescence;
+                    bool edited = ImGui::SliderFloat("Iridescence", &mat->iridescence, 0.0f, 1.0f,
+                                                     "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                    if (edited) {
+                        mat->iridescence = sanitizeClampedFloat(mat->iridescence, prev, 0.0f, 1.0f);
+                        if (mat->iridescence != prev) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
+                    }
+                    trackLazyFieldUndo(scene, mat->iridescence, prev, edited, undoStack,
+                                       "Edit Iridescence");
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("Thin-film interference blend weight (soap bubbles, oil "
+                                          "slicks, coated optics)");
+                    }
+                }
+
+                {
+                    const float prev = mat->iridescenceIor;
+                    bool edited = ImGui::SliderFloat("Film IOR", &mat->iridescenceIor, 1.0f, 3.0f,
+                                                     "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                    if (edited) {
+                        mat->iridescenceIor =
+                            sanitizeClampedFloat(mat->iridescenceIor, prev, 1.0f, 3.0f);
+                        if (mat->iridescenceIor != prev) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
+                    }
+                    trackLazyFieldUndo(scene, mat->iridescenceIor, prev, edited, undoStack,
+                                       "Edit Iridescence IOR");
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("Dielectric thin-film refractive index (default 1.3)");
+                    }
+                }
+
+                {
+                    const float prev = mat->iridescenceThicknessMin;
+                    bool edited =
+                        ImGui::SliderFloat("Thickness Min (nm)", &mat->iridescenceThicknessMin,
+                                           0.0f, 1200.0f, "%.0f nm", ImGuiSliderFlags_AlwaysClamp);
+                    if (edited) {
+                        mat->iridescenceThicknessMin =
+                            sanitizeClampedFloat(mat->iridescenceThicknessMin, prev, 0.0f, 1200.0f);
+                        if (mat->iridescenceThicknessMin != prev) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
+                    }
+                    trackLazyFieldUndo(scene, mat->iridescenceThicknessMin, prev, edited, undoStack,
+                                       "Edit Iridescence Thickness Min");
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip(
+                            "Minimum thin-film thickness in nanometers (used with thickness map)");
+                    }
+                }
+
+                {
+                    const float prev = mat->iridescenceThicknessMax;
+                    bool edited =
+                        ImGui::SliderFloat("Thickness Max (nm)", &mat->iridescenceThicknessMax,
+                                           0.0f, 1200.0f, "%.0f nm", ImGuiSliderFlags_AlwaysClamp);
+                    if (edited) {
+                        mat->iridescenceThicknessMax =
+                            sanitizeClampedFloat(mat->iridescenceThicknessMax, prev, 0.0f, 1200.0f);
+                        if (mat->iridescenceThicknessMax != prev) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
+                    }
+                    trackLazyFieldUndo(scene, mat->iridescenceThicknessMax, prev, edited, undoStack,
+                                       "Edit Iridescence Thickness Max");
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("Maximum thin-film thickness in nanometers (constant "
+                                          "thickness when no thickness map is bound)");
+                    }
+                }
+
+                ImGui::TreePop();
+            }
+
+            ImGui::Spacing();
             if (ImGui::TreeNodeEx("Textures", ImGuiTreeNodeFlags_DefaultOpen |
                                                   ImGuiTreeNodeFlags_SpanAvailWidth)) {
                 const ImGuiStyle& style = ImGui::GetStyle();

@@ -783,3 +783,108 @@ TEST_CASE("LuaEngine rs.scene.addMaterial supports alphaMode, alphaCutoff, and o
     CHECK(defaultMat->alphaCutoff == Catch::Approx(0.5f));
     CHECK(defaultMat->opacity == Catch::Approx(1.0f));
 }
+
+TEST_CASE("LuaEngine rs.scene.addMaterial supports sheen, iridescence, and extension textures",
+          "[lua][script][sheen][iridescence]") {
+    namespace fs = std::filesystem;
+    const fs::path pngPath = fs::temp_directory_path() / "rs_lua_sheen_irid_test.png";
+    std::error_code ec;
+    fs::remove(pngPath, ec);
+
+    std::vector<uint8_t> pixels(4u * 4u * 4u, 200u);
+    REQUIRE(rs::io::saveRgba8ToPng(4u, 4u, pixels, pngPath).isOk());
+
+    rs::scene::Scene scene;
+    rs::script::LuaEngine engine(scene);
+    const std::string script = "local p = [=[" + pngPath.string() + "]=]\n" + R"lua(
+        local tidSrgb = rs.scene.loadTexture(p, "srgb")
+        local tidLin = rs.scene.loadTexture(p, "linear")
+        assert(tidSrgb > 0 and tidLin > tidSrgb)
+
+        local velvetId = rs.scene.addMaterial({
+            name = "LuaVelvet",
+            sheenColor = {0.85, 0.35, 0.55},
+            sheenRoughness = 0.28,
+            sheenColorTextureId = tidSrgb,
+            sheenRoughnessTextureId = tidLin,
+        })
+        assert(velvetId > 0)
+
+        local filmId = rs.scene.addMaterial({
+            name = "LuaThinFilm",
+            iridescence = 0.9,
+            iridescenceIor = 1.6,
+            iridescenceThicknessMin = 150.0,
+            iridescenceThicknessMax = 650.0,
+            iridescenceTextureId = tidLin,
+            iridescenceThicknessTextureId = tidLin,
+        })
+        assert(filmId > 0)
+
+        local defaultId = rs.scene.addMaterial({
+            name = "LuaDefaultSheenIrid",
+        })
+        assert(defaultId > 0)
+
+        -- Out-of-range scalars and unknown texture IDs must fail cleanly
+        assert(not pcall(rs.scene.addMaterial, { sheenRoughness = 0.0 }))
+        assert(not pcall(rs.scene.addMaterial, { sheenRoughness = 1.2 }))
+        assert(not pcall(rs.scene.addMaterial, { iridescence = -0.1 }))
+        assert(not pcall(rs.scene.addMaterial, { iridescence = 1.1 }))
+        assert(not pcall(rs.scene.addMaterial, { iridescenceIor = 0.8 }))
+        assert(not pcall(rs.scene.addMaterial, { iridescenceIor = 3.5 }))
+        assert(not pcall(rs.scene.addMaterial, { iridescenceThicknessMin = -5.0 }))
+        assert(not pcall(rs.scene.addMaterial, { iridescenceThicknessMax = 2500.0 }))
+        assert(not pcall(rs.scene.addMaterial, { sheenColorTextureId = 999999 }))
+        assert(not pcall(rs.scene.addMaterial, { sheenRoughnessTextureId = 999999 }))
+        assert(not pcall(rs.scene.addMaterial, { iridescenceTextureId = 999999 }))
+        assert(not pcall(rs.scene.addMaterial, { iridescenceThicknessTextureId = 999999 }))
+    )lua";
+
+    const auto res = engine.runString(script);
+    fs::remove(pngPath, ec);
+    INFO((res.isErr() ? res.error() : std::string{}));
+    REQUIRE(res.isOk());
+
+    const auto findByName = [&](std::string_view name) -> const rs::scene::Material* {
+        for (const auto& m : scene.materials()) {
+            if (m.name == name) {
+                return &m;
+            }
+        }
+        return nullptr;
+    };
+
+    const auto* velvet = findByName("LuaVelvet");
+    REQUIRE(velvet != nullptr);
+    CHECK(velvet->sheenColor.r == Catch::Approx(0.85f));
+    CHECK(velvet->sheenColor.g == Catch::Approx(0.35f));
+    CHECK(velvet->sheenColor.b == Catch::Approx(0.55f));
+    CHECK(velvet->sheenRoughness == Catch::Approx(0.28f));
+    CHECK(velvet->sheenColorTextureId.valid());
+    CHECK(velvet->sheenRoughnessTextureId.valid());
+
+    const auto* film = findByName("LuaThinFilm");
+    REQUIRE(film != nullptr);
+    CHECK(film->iridescence == Catch::Approx(0.9f));
+    CHECK(film->iridescenceIor == Catch::Approx(1.6f));
+    CHECK(film->iridescenceThicknessMin == Catch::Approx(150.0f));
+    CHECK(film->iridescenceThicknessMax == Catch::Approx(650.0f));
+    CHECK(film->iridescenceTextureId.valid());
+    CHECK(film->iridescenceThicknessTextureId.valid());
+
+    const auto* def = findByName("LuaDefaultSheenIrid");
+    REQUIRE(def != nullptr);
+    CHECK(def->sheenColor.r == 0.0f);
+    CHECK(def->sheenColor.g == 0.0f);
+    CHECK(def->sheenColor.b == 0.0f);
+    CHECK(def->sheenRoughness == Catch::Approx(0.5f));
+    CHECK(def->iridescence == 0.0f);
+    CHECK(def->iridescenceIor == Catch::Approx(1.3f));
+    CHECK(def->iridescenceThicknessMin == Catch::Approx(100.0f));
+    CHECK(def->iridescenceThicknessMax == Catch::Approx(400.0f));
+    CHECK_FALSE(def->sheenColorTextureId.valid());
+    CHECK_FALSE(def->sheenRoughnessTextureId.valid());
+    CHECK_FALSE(def->iridescenceTextureId.valid());
+    CHECK_FALSE(def->iridescenceThicknessTextureId.valid());
+}

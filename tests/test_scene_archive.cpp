@@ -6,6 +6,7 @@
 #include "io/texture_io.hpp"
 #include "scene/triangle_mesh.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <catch2/catch_approx.hpp>
@@ -2154,5 +2155,246 @@ TEST_CASE("GLB export and .raysplitter archive round-trip alphaMode, alphaCutoff
                                                                 glbRes.value().glbBytes.size())},
                                       {"studio.json", badStudio}});
         REQUIRE(rs::io::loadSceneArchiveFromFile(badPath).isErr());
+    }
+}
+
+TEST_CASE("GLB export and .raysplitter archive round-trip sheen and iridescence extensions",
+          "[io][gltf_export][scene_archive][sheen][iridescence]") {
+    TempDirGuard tmp("sheen_irid_roundtrip");
+
+    rs::scene::Scene original;
+
+    rs::scene::Texture sheenColorTex = rs::scene::Texture::makeCheckerboard(8u, 8u, 2u);
+    sheenColorTex.name = "Velvet Sheen Color";
+    sheenColorTex.colorSpace = rs::scene::TextureColorSpace::Srgb;
+    const auto sheenColorTexId = original.addTexture(std::move(sheenColorTex));
+
+    rs::scene::Texture sheenRoughTex = rs::scene::Texture::makeCheckerboard(8u, 8u, 4u);
+    sheenRoughTex.name = "Velvet Sheen Roughness";
+    sheenRoughTex.colorSpace = rs::scene::TextureColorSpace::Linear;
+    const auto sheenRoughTexId = original.addTexture(std::move(sheenRoughTex));
+
+    rs::scene::Texture iridTex = rs::scene::Texture::makeCheckerboard(8u, 8u, 2u);
+    iridTex.name = "Soap Iridescence Factor";
+    iridTex.colorSpace = rs::scene::TextureColorSpace::Linear;
+    const auto iridTexId = original.addTexture(std::move(iridTex));
+
+    rs::scene::Texture iridThickTex = rs::scene::Texture::makeCheckerboard(8u, 8u, 4u);
+    iridThickTex.name = "Soap Iridescence Thickness";
+    iridThickTex.colorSpace = rs::scene::TextureColorSpace::Linear;
+    const auto iridThickTexId = original.addTexture(std::move(iridThickTex));
+
+    rs::scene::Material velvetMat{};
+    velvetMat.name = "Velvet Cloth";
+    velvetMat.albedo = {0.35f, 0.08f, 0.14f};
+    velvetMat.sheenColor = {0.88f, 0.42f, 0.56f};
+    velvetMat.sheenRoughness = 0.32f;
+    velvetMat.sheenColorTextureId = sheenColorTexId;
+    velvetMat.sheenRoughnessTextureId = sheenRoughTexId;
+    const auto velvetMatId = original.addMaterial(velvetMat);
+
+    rs::scene::Material soapMat{};
+    soapMat.name = "Iridescent Soap";
+    soapMat.albedo = {0.92f, 0.94f, 0.96f};
+    soapMat.iridescence = 0.85f;
+    soapMat.iridescenceIor = 1.65f;
+    soapMat.iridescenceThicknessMin = 180.0f;
+    soapMat.iridescenceThicknessMax = 640.0f;
+    soapMat.iridescenceTextureId = iridTexId;
+    soapMat.iridescenceThicknessTextureId = iridThickTexId;
+    const auto soapMatId = original.addMaterial(soapMat);
+
+    rs::scene::Material dormantMat{};
+    dormantMat.name = "Dormant Matte";
+    dormantMat.albedo = {0.6f, 0.6f, 0.6f};
+    dormantMat.sheenColor = {0.0f, 0.0f, 0.0f};
+    dormantMat.sheenRoughness = 0.77f; // dormant in GLB; preserved via studio.json
+    dormantMat.iridescence = 0.0f;
+    dormantMat.iridescenceIor = 1.90f;
+    dormantMat.iridescenceThicknessMin = 140.0f;
+    dormantMat.iridescenceThicknessMax = 520.0f;
+    const auto dormantMatId = original.addMaterial(dormantMat);
+
+    original.addObject(rs::scene::PrimitiveType::Sphere, "VelvetSphere", rs::core::Transform{},
+                       velvetMatId);
+    original.addObject(rs::scene::PrimitiveType::Sphere, "SoapBubble", rs::core::Transform{},
+                       soapMatId);
+    original.addObject(rs::scene::PrimitiveType::Box, "DormantBox", rs::core::Transform{},
+                       dormantMatId);
+
+    // 1. Standalone GLB export passes cgltf_validate and emits KHR_materials_sheen /
+    // KHR_materials_iridescence with textures and extensionsUsed.
+    const auto glbRes = rs::io::serializeSceneToGlb(original);
+    REQUIRE(glbRes.isOk());
+    CgltfDataPtr data = parseAndValidateGlb(glbRes.value().glbBytes);
+
+    const uint32_t jsonChunkLen = readLeU32(glbRes.value().glbBytes, 12u);
+    const std::string jsonChunk(reinterpret_cast<const char*>(glbRes.value().glbBytes.data() + 20u),
+                                jsonChunkLen);
+    const auto glbJson = nlohmann::json::parse(jsonChunk);
+    REQUIRE(glbJson.contains("extensionsUsed"));
+    const auto& extsUsed = glbJson["extensionsUsed"];
+    REQUIRE(std::find(extsUsed.begin(), extsUsed.end(), "KHR_materials_sheen") != extsUsed.end());
+    REQUIRE(std::find(extsUsed.begin(), extsUsed.end(), "KHR_materials_iridescence") !=
+            extsUsed.end());
+
+    auto findGltfMatIdx = [&](rs::core::MaterialId id) -> uint32_t {
+        for (const auto& m : glbRes.value().materials) {
+            if (m.materialId == id) {
+                return m.gltfMaterialIndex;
+            }
+        }
+        FAIL("MaterialId missing from GLB export mappings");
+        return 0u;
+    };
+
+    const uint32_t velvetIdx = findGltfMatIdx(velvetMatId);
+    const uint32_t soapIdx = findGltfMatIdx(soapMatId);
+    const uint32_t dormantIdx = findGltfMatIdx(dormantMatId);
+
+    REQUIRE(data->materials[velvetIdx].has_sheen != 0);
+    REQUIRE(data->materials[velvetIdx].has_iridescence == 0);
+    REQUIRE(data->materials[velvetIdx].sheen.sheen_color_factor[0] ==
+            Catch::Approx(0.88f).margin(kEps));
+    REQUIRE(data->materials[velvetIdx].sheen.sheen_color_factor[1] ==
+            Catch::Approx(0.42f).margin(kEps));
+    REQUIRE(data->materials[velvetIdx].sheen.sheen_color_factor[2] ==
+            Catch::Approx(0.56f).margin(kEps));
+    REQUIRE(data->materials[velvetIdx].sheen.sheen_roughness_factor ==
+            Catch::Approx(0.32f).margin(kEps));
+    REQUIRE(data->materials[velvetIdx].sheen.sheen_color_texture.texture != nullptr);
+    REQUIRE(data->materials[velvetIdx].sheen.sheen_roughness_texture.texture != nullptr);
+
+    REQUIRE(data->materials[soapIdx].has_iridescence != 0);
+    REQUIRE(data->materials[soapIdx].has_sheen == 0);
+    REQUIRE(data->materials[soapIdx].iridescence.iridescence_factor ==
+            Catch::Approx(0.85f).margin(kEps));
+    REQUIRE(data->materials[soapIdx].iridescence.iridescence_ior ==
+            Catch::Approx(1.65f).margin(kEps));
+    REQUIRE(data->materials[soapIdx].iridescence.iridescence_thickness_min ==
+            Catch::Approx(180.0f).margin(kEps));
+    REQUIRE(data->materials[soapIdx].iridescence.iridescence_thickness_max ==
+            Catch::Approx(640.0f).margin(kEps));
+    REQUIRE(data->materials[soapIdx].iridescence.iridescence_texture.texture != nullptr);
+    REQUIRE(data->materials[soapIdx].iridescence.iridescence_thickness_texture.texture != nullptr);
+
+    REQUIRE(data->materials[dormantIdx].has_sheen == 0);
+    REQUIRE(data->materials[dormantIdx].has_iridescence == 0);
+
+    // 2. Full .raysplitter archive round-trip preserves active, dormant, and texture slot fields.
+    const std::filesystem::path archivePath = tmp.dir / "sheen_irid.raysplitter";
+    REQUIRE(rs::io::saveSceneArchiveToFile(original, archivePath).isOk());
+
+    const auto loadedRes = rs::io::loadSceneArchiveFromFile(archivePath);
+    REQUIRE(loadedRes.isOk());
+    const auto& loaded = loadedRes.value();
+
+    const auto* loadedVelvet = loaded.findMaterial(velvetMatId);
+    REQUIRE(loadedVelvet != nullptr);
+    REQUIRE(loadedVelvet->sheenColor.r == Catch::Approx(0.88f).margin(kStrictEps));
+    REQUIRE(loadedVelvet->sheenColor.g == Catch::Approx(0.42f).margin(kStrictEps));
+    REQUIRE(loadedVelvet->sheenColor.b == Catch::Approx(0.56f).margin(kStrictEps));
+    REQUIRE(loadedVelvet->sheenRoughness == Catch::Approx(0.32f).margin(kStrictEps));
+    REQUIRE(loadedVelvet->sheenColorTextureId == sheenColorTexId);
+    REQUIRE(loadedVelvet->sheenRoughnessTextureId == sheenRoughTexId);
+
+    const auto* loadedSoap = loaded.findMaterial(soapMatId);
+    REQUIRE(loadedSoap != nullptr);
+    REQUIRE(loadedSoap->iridescence == Catch::Approx(0.85f).margin(kStrictEps));
+    REQUIRE(loadedSoap->iridescenceIor == Catch::Approx(1.65f).margin(kStrictEps));
+    REQUIRE(loadedSoap->iridescenceThicknessMin == Catch::Approx(180.0f).margin(kStrictEps));
+    REQUIRE(loadedSoap->iridescenceThicknessMax == Catch::Approx(640.0f).margin(kStrictEps));
+    REQUIRE(loadedSoap->iridescenceTextureId == iridTexId);
+    REQUIRE(loadedSoap->iridescenceThicknessTextureId == iridThickTexId);
+
+    const auto* loadedDormant = loaded.findMaterial(dormantMatId);
+    REQUIRE(loadedDormant != nullptr);
+    REQUIRE(loadedDormant->sheenColor.r == 0.0f);
+    REQUIRE(loadedDormant->sheenRoughness == Catch::Approx(0.77f).margin(kStrictEps));
+    REQUIRE(loadedDormant->iridescence == 0.0f);
+    REQUIRE(loadedDormant->iridescenceIor == Catch::Approx(1.90f).margin(kStrictEps));
+    REQUIRE(loadedDormant->iridescenceThicknessMin == Catch::Approx(140.0f).margin(kStrictEps));
+    REQUIRE(loadedDormant->iridescenceThicknessMax == Catch::Approx(520.0f).margin(kStrictEps));
+
+    // 3. Loading a .raysplitter archive whose studio.json omits material overrides still reads
+    // KHR_materials_sheen and KHR_materials_iridescence factors + textures directly from scene.glb.
+    {
+        const std::string minimalStudio = R"({"archiveVersion":1,"objects":[],"lights":[]})";
+        const std::filesystem::path glbOnlyArchive = tmp.dir / "sheen_irid_glb_only.raysplitter";
+        writeZipWithEntries(glbOnlyArchive,
+                            {{"scene.glb", std::string(reinterpret_cast<const char*>(
+                                                           glbRes.value().glbBytes.data()),
+                                                       glbRes.value().glbBytes.size())},
+                             {"studio.json", minimalStudio}});
+
+        const auto fbRes = rs::io::loadSceneArchiveFromFile(glbOnlyArchive);
+        REQUIRE(fbRes.isOk());
+        REQUIRE(fbRes.value().materials().size() == original.materials().size());
+
+        const auto& fbVelvet = fbRes.value().materials()[velvetIdx];
+        REQUIRE(fbVelvet.sheenColor.r == Catch::Approx(0.88f).margin(kEps));
+        REQUIRE(fbVelvet.sheenColor.g == Catch::Approx(0.42f).margin(kEps));
+        REQUIRE(fbVelvet.sheenColor.b == Catch::Approx(0.56f).margin(kEps));
+        REQUIRE(fbVelvet.sheenRoughness == Catch::Approx(0.32f).margin(kEps));
+        REQUIRE(fbVelvet.sheenColorTextureId.valid());
+        REQUIRE(fbVelvet.sheenRoughnessTextureId.valid());
+        const auto fbSheenColorTex = fbRes.value().findTexture(fbVelvet.sheenColorTextureId);
+        const auto fbSheenRoughTex = fbRes.value().findTexture(fbVelvet.sheenRoughnessTextureId);
+        REQUIRE(fbSheenColorTex != nullptr);
+        REQUIRE(fbSheenRoughTex != nullptr);
+        REQUIRE(fbSheenColorTex->colorSpace == rs::scene::TextureColorSpace::Srgb);
+        REQUIRE(fbSheenRoughTex->colorSpace == rs::scene::TextureColorSpace::Linear);
+
+        const auto& fbSoap = fbRes.value().materials()[soapIdx];
+        REQUIRE(fbSoap.iridescence == Catch::Approx(0.85f).margin(kEps));
+        REQUIRE(fbSoap.iridescenceIor == Catch::Approx(1.65f).margin(kEps));
+        REQUIRE(fbSoap.iridescenceThicknessMin == Catch::Approx(180.0f).margin(kEps));
+        REQUIRE(fbSoap.iridescenceThicknessMax == Catch::Approx(640.0f).margin(kEps));
+        REQUIRE(fbSoap.iridescenceTextureId.valid());
+        REQUIRE(fbSoap.iridescenceThicknessTextureId.valid());
+        const auto fbIridTex = fbRes.value().findTexture(fbSoap.iridescenceTextureId);
+        const auto fbIridThickTex = fbRes.value().findTexture(fbSoap.iridescenceThicknessTextureId);
+        REQUIRE(fbIridTex != nullptr);
+        REQUIRE(fbIridThickTex != nullptr);
+        REQUIRE(fbIridTex->colorSpace == rs::scene::TextureColorSpace::Linear);
+        REQUIRE(fbIridThickTex->colorSpace == rs::scene::TextureColorSpace::Linear);
+    }
+
+    // 4. Explicit studio.json overrides supersede scene.glb extension values cleanly.
+    {
+        const nlohmann::json overrideStudio = {
+            {"archiveVersion", 1},
+            {"materials", nlohmann::json::array({
+                              {{"gltfMaterialIndex", velvetIdx},
+                               {"sheenColor", {0.2, 0.4, 0.6}},
+                               {"sheenRoughness", 0.9}},
+                              {{"gltfMaterialIndex", soapIdx},
+                               {"iridescence", 0.4},
+                               {"iridescenceIor", 2.1},
+                               {"iridescenceThicknessMin", 220.0},
+                               {"iridescenceThicknessMax", 800.0}},
+                          })},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path ovPath = tmp.dir / "sheen_irid_override.raysplitter";
+        writeZipWithEntries(ovPath, {{"scene.glb", std::string(reinterpret_cast<const char*>(
+                                                                   glbRes.value().glbBytes.data()),
+                                                               glbRes.value().glbBytes.size())},
+                                     {"studio.json", overrideStudio.dump()}});
+
+        const auto ovRes = rs::io::loadSceneArchiveFromFile(ovPath);
+        REQUIRE(ovRes.isOk());
+        const auto& ovVelvet = ovRes.value().materials()[velvetIdx];
+        REQUIRE(ovVelvet.sheenColor.r == Catch::Approx(0.2f).margin(kEps));
+        REQUIRE(ovVelvet.sheenColor.g == Catch::Approx(0.4f).margin(kEps));
+        REQUIRE(ovVelvet.sheenColor.b == Catch::Approx(0.6f).margin(kEps));
+        REQUIRE(ovVelvet.sheenRoughness == Catch::Approx(0.9f).margin(kEps));
+
+        const auto& ovSoap = ovRes.value().materials()[soapIdx];
+        REQUIRE(ovSoap.iridescence == Catch::Approx(0.4f).margin(kEps));
+        REQUIRE(ovSoap.iridescenceIor == Catch::Approx(2.1f).margin(kEps));
+        REQUIRE(ovSoap.iridescenceThicknessMin == Catch::Approx(220.0f).margin(kEps));
+        REQUIRE(ovSoap.iridescenceThicknessMax == Catch::Approx(800.0f).margin(kEps));
     }
 }

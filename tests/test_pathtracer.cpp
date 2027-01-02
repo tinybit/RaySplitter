@@ -2698,3 +2698,194 @@ TEST_CASE("PathTracer AlphaMode::Mask and AlphaMode::Blend work across CPU, Meta
         }
     }
 }
+
+TEST_CASE("PathTracer Cloth Sheen and Thin-Film Iridescence conserve energy with CPU/Metal parity",
+          "[render][pathtracer][sheen][iridescence]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+
+    auto renderWith = [](std::string_view engId, const std::shared_ptr<const SceneSnapshot>& snap,
+                         const RenderConfig& cfg, Framebuffer& fb) {
+        auto engRes = rs::render::createRenderEngine(engId);
+        REQUIRE(engRes.isOk());
+        REQUIRE(engRes.value()->startRender(snap, cfg, fb).isOk());
+        engRes.value()->wait();
+        REQUIRE(engRes.value()->progress().state == RenderState::Completed);
+    };
+
+    std::vector<std::string> engines = {"pathtracer_cpu"};
+    if (rs::render::createRenderEngine("pathtracer_metal_gpu").isOk()) {
+        engines.emplace_back("pathtracer_metal_gpu");
+    }
+
+    SECTION("White furnace energy conservation (reflectance <= 1.0) across Sheen & Iridescence") {
+        struct FurnaceCase {
+            const char* name;
+            Material mat;
+        };
+
+        Material whiteVelvet{};
+        whiteVelvet.albedo = glm::vec3{1.0f};
+        whiteVelvet.roughness = 0.8f;
+        whiteVelvet.sheenColor = glm::vec3{1.0f};
+        whiteVelvet.sheenRoughness = 0.25f;
+
+        Material slickVelvet{};
+        slickVelvet.albedo = glm::vec3{1.0f};
+        slickVelvet.roughness = 0.6f;
+        slickVelvet.sheenColor = glm::vec3{1.0f};
+        slickVelvet.sheenRoughness = 0.05f; // Tests alpha floor >= 0.07
+
+        Material iridMetal{};
+        iridMetal.albedo = glm::vec3{1.0f};
+        iridMetal.metallic = 1.0f;
+        iridMetal.roughness = 0.15f;
+        iridMetal.iridescence = 1.0f;
+        iridMetal.iridescenceIor = 1.5f;
+        iridMetal.iridescenceThicknessMax = 420.0f;
+
+        Material iridPlastic{};
+        iridPlastic.albedo = glm::vec3{1.0f};
+        iridPlastic.metallic = 0.0f;
+        iridPlastic.roughness = 0.2f;
+        iridPlastic.iridescence = 1.0f;
+        iridPlastic.iridescenceIor = 1.35f;
+        iridPlastic.iridescenceThicknessMax = 350.0f;
+        iridPlastic.sheenColor = glm::vec3{0.8f};
+        iridPlastic.sheenRoughness = 0.4f;
+
+        const FurnaceCase cases[] = {
+            {"WhiteVelvet", whiteVelvet},
+            {"TightSheenVelvet", slickVelvet},
+            {"IridescentMetal", iridMetal},
+            {"IridescentSheenPlastic", iridPlastic},
+        };
+
+        for (const FurnaceCase& fc : cases) {
+            INFO("Case: " << fc.name);
+            Scene scene;
+            const auto matId = scene.addMaterial(fc.mat);
+            Transform xf{};
+            xf.scale = glm::vec3{2.0f};
+            scene.addObject(PrimitiveType::Sphere, fc.name, xf, matId);
+            scene.renderCamera().position = glm::vec3{0.0f, 0.0f, 3.2f};
+            scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+            scene.renderCamera().fovYDeg = 40.0f;
+
+            const auto snap = SceneSnapshot::buildFromScene(scene);
+
+            RenderConfig cfg{};
+            cfg.width = 32;
+            cfg.height = 32;
+            cfg.samplesPerPixel = 64;
+            cfg.pathTracerBounces = 4;
+            cfg.fireflyClamp = 0.0f;
+            cfg.useSkyGradient = false;
+            cfg.backgroundColor = glm::vec3{1.0f, 1.0f, 1.0f}; // Uniform L = 1 white furnace
+            cfg.acesToneMap = false;
+
+            float cpuLum = 0.0f;
+            for (const std::string& engId : engines) {
+                INFO("Engine: " << engId);
+                Framebuffer fb;
+                renderWith(engId, snap, cfg, fb);
+                const glm::vec3 avg = averageRegion(fb, 10, 10, 21, 21);
+                // Strictly energy-conserving (allow small MC variance margin around 1.0)
+                CHECK(avg.r <= 1.06f);
+                CHECK(avg.g <= 1.06f);
+                CHECK(avg.b <= 1.06f);
+                CHECK(avg.r > 0.35f);
+                const float lum = luminance(avg);
+                if (engId == "pathtracer_cpu") {
+                    cpuLum = lum;
+                } else {
+                    CHECK(lum == Catch::Approx(cpuLum).epsilon(0.06f));
+                }
+            }
+        }
+    }
+
+    SECTION("Velvet sheen brightens grazing silhouettes and iridescence shifts chromatic hue vs "
+            "thickness") {
+        // 1. Velvet grazing rim rise: dark blue velvet with bright white sheen
+        Scene velvetScene;
+        Material velvet{};
+        velvet.albedo = glm::vec3{0.03f, 0.04f, 0.14f};
+        velvet.roughness = 0.85f;
+        velvet.sheenColor = glm::vec3{0.95f, 0.92f, 1.0f};
+        velvet.sheenRoughness = 0.35f;
+        const auto vId = velvetScene.addMaterial(velvet);
+        Transform sXf{};
+        sXf.scale = glm::vec3{2.0f};
+        velvetScene.addObject(PrimitiveType::Sphere, "VelvetOrb", sXf, vId);
+        velvetScene.renderCamera().position = glm::vec3{0.0f, 0.0f, 3.0f};
+        velvetScene.renderCamera().target = glm::vec3{0.0f};
+        velvetScene.renderCamera().fovYDeg = 42.0f;
+        const auto vSnap = SceneSnapshot::buildFromScene(velvetScene);
+
+        RenderConfig cfg{};
+        cfg.width = 48;
+        cfg.height = 48;
+        cfg.samplesPerPixel = 64;
+        cfg.pathTracerBounces = 2;
+        cfg.useSkyGradient = false;
+        cfg.backgroundColor = glm::vec3{1.0f};
+        cfg.acesToneMap = false;
+
+        for (const std::string& engId : engines) {
+            INFO("Velvet engine: " << engId);
+            Framebuffer fb;
+            renderWith(engId, vSnap, cfg, fb);
+            // Center (22..25, 22..25) has cosO ~ 1; grazing silhouette rim (3..4, 22..25) has low
+            // cosO
+            const float centerLum = luminance(averageRegion(fb, 22, 22, 25, 25));
+            const float rimLum = luminance(averageRegion(fb, 3, 22, 4, 25));
+            CHECK(rimLum > centerLum * 1.8f);
+        }
+
+        // 2. Iridescence chromatic hue shift across two distinct film thicknesses (220nm vs 430nm)
+        auto renderIridescentPlate = [&](const std::string& engId, float thicknessNm) {
+            Scene sc;
+            Material m{};
+            m.albedo = glm::vec3{0.05f};
+            m.metallic = 0.0f;
+            m.roughness = 0.05f;
+            m.ior = 1.5f;
+            m.iridescence = 1.0f;
+            m.iridescenceIor = 1.85f;
+            m.iridescenceThicknessMax = thicknessNm;
+            const auto mid = sc.addMaterial(m);
+            Transform xf{};
+            xf.scale = glm::vec3{2.0f};
+            sc.addObject(PrimitiveType::Sphere, "IridOrb", xf, mid);
+            sc.renderCamera().position = glm::vec3{0.0f, 0.0f, 3.0f};
+            sc.renderCamera().target = glm::vec3{0.0f};
+            sc.renderCamera().fovYDeg = 40.0f;
+            const auto snap = SceneSnapshot::buildFromScene(sc);
+            Framebuffer fb;
+            renderWith(engId, snap, cfg, fb);
+            return averageRegion(fb, 18, 18, 29, 29);
+        };
+
+        glm::vec3 cpu220{0.0f};
+        for (const std::string& engId : engines) {
+            INFO("Iridescence engine: " << engId);
+            const glm::vec3 c220 = renderIridescentPlate(engId, 220.0f);
+            const glm::vec3 c430 = renderIridescentPlate(engId, 430.0f);
+            // Distinct chromatic tint shift between 220nm and 430nm thin films
+            const float chromaDiff = glm::length(c220 - c430);
+            CHECK(chromaDiff > 0.10f);
+            if (engId == "pathtracer_cpu") {
+                cpu220 = c220;
+            } else {
+                CHECK(glm::length(c220 - cpu220) < 0.04f);
+            }
+        }
+    }
+}
