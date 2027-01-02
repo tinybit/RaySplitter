@@ -1158,7 +1158,7 @@ static inline void fillMeshLocalHit(const device GpuMeshDesc& desc, MeshBuffers 
     outHit.hasTangents = (desc.flags & kMeshFlagHasTangents) != 0u;
 }
 
-static inline bool intersectMeshClosest(const device GpuMeshDesc& desc, MeshBuffers meshes,
+__attribute__((noinline)) static bool intersectMeshClosest(const device GpuMeshDesc& desc, MeshBuffers meshes,
                                         Ray localRay, float tMin, float tMax,
                                         thread LocalHitInfo& outHit) {
     if (desc.triangleCount == 0u || desc.blasNodeCount == 0u || tMin > tMax) {
@@ -1302,7 +1302,7 @@ static inline bool intersectMeshClosest(const device GpuMeshDesc& desc, MeshBuff
     return true;
 }
 
-static inline bool intersectMeshAnyHit(const device GpuMeshDesc& desc, MeshBuffers meshes,
+__attribute__((noinline)) static bool intersectMeshAnyHit(const device GpuMeshDesc& desc, MeshBuffers meshes,
                                        Ray localRay, float tMin, float tMax) {
     if (desc.triangleCount == 0u || desc.blasNodeCount == 0u || tMin > tMax) {
         return false;
@@ -1401,7 +1401,7 @@ static inline bool intersectMeshAnyHit(const device GpuMeshDesc& desc, MeshBuffe
     return false;
 }
 
-static inline bool intersectCompiledObject(const device GpuPtObject& obj, MeshBuffers meshes,
+__attribute__((noinline)) static bool intersectCompiledObject(const device GpuPtObject& obj, MeshBuffers meshes,
                                            uint meshCount, Ray worldRay, float tMin, float tMax,
                                            thread LocalHitInfo& outHit) {
     Ray localRay;
@@ -1454,7 +1454,7 @@ static inline bool intersectCompiledObject(const device GpuPtObject& obj, MeshBu
     return true;
 }
 
-static inline bool intersectCompiledObjectAnyHit(const device GpuPtObject& obj, MeshBuffers meshes,
+__attribute__((noinline)) static bool intersectCompiledObjectAnyHit(const device GpuPtObject& obj, MeshBuffers meshes,
                                                  uint meshCount, Ray worldRay, float tMin,
                                                  float tMax) {
     Ray localRay;
@@ -1841,7 +1841,7 @@ struct SceneHit {
     uint triIndex;
 };
 
-static inline SceneHit traceClosest(const device GpuPtObject* objects,
+__attribute__((noinline)) static SceneHit traceClosest(const device GpuPtObject* objects,
                                     const device GpuBvhNode* bvhNodes,
                                     const device uint* bvhPrims, MeshBuffers meshes,
                                     constant GpuPtRenderParams& params, Ray worldRay, float tMin,
@@ -2075,7 +2075,7 @@ static inline SceneHit traceClosest(const device GpuPtObject* objects,
     return result;
 }
 
-static inline bool traceOccluded(const device GpuPtObject* objects,
+__attribute__((noinline)) static bool traceOccluded(const device GpuPtObject* objects,
                                  const device GpuBvhNode* bvhNodes,
                                  const device uint* bvhPrims, MeshBuffers meshes,
                                  constant GpuPtRenderParams& params, Ray shadowRay, float maxT,
@@ -2227,7 +2227,7 @@ static inline AreaLightHit intersectAreaLights(const device GpuPtLight* lights, 
     return res;
 }
 
-static inline float traceShadowTransmittance(
+__attribute__((noinline)) static float traceShadowTransmittance(
     const device GpuPtObject* objects, const device GpuPtLight* lights,
     const device GpuBvhNode* bvhNodes, const device uint* bvhPrims, MeshBuffers meshes,
     TextureBuffers textures, constant GpuPtRenderParams& params, Ray shadowRay, float tMax,
@@ -2518,7 +2518,7 @@ static inline float3 evalSensitivity(float opd, float3 shift) {
     return XYZ_TO_REC709 * xyz;
 }
 
-static inline float3 evalIridescence(float outsideIor, float eta2, float cosTheta1,
+__attribute__((noinline)) static float3 evalIridescence(float outsideIor, float eta2, float cosTheta1,
                                      float thinFilmThickness, float3 baseF0) {
     float c1 = clamp(cosTheta1, 0.0f, 1.0f);
     float iridescenceIor = mix(outsideIor, eta2, smoothstep(0.0f, 0.03f, thinFilmThickness));
@@ -2599,7 +2599,7 @@ struct LobeProbs {
     float pSss;
 };
 
-static inline LobeProbs computeLobeProbs(BsdfMaterial mat, float3 wo) {
+__attribute__((noinline)) static LobeProbs computeLobeProbs(BsdfMaterial mat, float3 wo) {
     float cosV = max(wo.z, 1e-4f);
     float fCoatV = fresnelSchlickScalar(cosV, 0.04f);
     float coatAtten = (mat.enableSpecular && mat.clearcoat > 1e-4f)
@@ -2685,7 +2685,7 @@ static inline LobeProbs computeLobeProbs(BsdfMaterial mat, float3 wo) {
                      wTrans * invSum, wSss * invSum};
 }
 
-static inline float3 evalReflectionBsdf(BsdfMaterial mat, float3 wo, float3 wi,
+__attribute__((noinline)) static float3 evalReflectionBsdf(BsdfMaterial mat, float3 wo, float3 wi,
                                         thread float& outPdf) {
     outPdf = 0.0f;
     if (wo.z <= 1e-6f || wi.z <= 1e-6f) {
@@ -2805,7 +2805,7 @@ struct BsdfSample {
     float pdf;
 };
 
-static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread PcgRng& rng) {
+__attribute__((noinline)) static BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread PcgRng& rng) {
     BsdfSample out;
     out.valid = false;
     out.isDelta = false;
@@ -3017,7 +3017,7 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
 }
 
 /// Internal dielectric exit interface (ray exiting active dielectric medium `etaI` -> `etaT`).
-static inline BsdfSample sampleInternalDielectric(BsdfMaterial mat, float3 wo, thread PcgRng& rng) {
+__attribute__((noinline)) static BsdfSample sampleInternalDielectric(BsdfMaterial mat, float3 wo, thread PcgRng& rng) {
     BsdfSample out;
     out.valid = false;
     out.isDelta = true;
@@ -3178,7 +3178,7 @@ static inline void addPathRadiance(thread float3& radiance, float3 contrib, uint
     }
 }
 
-static inline float3 evaluateSingleLightNee(
+__attribute__((noinline)) static float3 evaluateSingleLightNee(
     const device GpuPtLight* lights, uint lightIdx, float pSelect, float3 hitPos, float3 geomN,
     float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat, float rayBias,
     bool isTerminalBounce, const device GpuPtObject* objects, const device GpuBvhNode* bvhNodes,
@@ -3359,7 +3359,7 @@ static inline float evalEmissiveHitNeePdf(const device GpuPtObject* objects,
     return (isFiniteFloat(pNee) && pNee > 1e-12f) ? pNee : 0.0f;
 }
 
-static inline float3 evaluateEmissiveGeometryNee(
+__attribute__((noinline)) static float3 evaluateEmissiveGeometryNee(
     float3 hitPos, float3 geomN, float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat,
     float rayBias, bool isTerminalBounce, const device GpuPtObject* objects,
     const device GpuPtLight* lights, const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
@@ -3625,7 +3625,7 @@ static inline float3 evaluateEmissiveGeometryNee(
     return isFiniteVec3(contrib) ? max(contrib, float3(0.0f)) : float3(0.0f);
 }
 
-static inline float3 evaluateDirectLighting(
+__attribute__((noinline)) static float3 evaluateDirectLighting(
     float3 hitPos, float3 geomN, float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat,
     float rayBias, bool isTerminalBounce, const device GpuPtObject* objects,
     const device GpuPtLight* lights, const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
@@ -3875,7 +3875,7 @@ struct PrimaryAov {
     float3 normal;
 };
 
-static inline float3 tracePath(const device GpuPtObject* objects, const device GpuPtLight* lights,
+__attribute__((noinline)) static float3 tracePath(const device GpuPtObject* objects, const device GpuPtLight* lights,
                                const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
                                MeshBuffers meshes, TextureBuffers textures, HdriCdfBuffers hdri,
                                EmissiveBuffers emissives, constant GpuPtRenderParams& params,
