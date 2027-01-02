@@ -47,6 +47,7 @@ constexpr size_t kInvalidLightIndex = std::numeric_limits<size_t>::max();
 constexpr uint32_t kMaxAlphaPassThroughs = 32u;
 constexpr uint32_t kMaxFalseBoundaryPassThroughs = 16u;
 constexpr int kMaxMediumStack = 6;
+constexpr uint32_t kMaxSssWalkSteps = 48u;
 
 [[nodiscard]] inline bool isFiniteVec3(const glm::vec3& v) noexcept {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
@@ -1429,6 +1430,36 @@ constexpr float kSheenAlbedoLut[64] = {
     return glm::vec3{disk.x, disk.y, z};
 }
 
+/// Converts perceptual diffuse surface albedo to volumetric single-scattering albedo for
+/// random-walk subsurface scattering (Chiang et al. 2016 / Cycles + van de Hulst anisotropy
+/// scaling).
+[[nodiscard]] inline glm::vec3 sssAlbedoToSingleScatter(const glm::vec3& albedo, float g) noexcept {
+    const glm::vec3 a = glm::clamp(albedo, glm::vec3{0.0f}, glm::vec3{0.9999f});
+    const glm::vec3 s =
+        glm::vec3{4.09712f} + 4.20863f * a -
+        glm::sqrt(glm::max(glm::vec3{0.0f}, glm::vec3{9.59217f} + 41.6808f * a + 17.7126f * a * a));
+    const glm::vec3 s2 = s * s;
+    const glm::vec3 num = glm::max(glm::vec3{1.0f} - s2, glm::vec3{0.0f});
+    const glm::vec3 den = glm::max(glm::vec3{1.0f} - g * s2, glm::vec3{1e-4f});
+    return glm::clamp(num / den, glm::vec3{0.0f}, glm::vec3{0.9999f});
+}
+
+/// Importance-samples the Henyey-Greenstein phase function around unit direction `dir` with
+/// asymmetry parameter `g` in [-0.9, 0.9].
+[[nodiscard]] inline glm::vec3 sampleHenyeyGreenstein(const glm::vec3& dir, float g, float u1,
+                                                      float u2) noexcept {
+    float cosTheta = 1.0f - 2.0f * u1;
+    if (std::abs(g) > 1e-3f) {
+        const float sqrTerm = (1.0f - g * g) / (1.0f - g + 2.0f * g * u1);
+        cosTheta = std::clamp((1.0f + g * g - sqrTerm * sqrTerm) / (2.0f * g), -1.0f, 1.0f);
+    }
+    const float sinTheta = std::sqrt(std::max(0.0f, 1.0f - cosTheta * cosTheta));
+    const float phi = core::kTwoPi * u2;
+    const glm::vec3 t = makeFallbackTangent(dir);
+    const glm::vec3 b = glm::cross(dir, t);
+    return safeNormalize(sinTheta * (std::cos(phi) * t + std::sin(phi) * b) + cosTheta * dir, dir);
+}
+
 struct BsdfState {
     glm::vec3 baseColor{0.8f};
     float metallic = 0.0f;
@@ -1447,6 +1478,8 @@ struct BsdfState {
     float f0Diel = 0.04f;
     float metalWeight = 0.0f;
     float opaqueDielWeight = 1.0f;
+    float diffWeight = 1.0f;
+    float sssWeight = 0.0f;
     float glassWeight = 0.0f;
     float etaI = 1.0f;
     float etaT = 1.5f;
@@ -1462,6 +1495,7 @@ struct BsdfState {
     float pSheen = 0.0f;
     float pSpec = 0.0f;
     float pDiff = 0.0f;
+    float pSss = 0.0f;
     float pGlass = 0.0f;
     bool valid = false;
     bool hasNonDeltaLobe = false;
@@ -1474,6 +1508,7 @@ struct BsdfSample {
     float sampledAlpha = 0.0f; // Effective roughness^2 of sampled lobe (for C4-006 regularization)
     bool isDelta = false;      // Delta reflection/refraction OR transmitted ray (skip MIS)
     bool isTransmission = false;
+    bool isSubsurface = false;
     bool valid = false;
 };
 
@@ -1481,8 +1516,8 @@ struct BsdfSample {
 buildBsdfState(const glm::vec3& baseColor, float metallic, float rawRoughness, float anisotropy,
                float clearcoat, float clearcoatRoughness, float transmission, float etaI,
                float etaT, const glm::vec3& sheenColor, float sheenRoughness, float iridescence,
-               float iridescenceIor, float iridescenceThickness, bool frontFace,
-               bool enableReflections, const glm::vec3& woLocal) noexcept {
+               float iridescenceIor, float iridescenceThickness, float subsurfaceWeight,
+               bool frontFace, bool enableReflections, const glm::vec3& woLocal) noexcept {
     BsdfState bsdf{};
     bsdf.baseColor = sanitizeClamp01(baseColor);
     bsdf.metallic = std::isfinite(metallic) ? std::clamp(metallic, 0.0f, 1.0f) : 0.0f;
@@ -1511,6 +1546,8 @@ buildBsdfState(const glm::vec3& baseColor, float metallic, float rawRoughness, f
     if (!frontFace && gWeight > 1e-4f) {
         bsdf.metalWeight = 0.0f;
         bsdf.opaqueDielWeight = 0.0f;
+        bsdf.diffWeight = 0.0f;
+        bsdf.sssWeight = 0.0f;
         bsdf.glassWeight = 1.0f;
         bsdf.coatAttenView = 1.0f;
         bsdf.sheenAttenView = 1.0f;
@@ -1562,10 +1599,17 @@ buildBsdfState(const glm::vec3& baseColor, float metallic, float rawRoughness, f
     bsdf.f0Diel = iorRatio * iorRatio;
     bsdf.hasIridescence = (bsdf.iridescence > 1e-4f && bsdf.iridescenceThickness > 1e-3f);
 
-    // Exact convex partition: metal + opaque dielectric + transmissive dielectric = 1.0
-    // (never double-applying `metallic` on partially metallic transmissive materials, C4-021).
+    const float clampedSss =
+        std::isfinite(subsurfaceWeight) ? std::clamp(subsurfaceWeight, 0.0f, 1.0f) : 0.0f;
+    const float safeSss = (clampedSss > 1e-4f) ? clampedSss : 0.0f;
+
+    // Exact convex partition: metal + opaque dielectric (diffuse + SSS) + transmissive dielectric
+    // = 1.0 (never double-applying `metallic` on partially metallic transmissive materials,
+    // C4-021).
     bsdf.metalWeight = bsdf.metallic;
     bsdf.opaqueDielWeight = (1.0f - bsdf.metallic) * (1.0f - clampedTrans);
+    bsdf.diffWeight = bsdf.opaqueDielWeight * (1.0f - safeSss);
+    bsdf.sssWeight = bsdf.opaqueDielWeight * safeSss;
     bsdf.glassWeight = gWeight;
 
     const float fDielView = fresnelDielectric(cosO, bsdf.etaI, bsdf.etaT);
@@ -1606,19 +1650,26 @@ buildBsdfState(const glm::vec3& baseColor, float metallic, float rawRoughness, f
                                           0.01f * (bsdf.metalWeight + bsdf.opaqueDielWeight)});
     }
 
+    const float fDielViewMax = std::max({fDielViewVec.r, fDielViewVec.g, fDielViewVec.b});
+
     float wDiff = 0.0f;
-    if (bsdf.opaqueDielWeight > 1e-4f) {
+    if (bsdf.diffWeight > 1e-4f) {
         const float diffMax = std::max({bsdf.baseColor.r, bsdf.baseColor.g, bsdf.baseColor.b});
         if (diffMax > 1e-5f) {
             // Keep a minimum diffuse sampling share at grazing angles so sampling PDF matches
             // half-vector Fresnel diffuse `(1 - F(H.wo))` without grazing fireflies.
-            const float fDielViewMax = std::max({fDielViewVec.r, fDielViewVec.g, fDielViewVec.b});
-            wDiff = baseAttenView * bsdf.opaqueDielWeight * std::max(1.0f - fDielViewMax, 0.15f) *
+            wDiff = baseAttenView * bsdf.diffWeight * std::max(1.0f - fDielViewMax, 0.15f) *
                     std::max(rec709Luminance(bsdf.baseColor), 0.02f * diffMax);
         }
     }
 
-    const float wSum = wCoat + wSheen + wSpec + wDiff + wGlass;
+    float wSss = 0.0f;
+    if (bsdf.sssWeight > 1e-4f) {
+        wSss = baseAttenView * bsdf.sssWeight * std::max(1.0f - fDielViewMax, 0.15f) *
+               std::max(rec709Luminance(bsdf.baseColor), 0.05f);
+    }
+
+    const float wSum = wCoat + wSheen + wSpec + wDiff + wSss + wGlass;
     if (wSum <= 1e-8f) {
         return bsdf;
     }
@@ -1628,6 +1679,7 @@ buildBsdfState(const glm::vec3& baseColor, float metallic, float rawRoughness, f
     bsdf.pSheen = wSheen * invSum;
     bsdf.pSpec = wSpec * invSum;
     bsdf.pDiff = wDiff * invSum;
+    bsdf.pSss = wSss * invSum;
     bsdf.pGlass = wGlass * invSum;
     bsdf.valid = true;
     bsdf.hasNonDeltaLobe = (bsdf.pCoat > 0.0f) || (bsdf.pSheen > 0.0f) || (bsdf.pSpec > 0.0f) ||
@@ -1732,9 +1784,9 @@ buildBsdfState(const glm::vec3& baseColor, float metallic, float rawRoughness, f
         const float fEffI = fresnelDielectric(glm::mix(wi.z, 0.5f, avgAlpha), bsdf.etaI, bsdf.etaT);
         const float fDielMax = std::max({fDielIrr.r, fDielIrr.g, fDielIrr.b});
         const float fDiffAtten = std::max({fDielMax, fEffO, fEffI});
-        f += (baseAtten * bsdf.opaqueDielWeight * std::max(1.0f - fDiffAtten, 0.0f) *
-              (1.0f / core::kPi)) *
-             bsdf.baseColor;
+        f +=
+            (baseAtten * bsdf.diffWeight * std::max(1.0f - fDiffAtten, 0.0f) * (1.0f / core::kPi)) *
+            bsdf.baseColor;
     }
 
     return f;
@@ -1897,7 +1949,36 @@ buildBsdfState(const glm::vec3& baseColor, float metallic, float rawRoughness, f
         return out;
     }
 
-    // 5. Dielectric Transmission / Glass lobe (delta smooth or rough GGX microfacet)
+    // 5. Random-walk Subsurface Scattering (SSS) entry lobe
+    if (bsdf.pSss > 0.0f &&
+        (uLobe < bsdf.pCoat + bsdf.pSheen + bsdf.pSpec + bsdf.pDiff + bsdf.pSss ||
+         bsdf.pGlass <= 0.0f)) {
+        const glm::vec3 wi = sampleCosineHemisphere(u1, u2);
+        const float cosO = std::clamp(wo.z, 1e-4f, 1.0f);
+        const float fDielEntry = fresnelDielectric(cosO, bsdf.etaI, bsdf.etaT);
+        float fDielEntryMax = fDielEntry;
+        if (bsdf.hasIridescence && fDielEntry < 1.0f) {
+            const glm::vec3 irrDiel =
+                evalIridescence(bsdf.outsideIor, bsdf.iridescenceIor, cosO,
+                                bsdf.iridescenceThickness, glm::vec3{bsdf.f0Diel});
+            const glm::vec3 fEntryVec = glm::mix(glm::vec3{fDielEntry}, irrDiel, bsdf.iridescence);
+            fDielEntryMax = std::max({fEntryVec.r, fEntryVec.g, fEntryVec.b});
+        }
+        const float fTrans = std::max(1.0f - fDielEntryMax, 0.0f);
+        const float sssScale =
+            (bsdf.coatAttenView * bsdf.sheenAttenView * bsdf.sssWeight * fTrans) / bsdf.pSss;
+        out.wiLocal = wi;
+        out.weight = glm::vec3{sssScale};
+        out.pdf = 0.0f;
+        out.sampledAlpha = 1.0f;
+        out.isDelta = false;
+        out.isTransmission = false;
+        out.isSubsurface = true;
+        out.valid = isFiniteVec3(out.weight) && (sssScale > 0.0f);
+        return out;
+    }
+
+    // 6. Dielectric Transmission / Glass lobe (delta smooth or rough GGX microfacet)
     if (bsdf.pGlass <= 0.0f) {
         return out;
     }
@@ -2622,6 +2703,90 @@ struct PathRenderContext {
     return isFiniteVec3(contrib) ? glm::max(contrib, glm::vec3{0.0f}) : glm::vec3{0.0f};
 }
 
+/// Evaluates full Next-Event Estimation (explicit lights, emissive geometry, and importance-sampled
+/// HDRI environment) with Veach Power-Heuristic MIS at a non-delta exterior surface vertex.
+[[nodiscard]] glm::vec3 evalNextEventEstimation(const PathRenderContext& ctx, const SceneHit& hit,
+                                                const BsdfState& bsdf, const glm::vec3& T,
+                                                const glm::vec3& B, const glm::vec3& N,
+                                                const glm::vec3& woLocal, float rayBias,
+                                                bool isTerminalBounce, Pcg32Rng& rng,
+                                                uint64_t& rayCount) noexcept {
+    const SceneSnapshot& snapshot = *ctx.snapshot;
+    const RenderConfig& config = *ctx.config;
+    const auto& areaLights = *ctx.areaLightIndices;
+    glm::vec3 direct{0.0f};
+
+    if (ctx.neeLightsActive) {
+        const size_t lightCount = snapshot.compiledLights.size();
+        if (lightCount <= kDirectLightLoopCutoff) {
+            for (size_t i = 0; i < lightCount; ++i) {
+                const glm::vec3 c = evalDirectLightSample(ctx, hit, bsdf, T, B, N, woLocal, i, 1.0f,
+                                                          rayBias, isTerminalBounce, rng, rayCount);
+                if (isFiniteVec3(c)) {
+                    direct += glm::max(c, glm::vec3{0.0f});
+                }
+            }
+        } else {
+            const size_t picked =
+                std::min(static_cast<size_t>(rng.nextFloat() * static_cast<float>(lightCount)),
+                         lightCount - 1u);
+            const glm::vec3 c =
+                evalDirectLightSample(ctx, hit, bsdf, T, B, N, woLocal, picked, ctx.lightSelectPdf,
+                                      rayBias, isTerminalBounce, rng, rayCount);
+            if (isFiniteVec3(c)) {
+                direct += glm::max(c, glm::vec3{0.0f});
+            }
+        }
+    }
+
+    if (ctx.neeEmissiveActive) {
+        const glm::vec3 c = evalEmissiveGeometryNee(ctx, hit, bsdf, T, B, N, woLocal, rayBias,
+                                                    isTerminalBounce, rng, rayCount);
+        if (isFiniteVec3(c)) {
+            direct += glm::max(c, glm::vec3{0.0f});
+        }
+    }
+
+    if (ctx.neeHdriActive) {
+        const glm::vec2 uEnv = rng.next2D();
+        float envPdf = 0.0f;
+        const glm::vec3 wiWorld = sampleHdriImportance(snapshot, config, uEnv.x, uEnv.y, envPdf);
+        if (envPdf > 1e-8f && glm::dot(wiWorld, hit.geometricNormal) > 1e-6f) {
+            const glm::vec3 wiLocal{glm::dot(wiWorld, T), glm::dot(wiWorld, B),
+                                    glm::dot(wiWorld, N)};
+            if (wiLocal.z > 1e-6f) {
+                const glm::vec3 f = evalBsdf(bsdf, woLocal, wiLocal);
+                if (std::max({f.r, f.g, f.b}) > 1e-8f) {
+                    float shadowTrans = 1.0f;
+                    if (config.enableShadows) {
+                        const core::Ray shadowRay{hit.position + hit.geometricNormal * rayBias,
+                                                  wiWorld};
+                        shadowTrans = traceShadowTransmittance(
+                            snapshot, areaLights, shadowRay, kBiasedRayTMin,
+                            std::numeric_limits<float>::infinity(), config.useBvh,
+                            kInvalidLightIndex, rayCount);
+                    }
+                    if (shadowTrans > 0.0f) {
+                        const glm::vec3 envRad =
+                            sampleEnvironmentRadiance(snapshot, config, wiWorld);
+                        const float wMis =
+                            (isTerminalBounce || !config.enableShadows)
+                                ? 1.0f
+                                : misPowerHeuristic(envPdf, pdfBsdf(bsdf, woLocal, wiLocal));
+                        const glm::vec3 envContrib =
+                            f * envRad * ((wiLocal.z / envPdf) * wMis * shadowTrans);
+                        if (isFiniteVec3(envContrib)) {
+                            direct += glm::max(envContrib, glm::vec3{0.0f});
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return direct;
+}
+
 /// Traces a single Monte Carlo path starting from `primaryRay` and returns linear HDR radiance.
 [[nodiscard]] glm::vec3 tracePath(const PathRenderContext& ctx, const core::Ray& primaryRay,
                                   Pcg32Rng& rng, uint64_t& rayCount,
@@ -3163,10 +3328,11 @@ struct PathRenderContext {
         const float regCoatRoughness = (bounce > 0u)
                                            ? std::max(mat.clearcoatRoughness, pathMinRoughness)
                                            : mat.clearcoatRoughness;
-        const BsdfState bsdf = buildBsdfState(
-            baseColor, metallic, regRoughness, mat.anisotropy, mat.clearcoat, regCoatRoughness,
-            effTransmission, etaI, etaT, sheenColor, sheenRoughness, iridescence, iridescenceIor,
-            iridescenceThickness, hit.frontFace, config.enableReflections, woLocal);
+        const BsdfState bsdf =
+            buildBsdfState(baseColor, metallic, regRoughness, mat.anisotropy, mat.clearcoat,
+                           regCoatRoughness, effTransmission, etaI, etaT, sheenColor,
+                           sheenRoughness, iridescence, iridescenceIor, iridescenceThickness,
+                           mat.subsurfaceWeight, hit.frontFace, config.enableReflections, woLocal);
 
         // Self-emission on exterior/non-internal surfaces (evaluated even if albedo is black),
         // weighted by Veach Power-Heuristic MIS when emissive geometry NEE is active.
@@ -3200,79 +3366,8 @@ struct PathRenderContext {
         // (at terminal vertex `bounce == maxBounces`, MIS weight is 1.0 because no BSDF
         // continuation ray will be traced, C4-004 / C4-005).
         if (!bsdf.isInternalGlass && config.enableNextEventEstimation && bsdf.hasNonDeltaLobe) {
-            glm::vec3 direct{0.0f};
-
-            if (ctx.neeLightsActive) {
-                const size_t lightCount = snapshot.compiledLights.size();
-                if (lightCount <= kDirectLightLoopCutoff) {
-                    for (size_t i = 0; i < lightCount; ++i) {
-                        const glm::vec3 c =
-                            evalDirectLightSample(ctx, hit, bsdf, T, B, N, woLocal, i, 1.0f,
-                                                  rayBias, isTerminalBounce, rng, rayCount);
-                        if (isFiniteVec3(c)) {
-                            direct += glm::max(c, glm::vec3{0.0f});
-                        }
-                    }
-                } else {
-                    const size_t picked = std::min(
-                        static_cast<size_t>(rng.nextFloat() * static_cast<float>(lightCount)),
-                        lightCount - 1u);
-                    const glm::vec3 c = evalDirectLightSample(ctx, hit, bsdf, T, B, N, woLocal,
-                                                              picked, ctx.lightSelectPdf, rayBias,
-                                                              isTerminalBounce, rng, rayCount);
-                    if (isFiniteVec3(c)) {
-                        direct += glm::max(c, glm::vec3{0.0f});
-                    }
-                }
-            }
-
-            if (ctx.neeEmissiveActive) {
-                const glm::vec3 c = evalEmissiveGeometryNee(
-                    ctx, hit, bsdf, T, B, N, woLocal, rayBias, isTerminalBounce, rng, rayCount);
-                if (isFiniteVec3(c)) {
-                    direct += glm::max(c, glm::vec3{0.0f});
-                }
-            }
-
-            if (ctx.neeHdriActive) {
-                const glm::vec2 uEnv = rng.next2D();
-                float envPdf = 0.0f;
-                const glm::vec3 wiWorld =
-                    sampleHdriImportance(snapshot, config, uEnv.x, uEnv.y, envPdf);
-                if (envPdf > 1e-8f && glm::dot(wiWorld, hit.geometricNormal) > 1e-6f) {
-                    const glm::vec3 wiLocal{glm::dot(wiWorld, T), glm::dot(wiWorld, B),
-                                            glm::dot(wiWorld, N)};
-                    if (wiLocal.z > 1e-6f) {
-                        const glm::vec3 f = evalBsdf(bsdf, woLocal, wiLocal);
-                        if (std::max({f.r, f.g, f.b}) > 1e-8f) {
-                            float shadowTrans = 1.0f;
-                            if (config.enableShadows) {
-                                const core::Ray shadowRay{
-                                    hit.position + hit.geometricNormal * rayBias, wiWorld};
-                                shadowTrans = traceShadowTransmittance(
-                                    snapshot, areaLights, shadowRay, kBiasedRayTMin,
-                                    std::numeric_limits<float>::infinity(), config.useBvh,
-                                    kInvalidLightIndex, rayCount);
-                            }
-                            if (shadowTrans > 0.0f) {
-                                const glm::vec3 envRad =
-                                    sampleEnvironmentRadiance(snapshot, config, wiWorld);
-                                const float wMis =
-                                    (isTerminalBounce || !config.enableShadows)
-                                        ? 1.0f
-                                        : misPowerHeuristic(envPdf,
-                                                            pdfBsdf(bsdf, woLocal, wiLocal));
-                                const glm::vec3 envContrib =
-                                    f * envRad * ((wiLocal.z / envPdf) * wMis * shadowTrans);
-                                if (isFiniteVec3(envContrib)) {
-                                    direct += glm::max(envContrib, glm::vec3{0.0f});
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
+            const glm::vec3 direct = evalNextEventEstimation(
+                ctx, hit, bsdf, T, B, N, woLocal, rayBias, isTerminalBounce, rng, rayCount);
             addRadiance(throughput * direct, bounce);
         }
 
@@ -3286,6 +3381,201 @@ struct PathRenderContext {
         if (!sample.valid) {
             captureHitAov();
             break;
+        }
+
+        // Internal Random-Walk Subsurface Scattering transport + Exit-Point NEE (Issue #78).
+        if (sample.isSubsurface) {
+            throughput *= sample.weight;
+            if (!isFiniteVec3(throughput) ||
+                std::max({throughput.r, throughput.g, throughput.b}) <= 1e-12f) {
+                captureHitAov();
+                break;
+            }
+
+            const glm::vec3 sssRadius{
+                std::isfinite(mat.subsurfaceRadius.r)
+                    ? std::clamp(mat.subsurfaceRadius.r, 0.001f, 100.0f)
+                    : 1.0f,
+                std::isfinite(mat.subsurfaceRadius.g)
+                    ? std::clamp(mat.subsurfaceRadius.g, 0.001f, 100.0f)
+                    : 0.2f,
+                std::isfinite(mat.subsurfaceRadius.b)
+                    ? std::clamp(mat.subsurfaceRadius.b, 0.001f, 100.0f)
+                    : 0.1f,
+            };
+            const float sssAniso = std::isfinite(mat.subsurfaceAnisotropy)
+                                       ? std::clamp(mat.subsurfaceAnisotropy, -0.9f, 0.9f)
+                                       : 0.0f;
+            const glm::vec3 sigmaT = glm::vec3{1.0f} / sssRadius;
+            const glm::vec3 alphaS = sssAlbedoToSingleScatter(bsdf.baseColor, sssAniso);
+            const glm::vec3 sigmaS = alphaS * sigmaT;
+
+            glm::vec3 walkDir =
+                safeNormalize(T * sample.wiLocal.x + B * sample.wiLocal.y - N * sample.wiLocal.z,
+                              -hit.geometricNormal);
+            const float walkDotGeom = glm::dot(walkDir, hit.geometricNormal);
+            if (walkDotGeom >= -1e-4f) {
+                walkDir = safeNormalize(walkDir - (walkDotGeom + 1e-3f) * hit.geometricNormal,
+                                        -hit.geometricNormal);
+            }
+            glm::vec3 walkOrigin = hit.position - hit.geometricNormal * rayBias;
+            glm::vec3 walkTp{1.0f};
+            bool exited = false;
+
+            for (uint32_t step = 0u; step < kMaxSssWalkSteps; ++step) {
+                const float tpSum = walkTp.r + walkTp.g + walkTp.b;
+                if (!std::isfinite(tpSum) || tpSum <= 1e-12f) {
+                    break;
+                }
+                const glm::vec3 pCh = walkTp / tpSum;
+
+                const float uCh = rng.nextFloat();
+                int ch = 0;
+                if (uCh < pCh.r) {
+                    ch = 0;
+                } else if (uCh < pCh.r + pCh.g || pCh.b <= 0.0f) {
+                    ch = (pCh.g > 0.0f) ? 1 : 0;
+                } else {
+                    ch = 2;
+                }
+
+                const float tSample =
+                    -std::log(std::max(1.0f - rng.nextFloat(), 1e-7f)) / sigmaT[ch];
+                if (!std::isfinite(tSample) || tSample < 0.0f) {
+                    break;
+                }
+
+                const core::Ray walkRay{walkOrigin, walkDir};
+                LocalObjectHit localHit{};
+                ++rayCount;
+                const bool hitBoundary = (tSample > kBiasedRayTMin) &&
+                                         intersectCompiledObject(snapshot, obj, walkRay,
+                                                                 kBiasedRayTMin, tSample, localHit);
+
+                if (hitBoundary) {
+                    const glm::vec3 exitPos = walkRay.at(localHit.t);
+                    const glm::vec3 localGeomN = localHit.isMesh ? localHit.localGeometricNormal
+                                                                 : localHit.localShadingNormal;
+                    glm::vec3 exitN = safeNormalize(-(obj.normalMatrix * localGeomN), walkDir);
+                    if (glm::dot(exitN, walkDir) < 0.0f) {
+                        exitN = -exitN;
+                    }
+
+                    const glm::vec3 trans = glm::exp(-sigmaT * localHit.t);
+                    const float pdfSurf = glm::dot(pCh, trans);
+                    walkTp *= trans / std::max(pdfSurf, 1e-12f);
+
+                    throughput *= walkTp;
+                    if (!isFiniteVec3(throughput) ||
+                        std::max({throughput.r, throughput.g, throughput.b}) <= 1e-12f) {
+                        break;
+                    }
+
+                    const float exitMaxCoord = maxAbsComponent(exitPos);
+                    const float exitPosScale =
+                        std::isfinite(exitMaxCoord) ? std::max(1.0f, exitMaxCoord) : 1.0f;
+                    const float exitBias = kBaseRayBias * exitPosScale;
+
+                    const glm::vec3 eT = makeFallbackTangent(exitN);
+                    const glm::vec3 eB = glm::cross(exitN, eT);
+
+                    if (config.enableNextEventEstimation) {
+                        SceneHit exitHit{};
+                        exitHit.hit = true;
+                        exitHit.position = exitPos;
+                        exitHit.normal = exitN;
+                        exitHit.geometricNormal = exitN;
+                        exitHit.frontFace = true;
+                        exitHit.objectIndex = hit.objectIndex;
+                        exitHit.object = hit.object;
+
+                        BsdfState exitBsdf{};
+                        exitBsdf.baseColor = glm::vec3{1.0f};
+                        exitBsdf.metallic = 0.0f;
+                        exitBsdf.ax = 1.0f;
+                        exitBsdf.ay = 1.0f;
+                        exitBsdf.clearcoat = 0.0f;
+                        exitBsdf.coatAttenView = 1.0f;
+                        exitBsdf.sheenAttenView = 1.0f;
+                        exitBsdf.hasSheen = false;
+                        exitBsdf.hasIridescence = false;
+                        exitBsdf.metalWeight = 0.0f;
+                        exitBsdf.opaqueDielWeight = 1.0f;
+                        exitBsdf.diffWeight = 1.0f;
+                        exitBsdf.sssWeight = 0.0f;
+                        exitBsdf.glassWeight = 0.0f;
+                        exitBsdf.etaI = 1.0f;
+                        exitBsdf.etaT = 1.0f;
+                        exitBsdf.enableReflections = false;
+                        exitBsdf.pDiff = 1.0f;
+                        exitBsdf.valid = true;
+                        exitBsdf.hasNonDeltaLobe = true;
+
+                        const glm::vec3 exitWoLocal{0.0f, 0.0f, 1.0f};
+                        const glm::vec3 exitDirect = evalNextEventEstimation(
+                            ctx, exitHit, exitBsdf, eT, eB, exitN, exitWoLocal, exitBias,
+                            isTerminalBounce, rng, rayCount);
+                        addRadiance(throughput * exitDirect, bounce);
+                    }
+
+                    // Russian Roulette for the continuation ray leaving the SSS surface.
+                    if (bounce >= ctx.rrDepth) {
+                        const float maxComp = std::max({throughput.r, throughput.g, throughput.b});
+                        if (maxComp <= 1e-6f) {
+                            break;
+                        }
+                        const float pSurvive = std::clamp(maxComp, 0.05f, 0.95f);
+                        if (rng.nextFloat() >= pSurvive) {
+                            break;
+                        }
+                        throughput /= pSurvive;
+                    }
+
+                    const glm::vec3 exitLocal =
+                        sampleCosineHemisphere(rng.nextFloat(), rng.nextFloat());
+                    if (exitLocal.z > 1e-6f) {
+                        const glm::vec3 exitWorldDir = safeNormalize(
+                            eT * exitLocal.x + eB * exitLocal.y + exitN * exitLocal.z, exitN);
+                        ray = core::Ray{exitPos + exitN * exitBias, exitWorldDir};
+                        prevWasDelta = false;
+                        prevBsdfPdf = exitLocal.z * (1.0f / core::kPi);
+                        pathMinRoughness = std::max(pathMinRoughness, 0.5f);
+                        exited = true;
+                    }
+                    break;
+                }
+
+                // Volume scatter inside the object
+                walkOrigin = walkRay.at(tSample);
+                const glm::vec3 trans = glm::exp(-sigmaT * tSample);
+                const float pdfVol = glm::dot(pCh, sigmaT * trans);
+                walkTp *= (sigmaS * trans) / std::max(pdfVol, 1e-12f);
+                if (!isFiniteVec3(walkTp)) {
+                    break;
+                }
+
+                walkDir =
+                    sampleHenyeyGreenstein(walkDir, sssAniso, rng.nextFloat(), rng.nextFloat());
+
+                // Internal walk Russian Roulette after step >= 8
+                if (step >= 8u) {
+                    const float maxWalkTp = std::max({walkTp.r, walkTp.g, walkTp.b});
+                    if (!std::isfinite(maxWalkTp) || maxWalkTp <= 1e-12f) {
+                        break;
+                    }
+                    const float pSurv = std::clamp(maxWalkTp, 0.1f, 0.95f);
+                    if (rng.nextFloat() >= pSurv) {
+                        break;
+                    }
+                    walkTp /= pSurv;
+                }
+            }
+
+            if (!exited) {
+                captureHitAov();
+                break;
+            }
+            continue;
         }
 
         glm::vec3 wiWorld =

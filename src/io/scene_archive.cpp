@@ -1336,6 +1336,10 @@ buildStudioJson(const scene::Scene& scene, const GlbExportResult& glbRes,
         const float iridescenceThicknessMax = srcMat ? srcMat->iridescenceThicknessMax : 400.0f;
         const float dispersion = srcMat ? srcMat->dispersion : 0.0f;
         const int32_t mediumPriority = srcMat ? srcMat->mediumPriority : 0;
+        const float subsurfaceWeight = srcMat ? srcMat->subsurfaceWeight : 0.0f;
+        const glm::vec3 subsurfaceRadius =
+            srcMat ? srcMat->subsurfaceRadius : glm::vec3{1.0f, 0.2f, 0.1f};
+        const float subsurfaceAnisotropy = srcMat ? srcMat->subsurfaceAnisotropy : 0.0f;
         const float normalStrength = srcMat ? srcMat->normalStrength : 1.0f;
 
         auto albedoRes = vec3ToJson(albedo, joinContext(ctx, "albedo"));
@@ -1445,6 +1449,21 @@ buildStudioJson(const scene::Scene& scene, const GlbExportResult& glbRes,
         if (!dispersionRes) {
             return core::Result<std::string>::err(dispersionRes.error());
         }
+        auto subsurfaceWeightRes =
+            finiteFloatToJson(subsurfaceWeight, joinContext(ctx, "subsurfaceWeight"));
+        if (!subsurfaceWeightRes) {
+            return core::Result<std::string>::err(subsurfaceWeightRes.error());
+        }
+        auto subsurfaceRadiusRes =
+            vec3ToJson(subsurfaceRadius, joinContext(ctx, "subsurfaceRadius"));
+        if (!subsurfaceRadiusRes) {
+            return core::Result<std::string>::err(subsurfaceRadiusRes.error());
+        }
+        auto subsurfaceAnisotropyRes =
+            finiteFloatToJson(subsurfaceAnisotropy, joinContext(ctx, "subsurfaceAnisotropy"));
+        if (!subsurfaceAnisotropyRes) {
+            return core::Result<std::string>::err(subsurfaceAnisotropyRes.error());
+        }
         auto normStrRes = finiteFloatToJson(normalStrength, joinContext(ctx, "normalStrength"));
         if (!normStrRes) {
             return core::Result<std::string>::err(normStrRes.error());
@@ -1480,6 +1499,9 @@ buildStudioJson(const scene::Scene& scene, const GlbExportResult& glbRes,
         item["iridescenceThicknessMax"] = iridescenceThickMaxRes.value();
         item["dispersion"] = dispersionRes.value();
         item["mediumPriority"] = mediumPriority;
+        item["subsurfaceWeight"] = subsurfaceWeightRes.value();
+        item["subsurfaceRadius"] = std::move(subsurfaceRadiusRes).value();
+        item["subsurfaceAnisotropy"] = subsurfaceAnisotropyRes.value();
         item["normalStrength"] = normStrRes.value();
         if (srcMat != nullptr) {
             item["albedoTextureId"] = resolveValidCatalogTexId(srcMat->albedoTextureId);
@@ -2297,6 +2319,9 @@ struct MaterialOverride {
     std::optional<float> iridescenceThicknessMax;
     std::optional<float> dispersion;
     std::optional<int32_t> mediumPriority;
+    std::optional<float> subsurfaceWeight;
+    std::optional<glm::vec3> subsurfaceRadius;
+    std::optional<float> subsurfaceAnisotropy;
     std::optional<float> normalStrength;
     std::optional<core::TextureId> albedoTextureId;
     std::optional<core::TextureId> normalTextureId;
@@ -2584,6 +2609,26 @@ struct LightOverride {
     }
     if (ov.mediumPriority.has_value()) {
         ov.mediumPriority = std::clamp(*ov.mediumPriority, -100, 100);
+    }
+    if (auto res = readOptionalOptFloat(obj, "subsurfaceWeight", ov.subsurfaceWeight, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (ov.subsurfaceWeight.has_value()) {
+        ov.subsurfaceWeight = std::clamp(*ov.subsurfaceWeight, 0.0f, 1.0f);
+    }
+    if (auto res = readOptionalOptVec3(obj, "subsurfaceRadius", ov.subsurfaceRadius, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (ov.subsurfaceRadius.has_value()) {
+        ov.subsurfaceRadius =
+            glm::clamp(*ov.subsurfaceRadius, glm::vec3{0.001f}, glm::vec3{100.0f});
+    }
+    if (auto res = readOptionalOptFloat(obj, "subsurfaceAnisotropy", ov.subsurfaceAnisotropy, ctx);
+        !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (ov.subsurfaceAnisotropy.has_value()) {
+        ov.subsurfaceAnisotropy = std::clamp(*ov.subsurfaceAnisotropy, -0.9f, 0.9f);
     }
     if (auto res = readOptionalOptFloat(obj, "normalStrength", ov.normalStrength, ctx); !res) {
         return core::Result<MaterialOverride>::err(res.error());
@@ -3900,6 +3945,15 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
                 }
                 if (ov->mediumPriority.has_value()) {
                     mat.mediumPriority = *ov->mediumPriority;
+                }
+                if (ov->subsurfaceWeight.has_value()) {
+                    mat.subsurfaceWeight = *ov->subsurfaceWeight;
+                }
+                if (ov->subsurfaceRadius.has_value()) {
+                    mat.subsurfaceRadius = *ov->subsurfaceRadius;
+                }
+                if (ov->subsurfaceAnisotropy.has_value()) {
+                    mat.subsurfaceAnisotropy = *ov->subsurfaceAnisotropy;
                 }
                 if (ov->normalStrength.has_value()) {
                     mat.normalStrength = *ov->normalStrength;

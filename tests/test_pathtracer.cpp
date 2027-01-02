@@ -3113,3 +3113,142 @@ TEST_CASE(
         }
     }
 }
+
+TEST_CASE("PathTracer Random-Walk SSS transmits backlit glow and conserves energy on CPU & Metal",
+          "[render][pathtracer][sss]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+    using rs::scene::TriangleMesh;
+
+    auto renderWith = [](std::string_view engId, const std::shared_ptr<const SceneSnapshot>& snap,
+                         const RenderConfig& cfg, Framebuffer& fb) {
+        auto engRes = rs::render::createRenderEngine(engId);
+        REQUIRE(engRes.isOk());
+        REQUIRE(engRes.value()->startRender(snap, cfg, fb).isOk());
+        engRes.value()->wait();
+        REQUIRE(engRes.value()->progress().state == RenderState::Completed);
+    };
+
+    std::vector<std::string> engines = {"pathtracer_cpu"};
+    if (rs::render::createRenderEngine("pathtracer_metal_gpu").isOk()) {
+        engines.emplace_back("pathtracer_metal_gpu");
+    }
+
+    SECTION("Backlit thin slab glows warm red via RGB mean free path (both Box primitive & "
+            "TriangleMesh)") {
+        for (const bool useMesh : {false, true}) {
+            INFO("useMesh=" << useMesh);
+            Scene scene;
+
+            // Bright white backlight strictly BEHIND the slab (z = -2.0) — zero front light!
+            Transform lightXf{};
+            lightXf.position = glm::vec3{0.0f, 0.0f, -2.0f};
+            const auto lightId = scene.addLight(LightType::Point, "BackLight", lightXf);
+            auto* light = scene.findLight(lightId);
+            light->color = glm::vec3{1.0f, 1.0f, 1.0f};
+            light->intensity = 40.0f;
+            light->radius = 0.25f;
+
+            // Translucent warm wax material: red radius 0.8m >> blue radius 0.04m
+            Material waxMat{};
+            waxMat.name = "WarmWax";
+            waxMat.albedo = glm::vec3{0.95f, 0.85f, 0.78f};
+            waxMat.roughness = 0.35f;
+            waxMat.subsurfaceWeight = 1.0f;
+            waxMat.subsurfaceRadius = glm::vec3{0.80f, 0.16f, 0.04f};
+            waxMat.subsurfaceAnisotropy = 0.3f;
+            const auto waxId = scene.addMaterial(waxMat);
+
+            Transform slabXf{};
+            slabXf.position = glm::vec3{0.0f, 0.0f, 0.0f};
+            slabXf.scale =
+                glm::vec3{3.5f, 3.5f, 0.35f}; // Thin 0.35m wax wall blocking the backlight
+            if (useMesh) {
+                TriangleMesh cube = TriangleMesh::makeUnitCube();
+                const auto meshId = scene.addMesh(std::move(cube));
+                scene.addMeshObject(meshId, "WaxMeshSlab", slabXf, waxId);
+            } else {
+                scene.addObject(PrimitiveType::Box, "WaxBoxSlab", slabXf, waxId);
+            }
+
+            // Camera strictly in FRONT of the slab (z = +2.8), pitch-black background
+            scene.renderCamera().position = glm::vec3{0.0f, 0.0f, 2.8f};
+            scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+            scene.renderCamera().fovYDeg = 35.0f;
+
+            const auto snap = SceneSnapshot::buildFromScene(scene);
+            RenderConfig cfg{};
+            cfg.width = 32;
+            cfg.height = 32;
+            cfg.samplesPerPixel = 64;
+            cfg.pathTracerBounces = 4;
+            cfg.useSkyGradient = false;
+            cfg.backgroundColor = glm::vec3{0.0f};
+            cfg.acesToneMap = false;
+
+            glm::vec3 cpuAvg{0.0f};
+            for (const std::string& engId : engines) {
+                INFO("Engine: " << engId);
+                Framebuffer fb;
+                renderWith(engId, snap, cfg, fb);
+                const glm::vec3 center = averageRegion(fb, 10, 10, 21, 21);
+                // Must glow warmly from the backlit point light (R >> B due to RGB mean free path!)
+                CHECK(center.r > 0.15f);
+                CHECK(center.r > center.b * 3.0f);
+                if (engId == "pathtracer_cpu") {
+                    cpuAvg = center;
+                } else {
+                    CHECK(center.r == Catch::Approx(cpuAvg.r).epsilon(0.15f));
+                }
+            }
+        }
+    }
+
+    SECTION("White furnace energy conservation for lossless SSS sphere (reflectance <= 1.0)") {
+        Scene scene;
+        Material sssWhite{};
+        sssWhite.albedo = glm::vec3{1.0f};
+        sssWhite.roughness = 0.4f;
+        sssWhite.subsurfaceWeight = 1.0f;
+        sssWhite.subsurfaceRadius = glm::vec3{0.25f, 0.25f, 0.25f};
+        sssWhite.subsurfaceAnisotropy = 0.2f;
+        const auto mid = scene.addMaterial(sssWhite);
+
+        Transform xf{};
+        xf.scale = glm::vec3{2.0f};
+        scene.addObject(PrimitiveType::Sphere, "WhiteSssOrb", xf, mid);
+
+        scene.renderCamera().position = glm::vec3{0.0f, 0.0f, 3.2f};
+        scene.renderCamera().target = glm::vec3{0.0f};
+        scene.renderCamera().fovYDeg = 40.0f;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+        RenderConfig cfg{};
+        cfg.width = 24;
+        cfg.height = 24;
+        cfg.samplesPerPixel = 64;
+        cfg.pathTracerBounces = 4;
+        cfg.fireflyClamp = 0.0f;
+        cfg.useSkyGradient = false;
+        cfg.backgroundColor = glm::vec3{1.0f};
+        cfg.acesToneMap = false;
+
+        for (const std::string& engId : engines) {
+            INFO("Engine: " << engId);
+            Framebuffer fb;
+            renderWith(engId, snap, cfg, fb);
+            const glm::vec3 avg = averageRegion(fb, 7, 7, 16, 16);
+            CHECK(avg.r <= 1.08f);
+            CHECK(avg.g <= 1.08f);
+            CHECK(avg.b <= 1.08f);
+            CHECK(avg.r > 0.65f);
+        }
+    }
+}

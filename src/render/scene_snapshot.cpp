@@ -728,6 +728,13 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
             safeClampFinite(mat.iridescenceThicknessMax, 0.0f, 2000.0f, 400.0f);
         mat.dispersion = safeClampFinite(mat.dispersion, 0.0f, 5.0f, 0.0f);
         mat.mediumPriority = std::clamp(mat.mediumPriority, -100, 100);
+        mat.subsurfaceWeight = safeClampFinite(mat.subsurfaceWeight, 0.0f, 1.0f, 0.0f);
+        mat.subsurfaceRadius = glm::vec3{
+            safeClampFinite(mat.subsurfaceRadius.r, 0.001f, 100.0f, 1.0f),
+            safeClampFinite(mat.subsurfaceRadius.g, 0.001f, 100.0f, 0.2f),
+            safeClampFinite(mat.subsurfaceRadius.b, 0.001f, 100.0f, 0.1f),
+        };
+        mat.subsurfaceAnisotropy = safeClampFinite(mat.subsurfaceAnisotropy, -0.9f, 0.9f, 0.0f);
         mat.normalStrength = safeClampFinite(mat.normalStrength, 0.0f, 4.0f, 1.0f);
         const float roundedShininess = std::round(mat.shininess);
         compiled.intShininess = (std::abs(mat.shininess - roundedShininess) < 1e-5f)
