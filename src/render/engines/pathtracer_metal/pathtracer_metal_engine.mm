@@ -51,7 +51,7 @@ struct alignas(16) GpuPtObject {
     float invRow2[4];
     float normRow0[4];      // xyz = normalMatrix row 0, w = opacity
     float normRow1[4];      // xyz = normalMatrix row 1, w = alphaCutoff
-    float normRow2[4];      // xyz = normalMatrix row 2, w = 0
+    float normRow2[4];      // xyz = normalMatrix row 2, w = subsurfaceAnisotropy ([-0.9, 0.9])
     float modelRow0[4];
     float modelRow1[4];
     float modelRow2[4];
@@ -67,8 +67,9 @@ struct alignas(16) GpuPtObject {
     float sheenParams[4];   // rgb = sheenColor ([0, 1]), w = sheenRoughness ([0.01, 1])
     float iridescenceParams[4]; // x = iridescence ([0, 1]), y = iridescenceIor ([1, 3]), z = thickMin ([0, 2000]), w = thickMax ([0, 2000])
     int32_t tex2[4];        // x = sheenColorTex, y = sheenRoughnessTex, z = iridescenceTex, w = iridescenceThicknessTex
+    float sssParams[4];     // xyz = subsurfaceRadius ([0.001, 100]), w = subsurfaceWeight ([0, 1])
 };
-static_assert(sizeof(GpuPtObject) == 336, "GpuPtObject must match Metal layout (336 bytes)");
+static_assert(sizeof(GpuPtObject) == 352, "GpuPtObject must match Metal layout (352 bytes)");
 
 struct alignas(16) GpuEmissiveEmitter {
     uint32_t objectIndex;
@@ -392,7 +393,8 @@ using MtlUnretainedResource = __unsafe_unretained id<MTLResource>;
 /// watchdog.
 [[nodiscard]] uint64_t computeMaxPathsPerDispatch(uint32_t maxBounces, size_t lightCount,
                                                   bool enableNee, bool hdriNeeActive,
-                                                  bool emissiveNeeActive) noexcept {
+                                                  bool emissiveNeeActive,
+                                                  bool hasSssObjects) noexcept {
     const uint64_t vertices = static_cast<uint64_t>(maxBounces) + 1ull;
     uint64_t neeChecks = 0ull;
     if (enableNee) {
@@ -405,7 +407,9 @@ using MtlUnretainedResource = __unsafe_unretained id<MTLResource>;
             neeChecks += 1ull;
         }
     }
-    const uint64_t workPerPath = std::max<uint64_t>(1ull, vertices * (1ull + neeChecks));
+    const uint64_t sssOverhead = hasSssObjects ? 6ull : 0ull;
+    const uint64_t workPerPath =
+        std::max<uint64_t>(1ull, vertices * (1ull + neeChecks + sssOverhead));
     return std::clamp<uint64_t>(kTargetRayUnitsPerDispatch / workPerPath, kMinPathsPerDispatch,
                                 kTargetPathsPerDispatch);
 }
@@ -1231,7 +1235,8 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         dst.normRow2[0] = src.normalMatrix[0][2];
                         dst.normRow2[1] = src.normalMatrix[1][2];
                         dst.normRow2[2] = src.normalMatrix[2][2];
-                        dst.normRow2[3] = 0.0f;
+                        dst.normRow2[3] = std::clamp(
+                            sanitizeFinite(src.material.subsurfaceAnisotropy, 0.0f), -0.9f, 0.9f);
 
                         dst.modelRow0[0] = src.modelMatrix[0][0];
                         dst.modelRow0[1] = src.modelMatrix[1][0];
@@ -1349,6 +1354,15 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         dst.tex2[1] = src.sheenRoughnessTexIndex;
                         dst.tex2[2] = src.iridescenceTexIndex;
                         dst.tex2[3] = src.iridescenceThicknessTexIndex;
+
+                        dst.sssParams[0] = std::clamp(
+                            sanitizeFinite(src.material.subsurfaceRadius.r, 1.0f), 0.001f, 100.0f);
+                        dst.sssParams[1] = std::clamp(
+                            sanitizeFinite(src.material.subsurfaceRadius.g, 0.2f), 0.001f, 100.0f);
+                        dst.sssParams[2] = std::clamp(
+                            sanitizeFinite(src.material.subsurfaceRadius.b, 0.1f), 0.001f, 100.0f);
+                        dst.sssParams[3] = std::clamp(
+                            sanitizeFinite(src.material.subsurfaceWeight, 0.0f), 0.0f, 1.0f);
                     }
 
                     // 1b. Pack Lights (Point, Directional, Rectangular Area).
@@ -1714,18 +1728,35 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     }
 
                     // 1e. Pack flat Mesh & optional software per-mesh BLAS buffers (>= 1 dummy
-                    //     element).
+                    //     element). When HW RT is active, still upload software BLAS for meshes
+                    //     referenced by SSS objects so `intersectCompiledObject` can trace
+                    //     self-contained internal random walks without touching the TLAS.
+                    std::vector<uint8_t> meshNeedsSwBlas(meshCount, 0u);
+                    if (useHwRt) {
+                        for (size_t i = 0; i < objCount; ++i) {
+                            const CompiledObject& src = snapshot->objects[i];
+                            const float sssW = std::clamp(
+                                sanitizeFinite(src.material.subsurfaceWeight, 0.0f), 0.0f, 1.0f);
+                            if (sssW > 1e-4f && src.primitive == scene::PrimitiveType::Mesh &&
+                                src.meshIndex >= 0 &&
+                                static_cast<size_t>(src.meshIndex) < meshCount) {
+                                meshNeedsSwBlas[static_cast<size_t>(src.meshIndex)] = 1u;
+                            }
+                        }
+                    }
+
                     size_t totalMeshVerts = 0;
                     size_t totalMeshIndices = 0;
                     size_t totalBlasNodes = 0;
                     size_t totalBlasPrims = 0;
-                    for (const auto& meshPtr : snapshot->meshes) {
+                    for (size_t i = 0; i < meshCount; ++i) {
+                        const auto& meshPtr = snapshot->meshes[i];
                         if (!meshPtr || meshPtr->empty()) {
                             continue;
                         }
                         totalMeshVerts += meshPtr->positions.size();
                         totalMeshIndices += static_cast<size_t>(meshPtr->triangleCount()) * 3u;
-                        if (!useHwRt) {
+                        if (!useHwRt || meshNeedsSwBlas[i] != 0u) {
                             totalBlasNodes += meshPtr->blas.nodes().size();
                             totalBlasPrims += meshPtr->blas.primitiveIndices().size();
                         }
@@ -1807,14 +1838,17 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         const size_t iCount = static_cast<size_t>(triCount) * 3u;
                         const auto blasNodesSpan = mesh.blas.nodes();
                         const auto blasPrimsSpan = mesh.blas.primitiveIndices();
+                        const bool uploadSwBlas = (!useHwRt || meshNeedsSwBlas[i] != 0u);
 
                         desc.vertexOffset = static_cast<uint32_t>(vertCursor);
                         desc.indexOffset = static_cast<uint32_t>(idxCursor);
                         desc.triangleCount = triCount;
-                        desc.blasNodeOffset = useHwRt ? 0u : static_cast<uint32_t>(blasNodeCursor);
+                        desc.blasNodeOffset =
+                            uploadSwBlas ? static_cast<uint32_t>(blasNodeCursor) : 0u;
                         desc.blasNodeCount =
-                            useHwRt ? 0u : static_cast<uint32_t>(blasNodesSpan.size());
-                        desc.blasPrimOffset = useHwRt ? 0u : static_cast<uint32_t>(blasPrimCursor);
+                            uploadSwBlas ? static_cast<uint32_t>(blasNodesSpan.size()) : 0u;
+                        desc.blasPrimOffset =
+                            uploadSwBlas ? static_cast<uint32_t>(blasPrimCursor) : 0u;
                         desc.flags = (mesh.hasTexCoords ? 1u : 0u) | (mesh.hasTangents ? 2u : 0u);
                         desc.pad = 0u;
 
@@ -1848,7 +1882,7 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                                         iCount * sizeof(uint32_t));
                         }
 
-                        if (!useHwRt) {
+                        if (uploadSwBlas) {
                             for (size_t n = 0; n < blasNodesSpan.size(); ++n) {
                                 const scene::BvhNode& srcN = blasNodesSpan[n];
                                 GpuBvhNode& dstN = gpuBlasNodes[blasNodeCursor + n];
@@ -2122,11 +2156,19 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                                 progressiveOrder.size() * sizeof(uint32_t));
                     progressiveOrder = {};
 
+                    bool hasSssObjects = false;
+                    for (const CompiledObject& co : snapshot->objects) {
+                        if (co.material.subsurfaceWeight > 1e-4f) {
+                            hasSssObjects = true;
+                            break;
+                        }
+                    }
+
                     const size_t fullPixels =
                         static_cast<size_t>(config.width) * static_cast<size_t>(config.height);
                     const uint64_t maxPathsPerDispatch = computeMaxPathsPerDispatch(
                         clampedMaxBounces, lightCount, config.enableNextEventEstimation,
-                        hdriNeeActive, emissiveNeeActive);
+                        hdriNeeActive, emissiveNeeActive, hasSssObjects);
                     const uint64_t stripPixelLimit =
                         std::min<uint64_t>(kMaxPixelsPerSingleStrip, maxPathsPerDispatch);
                     const uint32_t stripRows =

@@ -273,11 +273,12 @@ void setDVec3Field(lua_State* L, const char* key, const glm::dvec3& v) {
         err = std::string("field '") + key + "' must be a finite number";
         return false;
     }
-    if (val < static_cast<double>(minVal) || val > static_cast<double>(maxVal)) {
+    const float fval = static_cast<float>(val);
+    if (fval < minVal || fval > maxVal) {
         err = std::string("field '") + key + "' is out of range";
         return false;
     }
-    inOut = static_cast<float>(val);
+    inOut = fval;
     return true;
 }
 
@@ -1219,6 +1220,12 @@ struct LuaEngine::Impl {
                                                 5.0f) ||
                         !readOptionalIntField(L, 1, "mediumPriority", mat.mediumPriority, err, -100,
                                               100) ||
+                        !readOptionalFloatField(L, 1, "subsurfaceWeight", mat.subsurfaceWeight, err,
+                                                0.0f, 1.0f) ||
+                        !readOptionalVec3Field(L, 1, "subsurfaceRadius", mat.subsurfaceRadius,
+                                               err) ||
+                        !readOptionalFloatField(L, 1, "subsurfaceAnisotropy",
+                                                mat.subsurfaceAnisotropy, err, -0.9f, 0.9f) ||
                         !readOptionalFloatField(L, 1, "normalStrength", mat.normalStrength, err,
                                                 0.0f, 4.0f) ||
                         !readOptionalUint64Field(L, 1, "albedoTextureId", albedoTexRaw,
@@ -1244,6 +1251,13 @@ struct LuaEngine::Impl {
                     if (!failed) {
                         mat.sheenColor =
                             glm::clamp(mat.sheenColor, glm::vec3{0.0f}, glm::vec3{1.0f});
+                        if (mat.subsurfaceRadius.x < 0.001f || mat.subsurfaceRadius.x > 100.0f ||
+                            mat.subsurfaceRadius.y < 0.001f || mat.subsurfaceRadius.y > 100.0f ||
+                            mat.subsurfaceRadius.z < 0.001f || mat.subsurfaceRadius.z > 100.0f) {
+                            err = "field 'subsurfaceRadius' components must be in range [0.001, "
+                                  "100.0]";
+                            failed = true;
+                        }
                     }
 
                     if (!failed && alphaModeSet) {

@@ -971,3 +971,106 @@ TEST_CASE("LuaEngine rs.scene.addMaterial supports dispersion and mediumPriority
     CHECK(def->dispersion == 0.0f);
     CHECK(def->mediumPriority == 0);
 }
+
+TEST_CASE("LuaEngine rs.scene.addMaterial supports subsurface scattering fields",
+          "[lua][script][sss]") {
+    rs::scene::Scene scene;
+    rs::script::LuaEngine engine(scene);
+    const std::string script = R"lua(
+        local waxId = rs.scene.addMaterial({
+            name = "LuaWax",
+            albedo = {0.95, 0.85, 0.72},
+            subsurfaceWeight = 0.75,
+            subsurfaceRadius = {1.4, 0.35, 0.15},
+            subsurfaceAnisotropy = 0.45,
+        })
+        assert(waxId > 0)
+
+        local boundsLowId = rs.scene.addMaterial({
+            name = "LuaBoundsLow",
+            subsurfaceWeight = 0.0,
+            subsurfaceRadius = {0.001, 0.001, 0.001},
+            subsurfaceAnisotropy = -0.9,
+        })
+        assert(boundsLowId > 0)
+
+        local boundsHighId = rs.scene.addMaterial({
+            name = "LuaBoundsHigh",
+            subsurfaceWeight = 1.0,
+            subsurfaceRadius = {100.0, 50.0, 0.001},
+            subsurfaceAnisotropy = 0.9,
+        })
+        assert(boundsHighId > 0)
+
+        local defaultId = rs.scene.addMaterial({
+            name = "LuaDefaultSSS",
+        })
+        assert(defaultId > 0)
+
+        -- Invalid SSS values must fail cleanly
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceWeight = -0.01 }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceWeight = 1.01 }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceWeight = 0/0 }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceWeight = 1/0 }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceWeight = "0.5" }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceRadius = {0.0, 0.2, 0.1} }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceRadius = {0.0005, 0.2, 0.1} }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceRadius = {-1.0, 0.2, 0.1} }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceRadius = {100.1, 0.2, 0.1} }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceRadius = {0/0, 0.2, 0.1} }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceRadius = {1/0, 0.2, 0.1} }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceRadius = {1.0, 0.2} }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceRadius = "bad" }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceAnisotropy = -0.91 }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceAnisotropy = 0.91 }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceAnisotropy = 0/0 }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceAnisotropy = 1/0 }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceAnisotropy = "0.2" }))
+        assert(not pcall(rs.scene.addMaterial, { subsurfaceAnisotropy = true }))
+    )lua";
+
+    const auto res = engine.runString(script);
+    INFO((res.isErr() ? res.error() : std::string{}));
+    REQUIRE(res.isOk());
+
+    const auto findByName = [&](std::string_view name) -> const rs::scene::Material* {
+        for (const auto& m : scene.materials()) {
+            if (m.name == name) {
+                return &m;
+            }
+        }
+        return nullptr;
+    };
+
+    const auto* wax = findByName("LuaWax");
+    REQUIRE(wax != nullptr);
+    CHECK(wax->subsurfaceWeight == Catch::Approx(0.75f));
+    CHECK(wax->subsurfaceRadius.x == Catch::Approx(1.4f));
+    CHECK(wax->subsurfaceRadius.y == Catch::Approx(0.35f));
+    CHECK(wax->subsurfaceRadius.z == Catch::Approx(0.15f));
+    CHECK(wax->subsurfaceAnisotropy == Catch::Approx(0.45f));
+
+    const auto* low = findByName("LuaBoundsLow");
+    REQUIRE(low != nullptr);
+    CHECK(low->subsurfaceWeight == 0.0f);
+    CHECK(low->subsurfaceRadius.x == Catch::Approx(0.001f));
+    CHECK(low->subsurfaceRadius.y == Catch::Approx(0.001f));
+    CHECK(low->subsurfaceRadius.z == Catch::Approx(0.001f));
+    CHECK(low->subsurfaceAnisotropy == Catch::Approx(-0.9f));
+
+    const auto* high = findByName("LuaBoundsHigh");
+    REQUIRE(high != nullptr);
+    CHECK(high->subsurfaceWeight == Catch::Approx(1.0f));
+    CHECK(high->subsurfaceRadius.x == Catch::Approx(100.0f));
+    CHECK(high->subsurfaceRadius.y == Catch::Approx(50.0f));
+    CHECK(high->subsurfaceRadius.z == Catch::Approx(0.001f));
+    CHECK(high->subsurfaceAnisotropy == Catch::Approx(0.9f));
+
+    const auto* def = findByName("LuaDefaultSSS");
+    REQUIRE(def != nullptr);
+    CHECK(def->subsurfaceWeight == 0.0f);
+    CHECK(def->subsurfaceRadius.x == Catch::Approx(1.0f));
+    CHECK(def->subsurfaceRadius.y == Catch::Approx(0.2f));
+    CHECK(def->subsurfaceRadius.z == Catch::Approx(0.1f));
+    CHECK(def->subsurfaceAnisotropy == 0.0f);
+}

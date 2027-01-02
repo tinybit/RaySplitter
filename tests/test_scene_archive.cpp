@@ -2547,3 +2547,162 @@ TEST_CASE("GLB export and .raysplitter archive round-trip dispersion and mediumP
         REQUIRE(rs::io::loadSceneArchiveFromFile(badPath).isErr());
     }
 }
+
+TEST_CASE(".raysplitter archive round-trips, defaults, clamps, and validates subsurface "
+          "scattering fields",
+          "[io][scene_archive][sss]") {
+    TempDirGuard tmp("sss_roundtrip");
+
+    rs::scene::Scene original;
+
+    rs::scene::Material waxMat{};
+    waxMat.name = "Warm Wax";
+    waxMat.albedo = {0.95f, 0.88f, 0.78f};
+    waxMat.roughness = 0.35f;
+    waxMat.subsurfaceWeight = 0.85f;
+    waxMat.subsurfaceRadius = {1.5f, 0.35f, 0.12f};
+    waxMat.subsurfaceAnisotropy = 0.4f;
+    const auto waxMatId = original.addMaterial(waxMat);
+
+    rs::scene::Material jadeMat{};
+    jadeMat.name = "BackScatter Jade";
+    jadeMat.albedo = {0.25f, 0.75f, 0.45f};
+    jadeMat.roughness = 0.2f;
+    jadeMat.subsurfaceWeight = 0.5f;
+    jadeMat.subsurfaceRadius = {0.08f, 0.75f, 0.22f};
+    jadeMat.subsurfaceAnisotropy = -0.55f;
+    const auto jadeMatId = original.addMaterial(jadeMat);
+
+    original.addObject(rs::scene::PrimitiveType::Sphere, "WaxSphere", rs::core::Transform{},
+                       waxMatId);
+    original.addObject(rs::scene::PrimitiveType::Box, "JadeBox", rs::core::Transform{}, jadeMatId);
+
+    const auto glbRes = rs::io::serializeSceneToGlb(original);
+    REQUIRE(glbRes.isOk());
+
+    auto findGltfMatIdx = [&](rs::core::MaterialId id) -> uint32_t {
+        for (const auto& m : glbRes.value().materials) {
+            if (m.materialId == id) {
+                return m.gltfMaterialIndex;
+            }
+        }
+        FAIL("MaterialId missing from GLB export mappings");
+        return 0u;
+    };
+
+    const uint32_t waxIdx = findGltfMatIdx(waxMatId);
+    const uint32_t jadeIdx = findGltfMatIdx(jadeMatId);
+
+    // 1. Full .raysplitter archive round-trip preserves all SSS fields losslessly.
+    const std::filesystem::path archivePath = tmp.dir / "sss_roundtrip.raysplitter";
+    REQUIRE(rs::io::saveSceneArchiveToFile(original, archivePath).isOk());
+
+    const auto loadedRes = rs::io::loadSceneArchiveFromFile(archivePath);
+    REQUIRE(loadedRes.isOk());
+    const auto& loaded = loadedRes.value();
+
+    const auto* loadedWax = loaded.findMaterial(waxMatId);
+    REQUIRE(loadedWax != nullptr);
+    REQUIRE(loadedWax->subsurfaceWeight == Catch::Approx(0.85f).margin(kStrictEps));
+    REQUIRE(loadedWax->subsurfaceRadius.x == Catch::Approx(1.5f).margin(kStrictEps));
+    REQUIRE(loadedWax->subsurfaceRadius.y == Catch::Approx(0.35f).margin(kStrictEps));
+    REQUIRE(loadedWax->subsurfaceRadius.z == Catch::Approx(0.12f).margin(kStrictEps));
+    REQUIRE(loadedWax->subsurfaceAnisotropy == Catch::Approx(0.4f).margin(kStrictEps));
+
+    const auto* loadedJade = loaded.findMaterial(jadeMatId);
+    REQUIRE(loadedJade != nullptr);
+    REQUIRE(loadedJade->subsurfaceWeight == Catch::Approx(0.5f).margin(kStrictEps));
+    REQUIRE(loadedJade->subsurfaceRadius.x == Catch::Approx(0.08f).margin(kStrictEps));
+    REQUIRE(loadedJade->subsurfaceRadius.y == Catch::Approx(0.75f).margin(kStrictEps));
+    REQUIRE(loadedJade->subsurfaceRadius.z == Catch::Approx(0.22f).margin(kStrictEps));
+    REQUIRE(loadedJade->subsurfaceAnisotropy == Catch::Approx(-0.55f).margin(kStrictEps));
+
+    // 2. Archive omitting studio.json material overrides defaults SSS parameters cleanly.
+    {
+        const std::string minimalStudio = R"({"archiveVersion":1,"objects":[],"lights":[]})";
+        const std::filesystem::path glbOnlyArchive = tmp.dir / "sss_glb_only.raysplitter";
+        writeZipWithEntries(glbOnlyArchive,
+                            {{"scene.glb", std::string(reinterpret_cast<const char*>(
+                                                           glbRes.value().glbBytes.data()),
+                                                       glbRes.value().glbBytes.size())},
+                             {"studio.json", minimalStudio}});
+
+        const auto fbRes = rs::io::loadSceneArchiveFromFile(glbOnlyArchive);
+        REQUIRE(fbRes.isOk());
+        REQUIRE(fbRes.value().materials().size() == original.materials().size());
+
+        const auto& fbWax = fbRes.value().materials()[waxIdx];
+        REQUIRE(fbWax.subsurfaceWeight == 0.0f);
+        REQUIRE(fbWax.subsurfaceRadius.x == Catch::Approx(1.0f).margin(kEps));
+        REQUIRE(fbWax.subsurfaceRadius.y == Catch::Approx(0.2f).margin(kEps));
+        REQUIRE(fbWax.subsurfaceRadius.z == Catch::Approx(0.1f).margin(kEps));
+        REQUIRE(fbWax.subsurfaceAnisotropy == 0.0f);
+    }
+
+    // 3. Explicit studio.json overrides clamp out-of-range SSS values and reject bad types.
+    {
+        const nlohmann::json overrideStudio = {
+            {"archiveVersion", 1},
+            {"materials", nlohmann::json::array({
+                              {{"gltfMaterialIndex", waxIdx},
+                               {"subsurfaceWeight", 2.5},
+                               {"subsurfaceRadius", {500.0, 0.0, -3.0}},
+                               {"subsurfaceAnisotropy", 1.5}},
+                              {{"gltfMaterialIndex", jadeIdx},
+                               {"subsurfaceWeight", -0.5},
+                               {"subsurfaceRadius", {0.0001, 150.0, 2.5}},
+                               {"subsurfaceAnisotropy", -1.5}},
+                          })},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path ovPath = tmp.dir / "sss_override.raysplitter";
+        writeZipWithEntries(ovPath, {{"scene.glb", std::string(reinterpret_cast<const char*>(
+                                                                   glbRes.value().glbBytes.data()),
+                                                               glbRes.value().glbBytes.size())},
+                                     {"studio.json", overrideStudio.dump()}});
+
+        const auto ovRes = rs::io::loadSceneArchiveFromFile(ovPath);
+        REQUIRE(ovRes.isOk());
+
+        const auto& ovWax = ovRes.value().materials()[waxIdx];
+        REQUIRE(ovWax.subsurfaceWeight == Catch::Approx(1.0f).margin(kStrictEps));
+        REQUIRE(ovWax.subsurfaceRadius.x == Catch::Approx(100.0f).margin(kStrictEps));
+        REQUIRE(ovWax.subsurfaceRadius.y == Catch::Approx(0.001f).margin(kStrictEps));
+        REQUIRE(ovWax.subsurfaceRadius.z == Catch::Approx(0.001f).margin(kStrictEps));
+        REQUIRE(ovWax.subsurfaceAnisotropy == Catch::Approx(0.9f).margin(kStrictEps));
+
+        const auto& ovJade = ovRes.value().materials()[jadeIdx];
+        REQUIRE(ovJade.subsurfaceWeight == 0.0f);
+        REQUIRE(ovJade.subsurfaceRadius.x == Catch::Approx(0.001f).margin(kStrictEps));
+        REQUIRE(ovJade.subsurfaceRadius.y == Catch::Approx(100.0f).margin(kStrictEps));
+        REQUIRE(ovJade.subsurfaceRadius.z == Catch::Approx(2.5f).margin(kStrictEps));
+        REQUIRE(ovJade.subsurfaceAnisotropy == Catch::Approx(-0.9f).margin(kStrictEps));
+
+        const nlohmann::json badRadiusStudio = {
+            {"archiveVersion", 1},
+            {"materials", nlohmann::json::array({
+                              {{"gltfMaterialIndex", waxIdx}, {"subsurfaceRadius", {1.0, 0.2}}},
+                          })},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path badPath = tmp.dir / "sss_bad_radius.raysplitter";
+        writeZipWithEntries(badPath, {{"scene.glb", std::string(reinterpret_cast<const char*>(
+                                                                    glbRes.value().glbBytes.data()),
+                                                                glbRes.value().glbBytes.size())},
+                                      {"studio.json", badRadiusStudio.dump()}});
+        REQUIRE(rs::io::loadSceneArchiveFromFile(badPath).isErr());
+    }
+
+    // 4. Non-finite SSS values fail archive serialization cleanly.
+    {
+        rs::scene::Scene badScene;
+        rs::scene::Material nanMat{};
+        nanMat.name = "NanSSS";
+        nanMat.subsurfaceRadius = {1.0f, std::nanf(""), 0.1f};
+        const auto badMatId = badScene.addMaterial(std::move(nanMat));
+        badScene.addObject(rs::scene::PrimitiveType::Sphere, "S", rs::core::Transform{}, badMatId);
+        REQUIRE(rs::io::saveSceneArchiveToFile(badScene, tmp.dir / "sss_nan.raysplitter").isErr());
+    }
+}

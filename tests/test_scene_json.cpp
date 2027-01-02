@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -151,6 +152,10 @@ void requireSceneEquivalent(const rs::scene::Scene& actual, const rs::scene::Sce
                 Catch::Approx(e.iridescenceThicknessMax).margin(kFloatMargin));
         REQUIRE(a.dispersion == Catch::Approx(e.dispersion).margin(kFloatMargin));
         REQUIRE(a.mediumPriority == e.mediumPriority);
+        REQUIRE(a.subsurfaceWeight == Catch::Approx(e.subsurfaceWeight).margin(kFloatMargin));
+        requireVec3Near(a.subsurfaceRadius, e.subsurfaceRadius);
+        REQUIRE(a.subsurfaceAnisotropy ==
+                Catch::Approx(e.subsurfaceAnisotropy).margin(kFloatMargin));
         REQUIRE(a.sheenColorTextureId == e.sheenColorTextureId);
         REQUIRE(a.sheenRoughnessTextureId == e.sheenRoughnessTextureId);
         REQUIRE(a.iridescenceTextureId == e.iridescenceTextureId);
@@ -2051,5 +2056,152 @@ TEST_CASE("Material dispersion and mediumPriority round-trip, default, clamp, an
         nanMat.dispersion = std::nanf("");
         badScene.addMaterial(std::move(nanMat));
         REQUIRE(rs::io::serializeSceneToJson(badScene).isErr());
+    }
+}
+
+TEST_CASE("Material subsurface scattering fields round-trip, default, clamp, and validate",
+          "[io][scene_json][sss]") {
+    SECTION("Active subsurfaceWeight, subsurfaceRadius, and subsurfaceAnisotropy round-trip "
+            "losslessly") {
+        rs::scene::Scene scene;
+
+        rs::scene::Material wax{};
+        wax.name = "WarmWax";
+        wax.albedo = {0.95f, 0.88f, 0.78f};
+        wax.subsurfaceWeight = 0.85f;
+        wax.subsurfaceRadius = {1.2f, 0.35f, 0.15f};
+        wax.subsurfaceAnisotropy = 0.45f;
+        const auto waxId = scene.addMaterial(std::move(wax));
+
+        rs::scene::Material jade{};
+        jade.name = "BackScatterJade";
+        jade.albedo = {0.25f, 0.75f, 0.45f};
+        jade.subsurfaceWeight = 0.6f;
+        jade.subsurfaceRadius = {0.05f, 0.8f, 0.25f};
+        jade.subsurfaceAnisotropy = -0.65f;
+        const auto jadeId = scene.addMaterial(std::move(jade));
+
+        const auto serialized = rs::io::serializeSceneToJson(scene);
+        REQUIRE(serialized.isOk());
+        REQUIRE(serialized.value().find("\"subsurfaceWeight\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"subsurfaceRadius\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"subsurfaceAnisotropy\"") != std::string::npos);
+
+        const auto loadedRes = rs::io::deserializeSceneFromJson(serialized.value());
+        REQUIRE(loadedRes.isOk());
+        requireSceneEquivalent(loadedRes.value(), scene);
+
+        const auto* loadedWax = loadedRes.value().findMaterial(waxId);
+        REQUIRE(loadedWax != nullptr);
+        REQUIRE(loadedWax->subsurfaceWeight == Catch::Approx(0.85f).margin(kFloatMargin));
+        requireVec3Near(loadedWax->subsurfaceRadius, {1.2f, 0.35f, 0.15f});
+        REQUIRE(loadedWax->subsurfaceAnisotropy == Catch::Approx(0.45f).margin(kFloatMargin));
+
+        const auto* loadedJade = loadedRes.value().findMaterial(jadeId);
+        REQUIRE(loadedJade != nullptr);
+        REQUIRE(loadedJade->subsurfaceWeight == Catch::Approx(0.6f).margin(kFloatMargin));
+        requireVec3Near(loadedJade->subsurfaceRadius, {0.05f, 0.8f, 0.25f});
+        REQUIRE(loadedJade->subsurfaceAnisotropy == Catch::Approx(-0.65f).margin(kFloatMargin));
+    }
+
+    SECTION("Omitted SSS fields default cleanly and out-of-range values clamp") {
+        constexpr std::string_view kJson = R"({
+            "schemaVersion": 1,
+            "materials": [
+                { "id": 1, "name": "LegacyMat" },
+                {
+                    "id": 2,
+                    "name": "ClampedHigh",
+                    "subsurfaceWeight": 2.5,
+                    "subsurfaceRadius": [500.0, 120.0, 100.5],
+                    "subsurfaceAnisotropy": 1.5
+                },
+                {
+                    "id": 3,
+                    "name": "ClampedLow",
+                    "subsurfaceWeight": -0.5,
+                    "subsurfaceRadius": [-2.0, 0.0, 0.0001],
+                    "subsurfaceAnisotropy": -1.8
+                }
+            ]
+        })";
+        const auto res = rs::io::deserializeSceneFromJson(kJson);
+        REQUIRE(res.isOk());
+
+        const auto* m1 = res.value().findMaterial(rs::core::MaterialId{1});
+        REQUIRE(m1 != nullptr);
+        REQUIRE(m1->subsurfaceWeight == 0.0f);
+        requireVec3Near(m1->subsurfaceRadius, {1.0f, 0.2f, 0.1f});
+        REQUIRE(m1->subsurfaceAnisotropy == 0.0f);
+
+        const auto* m2 = res.value().findMaterial(rs::core::MaterialId{2});
+        REQUIRE(m2 != nullptr);
+        REQUIRE(m2->subsurfaceWeight == Catch::Approx(1.0f).margin(kFloatMargin));
+        requireVec3Near(m2->subsurfaceRadius, {100.0f, 100.0f, 100.0f});
+        REQUIRE(m2->subsurfaceAnisotropy == Catch::Approx(0.9f).margin(kFloatMargin));
+
+        const auto* m3 = res.value().findMaterial(rs::core::MaterialId{3});
+        REQUIRE(m3 != nullptr);
+        REQUIRE(m3->subsurfaceWeight == 0.0f);
+        requireVec3Near(m3->subsurfaceRadius, {0.001f, 0.001f, 0.001f});
+        REQUIRE(m3->subsurfaceAnisotropy == Catch::Approx(-0.9f).margin(kFloatMargin));
+    }
+
+    SECTION("Invalid SSS field types and non-finite values are rejected cleanly") {
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "subsurfaceWeight": "0.5"}]})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "subsurfaceWeight": true}]})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "subsurfaceWeight": 1e50}]})")
+                    .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "materials": [{"id": 1, "subsurfaceRadius": [1.0, 0.2]}]})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "materials": [{"id": 1, "subsurfaceRadius": [1.0, "bad", 0.1]}]})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "materials": [{"id": 1, "subsurfaceRadius": [1e50, 0.2, 0.1]}]})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "materials": [{"id": 1, "subsurfaceAnisotropy": "0.2"}]})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "materials": [{"id": 1, "subsurfaceAnisotropy": false}]})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "materials": [{"id": 1, "subsurfaceAnisotropy": 1e50}]})")
+                .isErr());
+
+        {
+            rs::scene::Scene badScene;
+            rs::scene::Material nanMat{};
+            nanMat.subsurfaceWeight = std::nanf("");
+            badScene.addMaterial(std::move(nanMat));
+            REQUIRE(rs::io::serializeSceneToJson(badScene).isErr());
+        }
+        {
+            rs::scene::Scene badScene;
+            rs::scene::Material nanRadiusMat{};
+            nanRadiusMat.subsurfaceRadius = {1.0f, std::nanf(""), 0.1f};
+            badScene.addMaterial(std::move(nanRadiusMat));
+            REQUIRE(rs::io::serializeSceneToJson(badScene).isErr());
+        }
+        {
+            rs::scene::Scene badScene;
+            rs::scene::Material infAnisoMat{};
+            infAnisoMat.subsurfaceAnisotropy = std::numeric_limits<float>::infinity();
+            badScene.addMaterial(std::move(infAnisoMat));
+            REQUIRE(rs::io::serializeSceneToJson(badScene).isErr());
+        }
     }
 }

@@ -1714,6 +1714,84 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
             }
 
             ImGui::Spacing();
+            if (ImGui::TreeNodeEx("Subsurface Scattering (SSS)",
+                                  ImGuiTreeNodeFlags_SpanAvailWidth)) {
+                {
+                    const float prev = mat->subsurfaceWeight;
+                    bool edited =
+                        ImGui::SliderFloat("Subsurface Weight", &mat->subsurfaceWeight, 0.0f, 1.0f,
+                                           "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                    if (edited) {
+                        mat->subsurfaceWeight =
+                            sanitizeClampedFloat(mat->subsurfaceWeight, prev, 0.0f, 1.0f);
+                        if (mat->subsurfaceWeight != prev) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
+                    }
+                    trackLazyFieldUndo(scene, mat->subsurfaceWeight, prev, edited, undoStack,
+                                       "Edit Subsurface Weight");
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip(
+                            "Random-walk volumetric subsurface scattering blend weight "
+                            "(0 = diffuse, 1 = full SSS: skin, wax, marble, jade)");
+                    }
+                }
+
+                {
+                    const glm::vec3 prev = mat->subsurfaceRadius;
+                    bool edited =
+                        ImGui::DragFloat3("SSS Radius (m)", glm::value_ptr(mat->subsurfaceRadius),
+                                          0.01f, 0.001f, 10.0f, "%.3f", ImGuiSliderFlags_None);
+                    if (edited) {
+                        mat->subsurfaceRadius.x =
+                            sanitizeClampedFloat(mat->subsurfaceRadius.x, prev.x, 0.001f, 100.0f);
+                        mat->subsurfaceRadius.y =
+                            sanitizeClampedFloat(mat->subsurfaceRadius.y, prev.y, 0.001f, 100.0f);
+                        mat->subsurfaceRadius.z =
+                            sanitizeClampedFloat(mat->subsurfaceRadius.z, prev.z, 0.001f, 100.0f);
+                        if (mat->subsurfaceRadius != prev) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
+                    }
+                    trackLazyFieldUndo(scene, mat->subsurfaceRadius, prev, edited, undoStack,
+                                       "Edit SSS Radius");
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip("Per-channel RGB mean free path in meters [0.001..100.0] "
+                                          "(drag 0.001..10.0, Ctrl+Click for larger values)");
+                    }
+                }
+
+                {
+                    const float prev = mat->subsurfaceAnisotropy;
+                    bool edited =
+                        ImGui::SliderFloat("SSS Anisotropy", &mat->subsurfaceAnisotropy, -0.9f,
+                                           0.9f, "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                    if (edited) {
+                        mat->subsurfaceAnisotropy =
+                            sanitizeClampedFloat(mat->subsurfaceAnisotropy, prev, -0.9f, 0.9f);
+                        if (mat->subsurfaceAnisotropy != prev) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
+                    }
+                    trackLazyFieldUndo(scene, mat->subsurfaceAnisotropy, prev, edited, undoStack,
+                                       "Edit SSS Anisotropy");
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip(
+                            "Henyey-Greenstein phase function g: < 0 back-scatter, 0 isotropic, "
+                            "> 0 forward-scatter");
+                    }
+                }
+
+                ImGui::TreePop();
+            }
+
+            ImGui::Spacing();
             if (ImGui::TreeNodeEx("Textures", ImGuiTreeNodeFlags_DefaultOpen |
                                                   ImGuiTreeNodeFlags_SpanAvailWidth)) {
                 const ImGuiStyle& style = ImGui::GetStyle();
