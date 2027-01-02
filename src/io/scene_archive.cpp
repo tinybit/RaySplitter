@@ -547,6 +547,36 @@ encodeHdrFloatToRsf32(const scene::Texture& texture) {
         std::string(context) + ": unknown sample pattern '" + std::string(text) + "'");
 }
 
+[[nodiscard]] std::string_view denoiserBackendToString(scene::DenoiserBackend backend) noexcept {
+    switch (backend) {
+    case scene::DenoiserBackend::Svgf:
+        return "svgf";
+    case scene::DenoiserBackend::MetalFx:
+        return "metalfx";
+    case scene::DenoiserBackend::Oidn:
+        return "oidn";
+    }
+    return "svgf";
+}
+
+[[nodiscard]] core::Result<scene::DenoiserBackend>
+denoiserBackendFromString(std::string_view text, std::string_view context) {
+    const std::string lower = toLowerAscii(text);
+    if (lower == "svgf" || lower == "atrous" || lower == "bilateral") {
+        return core::Result<scene::DenoiserBackend>::ok(scene::DenoiserBackend::Svgf);
+    }
+    if (lower == "metalfx" || lower == "metal_fx" || lower == "metal-fx") {
+        return core::Result<scene::DenoiserBackend>::ok(scene::DenoiserBackend::MetalFx);
+    }
+    if (lower == "oidn" || lower == "openimagedenoise" || lower == "intel_oidn" ||
+        lower == "intel-oidn") {
+        return core::Result<scene::DenoiserBackend>::ok(scene::DenoiserBackend::Oidn);
+    }
+    return core::Result<scene::DenoiserBackend>::err(
+        std::string(context) + ": unknown denoiser backend '" + std::string(text) +
+        "' (expected svgf, metalfx, or oidn)");
+}
+
 [[nodiscard]] std::string_view
 reconstructionFilterToString(scene::ReconstructionFilter filter) noexcept {
     switch (filter) {
@@ -1161,6 +1191,7 @@ pathTracerSettingsToStudioJson(const scene::PathTracerSettings& pathTracer, std:
     out["enableNextEventEstimation"] = pathTracer.enableNextEventEstimation;
     out["enableHdriImportanceSampling"] = pathTracer.enableHdriImportanceSampling;
     out["enableDenoise"] = pathTracer.enableDenoise;
+    out["denoiserBackend"] = denoiserBackendToString(pathTracer.denoiserBackend);
     out["denoiseStrength"] = denoiseStrengthRes.value();
     out["denoisePasses"] = pathTracer.denoisePasses;
     out["enableVolumetricFog"] = pathTracer.enableVolumetricFog;
@@ -2147,6 +2178,19 @@ parseStudioPathTracerSettings(const Json& obj, scene::PathTracerSettings& pathTr
     }
     if (auto res = readOptionalBool(obj, "enableDenoise", pathTracer.enableDenoise, ctx); !res) {
         return res;
+    }
+    if (obj.contains("denoiserBackend")) {
+        const Json& val = obj.at("denoiserBackend");
+        if (!val.is_string()) {
+            return core::Result<void>::err(joinContext(ctx, "denoiserBackend") +
+                                           ": expected string");
+        }
+        auto parsed =
+            denoiserBackendFromString(val.get<std::string>(), joinContext(ctx, "denoiserBackend"));
+        if (!parsed) {
+            return core::Result<void>::err(parsed.error());
+        }
+        pathTracer.denoiserBackend = parsed.value();
     }
     if (auto res = readOptionalFloat(obj, "denoiseStrength", pathTracer.denoiseStrength, ctx);
         !res) {

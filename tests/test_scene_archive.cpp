@@ -3301,3 +3301,42 @@ TEST_CASE(".raysplitter archive round-trips, defaults, clamps, and validates Pat
                 .isErr());
     }
 }
+
+TEST_CASE("Scene Archive round-trips pluggable denoiserBackend and validates inputs",
+          "[io][scene_archive][pathtracer][denoiser]") {
+    using rs::scene::DenoiserBackend;
+    TempDirGuard tmp("rs_archive_denoiser");
+
+    for (const DenoiserBackend backend :
+         {DenoiserBackend::Svgf, DenoiserBackend::MetalFx, DenoiserBackend::Oidn}) {
+        rs::scene::Scene src;
+        src.renderSettings().pathTracer.enableDenoise = true;
+        src.renderSettings().pathTracer.denoiserBackend = backend;
+
+        const std::filesystem::path archivePath =
+            tmp.dir / ("denoiser_" + std::to_string(static_cast<int>(backend)) + ".raysplitter");
+        REQUIRE(rs::io::saveSceneArchiveToFile(src, archivePath).isOk());
+
+        const auto loaded = rs::io::loadSceneArchiveFromFile(archivePath);
+        REQUIRE(loaded.isOk());
+        REQUIRE(loaded.value().renderSettings().pathTracer.enableDenoise == true);
+        REQUIRE(loaded.value().renderSettings().pathTracer.denoiserBackend == backend);
+    }
+
+    // Invalid denoiserBackend rejected cleanly
+    rs::scene::Scene emptyScene;
+    const auto glbRes = rs::io::serializeSceneToGlb(emptyScene);
+    REQUIRE(glbRes.isOk());
+    const std::string glbStr(reinterpret_cast<const char*>(glbRes.value().glbBytes.data()),
+                             glbRes.value().glbBytes.size());
+
+    const nlohmann::json badBackend = {
+        {"archiveVersion", 1},
+        {"renderSettings", {{"pathTracer", {{"denoiserBackend", "nonexistent"}}}}},
+        {"objects", nlohmann::json::array()},
+        {"lights", nlohmann::json::array()},
+    };
+    const std::filesystem::path badPath = tmp.dir / "bad_denoiser.raysplitter";
+    writeZipWithEntries(badPath, {{"scene.glb", glbStr}, {"studio.json", badBackend.dump()}});
+    REQUIRE(rs::io::loadSceneArchiveFromFile(badPath).isErr());
+}

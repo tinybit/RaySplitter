@@ -6,6 +6,7 @@
 #include "io/mesh_import.hpp"
 #include "io/scene_archive.hpp"
 #include "io/texture_io.hpp"
+#include "render/denoiser.hpp"
 #include "render/diagnostics.hpp"
 #include "render/registry.hpp"
 #include "render/render_engine.hpp"
@@ -1653,6 +1654,8 @@ struct LuaEngine::Impl {
         setBoolField(L, "enableNextEventEstimation", s.pathTracer.enableNextEventEstimation);
         setBoolField(L, "enableHdriImportanceSampling", s.pathTracer.enableHdriImportanceSampling);
         setBoolField(L, "enableDenoise", s.pathTracer.enableDenoise);
+        setStringField(L, "denoiserBackend",
+                       render::denoiserBackendToString(s.pathTracer.denoiserBackend));
         setNumberField(L, "denoiseStrength", static_cast<double>(s.pathTracer.denoiseStrength));
         setIntField(L, "denoisePasses", static_cast<lua_Integer>(s.pathTracer.denoisePasses));
         setBoolField(L, "enableVolumetricFog", s.pathTracer.enableVolumetricFog);
@@ -1803,6 +1806,23 @@ struct LuaEngine::Impl {
                             !readOptionalUintField(L, ptIdx, "guidingTrainingSpp",
                                                    pt.guidingTrainingSpp, err, 1u, 16u)) {
                             failed = true;
+                        }
+                        if (!failed) {
+                            std::string denoiserStr;
+                            bool denoiserSet = false;
+                            if (!readOptionalStringField(L, ptIdx, "denoiserBackend", denoiserStr,
+                                                         denoiserSet, err)) {
+                                failed = true;
+                            } else if (denoiserSet) {
+                                const auto parsed = render::parseDenoiserBackend(denoiserStr);
+                                if (!parsed.has_value()) {
+                                    err = "pathTracer.denoiserBackend: invalid backend '" +
+                                          denoiserStr + "' (expected svgf, metalfx, or oidn)";
+                                    failed = true;
+                                } else {
+                                    pt.denoiserBackend = *parsed;
+                                }
+                            }
                         }
                         if (!failed) {
                             rawGetField(L, ptIdx, "volumeScatterAlbedo");
@@ -2338,6 +2358,39 @@ struct LuaEngine::Impl {
         return 1;
     }
 
+    static int luaRenderDenoisers(lua_State* L) {
+        bool failed = false;
+        {
+            std::string err;
+            try {
+                constexpr std::array<scene::DenoiserBackend, 3> kBackends = {
+                    scene::DenoiserBackend::Svgf,
+                    scene::DenoiserBackend::MetalFx,
+                    scene::DenoiserBackend::Oidn,
+                };
+                lua_createtable(L, static_cast<int>(kBackends.size()), 0);
+                for (size_t i = 0; i < kBackends.size(); ++i) {
+                    lua_newtable(L);
+                    setStringField(L, "id", render::denoiserBackendToString(kBackends[i]));
+                    setStringField(L, "displayName",
+                                   render::denoiserBackendDisplayName(kBackends[i]));
+                    setBoolField(L, "available", render::isDenoiserBackendAvailable(kBackends[i]));
+                    lua_rawseti(L, -2, static_cast<lua_Integer>(i + 1u));
+                }
+            } catch (const std::exception& ex) {
+                err = std::string("rs.render.denoisers: ") + ex.what();
+                failed = true;
+            }
+            if (failed) {
+                lua_pushlstring(L, err.data(), err.size());
+            }
+        }
+        if (failed) {
+            return lua_error(L);
+        }
+        return 1;
+    }
+
     static int luaRenderRender(lua_State* L) {
         auto* self = fromUpvalue(L);
         if (!lua_isnoneornil(L, 1)) {
@@ -2372,6 +2425,14 @@ struct LuaEngine::Impl {
                     const bool isPathTracer = engineId.starts_with("pathtracer_");
                     bool& volFogTarget =
                         isPathTracer ? cfg.ptEnableVolumetricFog : cfg.enableVolumetricFog;
+                    std::string denoiserStr;
+                    bool denoiserSet = false;
+                    std::string denoiserBackendStr;
+                    bool denoiserBackendSet = false;
+                    rawGetField(L, 1, "denoise");
+                    const bool explicitDenoiseKey = !lua_isnil(L, -1);
+                    lua_pop(L, 1);
+
                     if (!readOptionalUintField(L, 1, "width", cfg.width, err, 1u,
                                                kMaxLuaRenderDim) ||
                         !readOptionalUintField(L, 1, "height", cfg.height, err, 1u,
@@ -2383,6 +2444,9 @@ struct LuaEngine::Impl {
                                                32u) ||
                         !readOptionalUintField(L, 1, "maxDepth", cfg.maxDepth, err, 1u, 32u) ||
                         !readOptionalBoolFieldStrict(L, 1, "denoise", cfg.enableDenoise, err) ||
+                        !readOptionalStringField(L, 1, "denoiser", denoiserStr, denoiserSet, err) ||
+                        !readOptionalStringField(L, 1, "denoiserBackend", denoiserBackendStr,
+                                                 denoiserBackendSet, err) ||
                         !readOptionalFloatField(L, 1, "denoiseStrength", cfg.denoiseStrength, err,
                                                 0.25f, 3.0f) ||
                         !readOptionalUintField(L, 1, "denoisePasses", cfg.denoisePasses, err, 1u,
@@ -2422,6 +2486,21 @@ struct LuaEngine::Impl {
                         !readOptionalBoolFieldStrict(L, 1, "acesToneMap", cfg.acesToneMap, err) ||
                         !readOptionalUintField(L, 1, "threads", cfg.threadCount, err, 0u, 256u)) {
                         failed = true;
+                    }
+                    if (!failed && (denoiserSet || denoiserBackendSet)) {
+                        const std::string& rawDenoiser =
+                            denoiserSet ? denoiserStr : denoiserBackendStr;
+                        const auto parsed = render::parseDenoiserBackend(rawDenoiser);
+                        if (!parsed.has_value()) {
+                            err = "rs.render.render: invalid denoiser '" + rawDenoiser +
+                                  "' (expected svgf, metalfx, or oidn)";
+                            failed = true;
+                        } else {
+                            cfg.denoiserBackend = *parsed;
+                            if (!explicitDenoiseKey) {
+                                cfg.enableDenoise = true;
+                            }
+                        }
                     }
                 }
 
@@ -2929,6 +3008,7 @@ struct LuaEngine::Impl {
         // rs.render
         lua_newtable(L);
         bindMethod("engines", &Impl::luaRenderEngines);
+        bindMethod("denoisers", &Impl::luaRenderDenoisers);
         bindMethod("render", &Impl::luaRenderRender);
         bindMethod("aov", &Impl::luaRenderAov);
         bindMethod("tracePixel", &Impl::luaRenderTracePixel);

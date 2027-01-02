@@ -2771,3 +2771,49 @@ TEST_CASE("PathTracer online path guiding fields round-trip, default, clamp, and
         }
     }
 }
+
+TEST_CASE("Scene JSON round-trips pluggable denoiserBackend and validates inputs",
+          "[io][scene_json][pathtracer][denoiser]") {
+    using rs::scene::DenoiserBackend;
+
+    // 1. Default omitted denoiserBackend loads as Svgf (backward-compatible)
+    {
+        constexpr std::string_view kLegacy = R"({
+            "schemaVersion": 1,
+            "renderSettings": {
+                "pathTracer": {
+                    "enableDenoise": true
+                }
+            }
+        })";
+        const auto res = rs::io::deserializeSceneFromJson(kLegacy);
+        REQUIRE(res.isOk());
+        REQUIRE(res.value().renderSettings().pathTracer.enableDenoise == true);
+        REQUIRE(res.value().renderSettings().pathTracer.denoiserBackend == DenoiserBackend::Svgf);
+    }
+
+    // 2. Round-trip every DenoiserBackend enum value
+    for (const DenoiserBackend backend :
+         {DenoiserBackend::Svgf, DenoiserBackend::MetalFx, DenoiserBackend::Oidn}) {
+        rs::scene::Scene src;
+        src.renderSettings().pathTracer.enableDenoise = true;
+        src.renderSettings().pathTracer.denoiserBackend = backend;
+
+        const auto jsonRes = rs::io::serializeSceneToJson(src);
+        REQUIRE(jsonRes.isOk());
+        const auto loadedRes = rs::io::deserializeSceneFromJson(jsonRes.value());
+        REQUIRE(loadedRes.isOk());
+        REQUIRE(loadedRes.value().renderSettings().pathTracer.enableDenoise == true);
+        REQUIRE(loadedRes.value().renderSettings().pathTracer.denoiserBackend == backend);
+    }
+
+    // 3. Invalid type & unknown backend string rejected cleanly
+    REQUIRE(
+        rs::io::deserializeSceneFromJson(
+            R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"denoiserBackend": 123}}})")
+            .isErr());
+    REQUIRE(
+        rs::io::deserializeSceneFromJson(
+            R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"denoiserBackend": "magic_ai"}}})")
+            .isErr());
+}

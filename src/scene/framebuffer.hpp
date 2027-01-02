@@ -104,6 +104,29 @@ public:
                                     uint32_t iterations = 3u, float strength = 1.0f,
                                     const std::atomic<bool>* cancelFlag = nullptr);
 
+    /// Off-lock snapshot of linear HDR color + optional G-Buffer guides for pluggable neural
+    /// denoisers (MetalFX / OIDN) so UI uploads and pixel reads never stall during inference.
+    struct DenoiseSnapshot {
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint64_t resizeGeneration = 0u;
+        std::vector<glm::vec3> linearRgb;
+        std::vector<glm::vec3> auxAlbedo;
+        std::vector<glm::vec3> auxNormal;
+        bool hasGuides = false;
+    };
+
+    /// Captures a sanitized linear HDR + optional G-Buffer guide snapshot under a brief lock.
+    /// Returns false if the framebuffer is empty.
+    [[nodiscard]] bool snapshotForDenoise(DenoiseSnapshot& outSnapshot) const;
+
+    /// Resolves externally denoised linear HDR pixels to sRGB RGBA8 off-lock, then atomically
+    /// commits them if `resizeGeneration` and dimensions still match. Returns true if committed.
+    bool commitDenoisedLinear(uint64_t expectedGeneration, uint32_t expectedWidth,
+                              uint32_t expectedHeight, std::vector<glm::vec3> denoisedLinear,
+                              float exposure = 1.0f, bool acesToneMap = true,
+                              const std::atomic<bool>* cancelFlag = nullptr);
+
     /// Thread-safely copies the current RGBA8 buffer and dimensions for UI upload or PNG export.
     /// Returns false if the framebuffer is empty (width == 0 || height == 0).
     [[nodiscard]] bool copyRgba8(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,

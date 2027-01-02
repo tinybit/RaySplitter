@@ -2,6 +2,7 @@
 
 #include "core/math.hpp"
 #include "gfx/gizmo_math.hpp"
+#include "render/denoiser.hpp"
 #include "scene/camera.hpp"
 #include "scene/light.hpp"
 #include "scene/picking.hpp"
@@ -526,6 +527,52 @@ void drawPreviewSettingsPopover(ViewportPreviewSettings& settings,
             ImGui::Checkbox("Denoise", &settings.enableDenoise);
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
                 ImGui::SetTooltip("Smooth path-tracing noise in the live preview");
+            }
+            if (settings.enableDenoise) {
+                constexpr std::array<scene::DenoiserBackend, 3> kPreviewDenoisers = {
+                    scene::DenoiserBackend::Svgf,
+                    scene::DenoiserBackend::MetalFx,
+                    scene::DenoiserBackend::Oidn,
+                };
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted("Denoiser");
+                ImGui::SameLine(rowStartX + kLabelW);
+                ImGui::SetNextItemWidth(kControlW);
+                const char* curLabel =
+                    settings.denoiserBackend.has_value()
+                        ? render::denoiserBackendDisplayName(*settings.denoiserBackend).data()
+                        : "Scene Default";
+                if (ImGui::BeginCombo("##PreviewDenoiser", curLabel)) {
+                    {
+                        const bool isDefault = !settings.denoiserBackend.has_value();
+                        if (ImGui::Selectable("Scene Default", isDefault)) {
+                            settings.denoiserBackend.reset();
+                        }
+                        if (isDefault) {
+                            ImGui::SetItemDefaultFocus();
+                        }
+                    }
+                    for (const scene::DenoiserBackend b : kPreviewDenoisers) {
+                        const bool avail = render::isDenoiserBackendAvailable(b);
+                        const bool selected =
+                            settings.denoiserBackend.has_value() && *settings.denoiserBackend == b;
+                        char itemLabel[96]{};
+                        if (avail) {
+                            std::snprintf(itemLabel, sizeof(itemLabel), "%s",
+                                          render::denoiserBackendDisplayName(b).data());
+                        } else {
+                            std::snprintf(itemLabel, sizeof(itemLabel), "%s (fallback SVGF)",
+                                          render::denoiserBackendDisplayName(b).data());
+                        }
+                        if (ImGui::Selectable(itemLabel, selected)) {
+                            settings.denoiserBackend = b;
+                        }
+                        if (selected) {
+                            ImGui::SetItemDefaultFocus();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
             }
         }
 

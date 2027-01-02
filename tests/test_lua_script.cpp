@@ -1523,3 +1523,56 @@ TEST_CASE("LuaEngine exposes, validates, and persists PathTracer online path gui
     INFO((res.isErr() ? res.error() : std::string{}));
     REQUIRE(res.isOk());
 }
+
+TEST_CASE("Lua scripting exposes pluggable denoiser backends and validation",
+          "[script][lua][pathtracer][denoiser]") {
+    rs::scene::Scene scene = rs::scene::Scene::createDefaultScene();
+    rs::script::LuaEngine engine(scene);
+    const char* script = R"lua(
+        -- 1. rs.render.denoisers() lists svgf, metalfx, oidn with svgf always available
+        local denoisers = rs.render.denoisers()
+        assert(#denoisers == 3)
+        local byId = {}
+        for _, d in ipairs(denoisers) do
+            assert(type(d.id) == "string" and type(d.displayName) == "string" and type(d.available) == "boolean")
+            byId[d.id] = d
+        end
+        assert(byId.svgf ~= nil and byId.svgf.available == true)
+        assert(byId.metalfx ~= nil)
+        assert(byId.oidn ~= nil)
+
+        -- 2. pathTracer.denoiserBackend defaults to "svgf" and round-trips through setRenderSettings
+        assert(rs.scene.renderSettings().pathTracer.denoiserBackend == "svgf")
+        rs.scene.setRenderSettings({ pathTracer = { enableDenoise = true, denoiserBackend = "metalfx" } })
+        assert(rs.scene.renderSettings().pathTracer.denoiserBackend == "metalfx")
+        rs.scene.setRenderSettings({ pathTracer = { denoiserBackend = "oidn" } })
+        assert(rs.scene.renderSettings().pathTracer.denoiserBackend == "oidn")
+        rs.scene.setRenderSettings({ pathTracer = { denoiserBackend = "svgf" } })
+        assert(rs.scene.renderSettings().pathTracer.denoiserBackend == "svgf")
+
+        -- 3. Invalid denoiser backend strings / types are rejected cleanly
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { denoiserBackend = "bogus" } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { denoiserBackend = 42 } }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, denoiser = "bogus" }))
+
+        -- 4. rs.render.render accepts svgf, metalfx, and oidn (falling back to svgf gracefully if unavailable)
+        rs.scene.addObject("sphere", { name = "Orb", position = {0, 0.5, 0} })
+        rs.scene.addLight("point", { position = {3, 4, 3}, intensity = 25 })
+        for _, backend in ipairs({ "svgf", "metalfx", "oidn" }) do
+            local img = rs.render.render({
+                engine = "pathtracer_cpu",
+                width = 32,
+                height = 32,
+                spp = 2,
+                bounces = 2,
+                denoiser = backend,
+            })
+            assert(img:width() == 32 and img:height() == 32)
+            assert(img:stats().nanInfPixels == 0)
+        end
+    )lua";
+
+    const auto res = engine.runString(script);
+    INFO((res.isErr() ? res.error() : std::string{}));
+    REQUIRE(res.isOk());
+}

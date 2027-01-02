@@ -37,6 +37,15 @@ enum class SamplePattern {
     Random,        // Pure PCG Monte Carlo sub-pixel sampling
 };
 
+/// Pluggable Path Tracer denoiser backend (Issue #83).
+enum class DenoiserBackend : uint8_t {
+    Svgf = 0, // Built-in zero-dependency SVGF variance-guided A-Trous joint-bilateral (default)
+    MetalFx =
+        1, // Native Apple MetalFX neural denoiser (macOS 26+ Apple Silicon; falls back to SVGF)
+    Oidn =
+        2, // Optional Intel Open Image Denoise (when built with RS_ENABLE_OIDN; falls back to SVGF)
+};
+
 enum class ReconstructionFilter {
     Mitchell,       // Mitchell-Netravali (B=1/3, C=1/3): cinema-grade crisp edges
     BlackmanHarris, // Smooth, zero-ringing modern filter (Cycles default)
@@ -91,6 +100,7 @@ struct PathTracerSettings {
     bool enableNextEventEstimation = true;
     bool enableHdriImportanceSampling = true;
     bool enableDenoise = false;
+    DenoiserBackend denoiserBackend = DenoiserBackend::Svgf;
     float denoiseStrength = 1.0f; // [0.25, 2.5] edge-stopping multiplier (1.0 = balanced)
     uint32_t denoisePasses = 3u;  // [1, 5] multi-scale A-Trous bilateral iterations
 

@@ -1,3 +1,4 @@
+#include "render/denoiser.hpp"
 #include "render/registry.hpp"
 #include "render/render_engine.hpp"
 #include "scene/framebuffer.hpp"
@@ -3787,5 +3788,291 @@ TEST_CASE("PathTracer Online Path Guiding reduces occluded indirect interior var
         CHECK(guidedLum == Catch::Approx(refLum).epsilon(0.15f));
         // Measurable indirect-GI MSE reduction vs unguided path tracing at equal SPP
         CHECK(mseGuided < mseUnguided * 0.85f);
+    }
+}
+
+TEST_CASE("Pluggable Denoiser preserves SVGF bit-for-bit and runs MetalFX / OIDN with graceful "
+          "fallback",
+          "[pathtracer][denoiser]") {
+    using rs::core::Transform;
+    using rs::render::applyDenoiser;
+    using rs::render::DenoiseOutcome;
+    using rs::render::denoiserBackendDisplayName;
+    using rs::render::denoiserBackendToString;
+    using rs::render::DenoiserParams;
+    using rs::render::isDenoiserBackendAvailable;
+    using rs::render::parseDenoiserBackend;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::DenoiserBackend;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+
+    // 1. Canonical string conversions & parsing
+    CHECK(denoiserBackendToString(DenoiserBackend::Svgf) == "svgf");
+    CHECK(denoiserBackendToString(DenoiserBackend::MetalFx) == "metalfx");
+    CHECK(denoiserBackendToString(DenoiserBackend::Oidn) == "oidn");
+    CHECK(!denoiserBackendDisplayName(DenoiserBackend::Svgf).empty());
+    CHECK(!denoiserBackendDisplayName(DenoiserBackend::MetalFx).empty());
+    CHECK(!denoiserBackendDisplayName(DenoiserBackend::Oidn).empty());
+    CHECK(parseDenoiserBackend("svgf") == DenoiserBackend::Svgf);
+    CHECK(parseDenoiserBackend("MetalFX") == DenoiserBackend::MetalFx);
+    CHECK(parseDenoiserBackend("metal_fx") == DenoiserBackend::MetalFx);
+    CHECK(parseDenoiserBackend("OIDN") == DenoiserBackend::Oidn);
+    CHECK(parseDenoiserBackend("openimagedenoise") == DenoiserBackend::Oidn);
+    CHECK(!parseDenoiserBackend("unknown").has_value());
+    CHECK(isDenoiserBackendAvailable(DenoiserBackend::Svgf));
+
+    // Build a deterministic noisy two-tone HDR image with sharp albedo + normal guides.
+    auto fillNoisyGuidedFb = [](Framebuffer& fb, uint32_t w, uint32_t h) {
+        fb.resize(w, h);
+        const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+        std::vector<glm::vec3> color(n);
+        std::vector<glm::vec3> albedo(n);
+        std::vector<glm::vec3> normal(n);
+        uint32_t rng = 0x9E3779B9u;
+        auto nextSigned = [&]() -> float {
+            rng ^= rng << 13u;
+            rng ^= rng >> 17u;
+            rng ^= rng << 5u;
+            return (static_cast<float>(rng & 0xFFFFu) / 65535.0f) * 2.0f - 1.0f;
+        };
+        for (uint32_t y = 0u; y < h; ++y) {
+            for (uint32_t x = 0u; x < w; ++x) {
+                const size_t idx = static_cast<size_t>(y) * static_cast<size_t>(w) + x;
+                const bool left = (x < w / 2u);
+                const float base = left ? 0.65f : 0.20f;
+                const float noise = nextSigned() * (left ? 0.30f : 0.12f);
+                const float c = std::max(0.0f, base + noise);
+                color[idx] = glm::vec3{c, c * 0.92f, c * 0.85f};
+                albedo[idx] =
+                    left ? glm::vec3{0.82f, 0.78f, 0.72f} : glm::vec3{0.25f, 0.30f, 0.40f};
+                normal[idx] = left ? glm::vec3{0.0f, 1.0f, 0.0f} : glm::vec3{0.0f, 0.0f, 1.0f};
+            }
+        }
+        fb.writeTile(0u, 0u, w, h, color, 1.0f, true);
+        fb.writeAuxTile(0u, 0u, w, h, albedo, normal);
+    };
+
+    auto computeLeftMseAndMeans = [](const Framebuffer& fb, float& outMeanL, float& outMeanR) {
+        const uint32_t w = fb.width();
+        const uint32_t h = fb.height();
+        double mseL = 0.0;
+        double sumL = 0.0;
+        double sumR = 0.0;
+        uint32_t cntL = 0u;
+        uint32_t cntR = 0u;
+        for (uint32_t y = 6u; y < h - 6u; ++y) {
+            for (uint32_t x = 6u; x < w - 6u; ++x) {
+                const auto px = fb.sampleLinearPixel(x, y);
+                REQUIRE(px.has_value());
+                REQUIRE(std::isfinite(px->r));
+                REQUIRE(std::isfinite(px->g));
+                REQUIRE(std::isfinite(px->b));
+                if (x + 4u < w / 2u) {
+                    const double d = static_cast<double>(px->r) - 0.65;
+                    mseL += d * d;
+                    sumL += static_cast<double>(px->r);
+                    ++cntL;
+                } else if (x > w / 2u + 4u) {
+                    sumR += static_cast<double>(px->r);
+                    ++cntR;
+                }
+            }
+        }
+        outMeanL = static_cast<float>(sumL / static_cast<double>(std::max(1u, cntL)));
+        outMeanR = static_cast<float>(sumR / static_cast<double>(std::max(1u, cntR)));
+        return static_cast<float>(mseL / static_cast<double>(std::max(1u, cntL)));
+    };
+
+    // 2. SVGF through pluggable seam is bit-for-bit identical to direct applyEdgePreservingDenoise
+    {
+        Framebuffer fbDirect;
+        Framebuffer fbSeam;
+        fillNoisyGuidedFb(fbDirect, 64u, 64u);
+        fillNoisyGuidedFb(fbSeam, 64u, 64u);
+        fbDirect.applyEdgePreservingDenoise(1.1f, true, 3u, 1.0f, nullptr);
+
+        DenoiserParams params{};
+        params.backend = DenoiserBackend::Svgf;
+        params.exposure = 1.1f;
+        params.acesToneMap = true;
+        params.iterations = 3u;
+        params.strength = 1.0f;
+        const DenoiseOutcome out = applyDenoiser(fbSeam, params);
+
+        CHECK(out.requested == DenoiserBackend::Svgf);
+        CHECK(out.executed == DenoiserBackend::Svgf);
+        CHECK(!out.fellBackToSvgf);
+        CHECK(!out.cancelled);
+        REQUIRE(fbDirect.linearPixels().size() == fbSeam.linearPixels().size());
+        REQUIRE(fbDirect.rgba8Pixels().size() == fbSeam.rgba8Pixels().size());
+        CHECK(std::equal(fbDirect.linearPixels().begin(), fbDirect.linearPixels().end(),
+                         fbSeam.linearPixels().begin()));
+        CHECK(std::equal(fbDirect.rgba8Pixels().begin(), fbDirect.rgba8Pixels().end(),
+                         fbSeam.rgba8Pixels().begin()));
+    }
+
+    // 3. Apple MetalFX neural denoiser (runs native GPU inference when available; falls back
+    //    cleanly on unsupported GPUs/platforms or sub-16px degenerate buffers)
+    {
+        Framebuffer fbRaw;
+        fillNoisyGuidedFb(fbRaw, 64u, 64u);
+        float rawMeanL = 0.0f;
+        float rawMeanR = 0.0f;
+        const float rawMseL = computeLeftMseAndMeans(fbRaw, rawMeanL, rawMeanR);
+        REQUIRE(rawMseL > 0.01f);
+
+        Framebuffer fbMfx;
+        fillNoisyGuidedFb(fbMfx, 64u, 64u);
+        DenoiserParams params{};
+        params.backend = DenoiserBackend::MetalFx;
+        params.exposure = 1.0f;
+        params.acesToneMap = true;
+        const DenoiseOutcome out = applyDenoiser(fbMfx, params);
+
+        float denMeanL = 0.0f;
+        float denMeanR = 0.0f;
+        const float denMseL = computeLeftMseAndMeans(fbMfx, denMeanL, denMeanR);
+
+        if (isDenoiserBackendAvailable(DenoiserBackend::MetalFx)) {
+            CHECK(out.executed == DenoiserBackend::MetalFx);
+            CHECK(!out.fellBackToSvgf);
+            CHECK(denMseL < rawMseL * 0.10f);
+            CHECK(denMeanL == Catch::Approx(0.65f).margin(0.08f));
+            CHECK(denMeanR == Catch::Approx(0.20f).margin(0.06f));
+
+            // Degenerate tiny 8x8 buffer must fall back gracefully to SVGF without error
+            Framebuffer tinyFb;
+            fillNoisyGuidedFb(tinyFb, 8u, 8u);
+            const DenoiseOutcome tinyOut = applyDenoiser(tinyFb, params);
+            CHECK(tinyOut.fellBackToSvgf);
+            CHECK(tinyOut.executed == DenoiserBackend::Svgf);
+        } else {
+            CHECK(out.fellBackToSvgf);
+            CHECK(out.executed == DenoiserBackend::Svgf);
+            CHECK(denMseL < rawMseL * 0.50f);
+        }
+    }
+
+    // 4. Optional Intel OIDN denoiser (executes when RS_ENABLE_OIDN=ON, falls back cleanly)
+    {
+        Framebuffer fbOidn;
+        fillNoisyGuidedFb(fbOidn, 64u, 64u);
+        DenoiserParams params{};
+        params.backend = DenoiserBackend::Oidn;
+        const DenoiseOutcome out = applyDenoiser(fbOidn, params);
+        float meanL = 0.0f;
+        float meanR = 0.0f;
+        const float mseL = computeLeftMseAndMeans(fbOidn, meanL, meanR);
+        CHECK(mseL < 0.015f);
+        if (isDenoiserBackendAvailable(DenoiserBackend::Oidn)) {
+            CHECK(out.executed == DenoiserBackend::Oidn);
+            CHECK(!out.fellBackToSvgf);
+        } else {
+            CHECK(out.fellBackToSvgf);
+            CHECK(out.executed == DenoiserBackend::Svgf);
+        }
+    }
+
+    // 5. Cancellation flag aborts denoising immediately without modifying pixels
+    {
+        Framebuffer fbCancel;
+        fillNoisyGuidedFb(fbCancel, 32u, 32u);
+        const uint64_t revBefore = fbCancel.revision();
+        std::atomic<bool> cancelFlag{true};
+        DenoiserParams params{};
+        params.backend = DenoiserBackend::MetalFx;
+        params.cancelFlag = &cancelFlag;
+        const DenoiseOutcome out = applyDenoiser(fbCancel, params);
+        CHECK(out.cancelled);
+        CHECK(fbCancel.revision() == revBefore);
+    }
+
+    // 6. End-to-end Path Tracer integration across CPU & Metal GPU engines
+    {
+        auto renderWith = [](std::string_view engId,
+                             const std::shared_ptr<const SceneSnapshot>& snap,
+                             const RenderConfig& cfg, Framebuffer& fb) {
+            auto engRes = rs::render::createRenderEngine(engId);
+            REQUIRE(engRes.isOk());
+            REQUIRE(engRes.value()->startRender(snap, cfg, fb).isOk());
+            engRes.value()->wait();
+            REQUIRE(engRes.value()->progress().state == RenderState::Completed);
+        };
+
+        std::vector<std::string> engines = {"pathtracer_cpu"};
+        if (rs::render::createRenderEngine("pathtracer_metal_gpu").isOk()) {
+            engines.emplace_back("pathtracer_metal_gpu");
+        }
+
+        Scene scene;
+        scene.renderCamera().position = glm::vec3{0.0f, 1.4f, 4.2f};
+        scene.renderCamera().target = glm::vec3{0.0f, 0.7f, 0.0f};
+        scene.renderCamera().fovYDeg = 45.0f;
+
+        Material floorMat{};
+        floorMat.name = "Floor";
+        floorMat.albedo = glm::vec3{0.72f, 0.70f, 0.66f};
+        floorMat.roughness = 0.85f;
+        const auto floorMatId = scene.addMaterial(floorMat);
+
+        Material sphereMat{};
+        sphereMat.name = "Orb";
+        sphereMat.albedo = glm::vec3{0.25f, 0.55f, 0.85f};
+        sphereMat.roughness = 0.35f;
+        const auto sphereMatId = scene.addMaterial(sphereMat);
+
+        Transform floorXf{};
+        floorXf.position = glm::vec3{0.0f, -0.05f, 0.0f};
+        floorXf.scale = glm::vec3{8.0f, 0.1f, 8.0f};
+        (void)scene.addObject(PrimitiveType::Box, "Floor", floorXf, floorMatId);
+
+        Transform orbXf{};
+        orbXf.position = glm::vec3{0.0f, 0.75f, 0.0f};
+        orbXf.scale = glm::vec3{1.5f};
+        (void)scene.addObject(PrimitiveType::Sphere, "Orb", orbXf, sphereMatId);
+
+        Transform lampXf{};
+        lampXf.position = glm::vec3{1.8f, 3.2f, 1.6f};
+        const auto lampId = scene.addLight(LightType::Point, "Lamp", lampXf);
+        auto* lamp = scene.findLight(lampId);
+        REQUIRE(lamp != nullptr);
+        lamp->radius = 0.25f;
+        lamp->color = glm::vec3{1.0f, 0.96f, 0.90f};
+        lamp->intensity = 28.0f;
+
+        auto snap = SceneSnapshot::buildFromScene(scene);
+        for (const std::string& engId : engines) {
+            INFO("Engine: " << engId);
+            RenderConfig rawCfg{};
+            rawCfg.width = 64u;
+            rawCfg.height = 48u;
+            rawCfg.samplesPerPixel = 8u;
+            rawCfg.pathTracerBounces = 4u;
+            rawCfg.useSkyGradient = false;
+            rawCfg.backgroundColor = glm::vec3{0.04f, 0.05f, 0.07f};
+            rawCfg.enableDenoise = false;
+            Framebuffer fbRaw;
+            renderWith(engId, snap, rawCfg, fbRaw);
+            const float rawMean = luminance(averageRegion(fbRaw, 8u, 8u, 55u, 39u));
+            REQUIRE(rawMean > 0.03f);
+
+            for (const DenoiserBackend backend :
+                 {DenoiserBackend::Svgf, DenoiserBackend::MetalFx, DenoiserBackend::Oidn}) {
+                RenderConfig denCfg = rawCfg;
+                denCfg.enableDenoise = true;
+                denCfg.denoiserBackend = backend;
+                Framebuffer fbDen;
+                renderWith(engId, snap, denCfg, fbDen);
+                const float denMean = luminance(averageRegion(fbDen, 8u, 8u, 55u, 39u));
+                CHECK(std::isfinite(denMean));
+                CHECK(denMean == Catch::Approx(rawMean).epsilon(0.22f));
+            }
+        }
     }
 }

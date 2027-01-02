@@ -4,6 +4,7 @@
 #include "core/log.hpp"
 #include "pathtracer_metal_shader_src.hpp"
 #include "render/caustic_photon_map.hpp"
+#include "render/denoiser.hpp"
 #include "render/engines/pathtracer_metal/pathtracer_metal_engine.hpp"
 #include "render/path_guiding.hpp"
 
@@ -3235,9 +3236,21 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         auxMomentBuf = nil;
 
                         if (!isCancelled()) {
-                            framebuffer->applyEdgePreservingDenoise(
-                                safeExposure, config.acesToneMap, config.denoisePasses,
-                                config.denoiseStrength, &m_cancelRequested);
+                            const float denoiseAspect =
+                                (config.height > 0u) ? (static_cast<float>(config.width) /
+                                                        static_cast<float>(config.height))
+                                                     : 1.0f;
+                            DenoiserParams denoiseParams{};
+                            denoiseParams.backend = config.denoiserBackend;
+                            denoiseParams.exposure = safeExposure;
+                            denoiseParams.acesToneMap = config.acesToneMap;
+                            denoiseParams.iterations = config.denoisePasses;
+                            denoiseParams.strength = config.denoiseStrength;
+                            denoiseParams.worldToView = snapshot->camera.viewMatrix();
+                            denoiseParams.viewToClip =
+                                snapshot->camera.projectionMatrixZO(denoiseAspect);
+                            denoiseParams.cancelFlag = &m_cancelRequested;
+                            (void)applyDenoiser(*framebuffer, denoiseParams);
                         }
                     } else {
                         auxAlbedoAccumBuf = nil;

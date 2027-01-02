@@ -1,4 +1,5 @@
 #include "editor/render_settings_ui.hpp"
+#include "render/denoiser.hpp"
 
 #include <algorithm>
 #include <array>
@@ -261,77 +262,129 @@ void trackLazy(RenderSettingsUiContext& ctx, bool editedThisFrame, const char* l
 [[nodiscard]] bool drawDenoiserSection(RenderSettingsUiContext& ctx, scene::PathTracerSettings& pt,
                                        float ptLabelW) {
     bool mutated = false;
-    if (!ImGui::CollapsingHeader("Edge-Preserving Denoiser")) {
+    if (!ImGui::CollapsingHeader("Denoiser (SVGF / Neural)")) {
         return false;
     }
 
     ImGui::BeginDisabled(ctx.isRendering);
     if (beginRenderSettingsTable("##PathTracerDenoiseProps", ptLabelW)) {
         renderSettingsPropertyRow(
-            "Enable Denoise",
-            "3x3 firefly despeckler + multi-scale edge-preserving A-Trous bilateral denoiser "
-            "applied on render completion");
+            "Enable Denoise", "Post-render denoising using G-Buffer albedo & world-normal guides "
+                              "(built-in SVGF, native Apple MetalFX, or optional Intel OIDN)");
         {
             bool denoise = pt.enableDenoise;
             if (ImGui::Checkbox("##PtDenoise", &denoise)) {
                 flushUndo(ctx);
-                ctx.undoStack.pushUndoState(ctx.scene, denoise ? "Enable Edge-Preserving Denoise"
-                                                               : "Disable Edge-Preserving Denoise");
+                ctx.undoStack.pushUndoState(ctx.scene, denoise ? "Enable Path Tracer Denoise"
+                                                               : "Disable Path Tracer Denoise");
                 pt.enableDenoise = denoise;
                 mutated = true;
             }
         }
 
         if (pt.enableDenoise) {
-            renderSettingsPropertyRow(
-                "Denoise Strength",
-                "Edge-stopping sensitivity (0.5x = subtle/crisp, 1.0x = balanced, 2.0x = "
-                "smoother)");
-            {
-                const float prevStrength = pt.denoiseStrength;
-                float strength = sanitizeRenderSettingFloat(pt.denoiseStrength, 0.25f, 2.5f, 1.0f);
-                const bool edited = ImGui::SliderFloat("##PtDenoiseStrength", &strength, 0.25f,
-                                                       2.5f, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
-                bool changed = false;
-                if (edited) {
-                    const float sanitized =
-                        sanitizeRenderSettingFloat(strength, 0.25f, 2.5f, prevStrength);
-                    if (sanitized != pt.denoiseStrength) {
-                        pt.denoiseStrength = sanitized;
-                        changed = true;
-                        mutated = true;
-                    }
-                }
-                trackLazy(ctx, changed, "Edit Denoise Strength",
-                          [prevStrength](scene::Scene& snap) {
-                              snap.renderSettings().pathTracer.denoiseStrength = prevStrength;
-                          });
-            }
+            constexpr std::array<scene::DenoiserBackend, 3> kBackends = {
+                scene::DenoiserBackend::Svgf,
+                scene::DenoiserBackend::MetalFx,
+                scene::DenoiserBackend::Oidn,
+            };
+            const bool selectedAvailable = render::isDenoiserBackendAvailable(pt.denoiserBackend);
+            const std::string_view currentLabel =
+                render::denoiserBackendDisplayName(pt.denoiserBackend);
 
             renderSettingsPropertyRow(
-                "Denoise Passes",
-                "Number of multi-scale A-Trous bilateral filter iterations (1-5)");
+                "Denoiser Backend",
+                "Select built-in zero-dependency SVGF or a neural denoiser backend "
+                "(unavailable backends fall back gracefully to SVGF)");
             {
-                const uint32_t prevPasses = pt.denoisePasses;
-                int passes = clampUintToInt(pt.denoisePasses, 1, 5);
-                const bool edited = ImGui::SliderInt("##PtDenoisePasses", &passes, 1, 5, "%d",
-                                                     ImGuiSliderFlags_AlwaysClamp);
-                bool changed = false;
-                if (edited) {
-                    const uint32_t clamped = static_cast<uint32_t>(std::clamp(passes, 1, 5));
-                    if (clamped != pt.denoisePasses) {
-                        pt.denoisePasses = clamped;
-                        changed = true;
-                        mutated = true;
+                if (ImGui::BeginCombo("##PtDenoiserBackend", currentLabel.data())) {
+                    for (const scene::DenoiserBackend b : kBackends) {
+                        const bool avail = render::isDenoiserBackendAvailable(b);
+                        const bool isSelected = (pt.denoiserBackend == b);
+                        char itemLabel[96]{};
+                        if (avail) {
+                            std::snprintf(itemLabel, sizeof(itemLabel), "%s",
+                                          render::denoiserBackendDisplayName(b).data());
+                        } else {
+                            std::snprintf(itemLabel, sizeof(itemLabel), "%s [Unavailable -> SVGF]",
+                                          render::denoiserBackendDisplayName(b).data());
+                        }
+                        if (ImGui::Selectable(itemLabel, isSelected)) {
+                            if (pt.denoiserBackend != b) {
+                                flushUndo(ctx);
+                                ctx.undoStack.pushUndoState(ctx.scene, "Change Denoiser Backend");
+                                pt.denoiserBackend = b;
+                                mutated = true;
+                            }
+                        }
+                        if (isSelected) {
+                            ImGui::SetItemDefaultFocus();
+                        }
                     }
+                    ImGui::EndCombo();
                 }
-                trackLazy(ctx, changed, "Edit Denoise Passes", [prevPasses](scene::Scene& snap) {
-                    snap.renderSettings().pathTracer.denoisePasses = prevPasses;
-                });
+            }
+
+            if (pt.denoiserBackend == scene::DenoiserBackend::Svgf || !selectedAvailable) {
+                renderSettingsPropertyRow(
+                    "Denoise Strength",
+                    "SVGF edge-stopping sensitivity (0.5x = subtle/crisp, 1.0x = balanced, "
+                    "2.0x = smoother)");
+                {
+                    const float prevStrength = pt.denoiseStrength;
+                    float strength =
+                        sanitizeRenderSettingFloat(pt.denoiseStrength, 0.25f, 2.5f, 1.0f);
+                    const bool edited =
+                        ImGui::SliderFloat("##PtDenoiseStrength", &strength, 0.25f, 2.5f, "%.2fx",
+                                           ImGuiSliderFlags_AlwaysClamp);
+                    bool changed = false;
+                    if (edited) {
+                        const float sanitized =
+                            sanitizeRenderSettingFloat(strength, 0.25f, 2.5f, prevStrength);
+                        if (sanitized != pt.denoiseStrength) {
+                            pt.denoiseStrength = sanitized;
+                            changed = true;
+                            mutated = true;
+                        }
+                    }
+                    trackLazy(ctx, changed, "Edit Denoise Strength",
+                              [prevStrength](scene::Scene& snap) {
+                                  snap.renderSettings().pathTracer.denoiseStrength = prevStrength;
+                              });
+                }
+
+                renderSettingsPropertyRow(
+                    "Denoise Passes",
+                    "Number of multi-scale SVGF A-Trous bilateral filter iterations (1-5)");
+                {
+                    const uint32_t prevPasses = pt.denoisePasses;
+                    int passes = clampUintToInt(pt.denoisePasses, 1, 5);
+                    const bool edited = ImGui::SliderInt("##PtDenoisePasses", &passes, 1, 5, "%d",
+                                                         ImGuiSliderFlags_AlwaysClamp);
+                    bool changed = false;
+                    if (edited) {
+                        const uint32_t clamped = static_cast<uint32_t>(std::clamp(passes, 1, 5));
+                        if (clamped != pt.denoisePasses) {
+                            pt.denoisePasses = clamped;
+                            changed = true;
+                            mutated = true;
+                        }
+                    }
+                    trackLazy(ctx, changed, "Edit Denoise Passes",
+                              [prevPasses](scene::Scene& snap) {
+                                  snap.renderSettings().pathTracer.denoisePasses = prevPasses;
+                              });
+                }
             }
         }
 
         ImGui::EndTable();
+    }
+    if (pt.enableDenoise && !render::isDenoiserBackendAvailable(pt.denoiserBackend)) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("Selected neural backend is unavailable on this host; renders fall "
+                           "back automatically to SVGF.");
+        ImGui::PopStyleColor();
     }
     ImGui::EndDisabled();
     ImGui::Spacing();
