@@ -3,6 +3,7 @@
 #include "core/math.hpp"
 #include "core/simd.hpp"
 #include "render/caustic_photon_map.hpp"
+#include "render/denoiser.hpp"
 #include "render/path_guiding.hpp"
 
 #include <algorithm>
@@ -6376,9 +6377,21 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                         }
                     }
                     if (!failed) {
-                        framebufferPtr->applyEdgePreservingDenoise(
-                            safeExposure, cfg.acesToneMap, cfg.denoisePasses, cfg.denoiseStrength,
-                            &m_cancelRequested);
+                        const float denoiseAspect =
+                            (cfg.height > 0u)
+                                ? (static_cast<float>(cfg.width) / static_cast<float>(cfg.height))
+                                : 1.0f;
+                        DenoiserParams denoiseParams{};
+                        denoiseParams.backend = cfg.denoiserBackend;
+                        denoiseParams.exposure = safeExposure;
+                        denoiseParams.acesToneMap = cfg.acesToneMap;
+                        denoiseParams.iterations = cfg.denoisePasses;
+                        denoiseParams.strength = cfg.denoiseStrength;
+                        denoiseParams.worldToView = ctx.snapshot->camera.viewMatrix();
+                        denoiseParams.viewToClip =
+                            ctx.snapshot->camera.projectionMatrixZO(denoiseAspect);
+                        denoiseParams.cancelFlag = &m_cancelRequested;
+                        (void)applyDenoiser(*framebufferPtr, denoiseParams);
                         std::scoped_lock lock(m_stateMutex);
                         m_progress.finalizing = false;
                     }

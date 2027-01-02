@@ -5,6 +5,7 @@
 #include "io/mesh_import.hpp"
 #include "io/scene_archive.hpp"
 #include "io/texture_io.hpp"
+#include "render/denoiser.hpp"
 #include "render/registry.hpp"
 #include "render/render_engine.hpp"
 #include "scene/framebuffer.hpp"
@@ -87,6 +88,7 @@ struct CliOptions {
     std::optional<uint32_t> pathTracerBounces;
     std::optional<float> fireflyClamp;
     bool enableDenoise = false;
+    std::optional<rs::scene::DenoiserBackend> denoiserBackend;
     bool disableNee = false;
     bool addAreaLight = false;
 
@@ -353,7 +355,10 @@ void printUsage(std::string_view programName) {
         << "      --bounces <N>            Override path tracer max indirect bounces\n"
         << "                               (clamped to 0..64 on CPU, 1..32 on Metal GPU)\n"
         << "      --firefly-clamp <float>  Indirect bounce luminance clamp (0 = unclamped)\n"
-        << "      --denoise                Apply edge-preserving denoiser on completion\n"
+        << "      --denoise                Apply denoiser on completion (default backend: svgf)\n"
+        << "      --denoiser <backend>     Select denoiser backend: svgf | metalfx | oidn\n"
+        << "                               (implies --denoise; unavailable backends fall back to "
+           "svgf)\n"
         << "      --no-nee                 Disable Next-Event Estimation (pure BSDF paths)\n\n"
         << "Scripting & Observability Options:\n"
         << "      --scene <file>           Load input .raysplitter or .scene.json scene\n"
@@ -513,6 +518,23 @@ parseUInt32Arg(std::string_view flag, std::string_view value, uint32_t minValue,
         }
 
         if (!positionalOnly && arg == "--denoise") {
+            opts.enableDenoise = true;
+            continue;
+        }
+
+        if (!positionalOnly && arg == "--denoiser") {
+            if (i + 1 >= args.size()) {
+                return rs::core::Result<CliOptions>::err("Option '--denoiser' requires a value "
+                                                         "(svgf, metalfx, or oidn)");
+            }
+            const std::string_view rawVal{args[++i]};
+            const auto parsed = rs::render::parseDenoiserBackend(rawVal);
+            if (!parsed.has_value()) {
+                return rs::core::Result<CliOptions>::err("Invalid --denoiser backend '" +
+                                                         std::string(rawVal) +
+                                                         "' (expected svgf, metalfx, or oidn)");
+            }
+            opts.denoiserBackend = *parsed;
             opts.enableDenoise = true;
             continue;
         }
@@ -1317,6 +1339,12 @@ void warnIncompatibleEngineOptions(const CliOptions& opts, std::string_view engi
                               "ignored by '" +
                                   std::string(engineId) + "'");
         }
+        if (opts.denoiserBackend.has_value()) {
+            rs::core::logWarn("cli",
+                              "Option '--denoiser' is only used by Path Tracer engines and will be "
+                              "ignored by '" +
+                                  std::string(engineId) + "'");
+        }
         if (opts.disableNee) {
             rs::core::logWarn("cli",
                               "Option '--no-nee' is only used by Path Tracer engines and will be "
@@ -1956,6 +1984,10 @@ int runCli(const std::vector<std::string>& args) {
         if (opts.enableDenoise) {
             config.enableDenoise = true;
         }
+        if (opts.denoiserBackend.has_value()) {
+            config.denoiserBackend = *opts.denoiserBackend;
+            config.enableDenoise = true;
+        }
         if (opts.disableNee) {
             config.enableNextEventEstimation = false;
         }
@@ -2072,7 +2104,8 @@ int runCli(const std::vector<std::string>& args) {
                     startMsg << ", nee=off";
                 }
                 if (config.enableDenoise) {
-                    startMsg << ", denoise=on";
+                    startMsg << ", denoise="
+                             << rs::render::denoiserBackendToString(config.denoiserBackend);
                 }
             }
             if (!limits.isMetalGpu) {

@@ -1243,6 +1243,79 @@ void Framebuffer::applyEdgePreservingDenoise(float exposure, bool acesToneMap, u
     }
 }
 
+bool Framebuffer::snapshotForDenoise(DenoiseSnapshot& outSnapshot) const {
+    outSnapshot = DenoiseSnapshot{};
+    auto guard = m_gate.lockExclusive();
+    const uint32_t snapW = m_width.load(std::memory_order_relaxed);
+    const uint32_t snapH = m_height.load(std::memory_order_relaxed);
+    if (snapW == 0u || snapH == 0u || m_linearRgb.empty()) {
+        return false;
+    }
+    const size_t pixelCount = static_cast<size_t>(snapW) * static_cast<size_t>(snapH);
+    if (m_linearRgb.size() < pixelCount || m_rgba8.size() < pixelCount * 4u) {
+        return false;
+    }
+    outSnapshot.width = snapW;
+    outSnapshot.height = snapH;
+    outSnapshot.resizeGeneration = m_resizeGeneration;
+    outSnapshot.linearRgb.resize(pixelCount);
+    for (size_t i = 0u; i < pixelCount; ++i) {
+        outSnapshot.linearRgb[i] = sanitizeLinearRgb(m_linearRgb[i]);
+    }
+    const bool useGuides = m_hasAuxBuffers.load(std::memory_order_acquire) &&
+                           m_auxAlbedo.size() >= pixelCount && m_auxNormal.size() >= pixelCount;
+    outSnapshot.hasGuides = useGuides;
+    if (useGuides) {
+        outSnapshot.auxAlbedo.assign(m_auxAlbedo.begin(),
+                                     m_auxAlbedo.begin() + static_cast<std::ptrdiff_t>(pixelCount));
+        outSnapshot.auxNormal.assign(m_auxNormal.begin(),
+                                     m_auxNormal.begin() + static_cast<std::ptrdiff_t>(pixelCount));
+    }
+    return true;
+}
+
+bool Framebuffer::commitDenoisedLinear(uint64_t expectedGeneration, uint32_t expectedWidth,
+                                       uint32_t expectedHeight,
+                                       std::vector<glm::vec3> denoisedLinear, float exposure,
+                                       bool acesToneMap, const std::atomic<bool>* cancelFlag) {
+    auto isCancelled = [&]() noexcept -> bool {
+        return cancelFlag != nullptr && cancelFlag->load(std::memory_order_acquire);
+    };
+    if (expectedWidth == 0u || expectedHeight == 0u || isCancelled()) {
+        return false;
+    }
+    const size_t pixelCount =
+        static_cast<size_t>(expectedWidth) * static_cast<size_t>(expectedHeight);
+    if (denoisedLinear.size() != pixelCount) {
+        return false;
+    }
+
+    const float safeExposure = sanitizeExposure(exposure);
+    std::vector<uint8_t> resolvedRgba8(pixelCount * 4u);
+    for (size_t i = 0u; i < pixelCount; ++i) {
+        denoisedLinear[i] = sanitizeLinearRgb(denoisedLinear[i]);
+        encodePixelToRgba8(&resolvedRgba8[i * 4u], denoisedLinear[i], safeExposure, acesToneMap);
+    }
+
+    if (isCancelled()) {
+        return false;
+    }
+
+    {
+        auto guard = m_gate.lockExclusive();
+        if (m_resizeGeneration != expectedGeneration ||
+            m_width.load(std::memory_order_relaxed) != expectedWidth ||
+            m_height.load(std::memory_order_relaxed) != expectedHeight) {
+            return false;
+        }
+        m_linearRgb = std::move(denoisedLinear);
+        m_rgba8 = std::move(resolvedRgba8);
+        markAllDirtyLocked();
+        bumpRevision();
+    }
+    return true;
+}
+
 bool Framebuffer::copyRgba8(std::vector<uint8_t>& outRgba8, uint32_t& outWidth,
                             uint32_t& outHeight) const {
     auto guard = m_gate.lockExclusive();

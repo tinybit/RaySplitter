@@ -89,6 +89,7 @@ struct RenderConfig {
     bool enableNextEventEstimation = true;
     bool enableHdriImportanceSampling = true;
     bool enableDenoise = false;
+    scene::DenoiserBackend denoiserBackend = scene::DenoiserBackend::Svgf;
     float denoiseStrength = 1.0f;
     uint32_t denoisePasses = 3u;
 
@@ -191,6 +192,7 @@ struct RenderConfig {
         cfg.enableNextEventEstimation = pt.enableNextEventEstimation;
         cfg.enableHdriImportanceSampling = pt.enableHdriImportanceSampling;
         cfg.enableDenoise = pt.enableDenoise;
+        cfg.denoiserBackend = pt.denoiserBackend;
         cfg.denoiseStrength = safeClamp(pt.denoiseStrength, 0.25f, 3.0f, 1.0f);
         cfg.denoisePasses = std::clamp(pt.denoisePasses, 1u, 5u);
         cfg.ptEnableVolumetricFog = pt.enableVolumetricFog;

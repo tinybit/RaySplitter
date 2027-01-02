@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,6 +31,8 @@ struct ViewportPreviewSettings {
     uint32_t maxBounces = 5u;
     float resolutionScale = 0.75f; // [0.25, 1.00] fraction of viewport frame pixels
     bool enableDenoise = true;
+    // std::nullopt inherits `scene.renderSettings().pathTracer.denoiserBackend`.
+    std::optional<scene::DenoiserBackend> denoiserBackend{};
 
     void applyPreset(PreviewQualityPreset preset) noexcept {
         switch (preset) {
@@ -84,6 +87,7 @@ struct ViewportPreviewSettings {
     [[nodiscard]] bool operator==(const ViewportPreviewSettings& other) const noexcept {
         return engineId == other.engineId && samplesPerPixel == other.samplesPerPixel &&
                maxBounces == other.maxBounces && enableDenoise == other.enableDenoise &&
+               denoiserBackend == other.denoiserBackend &&
                std::abs(resolutionScale - other.resolutionScale) < 1e-4f;
     }
 };

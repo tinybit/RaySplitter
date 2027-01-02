@@ -445,6 +445,9 @@ void ViewportPreview::launchRender(const scene::Scene& scene, uint64_t sceneVers
         cfg.maxDepth = whittedDepth;
         cfg.russianRouletteDepth = std::min<uint32_t>(cfg.russianRouletteDepth, 3u);
         cfg.enableDenoise = previewSettings.enableDenoise;
+        if (previewSettings.denoiserBackend.has_value()) {
+            cfg.denoiserBackend = *previewSettings.denoiserBackend;
+        }
         cfg.denoiseStrength = 1.0f;
         cfg.denoisePasses = 3u;
     }

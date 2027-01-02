@@ -21,6 +21,7 @@ endif()
 
 option(RS_BUILD_TESTS "Build RaySplitter headless Catch2 unit tests" ON)
 option(RS_USE_COMPILER_CACHE "Automatically use sccache or ccache when available" ON)
+option(RS_ENABLE_OIDN "Enable optional Intel Open Image Denoise (OIDN) neural denoiser backend" OFF)
 
 # ------------------------------------------------------------------------------
 # Optional Compiler Cache Auto-Detection (sccache preferred, ccache fallback)
@@ -337,13 +338,65 @@ rs_apply_warnings(rs_io)
 # ------------------------------------------------------------------------------
 # Layer 4b: rs_render_api (Swappable ray-tracing engine seam — 100% headless)
 # ------------------------------------------------------------------------------
-add_library(rs_render_api STATIC
+set(RS_RENDER_API_SOURCES
     src/render/scene_snapshot.cpp
     src/render/diagnostics.cpp
     src/render/caustic_photon_map.cpp
     src/render/path_guiding.cpp
+    src/render/denoiser.cpp
+    src/render/denoiser_oidn.cpp
+)
+if(APPLE)
+    list(APPEND RS_RENDER_API_SOURCES src/render/denoiser_metalfx.mm)
+endif()
+
+add_library(rs_render_api STATIC
+    ${RS_RENDER_API_SOURCES}
 )
 target_link_libraries(rs_render_api PUBLIC rs_scene)
+if(APPLE)
+    set_source_files_properties(src/render/denoiser_metalfx.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc"
+    )
+    target_link_libraries(rs_render_api PRIVATE "-framework Metal" "-framework Foundation")
+    find_library(RS_METALFX_FRAMEWORK MetalFX)
+    if(RS_METALFX_FRAMEWORK)
+        target_link_libraries(rs_render_api PRIVATE "-weak_framework MetalFX")
+        target_compile_definitions(rs_render_api PRIVATE RS_HAS_METALFX_FRAMEWORK=1)
+    endif()
+endif()
+if(RS_ENABLE_OIDN)
+    find_package(OpenImageDenoise CONFIG QUIET)
+    if(NOT OpenImageDenoise_FOUND)
+        set(RS_OIDN_URL "")
+        if(APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+            set(RS_OIDN_URL "${RS_DEP_OIDN_MACOS_ARM64_URL}")
+        elseif(UNIX AND NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+            set(RS_OIDN_URL "${RS_DEP_OIDN_LINUX_X64_URL}")
+        elseif(WIN32 AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64")
+            set(RS_OIDN_URL "${RS_DEP_OIDN_WINDOWS_X64_URL}")
+        endif()
+        if(RS_OIDN_URL)
+            FetchContent_Declare(
+                rs_oidn_prebuilt
+                URL "${RS_OIDN_URL}"
+                DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+            )
+            FetchContent_MakeAvailable(rs_oidn_prebuilt)
+            list(PREPEND CMAKE_PREFIX_PATH "${rs_oidn_prebuilt_SOURCE_DIR}")
+            find_package(OpenImageDenoise CONFIG REQUIRED NO_DEFAULT_PATH
+                PATHS "${rs_oidn_prebuilt_SOURCE_DIR}")
+        else()
+            message(FATAL_ERROR
+                "RS_ENABLE_OIDN=ON requested, but OpenImageDenoise was not found in "
+                "RS_DEPS_PREFIX / CMAKE_PREFIX_PATH and no prebuilt archive is pinned for "
+                "${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}.")
+        endif()
+    endif()
+    target_link_libraries(rs_render_api PRIVATE OpenImageDenoise::OpenImageDenoise)
+    target_compile_definitions(rs_render_api PRIVATE RS_HAS_OIDN=1)
+    message(STATUS "RaySplitter: Intel Open Image Denoise (OIDN) neural denoiser enabled")
+endif()
 rs_apply_warnings(rs_render_api)
 
 # ------------------------------------------------------------------------------
