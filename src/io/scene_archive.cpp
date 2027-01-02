@@ -1143,6 +1143,11 @@ pathTracerSettingsToStudioJson(const scene::PathTracerSettings& pathTracer, std:
     if (!causticIntensityRes) {
         return core::Result<Json>::err(causticIntensityRes.error());
     }
+    auto guidingProbabilityRes =
+        finiteFloatToJson(pathTracer.guidingProbability, joinContext(ctx, "guidingProbability"));
+    if (!guidingProbabilityRes) {
+        return core::Result<Json>::err(guidingProbabilityRes.error());
+    }
 
     Json out = Json::object();
     out["samplesPerPixel"] = pathTracer.samplesPerPixel;
@@ -1173,6 +1178,9 @@ pathTracerSettingsToStudioJson(const scene::PathTracerSettings& pathTracer, std:
     out["enableRestirDi"] = pathTracer.enableRestirDi;
     out["restirCandidates"] = pathTracer.restirCandidates;
     out["restirSpatialPasses"] = pathTracer.restirSpatialPasses;
+    out["enablePathGuiding"] = pathTracer.enablePathGuiding;
+    out["guidingProbability"] = guidingProbabilityRes.value();
+    out["guidingTrainingSpp"] = pathTracer.guidingTrainingSpp;
     return core::Result<Json>::ok(std::move(out));
 }
 
@@ -2232,6 +2240,23 @@ parseStudioPathTracerSettings(const Json& obj, scene::PathTracerSettings& pathTr
             return res;
         }
         pathTracer.restirSpatialPasses = std::clamp(pathTracer.restirSpatialPasses, 0u, 3u);
+        if (auto res =
+                readOptionalBool(obj, "enablePathGuiding", pathTracer.enablePathGuiding, ctx);
+            !res) {
+            return res;
+        }
+        if (auto res =
+                readOptionalFloat(obj, "guidingProbability", pathTracer.guidingProbability, ctx);
+            !res) {
+            return res;
+        }
+        pathTracer.guidingProbability = std::clamp(pathTracer.guidingProbability, 0.1f, 0.85f);
+        if (auto res =
+                readOptionalUInt32(obj, "guidingTrainingSpp", pathTracer.guidingTrainingSpp, ctx);
+            !res) {
+            return res;
+        }
+        pathTracer.guidingTrainingSpp = std::clamp(pathTracer.guidingTrainingSpp, 1u, 16u);
     }
     return core::Result<void>::ok();
 }

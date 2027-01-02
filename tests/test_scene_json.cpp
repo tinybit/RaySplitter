@@ -122,6 +122,9 @@ void requireSceneEquivalent(const rs::scene::Scene& actual, const rs::scene::Sce
     REQUIRE(apt.enableRestirDi == ept.enableRestirDi);
     REQUIRE(apt.restirCandidates == ept.restirCandidates);
     REQUIRE(apt.restirSpatialPasses == ept.restirSpatialPasses);
+    REQUIRE(apt.enablePathGuiding == ept.enablePathGuiding);
+    REQUIRE(apt.guidingProbability == Catch::Approx(ept.guidingProbability).margin(kFloatMargin));
+    REQUIRE(apt.guidingTrainingSpp == ept.guidingTrainingSpp);
 
     // Render camera
     const auto& actualCam = actual.renderCamera();
@@ -308,6 +311,9 @@ TEST_CASE("Scene JSON round-trips all primitives, lights, and orthographic camer
     settings.pathTracer.enableRestirDi = true;
     settings.pathTracer.restirCandidates = 32u;
     settings.pathTracer.restirSpatialPasses = 2u;
+    settings.pathTracer.enablePathGuiding = true;
+    settings.pathTracer.guidingProbability = 0.65f;
+    settings.pathTracer.guidingTrainingSpp = 8u;
 
     auto& cam = scene.renderCamera();
     cam.projection = rs::scene::ProjectionType::Orthographic;
@@ -2640,5 +2646,128 @@ TEST_CASE("PathTracer ReSTIR DI fields round-trip, default, clamp, and validate"
             rs::io::deserializeSceneFromJson(
                 R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"restirSpatialPasses": "2"}}})")
                 .isErr());
+    }
+}
+
+TEST_CASE("PathTracer online path guiding fields round-trip, default, clamp, and validate",
+          "[io][scene_json][path_guiding]") {
+    SECTION("All 3 PathTracer path guiding fields round-trip losslessly and feed RenderConfig") {
+        rs::scene::Scene scene;
+        auto& pt = scene.renderSettings().pathTracer;
+        pt.enablePathGuiding = true;
+        pt.guidingProbability = 0.65f;
+        pt.guidingTrainingSpp = 8u;
+
+        const auto serialized = rs::io::serializeSceneToJson(scene);
+        REQUIRE(serialized.isOk());
+        REQUIRE(serialized.value().find("\"enablePathGuiding\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"guidingProbability\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"guidingTrainingSpp\"") != std::string::npos);
+
+        const auto loadedRes = rs::io::deserializeSceneFromJson(serialized.value());
+        REQUIRE(loadedRes.isOk());
+        const auto& lpt = loadedRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.enablePathGuiding == true);
+        REQUIRE(lpt.guidingProbability == Catch::Approx(0.65f).margin(kFloatMargin));
+        REQUIRE(lpt.guidingTrainingSpp == 8u);
+
+        const auto ptCfg = rs::render::RenderConfig::fromSceneSettings(
+            loadedRes.value().renderSettings(), "pathtracer_cpu");
+        REQUIRE(ptCfg.ptEnablePathGuiding == true);
+        REQUIRE(ptCfg.ptGuidingProbability == Catch::Approx(0.65f).margin(kFloatMargin));
+        REQUIRE(ptCfg.ptGuidingTrainingSpp == 8u);
+    }
+
+    SECTION("Omitted PathTracer path guiding fields load with exact safe defaults") {
+        constexpr std::string_view kOlderJson = R"({
+            "schemaVersion": 1,
+            "renderSettings": {
+                "enablePathGuiding": true,
+                "pathTracer": {
+                    "samplesPerPixel": 32,
+                    "maxBounces": 6
+                }
+            }
+        })";
+        const auto loadedRes = rs::io::deserializeSceneFromJson(kOlderJson);
+        REQUIRE(loadedRes.isOk());
+
+        const rs::scene::PathTracerSettings defaults{};
+        const auto& lpt = loadedRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.enablePathGuiding == defaults.enablePathGuiding);
+        REQUIRE(lpt.guidingProbability ==
+                Catch::Approx(defaults.guidingProbability).margin(kFloatMargin));
+        REQUIRE(lpt.guidingTrainingSpp == defaults.guidingTrainingSpp);
+    }
+
+    SECTION("Out-of-range path guiding fields clamp safely and invalid types/non-finites fail") {
+        constexpr std::string_view kClampedHigh = R"({
+            "schemaVersion": 1,
+            "renderSettings": {
+                "pathTracer": {
+                    "enablePathGuiding": true,
+                    "guidingProbability": 2.5,
+                    "guidingTrainingSpp": 64
+                }
+            }
+        })";
+        const auto highRes = rs::io::deserializeSceneFromJson(kClampedHigh);
+        REQUIRE(highRes.isOk());
+        const auto& hpt = highRes.value().renderSettings().pathTracer;
+        REQUIRE(hpt.enablePathGuiding == true);
+        REQUIRE(hpt.guidingProbability == Catch::Approx(0.85f).margin(kFloatMargin));
+        REQUIRE(hpt.guidingTrainingSpp == 16u);
+
+        constexpr std::string_view kClampedLow = R"({
+            "schemaVersion": 1,
+            "renderSettings": {
+                "pathTracer": {
+                    "guidingProbability": -0.5,
+                    "guidingTrainingSpp": 0
+                }
+            }
+        })";
+        const auto lowRes = rs::io::deserializeSceneFromJson(kClampedLow);
+        REQUIRE(lowRes.isOk());
+        const auto& lpt = lowRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.guidingProbability == Catch::Approx(0.1f).margin(kFloatMargin));
+        REQUIRE(lpt.guidingTrainingSpp == 1u);
+
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"enablePathGuiding": "yes"}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"guidingProbability": "0.5"}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"guidingProbability": 1e50}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"guidingTrainingSpp": -1}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"guidingTrainingSpp": 4.5}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"guidingTrainingSpp": "4"}}})")
+                .isErr());
+
+        {
+            rs::scene::Scene badScene;
+            badScene.renderSettings().pathTracer.guidingProbability = std::nanf("");
+            REQUIRE(rs::io::serializeSceneToJson(badScene).isErr());
+        }
+        {
+            rs::scene::Scene badScene;
+            badScene.renderSettings().pathTracer.guidingProbability =
+                std::numeric_limits<float>::infinity();
+            REQUIRE(rs::io::serializeSceneToJson(badScene).isErr());
+        }
     }
 }

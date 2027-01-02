@@ -113,6 +113,11 @@ struct RenderConfig {
     uint32_t ptRestirCandidates = 16u;
     uint32_t ptRestirSpatialPasses = 1u;
 
+    // Issue #82: Online Directional Path Guiding
+    bool ptEnablePathGuiding = false;
+    float ptGuidingProbability = 0.5f;
+    uint32_t ptGuidingTrainingSpp = 4u;
+
     [[nodiscard]] static RenderConfig fromSceneSettings(const scene::RenderSettings& s,
                                                         std::string_view engineId = {}) noexcept {
         auto safeClamp = [](float v, float lo, float hi, float fallback) noexcept -> float {
@@ -189,9 +194,9 @@ struct RenderConfig {
         cfg.denoiseStrength = safeClamp(pt.denoiseStrength, 0.25f, 3.0f, 1.0f);
         cfg.denoisePasses = std::clamp(pt.denoisePasses, 1u, 5u);
         cfg.ptEnableVolumetricFog = pt.enableVolumetricFog;
-        cfg.ptVolumeScatterAlbedo = glm::clamp(
-            safeColor(pt.volumeScatterAlbedo, glm::vec3{0.85f, 0.88f, 0.92f}), glm::vec3{0.0f},
-            glm::vec3{0.99f});
+        cfg.ptVolumeScatterAlbedo =
+            glm::clamp(safeColor(pt.volumeScatterAlbedo, glm::vec3{0.85f, 0.88f, 0.92f}),
+                       glm::vec3{0.0f}, glm::vec3{0.99f});
         cfg.ptVolumeAnisotropy = safeClamp(pt.volumeAnisotropy, -0.9f, 0.9f, 0.55f);
         cfg.ptVolumeHeightFalloff = safeClamp(pt.volumeHeightFalloff, 0.0f, 5.0f, 0.0f);
         cfg.ptVolumeBaseHeight = safeClamp(pt.volumeBaseHeight, -1000.0f, 1000.0f, 0.0f);
@@ -205,6 +210,9 @@ struct RenderConfig {
         cfg.ptEnableRestirDi = pt.enableRestirDi;
         cfg.ptRestirCandidates = std::clamp(pt.restirCandidates, 4u, 64u);
         cfg.ptRestirSpatialPasses = std::clamp(pt.restirSpatialPasses, 0u, 3u);
+        cfg.ptEnablePathGuiding = pt.enablePathGuiding;
+        cfg.ptGuidingProbability = safeClamp(pt.guidingProbability, 0.1f, 0.85f, 0.5f);
+        cfg.ptGuidingTrainingSpp = std::clamp(pt.guidingTrainingSpp, 1u, 16u);
         return cfg;
     }
 };

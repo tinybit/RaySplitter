@@ -5,6 +5,7 @@
 #include "pathtracer_metal_shader_src.hpp"
 #include "render/caustic_photon_map.hpp"
 #include "render/engines/pathtracer_metal/pathtracer_metal_engine.hpp"
+#include "render/path_guiding.hpp"
 
 #include <algorithm>
 #include <array>
@@ -207,11 +208,13 @@ struct alignas(16) GpuPtRenderParams {
     float volumeHeteroParams[4];    // x = heightFalloff, y = baseHeight, z = noiseStrength, w = noiseScale
     float volumeExtraParams[4];     // x = float(ptMaxVolumeBounces), y = causticGatherRadius, z = causticIntensity, w = float(causticHashMask)
     uint32_t restirParams[4];       // x = enableRestirDi, y = restirCandidates, z = restirSpatialPasses, w = restirSpatialIter
+    float guidingOriginAndInvSize[4]; // xyz = field.origin, w = guidingValid ? field.invCellSize : 0.0f
+    float guidingExtra[4];            // x = guidingValid ? field.guidingProbability : 0.0f, y/z/w = 0
 };
 static_assert(offsetof(GpuPtRenderParams, backgroundColor) == 192,
               "GpuPtRenderParams float4 block must start on a 16-byte boundary matching MSL");
-static_assert(sizeof(GpuPtRenderParams) == 400,
-              "GpuPtRenderParams must match Metal layout (400 bytes)");
+static_assert(sizeof(GpuPtRenderParams) == 432,
+              "GpuPtRenderParams must match Metal layout (432 bytes)");
 static_assert(sizeof(GpuPtRenderParams) % 16 == 0, "GpuPtRenderParams must be 16-byte aligned");
 
 struct alignas(16) GpuPtCounters {
@@ -406,6 +409,7 @@ using MtlUnretainedResource = __unsafe_unretained id<MTLResource>;
                                                   bool hasSssObjects,
                                                   bool volumetricActive,
                                                   bool causticsActive,
+                                                  bool guidingActive,
                                                   bool restirDiActive,
                                                   uint32_t restirCandidates,
                                                   uint32_t restirSpatialPasses) noexcept {
@@ -424,13 +428,15 @@ using MtlUnretainedResource = __unsafe_unretained id<MTLResource>;
     const uint64_t sssOverhead = hasSssObjects ? 6ull : 0ull;
     const uint64_t volOverhead = volumetricActive ? 4ull : 0ull;
     const uint64_t causticOverhead = causticsActive ? 4ull : 0ull;
+    const uint64_t guidingOverhead = guidingActive ? 1ull : 0ull;
     const uint64_t restirOverhead =
         restirDiActive ? (static_cast<uint64_t>(restirCandidates) / 4ull +
                           static_cast<uint64_t>(restirSpatialPasses) * 10ull)
                        : 0ull;
     const uint64_t workPerPath = std::max<uint64_t>(
         1ull,
-        vertices * (1ull + neeChecks + sssOverhead + volOverhead + causticOverhead) +
+        vertices * (1ull + neeChecks + sssOverhead + volOverhead + causticOverhead +
+                    guidingOverhead) +
             restirOverhead);
     return std::clamp<uint64_t>(kTargetRayUnitsPerDispatch / workPerPath, kMinPathsPerDispatch,
                                 kTargetPathsPerDispatch);
@@ -2070,7 +2076,8 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         }
                     }
 
-                    // 1g. Pack HDRI 2D CDF Importance Table buffers (>= 1 dummy float each).
+                    // 1g. Pack merged HDRI 2D CDF Importance Table buffer (`[marginal | cond |
+                    //     pixelPdf]`, >= 1 dummy float).
                     const int32_t validEnvTexIndex =
                         (snapshot->environmentTexIndex >= 0 &&
                          static_cast<size_t>(snapshot->environmentTexIndex) < texCount &&
@@ -2079,53 +2086,38 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                              ->valid())
                             ? snapshot->environmentTexIndex
                             : -1;
-                    const bool hdriCdfValid =
+                    const bool hdriCdfRawValid =
                         (validEnvTexIndex >= 0 && snapshot->hdriImportance.valid());
+                    const size_t marginalN =
+                        hdriCdfRawValid ? snapshot->hdriImportance.marginalCdf.size() : 0u;
+                    const size_t condN =
+                        hdriCdfRawValid ? snapshot->hdriImportance.conditionalCdf.size() : 0u;
+                    const size_t pdfN =
+                        hdriCdfRawValid ? snapshot->hdriImportance.pixelPdf.size() : 0u;
+                    const bool hdriCdfValid = hdriCdfRawValid && (marginalN <= kMaxU32) &&
+                                              (condN <= kMaxU32 - marginalN) &&
+                                              (pdfN <= kMaxU32 - marginalN - condN);
+                    const size_t allocHdriCdf =
+                        hdriCdfValid ? std::max<size_t>(1u, marginalN + condN + pdfN) : 1u;
 
-                    const size_t allocMarginal =
-                        hdriCdfValid
-                            ? std::max<size_t>(1u, snapshot->hdriImportance.marginalCdf.size())
-                            : 1u;
-                    const size_t allocCond =
-                        hdriCdfValid
-                            ? std::max<size_t>(1u, snapshot->hdriImportance.conditionalCdf.size())
-                            : 1u;
-                    const size_t allocPdf =
-                        hdriCdfValid ? std::max<size_t>(1u, snapshot->hdriImportance.pixelPdf.size())
-                                     : 1u;
-
-                    MtlBuffer hdriMarginalBuf = allocTypedBuffer(device, allocMarginal,
-                                                                 sizeof(float),
-                                                                 MTLResourceStorageModeShared,
-                                                                 "hdriMarginalCdf", bufErr);
-                    MtlBuffer hdriCondBuf =
-                        (hdriMarginalBuf != nil)
-                            ? allocTypedBuffer(device, allocCond, sizeof(float),
-                                               MTLResourceStorageModeShared, "hdriCondCdf", bufErr)
-                            : nil;
-                    MtlBuffer hdriPdfBuf =
-                        (hdriCondBuf != nil)
-                            ? allocTypedBuffer(device, allocPdf, sizeof(float),
-                                               MTLResourceStorageModeShared, "hdriPixelPdf", bufErr)
-                            : nil;
-                    if (hdriMarginalBuf == nil || hdriCondBuf == nil || hdriPdfBuf == nil) {
+                    MtlBuffer hdriCdfBuf = allocTypedBuffer(device, allocHdriCdf, sizeof(float),
+                                                            MTLResourceStorageModeShared, "hdriCdf",
+                                                            bufErr);
+                    if (hdriCdfBuf == nil) {
                         markFailed(bufErr);
                         return;
                     }
 
                     if (hdriCdfValid) {
-                        std::memcpy(hdriMarginalBuf.contents,
-                                    snapshot->hdriImportance.marginalCdf.data(),
-                                    snapshot->hdriImportance.marginalCdf.size() * sizeof(float));
-                        std::memcpy(hdriCondBuf.contents,
-                                    snapshot->hdriImportance.conditionalCdf.data(),
-                                    snapshot->hdriImportance.conditionalCdf.size() * sizeof(float));
-                        std::memcpy(hdriPdfBuf.contents, snapshot->hdriImportance.pixelPdf.data(),
-                                    snapshot->hdriImportance.pixelPdf.size() * sizeof(float));
+                        auto* dst = static_cast<float*>(hdriCdfBuf.contents);
+                        std::memcpy(dst, snapshot->hdriImportance.marginalCdf.data(),
+                                    marginalN * sizeof(float));
+                        std::memcpy(dst + marginalN, snapshot->hdriImportance.conditionalCdf.data(),
+                                    condN * sizeof(float));
+                        std::memcpy(dst + marginalN + condN,
+                                    snapshot->hdriImportance.pixelPdf.data(), pdfN * sizeof(float));
                     } else {
-                        std::memset(hdriMarginalBuf.contents, 0, sizeof(float));
-                        std::memset(hdriCondBuf.contents, 0, sizeof(float));
-                        std::memset(hdriPdfBuf.contents, 0, sizeof(float));
+                        std::memset(hdriCdfBuf.contents, 0, sizeof(float));
                     }
 
                     // 1h. Pack Power-Weighted Emissive Geometry NEE+MIS buffers (>= 1 dummy elem).
@@ -2227,6 +2219,56 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         causticsValid ? static_cast<float>(causticMap.hashMask) : 0.0f;
                     causticMap = {};
 
+                    // 1j. Build & pack Online Directional Path Guiding spatial-hash field
+                    //     (Issue #82, >= 1 dummy elem).
+                    if (isCancelled()) {
+                        markCancelled();
+                        return;
+                    }
+                    PathGuidingField guidingField = config.ptEnablePathGuiding
+                                                        ? buildPathGuidingField(*snapshot, config)
+                                                        : PathGuidingField{};
+                    if (isCancelled()) {
+                        markCancelled();
+                        return;
+                    }
+                    const bool guidingValid =
+                        guidingField.valid() &&
+                        std::isfinite(guidingField.origin.x) &&
+                        std::isfinite(guidingField.origin.y) &&
+                        std::isfinite(guidingField.origin.z) &&
+                        std::isfinite(guidingField.invCellSize) &&
+                        guidingField.invCellSize > 0.0f &&
+                        std::isfinite(guidingField.guidingProbability) &&
+                        guidingField.guidingProbability > 0.0f;
+                    const size_t allocGuidingCells =
+                        guidingValid ? std::max<size_t>(1u, guidingField.cells.size()) : 1u;
+
+                    static_assert(
+                        sizeof(GuidingCell) == 272u,
+                        "GuidingCell must match Metal GpuGuidingCell layout (272 bytes)");
+                    MtlBuffer guidingCellBuf = allocTypedBuffer(
+                        device, allocGuidingCells, sizeof(GuidingCell),
+                        MTLResourceStorageModeShared, "guidingCells", bufErr);
+                    if (guidingCellBuf == nil) {
+                        markFailed(bufErr);
+                        return;
+                    }
+                    if (guidingValid) {
+                        std::memcpy(guidingCellBuf.contents, guidingField.cells.data(),
+                                    guidingField.cells.size() * sizeof(GuidingCell));
+                    } else {
+                        std::memset(guidingCellBuf.contents, 0, sizeof(GuidingCell));
+                    }
+                    const glm::vec3 guidingOrigin =
+                        guidingValid ? guidingField.origin : glm::vec3{0.0f};
+                    const float guidingInvCellSize =
+                        guidingValid ? guidingField.invCellSize : 0.0f;
+                    const float guidingProbability =
+                        guidingValid ? std::clamp(guidingField.guidingProbability, 0.1f, 0.85f)
+                                     : 0.0f;
+                    guidingField = {};
+
                     // 2. Build sampling schedule, progressive Morton grid table, and GPU
                     //    accumulation/output buffers (scaled inversely with bounce & light work
                     //    budget to stay well inside the GPU watchdog — C4-018, C4-033, C4-041).
@@ -2291,7 +2333,7 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     const uint64_t maxPathsPerDispatch = computeMaxPathsPerDispatch(
                         clampedMaxBounces, lightCount, config.enableNextEventEstimation,
                         hdriNeeActive, emissiveNeeActive, hasSssObjects, volumetricActive,
-                        causticsValid, restirDiActive, restirCandidates,
+                        causticsValid, guidingValid, restirDiActive, restirCandidates,
                         restirSpatialMode ? restirSpatialPasses : 0u);
                     const uint64_t stripPixelLimit =
                         std::min<uint64_t>(kMaxPixelsPerSingleStrip, maxPathsPerDispatch);
@@ -2550,6 +2592,16 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     params.restirParams[2] = restirSpatialMode ? restirSpatialPasses : 0u;
                     params.restirParams[3] = 0u;
 
+                    params.guidingOriginAndInvSize[0] = guidingOrigin.x;
+                    params.guidingOriginAndInvSize[1] = guidingOrigin.y;
+                    params.guidingOriginAndInvSize[2] = guidingOrigin.z;
+                    params.guidingOriginAndInvSize[3] = guidingInvCellSize;
+
+                    params.guidingExtra[0] = guidingProbability;
+                    params.guidingExtra[1] = 0.0f;
+                    params.guidingExtra[2] = 0.0f;
+                    params.guidingExtra[3] = 0.0f;
+
                     if (isCancelled()) {
                         markCancelled();
                         return;
@@ -2608,9 +2660,8 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         [enc setBuffer:texDescBuf offset:0 atIndex:14];
                         [enc setBuffer:texLdrBuf offset:0 atIndex:15];
                         [enc setBuffer:texHdrBuf offset:0 atIndex:16];
-                        [enc setBuffer:hdriMarginalBuf offset:0 atIndex:17];
-                        [enc setBuffer:hdriCondBuf offset:0 atIndex:18];
-                        [enc setBuffer:hdriPdfBuf offset:0 atIndex:19];
+                        [enc setBuffer:hdriCdfBuf offset:0 atIndex:17];
+                        [enc setBuffer:guidingCellBuf offset:0 atIndex:18];
                         [enc setBuffer:auxAlbedoAccumBuf offset:0 atIndex:20];
                         [enc setBuffer:auxNormalAccumBuf offset:0 atIndex:21];
                         if (rt.hwRtSupported) {
@@ -3070,9 +3121,8 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     texDescBuf = nil;
                     texLdrBuf = nil;
                     texHdrBuf = nil;
-                    hdriMarginalBuf = nil;
-                    hdriCondBuf = nil;
-                    hdriPdfBuf = nil;
+                    hdriCdfBuf = nil;
+                    guidingCellBuf = nil;
                     emissiveEmitterBuf = nil;
                     emissiveCdfBuf = nil;
                     causticPhotonBuf = nil;
