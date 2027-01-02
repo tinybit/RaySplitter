@@ -115,6 +115,10 @@ void requireSceneEquivalent(const rs::scene::Scene& actual, const rs::scene::Sce
     REQUIRE(apt.volumeNoiseStrength == Catch::Approx(ept.volumeNoiseStrength).margin(kFloatMargin));
     REQUIRE(apt.volumeNoiseScale == Catch::Approx(ept.volumeNoiseScale).margin(kFloatMargin));
     REQUIRE(apt.maxVolumeBounces == ept.maxVolumeBounces);
+    REQUIRE(apt.enableCaustics == ept.enableCaustics);
+    REQUIRE(apt.causticPhotonCount == ept.causticPhotonCount);
+    REQUIRE(apt.causticGatherRadius == Catch::Approx(ept.causticGatherRadius).margin(kFloatMargin));
+    REQUIRE(apt.causticIntensity == Catch::Approx(ept.causticIntensity).margin(kFloatMargin));
 
     // Render camera
     const auto& actualCam = actual.renderCamera();
@@ -294,6 +298,10 @@ TEST_CASE("Scene JSON round-trips all primitives, lights, and orthographic camer
     settings.pathTracer.volumeNoiseStrength = 0.45f;
     settings.pathTracer.volumeNoiseScale = 1.5f;
     settings.pathTracer.maxVolumeBounces = 6u;
+    settings.pathTracer.enableCaustics = true;
+    settings.pathTracer.causticPhotonCount = 250000u;
+    settings.pathTracer.causticGatherRadius = 0.12f;
+    settings.pathTracer.causticIntensity = 1.35f;
 
     auto& cam = scene.renderCamera();
     cam.projection = rs::scene::ProjectionType::Orthographic;
@@ -2384,6 +2392,135 @@ TEST_CASE("PathTracer volumetric scattering fields round-trip, default, clamp, a
         {
             rs::scene::Scene badScene;
             badScene.renderSettings().pathTracer.volumeNoiseScale =
+                std::numeric_limits<float>::infinity();
+            REQUIRE(rs::io::serializeSceneToJson(badScene).isErr());
+        }
+    }
+}
+
+TEST_CASE("PathTracer caustic photon map fields round-trip, default, clamp, and validate",
+          "[io][scene_json][caustics]") {
+    SECTION("All 4 PathTracer caustic fields round-trip losslessly and feed RenderConfig") {
+        rs::scene::Scene scene;
+        auto& pt = scene.renderSettings().pathTracer;
+        pt.enableCaustics = true;
+        pt.causticPhotonCount = 350000u;
+        pt.causticGatherRadius = 0.14f;
+        pt.causticIntensity = 1.65f;
+
+        const auto serialized = rs::io::serializeSceneToJson(scene);
+        REQUIRE(serialized.isOk());
+        REQUIRE(serialized.value().find("\"enableCaustics\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"causticPhotonCount\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"causticGatherRadius\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"causticIntensity\"") != std::string::npos);
+
+        const auto loadedRes = rs::io::deserializeSceneFromJson(serialized.value());
+        REQUIRE(loadedRes.isOk());
+        const auto& lpt = loadedRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.enableCaustics == true);
+        REQUIRE(lpt.causticPhotonCount == 350000u);
+        REQUIRE(lpt.causticGatherRadius == Catch::Approx(0.14f).margin(kFloatMargin));
+        REQUIRE(lpt.causticIntensity == Catch::Approx(1.65f).margin(kFloatMargin));
+
+        const auto ptCfg = rs::render::RenderConfig::fromSceneSettings(
+            loadedRes.value().renderSettings(), "pathtracer_cpu");
+        REQUIRE(ptCfg.ptEnableCaustics == true);
+        REQUIRE(ptCfg.ptCausticPhotonCount == 350000u);
+        REQUIRE(ptCfg.ptCausticGatherRadius == Catch::Approx(0.14f).margin(kFloatMargin));
+        REQUIRE(ptCfg.ptCausticIntensity == Catch::Approx(1.65f).margin(kFloatMargin));
+    }
+
+    SECTION("Omitted PathTracer caustic fields load with exact safe defaults") {
+        constexpr std::string_view kOlderJson = R"({
+            "schemaVersion": 1,
+            "renderSettings": {
+                "enableCaustics": true,
+                "pathTracer": {
+                    "samplesPerPixel": 32,
+                    "maxBounces": 6
+                }
+            }
+        })";
+        const auto loadedRes = rs::io::deserializeSceneFromJson(kOlderJson);
+        REQUIRE(loadedRes.isOk());
+
+        const rs::scene::PathTracerSettings defaults{};
+        const auto& lpt = loadedRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.enableCaustics == defaults.enableCaustics);
+        REQUIRE(lpt.causticPhotonCount == defaults.causticPhotonCount);
+        REQUIRE(lpt.causticGatherRadius ==
+                Catch::Approx(defaults.causticGatherRadius).margin(kFloatMargin));
+        REQUIRE(lpt.causticIntensity ==
+                Catch::Approx(defaults.causticIntensity).margin(kFloatMargin));
+    }
+
+    SECTION("Out-of-range caustic fields clamp safely and invalid types/non-finites fail") {
+        constexpr std::string_view kClampedHigh = R"({
+            "schemaVersion": 1,
+            "renderSettings": {
+                "pathTracer": {
+                    "enableCaustics": true,
+                    "causticPhotonCount": 5000000,
+                    "causticGatherRadius": 8.0,
+                    "causticIntensity": 12.5
+                }
+            }
+        })";
+        const auto highRes = rs::io::deserializeSceneFromJson(kClampedHigh);
+        REQUIRE(highRes.isOk());
+        const auto& hpt = highRes.value().renderSettings().pathTracer;
+        REQUIRE(hpt.enableCaustics == true);
+        REQUIRE(hpt.causticPhotonCount == 2000000u);
+        REQUIRE(hpt.causticGatherRadius == Catch::Approx(2.0f).margin(kFloatMargin));
+        REQUIRE(hpt.causticIntensity == Catch::Approx(5.0f).margin(kFloatMargin));
+
+        constexpr std::string_view kClampedLow = R"({
+            "schemaVersion": 1,
+            "renderSettings": {
+                "pathTracer": {
+                    "causticPhotonCount": 50,
+                    "causticGatherRadius": 0.0,
+                    "causticIntensity": -2.5
+                }
+            }
+        })";
+        const auto lowRes = rs::io::deserializeSceneFromJson(kClampedLow);
+        REQUIRE(lowRes.isOk());
+        const auto& lpt = lowRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.causticPhotonCount == 1000u);
+        REQUIRE(lpt.causticGatherRadius == Catch::Approx(0.005f).margin(kFloatMargin));
+        REQUIRE(lpt.causticIntensity == Catch::Approx(0.0f).margin(kFloatMargin));
+
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"enableCaustics": "yes"}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"causticPhotonCount": -1}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"causticPhotonCount": 1000.5}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"causticGatherRadius": "0.1"}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"causticIntensity": 1e50}}})")
+                .isErr());
+
+        {
+            rs::scene::Scene badScene;
+            badScene.renderSettings().pathTracer.causticGatherRadius = std::nanf("");
+            REQUIRE(rs::io::serializeSceneToJson(badScene).isErr());
+        }
+        {
+            rs::scene::Scene badScene;
+            badScene.renderSettings().pathTracer.causticIntensity =
                 std::numeric_limits<float>::infinity();
             REQUIRE(rs::io::serializeSceneToJson(badScene).isErr());
         }

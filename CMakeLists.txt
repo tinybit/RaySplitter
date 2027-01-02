@@ -340,6 +340,7 @@ rs_apply_warnings(rs_io)
 add_library(rs_render_api STATIC
     src/render/scene_snapshot.cpp
     src/render/diagnostics.cpp
+    src/render/caustic_photon_map.cpp
 )
 target_link_libraries(rs_render_api PUBLIC rs_scene)
 rs_apply_warnings(rs_render_api)

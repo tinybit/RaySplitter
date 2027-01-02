@@ -50,6 +50,14 @@ struct GpuEmissiveEmitter {
 static_assert(sizeof(GpuEmissiveEmitter) == 16,
               "GpuEmissiveEmitter must match C++ layout (16 bytes)");
 
+struct GpuCausticPhoton {
+    float4 posAndPad;    // xyz = world position, w = 0
+    float4 fluxAndPad;   // rgb = radiant flux (Watts), w = 0
+    float4 normalAndPad; // xyz = receiver geometric normal (unit), w = 0
+};
+static_assert(sizeof(GpuCausticPhoton) == 48,
+              "GpuCausticPhoton must match C++ CausticPhoton layout (48 bytes)");
+
 struct GpuPtLight {
     float4 posAndType;       // xyz = position, w = type (0 = Point, 1 = Directional, 2 = Area)
     float4 dirAndRadius;     // xyz = dirToLight (Dir) / emitNormal (Area), w = radius (Point) / angularRadiusRad (Dir)
@@ -164,7 +172,7 @@ struct GpuPtRenderParams {
     float4 camStepV;
     float4 volumeScatterAndAniso; // rgb = ptVolumeScatterAlbedo, w = ptVolumeAnisotropy
     float4 volumeHeteroParams;    // x = heightFalloff, y = baseHeight, z = noiseStrength, w = noiseScale
-    float4 volumeExtraParams;     // x = float(ptMaxVolumeBounces), y = 0, z = 0, w = 0
+    float4 volumeExtraParams;     // x = float(ptMaxVolumeBounces), y = causticGatherRadius, z = causticIntensity, w = float(causticHashMask)
 };
 static_assert(__builtin_offsetof(GpuPtRenderParams, backgroundColor) == 192,
               "GpuPtRenderParams float4 block must start on a 16-byte boundary matching C++");
@@ -203,6 +211,11 @@ struct HdriCdfBuffers {
 struct EmissiveBuffers {
     const device GpuEmissiveEmitter* emitters;
     const device float* cdf;
+};
+
+struct CausticBuffers {
+    const device GpuCausticPhoton* photons;
+    const device uint* cellOffsets;
 };
 
 // -----------------------------------------------------------------------------
@@ -3342,7 +3355,7 @@ __attribute__((noinline)) static bool sampleVolumeScatterDistance(constant GpuPt
     return false;
 }
 
-static inline float3 evaluateSingleLightNee(
+__attribute__((noinline)) static float3 evaluateSingleLightNee(
     const device GpuPtLight* lights, uint lightIdx, float pSelect, float3 hitPos, float3 geomN,
     float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat, float rayBias,
     bool isTerminalBounce, const device GpuPtObject* objects, const device GpuBvhNode* bvhNodes,
@@ -3705,7 +3718,7 @@ __attribute__((noinline)) static EmissivePointSample sampleEmissiveGeometryPoint
     return out;
 }
 
-static inline float3 evaluateEmissiveGeometryNee(
+__attribute__((noinline)) static float3 evaluateEmissiveGeometryNee(
     float3 hitPos, float3 geomN, float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat,
     float rayBias, bool isTerminalBounce, const device GpuPtObject* objects,
     const device GpuPtLight* lights, const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
@@ -4408,6 +4421,90 @@ static inline float3 sampleHenyeyGreenstein(float3 dir, float g, float u1, float
 // Unidirectional Monte Carlo Path Integrator (Full PBR + MIS + Volume + RR)
 // -----------------------------------------------------------------------------
 
+// -----------------------------------------------------------------------------
+// Caustic Photon Map Spatial-Hash Gathering (Jensen Cone Filter — Issue #80)
+// -----------------------------------------------------------------------------
+
+static inline uint hashCausticCell(int ix, int iy, int iz, uint mask) {
+    uint ux = uint(ix) * 73856093u;
+    uint uy = uint(iy) * 19349663u;
+    uint uz = uint(iz) * 83492791u;
+    return (ux ^ uy ^ uz) & mask;
+}
+
+// Kept as a regular `static` helper (not `static inline`) so Metal library compilation stays fast
+// and avoids inlining the 27-cell spatial-hash gather loop into `pathtracePassKernel`.
+__attribute__((noinline)) static float3 evalCausticIrradiance(CausticBuffers caustics, float gatherRadius, float intensity,
+                                    uint hashMask, float3 hitPos, float3 geomN) {
+    if (!isFiniteVec3(hitPos) || !isFiniteVec3(geomN) || !(gatherRadius > 1e-4f) ||
+        !(intensity > 0.0f) || hashMask == 0u) {
+        return float3(0.0f);
+    }
+
+    const float kConeFilter = 1.1f;
+    const uint kMaxPhotonsPerCell = 128u;
+
+    float invR = 1.0f / gatherRadius;
+    float3 gridP = hitPos * invR;
+    if (!isFiniteVec3(gridP) || maxAbsComponent(gridP) > 1e8f) {
+        return float3(0.0f);
+    }
+
+    int cx = int(floor(gridP.x));
+    int cy = int(floor(gridP.y));
+    int cz = int(floor(gridP.z));
+
+    float r2 = gatherRadius * gatherRadius;
+    float invKR = 1.0f / (kConeFilter * gatherRadius);
+
+    float3 sumFlux = float3(0.0f);
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dy = -1; dy <= 1; ++dy) {
+            for (int dx = -1; dx <= 1; ++dx) {
+                uint h = hashCausticCell(cx + dx, cy + dy, cz + dz, hashMask);
+                uint start = caustics.cellOffsets[h];
+                uint end = caustics.cellOffsets[h + 1u];
+                if (end <= start) {
+                    continue;
+                }
+
+                uint count = end - start;
+                uint limit = min(count, kMaxPhotonsPerCell);
+                float3 cellSum = float3(0.0f);
+
+                for (uint i = 0u; i < limit; ++i) {
+                    GpuCausticPhoton p = caustics.photons[start + i];
+                    float3 diff = p.posAndPad.xyz - hitPos;
+                    float distSq = dot(diff, diff);
+                    if (!(distSq < r2)) {
+                        continue;
+                    }
+                    float3 pN = p.normalAndPad.xyz;
+                    if (!(dot(pN, geomN) >= 0.7f)) {
+                        continue;
+                    }
+                    float w = 1.0f - sqrt(distSq) * invKR;
+                    if (w > 0.0f) {
+                        cellSum += p.fluxAndPad.rgb * w;
+                    }
+                }
+
+                if (count > kMaxPhotonsPerCell) {
+                    cellSum *= float(count) / float(kMaxPhotonsPerCell);
+                }
+                sumFlux += cellSum;
+            }
+        }
+    }
+
+    if (maxComp(sumFlux) <= 0.0f) {
+        return float3(0.0f);
+    }
+
+    float coneNorm = 1.0f / ((1.0f - 2.0f / (3.0f * kConeFilter)) * kPi * r2);
+    return sumFlux * (intensity * coneNorm);
+}
+
 struct PrimaryAov {
     float3 albedo;
     float3 normal;
@@ -4416,9 +4513,9 @@ struct PrimaryAov {
 __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* objects, const device GpuPtLight* lights,
                                const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
                                MeshBuffers meshes, TextureBuffers textures, HdriCdfBuffers hdri,
-                               EmissiveBuffers emissives, constant GpuPtRenderParams& params,
-                               Ray ray, thread PcgRng& rng, thread uint& rayCount,
-                               thread PrimaryAov& outAov RS_HWRT_PARAMS) {
+                               EmissiveBuffers emissives, CausticBuffers caustics,
+                               constant GpuPtRenderParams& params, Ray ray, thread PcgRng& rng,
+                               thread uint& rayCount, thread PrimaryAov& outAov RS_HWRT_PARAMS) {
     float3 radiance = float3(0.0f);
     float3 throughput = float3(1.0f);
     float etaScale = 1.0f;
@@ -4427,6 +4524,7 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
     bool aovCaptured = (params.enableAuxAov == 0u);
 
     bool prevWasDelta = true;
+    bool seenDiffuse = false;
     float prevBsdfPdf = 0.0f;
     // Path-space roughness regularization (Filter Glossy, Kaplanyan & Dachsbacher 2013):
     // floors indirect GGX roughness ONLY after rough/diffuse bounces (alpha > 0.15), keeping
@@ -4449,6 +4547,12 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
     float primaryHitT = 0.0f;
     uint volumeBounces = 0u;
     uint maxVolBounces = max(1u, uint(params.volumeExtraParams.x + 0.5f));
+
+    float causticGatherRadius = params.volumeExtraParams.y;
+    float causticIntensity = params.volumeExtraParams.z;
+    bool causticsActive = (params.volumeExtraParams.w > 0.5f && causticGatherRadius > 1e-4f &&
+                           causticIntensity > 0.0f);
+    uint causticHashMask = causticsActive ? uint(rint(params.volumeExtraParams.w)) : 0u;
 
     bool hdriNeeActive = (params.enableNee != 0u && params.enableHdriImportance != 0u &&
                           params.hdriCdfValid != 0u && params.environmentTexIndex >= 0 &&
@@ -4673,15 +4777,17 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
                 applyPrimaryFog = true;
                 primaryHitT = areaTotalT;
             }
-            float3 emitRad = light.radianceAndFlags.rgb;
-            float misW = 1.0f;
-            if (bounce > 0u && !prevWasDelta && params.enableNee != 0u) {
-                float area = max(light.axisUAndWidth.w * light.axisVAndHeight.w, 1e-6f);
-                float pdfLight = pSelectArea * (areaTotalT * areaTotalT) /
-                                 max(area * areaHit.cosLight, 1e-12f);
-                misW = powerHeuristic(prevBsdfPdf, pdfLight);
+            if (!(causticsActive && seenDiffuse && prevWasDelta)) {
+                float3 emitRad = light.radianceAndFlags.rgb;
+                float misW = 1.0f;
+                if (bounce > 0u && !prevWasDelta && params.enableNee != 0u) {
+                    float area = max(light.axisUAndWidth.w * light.axisVAndHeight.w, 1e-6f);
+                    float pdfLight = pSelectArea * (areaTotalT * areaTotalT) /
+                                     max(area * areaHit.cosLight, 1e-12f);
+                    misW = powerHeuristic(prevBsdfPdf, pdfLight);
+                }
+                addPathRadiance(radiance, throughput * emitRad * misW, bounce, params.fireflyClamp);
             }
-            addPathRadiance(radiance, throughput * emitRad * misW, bounce, params.fireflyClamp);
             break;
         }
 
@@ -4889,7 +4995,8 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
 
         // Emissive surface contribution (with finite guard before accumulation — C4-015),
         // weighted by Veach Power-Heuristic MIS when emissive geometry NEE is active.
-        if (!isInternalExit) {
+        // Suppress duplicate unidirectional `L S+ D E` caustics when handled by the caustic map.
+        if (!isInternalExit && !(causticsActive && seenDiffuse && prevWasDelta)) {
             float3 surfEmission = emission * emissiveStrength;
             if (isFiniteVec3(surfEmission) &&
                 max(surfEmission.r, max(surfEmission.g, surfEmission.b)) > 0.0f) {
@@ -5015,6 +5122,39 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
                 lights, bvhNodes, bvhPrims, meshes, textures, hdri, emissives, params,
                 hdriNeeActive, rng, rayCount RS_HWRT_ARGS);
             addPathRadiance(radiance, throughput * direct, bounce, params.fireflyClamp);
+        }
+
+        // Caustic Photon Map density estimation (Issue #80 — `L S+ D` transport on exterior
+        // diffuse/rough surfaces, evaluated on bounce = 0..maxBounces including terminal vertex).
+        if (causticsActive && !isInternalExit && regRoughness > 0.15f) {
+            float sssBlend = (mat.subsurfaceWeight > 1e-4f)
+                                 ? clamp(mat.subsurfaceWeight, 0.0f, 1.0f)
+                                 : 0.0f;
+            float diffWeight =
+                (1.0f - mat.metallic) * (1.0f - mat.transmission) * (1.0f - sssBlend);
+            if (diffWeight > 0.05f) {
+                float3 causticIrr =
+                    evalCausticIrradiance(caustics, causticGatherRadius, causticIntensity,
+                                          causticHashMask, hit.position, geomN);
+                if (maxComp(causticIrr) > 0.0f) {
+                    float cosV = clamp(woLocal.z, 1e-4f, 1.0f);
+                    float coatAttenView =
+                        (mat.enableSpecular && mat.clearcoat > 1e-4f)
+                            ? clamp(1.0f - mat.clearcoat * fresnelSchlickScalar(cosV, 0.04f),
+                                    0.0f, 1.0f)
+                            : 1.0f;
+                    float sheenMax = maxComp(mat.sheenColor);
+                    float sheenAttenView =
+                        (sheenMax > 1e-5f)
+                            ? clamp(1.0f - sheenMax * evalSheenAlbedo(cosV, mat.sheenAlpha),
+                                    0.0f, 1.0f)
+                            : 1.0f;
+                    float3 causticRad = throughput *
+                                        (coatAttenView * sheenAttenView * diffWeight * kInvPi) *
+                                        albedo * causticIrr;
+                    addPathRadiance(radiance, causticRad, bounce, params.fireflyClamp);
+                }
+            }
         }
 
         // Stop tracing further continuation rays AFTER evaluating terminal vertex NEE (C4-004).
@@ -5233,6 +5373,9 @@ __attribute__((noinline)) static float3 tracePath(const device GpuPtObject* obje
 
         prevWasDelta = bsdf.isDelta;
         prevBsdfPdf = bsdf.pdf;
+        if (!bsdf.isDelta && !bsdf.isTransmission && bsdf.isRoughBounce) {
+            seenDiffuse = true;
+        }
         // Apply roughness regularization ONLY after rough/diffuse bounces (alpha > 0.15 — C4-006).
         if (bsdf.isRoughBounce) {
             pathMinRoughness = max(pathMinRoughness, bsdf.nextMinRoughness);
@@ -5292,7 +5435,7 @@ static inline uchar4 encodeRgba8(float3 linearRgb, float exposure, uint aces) {
 }
 
 // -----------------------------------------------------------------------------
-// Main Progressive Path-Tracing + Inline Resolve Kernel (24..26 Buffer Bindings)
+// Main Progressive Path-Tracing + Inline Resolve Kernel (28..30 Buffer Bindings)
 // -----------------------------------------------------------------------------
 
 kernel void pathtracePassKernel(
@@ -5326,6 +5469,8 @@ kernel void pathtracePassKernel(
     const device uint* progressiveCells [[buffer(25)]],
     const device GpuEmissiveEmitter* emissiveEmitters [[buffer(26)]],
     const device float* emissiveCdf [[buffer(27)]],
+    const device GpuCausticPhoton* causticPhotons [[buffer(28)]],
+    const device uint* causticCellOffsets [[buffer(29)]],
     uint2 gid [[thread_position_in_grid]],
     uint simdLane [[thread_index_in_simdgroup]]) {
 
@@ -5333,6 +5478,7 @@ kernel void pathtracePassKernel(
     TextureBuffers textures{texDescs, texLdrPixels, texHdrPixels};
     HdriCdfBuffers hdri{hdriMarginalCdf, hdriConditionalCdf, hdriPixelPdf};
     EmissiveBuffers emissives{emissiveEmitters, emissiveCdf};
+    CausticBuffers caustics{causticPhotons, causticCellOffsets};
 
     uint localRays = 0u;
     uint localSamples = 0u;
@@ -5417,8 +5563,8 @@ kernel void pathtracePassKernel(
 
             PrimaryAov sampleAov{float3(0.0f), float3(0.0f)};
             float3 sampleColor = tracePath(objects, lights, bvhNodes, bvhPrims, meshes, textures,
-                                           hdri, emissives, params, primary, rng, localRays,
-                                           sampleAov RS_HWRT_ARGS);
+                                           hdri, emissives, caustics, params, primary, rng,
+                                           localRays, sampleAov RS_HWRT_ARGS);
             ++localSamples;
 
             if (isFiniteVec3(sampleColor)) {

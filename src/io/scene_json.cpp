@@ -927,6 +927,16 @@ pathTracerSettingsToJson(const scene::PathTracerSettings& pathTracer, std::strin
     if (!volumeNoiseScaleRes) {
         return core::Result<Json>::err(volumeNoiseScaleRes.error());
     }
+    auto causticGatherRadiusRes =
+        finiteFloatToJson(pathTracer.causticGatherRadius, joinContext(ctx, "causticGatherRadius"));
+    if (!causticGatherRadiusRes) {
+        return core::Result<Json>::err(causticGatherRadiusRes.error());
+    }
+    auto causticIntensityRes =
+        finiteFloatToJson(pathTracer.causticIntensity, joinContext(ctx, "causticIntensity"));
+    if (!causticIntensityRes) {
+        return core::Result<Json>::err(causticIntensityRes.error());
+    }
 
     Json out = Json::object();
     out["samplesPerPixel"] = pathTracer.samplesPerPixel;
@@ -950,6 +960,10 @@ pathTracerSettingsToJson(const scene::PathTracerSettings& pathTracer, std::strin
     out["volumeNoiseStrength"] = volumeNoiseStrengthRes.value();
     out["volumeNoiseScale"] = volumeNoiseScaleRes.value();
     out["maxVolumeBounces"] = pathTracer.maxVolumeBounces;
+    out["enableCaustics"] = pathTracer.enableCaustics;
+    out["causticPhotonCount"] = pathTracer.causticPhotonCount;
+    out["causticGatherRadius"] = causticGatherRadiusRes.value();
+    out["causticIntensity"] = causticIntensityRes.value();
     return core::Result<Json>::ok(std::move(out));
 }
 
@@ -2116,6 +2130,27 @@ parseWhittedSettings(const Json& obj, scene::WhittedSettings& whitted, std::stri
             return res;
         }
         pathTracer.maxVolumeBounces = std::clamp(pathTracer.maxVolumeBounces, 1u, 16u);
+        if (auto res = readOptionalBool(obj, "enableCaustics", pathTracer.enableCaustics, ctx);
+            !res) {
+            return res;
+        }
+        if (auto res =
+                readOptionalUInt32(obj, "causticPhotonCount", pathTracer.causticPhotonCount, ctx);
+            !res) {
+            return res;
+        }
+        pathTracer.causticPhotonCount = std::clamp(pathTracer.causticPhotonCount, 1000u, 2000000u);
+        if (auto res =
+                readOptionalFloat(obj, "causticGatherRadius", pathTracer.causticGatherRadius, ctx);
+            !res) {
+            return res;
+        }
+        pathTracer.causticGatherRadius = std::clamp(pathTracer.causticGatherRadius, 0.005f, 2.0f);
+        if (auto res = readOptionalFloat(obj, "causticIntensity", pathTracer.causticIntensity, ctx);
+            !res) {
+            return res;
+        }
+        pathTracer.causticIntensity = std::clamp(pathTracer.causticIntensity, 0.0f, 5.0f);
     }
     return core::Result<void>::ok();
 }

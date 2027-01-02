@@ -1205,3 +1205,105 @@ TEST_CASE("LuaEngine exposes, validates, and persists PathTracer volumetric scat
     INFO((res.isErr() ? res.error() : std::string{}));
     REQUIRE(res.isOk());
 }
+
+TEST_CASE("LuaEngine exposes, validates, and persists PathTracer caustic photon map settings",
+          "[lua][script][caustics]") {
+    TempDirGuard tmp("lua_caustics_pt");
+    const std::string projPath = rs::io::pathToUtf8Safe(tmp.dir / "caustics.raysplitter");
+
+    rs::scene::Scene scene = rs::scene::Scene::createDefaultScene();
+    rs::script::LuaEngine engine(scene);
+
+    const std::string script = "local projPath = [[" + projPath + "]]\n" +
+                               R"lua(
+        -- 1. Verify safe defaults before any mutation
+        local def = rs.scene.renderSettings().pathTracer
+        assert(def.enableCaustics == false)
+        assert(def.causticPhotonCount == 100000)
+        assert(math.abs(def.causticGatherRadius - 0.08) < 1e-4)
+        assert(math.abs(def.causticIntensity - 1.0) < 1e-4)
+
+        -- 2. Set all 4 caustic fields and verify getter + .raysplitter persistence
+        rs.scene.setRenderSettings({
+            pathTracer = {
+                enableCaustics = true,
+                causticPhotonCount = 250000,
+                causticGatherRadius = 0.125,
+                causticIntensity = 1.75,
+            },
+        })
+
+        local pt0 = rs.scene.renderSettings().pathTracer
+        assert(pt0.enableCaustics == true)
+        assert(pt0.causticPhotonCount == 250000)
+        assert(math.abs(pt0.causticGatherRadius - 0.125) < 1e-4)
+        assert(math.abs(pt0.causticIntensity - 1.75) < 1e-4)
+
+        rs.scene.save(projPath)
+        rs.scene.reset()
+        rs.scene.load(projPath)
+
+        local pt1 = rs.scene.renderSettings().pathTracer
+        assert(pt1.enableCaustics == true)
+        assert(pt1.causticPhotonCount == 250000)
+        assert(math.abs(pt1.causticGatherRadius - 0.125) < 1e-4)
+        assert(math.abs(pt1.causticIntensity - 1.75) < 1e-4)
+
+        -- 3. Valid boundary values succeed cleanly
+        rs.scene.setRenderSettings({
+            pathTracer = {
+                causticPhotonCount = 1000,
+                causticGatherRadius = 0.005,
+                causticIntensity = 0.0,
+            },
+        })
+        rs.scene.setRenderSettings({
+            pathTracer = {
+                causticPhotonCount = 2000000,
+                causticGatherRadius = 2.0,
+                causticIntensity = 5.0,
+            },
+        })
+
+        -- 4. Out-of-range, non-finite, and wrong-type values must fail cleanly
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { enableCaustics = "yes" } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { causticPhotonCount = 999 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { causticPhotonCount = 2000001 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { causticPhotonCount = 1000.5 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { causticGatherRadius = 0.004 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { causticGatherRadius = 2.01 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { causticGatherRadius = 0/0 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { causticIntensity = -0.01 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { causticIntensity = 5.01 } }))
+        assert(not pcall(rs.scene.setRenderSettings, { pathTracer = { causticIntensity = math.huge } }))
+
+        -- 5. rs.render.render supports caustic overrides and rejects invalid inputs
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, caustics = "yes" }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, causticPhotons = 500 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, causticPhotons = 2000001 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, causticPhotons = 1000.5 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, causticRadius = 0.001 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, causticRadius = 2.5 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, causticRadius = 0/0 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, causticIntensity = -0.1 }))
+        assert(not pcall(rs.render.render, { width = 16, height = 16, spp = 1, causticIntensity = 5.5 }))
+
+        local causticImg = rs.render.render({
+            engine = "pathtracer_cpu",
+            width = 16,
+            height = 16,
+            spp = 1,
+            bounces = 2,
+            caustics = true,
+            causticPhotons = 1000,
+            causticRadius = 0.1,
+            causticIntensity = 1.25,
+        })
+        assert(causticImg:width() == 16 and causticImg:height() == 16)
+        assert(causticImg:stats().nanInfPixels == 0)
+    )lua";
+
+    const auto res = engine.runString(script);
+    INFO((res.isErr() ? res.error() : std::string{}));
+    REQUIRE(res.isOk());
+}

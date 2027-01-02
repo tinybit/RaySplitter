@@ -105,6 +105,12 @@ struct PathTracerSettings {
     float volumeNoiseScale = 0.5f;                      // [0.01, 50] spatial frequency (m^-1)
     uint32_t maxVolumeBounces = 4u;                     // [1, 16] max volume scatter events/path
 
+    // Refractive & Reflective Caustics Transport (Caustic Photon Map — Issue #80)
+    bool enableCaustics = false;
+    uint32_t causticPhotonCount = 100000u; // [1000, 2000000] forward caustic photons traced
+    float causticGatherRadius = 0.08f;     // [0.005, 2.0] meters cone-filter gather radius
+    float causticIntensity = 1.0f;         // [0.0, 5.0] physical multiplier (1.0 = unbiased)
+
     [[nodiscard]] bool operator==(const PathTracerSettings&) const noexcept = default;
 };
 

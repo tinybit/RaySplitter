@@ -710,6 +710,10 @@ TEST_CASE(".raysplitter archive lossless round-trip survives complete source del
     rsCfg.pathTracer.volumeNoiseStrength = 0.65f;
     rsCfg.pathTracer.volumeNoiseScale = 1.75f;
     rsCfg.pathTracer.maxVolumeBounces = 7u;
+    rsCfg.pathTracer.enableCaustics = true;
+    rsCfg.pathTracer.causticPhotonCount = 250000u;
+    rsCfg.pathTracer.causticGatherRadius = 0.12f;
+    rsCfg.pathTracer.causticIntensity = 1.35f;
 
     // Save to project.raysplitter
     const auto saveRes = rs::io::saveProjectToFile(original, archivePath);
@@ -961,6 +965,10 @@ TEST_CASE(".raysplitter archive lossless round-trip survives complete source del
     REQUIRE(loadedCfg.pathTracer.volumeNoiseStrength == Catch::Approx(0.65f).margin(kStrictEps));
     REQUIRE(loadedCfg.pathTracer.volumeNoiseScale == Catch::Approx(1.75f).margin(kStrictEps));
     REQUIRE(loadedCfg.pathTracer.maxVolumeBounces == 7u);
+    REQUIRE(loadedCfg.pathTracer.enableCaustics == true);
+    REQUIRE(loadedCfg.pathTracer.causticPhotonCount == 250000u);
+    REQUIRE(loadedCfg.pathTracer.causticGatherRadius == Catch::Approx(0.12f).margin(kStrictEps));
+    REQUIRE(loadedCfg.pathTracer.causticIntensity == Catch::Approx(1.35f).margin(kStrictEps));
 
     // Verify ID high-water marks synced (no collisions when adding new entities)
     const auto newObjId = loaded.addObject(rs::scene::PrimitiveType::Cone, "Post-Load Cone");
@@ -2875,5 +2883,139 @@ TEST_CASE(".raysplitter archive round-trips, defaults, clamps, and validates Pat
         badScene.renderSettings().pathTracer.volumeAnisotropy = std::nanf("");
         REQUIRE(
             rs::io::saveSceneArchiveToFile(badScene, tmp.dir / "pt_vol_nan.raysplitter").isErr());
+    }
+}
+
+TEST_CASE(".raysplitter archive round-trips, defaults, clamps, and validates PathTracer "
+          "caustic photon map fields",
+          "[io][scene_archive][caustics]") {
+    TempDirGuard tmp("pt_caustics_roundtrip");
+
+    rs::scene::Scene original;
+    original.addObject(rs::scene::PrimitiveType::Sphere, "S");
+    auto& pt = original.renderSettings().pathTracer;
+    pt.enableCaustics = true;
+    pt.causticPhotonCount = 350000u;
+    pt.causticGatherRadius = 0.14f;
+    pt.causticIntensity = 1.65f;
+
+    const auto glbRes = rs::io::serializeSceneToGlb(original);
+    REQUIRE(glbRes.isOk());
+    const std::string glbStr(reinterpret_cast<const char*>(glbRes.value().glbBytes.data()),
+                             glbRes.value().glbBytes.size());
+
+    // 1. Full archive round-trip preserves all 4 caustic fields losslessly.
+    {
+        const std::filesystem::path archivePath = tmp.dir / "pt_caustics_full.raysplitter";
+        REQUIRE(rs::io::saveSceneArchiveToFile(original, archivePath).isOk());
+
+        const auto loadedRes = rs::io::loadSceneArchiveFromFile(archivePath);
+        REQUIRE(loadedRes.isOk());
+        const auto& lpt = loadedRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.enableCaustics == true);
+        REQUIRE(lpt.causticPhotonCount == 350000u);
+        REQUIRE(lpt.causticGatherRadius == Catch::Approx(0.14f).margin(kStrictEps));
+        REQUIRE(lpt.causticIntensity == Catch::Approx(1.65f).margin(kStrictEps));
+    }
+
+    // 2. Older archive omitting caustic fields under pathTracer loads with exact safe defaults.
+    {
+        const std::string legacyStudio =
+            R"({"archiveVersion":1,"renderSettings":{"enableCaustics":true,"pathTracer":{"samplesPerPixel":64}},"objects":[],"lights":[]})";
+        const std::filesystem::path legacyPath = tmp.dir / "pt_caustics_omitted.raysplitter";
+        writeZipWithEntries(legacyPath, {{"scene.glb", glbStr}, {"studio.json", legacyStudio}});
+
+        const auto loadedRes = rs::io::loadSceneArchiveFromFile(legacyPath);
+        REQUIRE(loadedRes.isOk());
+        const rs::scene::PathTracerSettings defaults{};
+        const auto& lpt = loadedRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.enableCaustics == defaults.enableCaustics);
+        REQUIRE(lpt.causticPhotonCount == defaults.causticPhotonCount);
+        REQUIRE(lpt.causticGatherRadius ==
+                Catch::Approx(defaults.causticGatherRadius).margin(kStrictEps));
+        REQUIRE(lpt.causticIntensity ==
+                Catch::Approx(defaults.causticIntensity).margin(kStrictEps));
+    }
+
+    // 3. Out-of-range caustic values clamp safely and bad types fail cleanly.
+    {
+        const nlohmann::json highStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings",
+             {{"pathTracer",
+               {{"enableCaustics", true},
+                {"causticPhotonCount", 5000000},
+                {"causticGatherRadius", 10.0},
+                {"causticIntensity", 9.5}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path highPath = tmp.dir / "pt_caustics_clamp_high.raysplitter";
+        writeZipWithEntries(highPath, {{"scene.glb", glbStr}, {"studio.json", highStudio.dump()}});
+
+        const auto highRes = rs::io::loadSceneArchiveFromFile(highPath);
+        REQUIRE(highRes.isOk());
+        const auto& hpt = highRes.value().renderSettings().pathTracer;
+        REQUIRE(hpt.enableCaustics == true);
+        REQUIRE(hpt.causticPhotonCount == 2000000u);
+        REQUIRE(hpt.causticGatherRadius == Catch::Approx(2.0f).margin(kStrictEps));
+        REQUIRE(hpt.causticIntensity == Catch::Approx(5.0f).margin(kStrictEps));
+
+        const nlohmann::json lowStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings",
+             {{"pathTracer",
+               {{"causticPhotonCount", 0},
+                {"causticGatherRadius", -0.5},
+                {"causticIntensity", -1.0}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path lowPath = tmp.dir / "pt_caustics_clamp_low.raysplitter";
+        writeZipWithEntries(lowPath, {{"scene.glb", glbStr}, {"studio.json", lowStudio.dump()}});
+
+        const auto lowRes = rs::io::loadSceneArchiveFromFile(lowPath);
+        REQUIRE(lowRes.isOk());
+        const auto& lpt = lowRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.causticPhotonCount == 1000u);
+        REQUIRE(lpt.causticGatherRadius == Catch::Approx(0.005f).margin(kStrictEps));
+        REQUIRE(lpt.causticIntensity == Catch::Approx(0.0f).margin(kStrictEps));
+
+        const nlohmann::json badTypeStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings", {{"pathTracer", {{"enableCaustics", "yes"}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path badTypePath = tmp.dir / "pt_caustics_bad_type.raysplitter";
+        writeZipWithEntries(badTypePath,
+                            {{"scene.glb", glbStr}, {"studio.json", badTypeStudio.dump()}});
+        REQUIRE(rs::io::loadSceneArchiveFromFile(badTypePath).isErr());
+
+        const nlohmann::json badCountStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings", {{"pathTracer", {{"causticPhotonCount", -5}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path badCountPath = tmp.dir / "pt_caustics_bad_count.raysplitter";
+        writeZipWithEntries(badCountPath,
+                            {{"scene.glb", glbStr}, {"studio.json", badCountStudio.dump()}});
+        REQUIRE(rs::io::loadSceneArchiveFromFile(badCountPath).isErr());
+    }
+
+    // 4. Non-finite caustic values fail archive serialization cleanly.
+    {
+        rs::scene::Scene badScene;
+        badScene.renderSettings().pathTracer.causticGatherRadius = std::nanf("");
+        REQUIRE(rs::io::saveSceneArchiveToFile(badScene, tmp.dir / "pt_caustics_nan.raysplitter")
+                    .isErr());
+    }
+    {
+        rs::scene::Scene badScene;
+        badScene.renderSettings().pathTracer.causticIntensity =
+            std::numeric_limits<float>::infinity();
+        REQUIRE(rs::io::saveSceneArchiveToFile(badScene, tmp.dir / "pt_caustics_inf.raysplitter")
+                    .isErr());
     }
 }
