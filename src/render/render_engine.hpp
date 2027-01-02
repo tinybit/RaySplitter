@@ -102,6 +102,12 @@ struct RenderConfig {
     float ptVolumeNoiseScale = 0.5f;
     uint32_t ptMaxVolumeBounces = 4u;
 
+    // Issue #80: Refractive & Reflective Caustics Transport (Caustic Photon Map)
+    bool ptEnableCaustics = false;
+    uint32_t ptCausticPhotonCount = 100000u;
+    float ptCausticGatherRadius = 0.08f;
+    float ptCausticIntensity = 1.0f;
+
     [[nodiscard]] static RenderConfig fromSceneSettings(const scene::RenderSettings& s,
                                                         std::string_view engineId = {}) noexcept {
         auto safeClamp = [](float v, float lo, float hi, float fallback) noexcept -> float {
@@ -187,6 +193,10 @@ struct RenderConfig {
         cfg.ptVolumeNoiseStrength = safeClamp(pt.volumeNoiseStrength, 0.0f, 1.0f, 0.0f);
         cfg.ptVolumeNoiseScale = safeClamp(pt.volumeNoiseScale, 0.01f, 50.0f, 0.5f);
         cfg.ptMaxVolumeBounces = std::clamp(pt.maxVolumeBounces, 1u, 16u);
+        cfg.ptEnableCaustics = pt.enableCaustics;
+        cfg.ptCausticPhotonCount = std::clamp(pt.causticPhotonCount, 1000u, 2000000u);
+        cfg.ptCausticGatherRadius = safeClamp(pt.causticGatherRadius, 0.005f, 2.0f, 0.08f);
+        cfg.ptCausticIntensity = safeClamp(pt.causticIntensity, 0.0f, 5.0f, 1.0f);
         return cfg;
     }
 };

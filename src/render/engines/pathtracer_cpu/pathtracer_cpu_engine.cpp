@@ -2,6 +2,7 @@
 
 #include "core/math.hpp"
 #include "core/simd.hpp"
+#include "render/caustic_photon_map.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2291,6 +2292,7 @@ struct PathRenderContext {
     const RenderConfig* config = nullptr;
     const SkyLut* skyLut = nullptr;
     const std::vector<size_t>* areaLightIndices = nullptr;
+    const CausticPhotonMap* causticMap = nullptr;
     SamplerGrid samplerGrid{};
 
     uint32_t spp = 1;
@@ -2307,6 +2309,8 @@ struct PathRenderContext {
     glm::vec3 volumeScatterAlbedo{0.85f, 0.88f, 0.92f};
     float volumeAnisotropy = 0.55f;
     uint32_t maxVolumeBounces = 4u;
+
+    bool causticsActive = false;
 
     float invWidth = 1.0f;
     float invHeight = 1.0f;
@@ -3297,6 +3301,77 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
     return direct;
 }
 
+/// Evaluates Jensen cone-filter caustic irradiance (Issue #80) via O(1) 3x3x3 spatial-hash
+/// neighborhood gather around `hitPos`, rejecting mismatched receiver normals to prevent corner
+/// light leaks and unbiasedly scaling capped buckets at sharp focal points.
+[[nodiscard]] glm::vec3 evalCausticIrradiance(const CausticPhotonMap& map, const glm::vec3& hitPos,
+                                              const glm::vec3& geomN) noexcept {
+    if (!isFiniteVec3(hitPos) || !isFiniteVec3(geomN)) {
+        return glm::vec3{0.0f};
+    }
+
+    const float R = map.gatherRadius;
+    const float invR = 1.0f / R;
+    const float rSq = R * R;
+    constexpr float kConeFilter = 1.1f;
+    constexpr float kInvConeNorm = 1.0f / ((1.0f - 2.0f / (3.0f * kConeFilter)) * core::kPi);
+    constexpr uint32_t kMaxPhotonsPerCell = 128u;
+    constexpr float kMaxGridCoord = 2.0e9f;
+
+    const glm::vec3 gridPos = hitPos * invR;
+    if (!isFiniteVec3(gridPos) || maxAbsComponent(gridPos) > kMaxGridCoord) {
+        return glm::vec3{0.0f};
+    }
+
+    const int32_t cx = static_cast<int32_t>(std::floor(gridPos.x));
+    const int32_t cy = static_cast<int32_t>(std::floor(gridPos.y));
+    const int32_t cz = static_cast<int32_t>(std::floor(gridPos.z));
+    const float invConeR = invR / kConeFilter;
+
+    glm::vec3 irradiance{0.0f};
+    for (int32_t dz = -1; dz <= 1; ++dz) {
+        for (int32_t dy = -1; dy <= 1; ++dy) {
+            for (int32_t dx = -1; dx <= 1; ++dx) {
+                const uint32_t h =
+                    CausticPhotonMap::hashCell(cx + dx, cy + dy, cz + dz, map.hashMask);
+                const uint32_t start = map.cellOffsets[h];
+                const uint32_t end = map.cellOffsets[h + 1u];
+                if (end <= start) {
+                    continue;
+                }
+
+                const uint32_t cellCount = end - start;
+                const uint32_t scanCount = std::min(cellCount, kMaxPhotonsPerCell);
+                const float bucketScale =
+                    (cellCount > kMaxPhotonsPerCell)
+                        ? (static_cast<float>(cellCount) / static_cast<float>(kMaxPhotonsPerCell))
+                        : 1.0f;
+
+                glm::vec3 cellIrr{0.0f};
+                for (uint32_t i = 0u; i < scanCount; ++i) {
+                    const CausticPhoton& ph = map.photons[start + i];
+                    const glm::vec3 d =
+                        hitPos - glm::vec3{ph.posAndPad[0], ph.posAndPad[1], ph.posAndPad[2]};
+                    const float dSq = glm::dot(d, d);
+                    if (!(dSq < rSq)) {
+                        continue;
+                    }
+                    const glm::vec3 pN{ph.normalAndPad[0], ph.normalAndPad[1], ph.normalAndPad[2]};
+                    if (!(glm::dot(pN, geomN) >= 0.7f)) {
+                        continue;
+                    }
+                    const float w = 1.0f - std::sqrt(dSq) * invConeR;
+                    cellIrr += glm::vec3{ph.fluxAndPad[0], ph.fluxAndPad[1], ph.fluxAndPad[2]} *
+                               std::max(w, 0.0f);
+                }
+                irradiance += cellIrr * bucketScale;
+            }
+        }
+    }
+
+    return irradiance * (kInvConeNorm / rSq) * map.intensity;
+}
+
 /// Traces a single Monte Carlo path starting from `primaryRay` and returns linear HDR radiance.
 [[nodiscard]] glm::vec3 tracePath(const PathRenderContext& ctx, const core::Ray& primaryRay,
                                   Pcg32Rng& rng, uint64_t& rayCount,
@@ -3315,6 +3390,7 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
     glm::vec3 radiance{0.0f};
     glm::vec3 throughput{1.0f};
     bool prevWasDelta = true;
+    bool seenDiffuse = false;
     float prevBsdfPdf = 0.0f;
     // Path-space roughness regularization (Filter Glossy, Kaplanyan & Dachsbacher 2013):
     // floors indirect GGX roughness strictly after diffuse/rough bounces (`alpha > 0.15f`) to
@@ -3601,21 +3677,23 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
                 outPrimaryAov->normal = facingEmitNormal;
                 aovCaptured = true;
             }
-            float misW = 1.0f;
-            if (bounce > 0u && !prevWasDelta && ctx.neeLightsActive) {
-                if (!config.enableShadows) {
-                    misW = 0.0f;
-                } else {
-                    const float safeArea = std::max(lightHit.light->area,
-                                                    lightHit.light->width * lightHit.light->height);
-                    const float pLight =
-                        (totalT * totalT) / std::max(safeArea * lightHit.cosLight, 1e-8f);
-                    const float pNee = pLight * ctx.lightSelectPdf;
-                    misW = misPowerHeuristic(prevBsdfPdf, pNee);
+            if (!(ctx.causticsActive && seenDiffuse && prevWasDelta)) {
+                float misW = 1.0f;
+                if (bounce > 0u && !prevWasDelta && ctx.neeLightsActive) {
+                    if (!config.enableShadows) {
+                        misW = 0.0f;
+                    } else {
+                        const float safeArea = std::max(
+                            lightHit.light->area, lightHit.light->width * lightHit.light->height);
+                        const float pLight =
+                            (totalT * totalT) / std::max(safeArea * lightHit.cosLight, 1e-8f);
+                        const float pNee = pLight * ctx.lightSelectPdf;
+                        misW = misPowerHeuristic(prevBsdfPdf, pNee);
+                    }
                 }
+                const glm::vec3 safeLightRad = sanitizeNonNegVec3(lightHit.light->radiance);
+                addRadiance(throughput * safeLightRad * misW, bounce);
             }
-            const glm::vec3 safeLightRad = sanitizeNonNegVec3(lightHit.light->radiance);
-            addRadiance(throughput * safeLightRad * misW, bounce);
             break;
         }
 
@@ -3936,19 +4014,21 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
         // Self-emission on exterior/non-internal surfaces (evaluated even if albedo is black),
         // weighted by Veach Power-Heuristic MIS when emissive geometry NEE is active.
         if (!bsdf.isInternalGlass && std::max({emission.r, emission.g, emission.b}) > 0.0f) {
-            float misW = 1.0f;
-            if (bounce > 0u && !prevWasDelta && ctx.neeEmissiveActive) {
-                if (!config.enableShadows) {
-                    misW = 0.0f;
-                } else {
-                    const float cosLight = std::abs(glm::dot(hit.geometricNormal, -ray.dir));
-                    const float pNee = evalEmissiveHitNeePdf(snapshot, hit, cosLight);
-                    if (pNee > 0.0f) {
-                        misW = misPowerHeuristic(prevBsdfPdf, pNee);
+            if (!(ctx.causticsActive && seenDiffuse && prevWasDelta)) {
+                float misW = 1.0f;
+                if (bounce > 0u && !prevWasDelta && ctx.neeEmissiveActive) {
+                    if (!config.enableShadows) {
+                        misW = 0.0f;
+                    } else {
+                        const float cosLight = std::abs(glm::dot(hit.geometricNormal, -ray.dir));
+                        const float pNee = evalEmissiveHitNeePdf(snapshot, hit, cosLight);
+                        if (pNee > 0.0f) {
+                            misW = misPowerHeuristic(prevBsdfPdf, pNee);
+                        }
                     }
                 }
+                addRadiance(throughput * emission * misW, bounce);
             }
-            addRadiance(throughput * emission * misW, bounce);
         }
 
         if (!bsdf.valid) {
@@ -3968,6 +4048,19 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
             const glm::vec3 direct = evalNextEventEstimation(
                 ctx, hit, bsdf, T, B, N, woLocal, rayBias, isTerminalBounce, rng, rayCount);
             addRadiance(throughput * direct, bounce);
+        }
+
+        // Caustic Photon Map gather on exterior diffuse/rough receivers (Issue #80).
+        if (ctx.causticsActive && ctx.causticMap != nullptr && !bsdf.isInternalGlass &&
+            bsdf.diffWeight > 0.05f && regRoughness > 0.15f) {
+            const glm::vec3 causticIrr =
+                evalCausticIrradiance(*ctx.causticMap, hit.position, hit.geometricNormal);
+            if (std::max({causticIrr.r, causticIrr.g, causticIrr.b}) > 1e-9f) {
+                const glm::vec3 causticRad = (bsdf.coatAttenView * bsdf.sheenAttenView *
+                                              bsdf.diffWeight * (1.0f / core::kPi)) *
+                                             bsdf.baseColor * causticIrr;
+                addRadiance(throughput * causticRad, bounce);
+            }
         }
 
         if (isTerminalBounce) {
@@ -4241,6 +4334,10 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
             pathMinRoughness =
                 std::max(pathMinRoughness, std::clamp(bounceRough * 0.70f, 0.30f, 0.65f));
         }
+
+        if (!sample.isDelta && !sample.isTransmission && sample.sampledAlpha > 0.15f) {
+            seenDiffuse = true;
+        }
     }
 
     const float safeFogDensity =
@@ -4485,6 +4582,11 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                 SkyLut skyLut{};
                 skyLut.build(cfg);
 
+                CausticPhotonMap causticMap{};
+                if (cfg.ptEnableCaustics) {
+                    causticMap = buildCausticPhotonMap(*snap, cfg);
+                }
+
                 std::vector<size_t> areaLightIndices;
                 for (size_t i = 0; i < snap->compiledLights.size(); ++i) {
                     const CompiledLight& cl = snap->compiledLights[i];
@@ -4499,6 +4601,7 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                 ctx.config = &cfg;
                 ctx.skyLut = &skyLut;
                 ctx.areaLightIndices = &areaLightIndices;
+                ctx.causticMap = &causticMap;
                 ctx.spp = clampedSpp;
                 ctx.maxBounces = std::min(cfg.pathTracerBounces, kHardMaxBounces);
                 ctx.rrDepth = std::clamp(cfg.russianRouletteDepth, 1u, kHardMaxBounces);
@@ -4528,6 +4631,7 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                                            ? std::clamp(cfg.ptVolumeAnisotropy, -0.99f, 0.99f)
                                            : 0.0f;
                 ctx.maxVolumeBounces = std::clamp(cfg.ptMaxVolumeBounces, 1u, kHardMaxBounces);
+                ctx.causticsActive = causticMap.valid();
 
                 ctx.invWidth = 1.0f / static_cast<float>(cfg.width);
                 ctx.invHeight = 1.0f / static_cast<float>(cfg.height);

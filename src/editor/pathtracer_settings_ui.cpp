@@ -582,6 +582,115 @@ void trackLazy(RenderSettingsUiContext& ctx, bool editedThisFrame, const char* l
     return mutated;
 }
 
+[[nodiscard]] bool drawCausticsSection(RenderSettingsUiContext& ctx, scene::PathTracerSettings& pt,
+                                       float ptLabelW) {
+    bool mutated = false;
+    if (!ImGui::CollapsingHeader("Refractive & Reflective Caustics (Photon Map)")) {
+        return false;
+    }
+
+    ImGui::BeginDisabled(ctx.isRendering);
+    if (beginRenderSettingsTable("##PathTracerCausticsProps", ptLabelW)) {
+        renderSettingsPropertyRow(
+            "Enable Caustics",
+            "Trace forward caustic photon map through refractive glass and glossy/mirror metals "
+            "and gather SDS caustics on diffuse/rough receivers");
+        {
+            bool caustics = pt.enableCaustics;
+            if (ImGui::Checkbox("##PtCaustics", &caustics)) {
+                flushUndo(ctx);
+                ctx.undoStack.pushUndoState(ctx.scene,
+                                            caustics ? "Enable Caustics" : "Disable Caustics");
+                pt.enableCaustics = caustics;
+                mutated = true;
+            }
+        }
+
+        if (pt.enableCaustics) {
+            renderSettingsPropertyRow(
+                "Photon Count",
+                "Forward caustic photons emitted per render (drag 1000-1000000, Ctrl+Click up to "
+                "2000000)");
+            {
+                const uint32_t prevPhotons = pt.causticPhotonCount;
+                int photonCount = clampUintToInt(pt.causticPhotonCount, 1000, 2000000);
+                const bool edited = ImGui::DragInt("##PtCausticPhotonCount", &photonCount, 1000.0f,
+                                                   1000, 1000000, "%d", ImGuiSliderFlags_None);
+                bool changed = false;
+                if (edited) {
+                    const uint32_t clamped =
+                        static_cast<uint32_t>(std::clamp(photonCount, 1000, 2000000));
+                    if (clamped != pt.causticPhotonCount) {
+                        pt.causticPhotonCount = clamped;
+                        changed = true;
+                        mutated = true;
+                    }
+                }
+                trackLazy(ctx, changed, "Edit Caustic Photon Count",
+                          [prevPhotons](scene::Scene& snap) {
+                              snap.renderSettings().pathTracer.causticPhotonCount = prevPhotons;
+                          });
+            }
+
+            renderSettingsPropertyRow(
+                "Gather Radius (m)",
+                "Cone-filtered photon gather radius in meters (drag 0.005-1.0, Ctrl+Click up to "
+                "2.0; smaller = sharper caustics, larger = smoother)");
+            {
+                const float prevRadius = pt.causticGatherRadius;
+                float radius =
+                    sanitizeRenderSettingFloat(pt.causticGatherRadius, 0.005f, 2.0f, 0.08f);
+                const bool edited = ImGui::DragFloat("##PtCausticGatherRadius", &radius, 0.005f,
+                                                     0.005f, 1.0f, "%.3f m", ImGuiSliderFlags_None);
+                bool changed = false;
+                if (edited) {
+                    const float sanitized =
+                        sanitizeRenderSettingFloat(radius, 0.005f, 2.0f, prevRadius);
+                    if (sanitized != pt.causticGatherRadius) {
+                        pt.causticGatherRadius = sanitized;
+                        changed = true;
+                        mutated = true;
+                    }
+                }
+                trackLazy(ctx, changed, "Edit Caustic Gather Radius",
+                          [prevRadius](scene::Scene& snap) {
+                              snap.renderSettings().pathTracer.causticGatherRadius = prevRadius;
+                          });
+            }
+
+            renderSettingsPropertyRow(
+                "Caustic Intensity",
+                "Physical radiance multiplier for gathered caustics (1.0 = physically unbiased, "
+                "slider 0.0-3.0, Ctrl+Click up to 5.0)");
+            {
+                const float prevIntensity = pt.causticIntensity;
+                float intensity = sanitizeRenderSettingFloat(pt.causticIntensity, 0.0f, 5.0f, 1.0f);
+                const bool edited = ImGui::SliderFloat("##PtCausticIntensity", &intensity, 0.0f,
+                                                       3.0f, "%.2fx", ImGuiSliderFlags_None);
+                bool changed = false;
+                if (edited) {
+                    const float sanitized =
+                        sanitizeRenderSettingFloat(intensity, 0.0f, 5.0f, prevIntensity);
+                    if (sanitized != pt.causticIntensity) {
+                        pt.causticIntensity = sanitized;
+                        changed = true;
+                        mutated = true;
+                    }
+                }
+                trackLazy(ctx, changed, "Edit Caustic Intensity",
+                          [prevIntensity](scene::Scene& snap) {
+                              snap.renderSettings().pathTracer.causticIntensity = prevIntensity;
+                          });
+            }
+        }
+
+        ImGui::EndTable();
+    }
+    ImGui::EndDisabled();
+    ImGui::Spacing();
+    return mutated;
+}
+
 } // namespace
 
 bool drawPathTracerEngineSettingsUi(RenderSettingsUiContext& ctx) {
@@ -593,6 +702,7 @@ bool drawPathTracerEngineSettingsUi(RenderSettingsUiContext& ctx) {
     bool mutated = false;
     mutated |= drawMonteCarloGiSection(ctx, pt, uiScale, ptLabelW);
     mutated |= drawVolumetricSection(ctx, pt, uiScale, ptLabelW);
+    mutated |= drawCausticsSection(ctx, pt, ptLabelW);
     mutated |= drawDenoiserSection(ctx, pt, ptLabelW);
     ImGui::PopID();
     return mutated;
