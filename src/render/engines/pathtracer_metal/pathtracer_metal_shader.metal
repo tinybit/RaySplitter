@@ -33,9 +33,18 @@ struct GpuPtObject {
     float4 coatParams;        // x = clearcoat, y = clearcoatRoughness, z = normalStrength, w = emissiveStrength
     float4 volumeParams;      // rgb = volumeAttenuationColor, w = volumeAttenuationDistance
     int4 meshAndTex0;         // x = meshIndex, y = albedoTex, z = normalTex, w = mrTex
-    int4 primAndTex1;         // x = emissiveTex, y = primitiveType, z = 0, w = 0
+    int4 primAndTex1;         // x = emissiveTex, y = primitiveType, z = emissiveOffset, w = 0
 };
 static_assert(sizeof(GpuPtObject) == 288, "GpuPtObject must match C++ layout (288 bytes)");
+
+struct GpuEmissiveEmitter {
+    uint objectIndex;
+    uint triangleIndex;
+    float pmf;
+    float invAreaOrScale;
+};
+static_assert(sizeof(GpuEmissiveEmitter) == 16,
+              "GpuEmissiveEmitter must match C++ layout (16 bytes)");
 
 struct GpuPtLight {
     float4 posAndType;       // xyz = position, w = type (0 = Point, 1 = Directional, 2 = Area)
@@ -136,7 +145,7 @@ struct GpuPtRenderParams {
     float orthoNear;
 
     uint gridDimY;
-    uint pad0;
+    uint emissiveCount;
     uint pad1;
     uint pad2;
 
@@ -180,6 +189,11 @@ struct HdriCdfBuffers {
     const device float* marginalCdf;
     const device float* conditionalCdf;
     const device float* pixelPdf;
+};
+
+struct EmissiveBuffers {
+    const device GpuEmissiveEmitter* emitters;
+    const device float* cdf;
 };
 
 // -----------------------------------------------------------------------------
@@ -1016,6 +1030,7 @@ struct LocalHitInfo {
     float3 geometricNormal;
     float2 texCoord;
     float4 tangent; // xyz = local tangent, w = bitangent handedness
+    uint triIndex;
     bool frontFace;
     bool isMesh;
     bool hasTexCoords;
@@ -1121,6 +1136,7 @@ static inline void fillMeshLocalHit(const device GpuMeshDesc& desc, MeshBuffers 
     outHit.geometricNormal = geomN;
     outHit.texCoord = texCoord;
     outHit.tangent = tangent;
+    outHit.triIndex = triIdx;
     outHit.frontFace = frontFace;
     outHit.isMesh = true;
     outHit.hasTexCoords = (desc.flags & kMeshFlagHasTexCoords) != 0u;
@@ -1415,6 +1431,7 @@ static inline bool intersectCompiledObject(const device GpuPtObject& obj, MeshBu
     outHit.geometricNormal = ln;
     outHit.texCoord = float2(0.0f);
     outHit.tangent = float4(1.0f, 0.0f, 0.0f, 1.0f);
+    outHit.triIndex = 0u;
     outHit.frontFace = ff;
     outHit.isMesh = false;
     outHit.hasTexCoords = false;
@@ -1788,9 +1805,11 @@ struct SceneHit {
     float2 texCoord;
     float4 tangent;
     bool frontFace;
+    bool isMesh;
     bool hasTexCoords;
     bool hasTangents;
     uint objIndex;
+    uint triIndex;
 };
 
 static inline SceneHit traceClosest(const device GpuPtObject* objects,
@@ -1804,6 +1823,8 @@ static inline SceneHit traceClosest(const device GpuPtObject* objects,
     result.hit = false;
     result.t = tMax;
     result.objIndex = 0xFFFFFFFFu;
+    result.triIndex = 0u;
+    result.isMesh = false;
     result.hasTexCoords = false;
     result.hasTangents = false;
 
@@ -1813,6 +1834,7 @@ static inline SceneHit traceClosest(const device GpuPtObject* objects,
     bestLocal.geometricNormal = float3(0.0f, 1.0f, 0.0f);
     bestLocal.texCoord = float2(0.0f);
     bestLocal.tangent = float4(1.0f, 0.0f, 0.0f, 1.0f);
+    bestLocal.triIndex = 0u;
     bestLocal.frontFace = true;
     bestLocal.isMesh = false;
     bestLocal.hasTexCoords = false;
@@ -1951,6 +1973,8 @@ static inline SceneHit traceClosest(const device GpuPtObject* objects,
 
     result.position = worldPos;
     result.frontFace = bestLocal.frontFace;
+    result.isMesh = bestLocal.isMesh;
+    result.triIndex = bestLocal.triIndex;
     result.texCoord = float2(0.0f);
     result.tangent = float4(1.0f, 0.0f, 0.0f, 1.0f);
     result.hasTexCoords = false;
@@ -2849,11 +2873,317 @@ static inline float3 evaluateSingleLightNee(
     return effectiveLi * f * (ndotl * misW);
 }
 
+static inline float evalEmissiveAreaPdf(const device GpuPtObject& obj,
+                                        GpuEmissiveEmitter emitter, float3 worldGeomN) {
+    if (!(emitter.invAreaOrScale > 0.0f) || !isFiniteFloat(emitter.invAreaOrScale)) {
+        return 0.0f;
+    }
+    uint prim = uint(obj.primAndTex1.y);
+    if (prim == kPrimMesh || prim == kPrimPlane || prim == kPrimBox) {
+        return emitter.invAreaOrScale;
+    }
+    float3 c0 = float3(obj.modelRow0.x, obj.modelRow1.x, obj.modelRow2.x);
+    float3 c1 = float3(obj.modelRow0.y, obj.modelRow1.y, obj.modelRow2.y);
+    float3 c2 = float3(obj.modelRow0.z, obj.modelRow1.z, obj.modelRow2.z);
+    float3 ltN = float3(dot(c0, worldGeomN), dot(c1, worldGeomN), dot(c2, worldGeomN));
+    float pA = emitter.invAreaOrScale * length(ltN);
+    return (isFiniteFloat(pA) && pA > 0.0f) ? pA : 0.0f;
+}
+
+static inline float evalEmissiveHitNeePdf(const device GpuPtObject* objects,
+                                          EmissiveBuffers emissives,
+                                          constant GpuPtRenderParams& params, SceneHit hit,
+                                          float cosLight) {
+    const float kMinEmissiveCosLight = 1e-4f;
+    const float kMinEmissiveDistSq = 1e-8f;
+    if (params.emissiveCount == 0u || cosLight <= kMinEmissiveCosLight) {
+        return 0.0f;
+    }
+    float distSq = hit.t * hit.t;
+    if (!(distSq > kMinEmissiveDistSq) || !isFiniteFloat(distSq)) {
+        return 0.0f;
+    }
+    const device GpuPtObject& obj = objects[hit.objIndex];
+    int baseOffset = obj.primAndTex1.z;
+    if (baseOffset < 0) {
+        return 0.0f;
+    }
+    uint emitterIdx = uint(baseOffset) + (hit.isMesh ? hit.triIndex : 0u);
+    if (emitterIdx >= params.emissiveCount) {
+        return 0.0f;
+    }
+    GpuEmissiveEmitter emitter = emissives.emitters[emitterIdx];
+    if (!(emitter.pmf > 0.0f)) {
+        return 0.0f;
+    }
+    float pA = evalEmissiveAreaPdf(obj, emitter, hit.geometricNormal);
+    if (!(pA > 0.0f)) {
+        return 0.0f;
+    }
+    float pNee = (emitter.pmf * pA * distSq) / cosLight;
+    return (isFiniteFloat(pNee) && pNee > 1e-12f) ? pNee : 0.0f;
+}
+
+static inline float3 evaluateEmissiveGeometryNee(
+    float3 hitPos, float3 geomN, float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat,
+    float rayBias, bool isTerminalBounce, const device GpuPtObject* objects,
+    const device GpuPtLight* lights, const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
+    MeshBuffers meshes, TextureBuffers textures, EmissiveBuffers emissives,
+    constant GpuPtRenderParams& params, thread PcgRng& rng,
+    thread uint& rayCount RS_HWRT_PARAMS) {
+    const float kMinEmissiveCosLight = 1e-4f;
+    const float kMinEmissiveDistSq = 1e-8f;
+    if (params.emissiveCount == 0u) {
+        return float3(0.0f);
+    }
+
+    float uPick = rngNextFloat(rng);
+    uint emitterIdx = binarySearchCdf(emissives.cdf, 0u, params.emissiveCount, uPick);
+    if (emitterIdx >= params.emissiveCount) {
+        return float3(0.0f);
+    }
+    GpuEmissiveEmitter emitter = emissives.emitters[emitterIdx];
+    if (!(emitter.pmf > 0.0f) || !(emitter.invAreaOrScale > 0.0f) ||
+        emitter.objectIndex >= params.objectCount) {
+        return float3(0.0f);
+    }
+
+    const device GpuPtObject& emObj = objects[emitter.objectIndex];
+    uint prim = uint(emObj.primAndTex1.y);
+
+    float uPart = rngNextFloat(rng);
+    float u1 = rngNextFloat(rng);
+    float u2 = rngNextFloat(rng);
+
+    float3 samplePos = float3(0.0f);
+    float3 outwardWorldN = float3(0.0f, 1.0f, 0.0f);
+    float2 sampleUv = float2(0.0f);
+    bool hasSampleUv = false;
+
+    if (prim == kPrimMesh) {
+        int meshIdx = emObj.meshAndTex0.x;
+        if (meshIdx < 0 || uint(meshIdx) >= params.meshCount) {
+            return float3(0.0f);
+        }
+        const device GpuMeshDesc& desc = meshes.descs[meshIdx];
+        if (emitter.triangleIndex >= desc.triangleCount) {
+            return float3(0.0f);
+        }
+        uint idxBase = desc.indexOffset + emitter.triangleIndex * 3u;
+        uint i0 = desc.vertexOffset + meshes.indices[idxBase + 0u];
+        uint i1 = desc.vertexOffset + meshes.indices[idxBase + 1u];
+        uint i2 = desc.vertexOffset + meshes.indices[idxBase + 2u];
+
+        const device GpuMeshVertex& mv0 = meshes.vertices[i0];
+        const device GpuMeshVertex& mv1 = meshes.vertices[i1];
+        const device GpuMeshVertex& mv2 = meshes.vertices[i2];
+
+        float su0 = sqrt(max(0.0f, u1));
+        float b0 = 1.0f - su0;
+        float b1 = u2 * su0;
+        float b2 = 1.0f - b0 - b1;
+
+        float3 p0 = mv0.posAndU.xyz;
+        float3 p1 = mv1.posAndU.xyz;
+        float3 p2 = mv2.posAndU.xyz;
+        float3 pLocal = p0 * b0 + p1 * b1 + p2 * b2;
+        float3 localGeomN = safeNormalizeCross(p1 - p0, p2 - p0, float3(0.0f, 1.0f, 0.0f));
+
+        samplePos = float3(dot(emObj.modelRow0.xyz, pLocal) + emObj.modelRow0.w,
+                           dot(emObj.modelRow1.xyz, pLocal) + emObj.modelRow1.w,
+                           dot(emObj.modelRow2.xyz, pLocal) + emObj.modelRow2.w);
+        outwardWorldN = safeNormalize(float3(dot(emObj.normRow0.xyz, localGeomN),
+                                             dot(emObj.normRow1.xyz, localGeomN),
+                                             dot(emObj.normRow2.xyz, localGeomN)),
+                                      float3(0.0f, 1.0f, 0.0f));
+
+        if ((desc.flags & kMeshFlagHasTexCoords) != 0u) {
+            float2 uv0 = float2(mv0.posAndU.w, mv0.normAndV.w);
+            float2 uv1 = float2(mv1.posAndU.w, mv1.normAndV.w);
+            float2 uv2 = float2(mv2.posAndU.w, mv2.normAndV.w);
+            sampleUv = uv0 * b0 + uv1 * b1 + uv2 * b2;
+            hasSampleUv = true;
+        }
+    } else {
+        float3 pLocal = float3(0.0f);
+        float3 nLocal = float3(0.0f, 1.0f, 0.0f);
+        if (prim == kPrimPlane) {
+            pLocal = float3(u1 - 0.5f, 0.0f, u2 - 0.5f);
+            nLocal = float3(0.0f, 1.0f, 0.0f);
+        } else if (prim == kPrimBox) {
+            float3 c0 = float3(emObj.modelRow0.x, emObj.modelRow1.x, emObj.modelRow2.x);
+            float3 c1 = float3(emObj.modelRow0.y, emObj.modelRow1.y, emObj.modelRow2.y);
+            float3 c2 = float3(emObj.modelRow0.z, emObj.modelRow1.z, emObj.modelRow2.z);
+            float aX = length(cross(c1, c2));
+            float aY = length(cross(c2, c0));
+            float aZ = length(cross(c0, c1));
+            float halfSum = aX + aY + aZ;
+            if (!(halfSum > 1e-12f) || !isFiniteFloat(halfSum)) {
+                return float3(0.0f);
+            }
+            float pick = uPart * halfSum;
+            if (pick < aX) {
+                float sign = (pick < 0.5f * aX) ? -1.0f : 1.0f;
+                pLocal = float3(0.5f * sign, u1 - 0.5f, u2 - 0.5f);
+                nLocal = float3(sign, 0.0f, 0.0f);
+            } else if (pick < aX + aY) {
+                float sign = ((pick - aX) < 0.5f * aY) ? -1.0f : 1.0f;
+                pLocal = float3(u1 - 0.5f, 0.5f * sign, u2 - 0.5f);
+                nLocal = float3(0.0f, sign, 0.0f);
+            } else {
+                float sign = ((pick - aX - aY) < 0.5f * aZ) ? -1.0f : 1.0f;
+                pLocal = float3(u1 - 0.5f, u2 - 0.5f, 0.5f * sign);
+                nLocal = float3(0.0f, 0.0f, sign);
+            }
+        } else if (prim == kPrimSphere) {
+            float z = 1.0f - 2.0f * u1;
+            float r = sqrt(max(0.0f, 1.0f - z * z));
+            float phi = kTwoPi * u2;
+            nLocal = float3(r * cos(phi), z, r * sin(phi));
+            pLocal = 0.5f * nLocal;
+        } else if (prim == kPrimCylinder) {
+            if (uPart < (2.0f / 3.0f)) {
+                float phi = kTwoPi * u1;
+                float cp = cos(phi);
+                float sp = sin(phi);
+                pLocal = float3(0.5f * cp, u2 - 0.5f, 0.5f * sp);
+                nLocal = float3(cp, 0.0f, sp);
+            } else {
+                float sign = (uPart < (5.0f / 6.0f)) ? 1.0f : -1.0f;
+                float r = 0.5f * sqrt(max(0.0f, u1));
+                float phi = kTwoPi * u2;
+                pLocal = float3(r * cos(phi), 0.5f * sign, r * sin(phi));
+                nLocal = float3(0.0f, sign, 0.0f);
+            }
+        } else {
+            // kPrimCone: side = sqrt(5)/(1 + sqrt(5)), base = 1/(1 + sqrt(5))
+            const float kConeSideFrac = 0.6909830056f;
+            const float kConeNormalY = 0.4472135955f;
+            const float kConeRadialScale = 0.8944271910f;
+            if (uPart < kConeSideFrac) {
+                float s = sqrt(max(0.0f, u1));
+                float phi = kTwoPi * u2;
+                float cp = cos(phi);
+                float sp = sin(phi);
+                float r = 0.5f * s;
+                pLocal = float3(r * cp, 0.5f - s, r * sp);
+                nLocal = float3(kConeRadialScale * cp, kConeNormalY, kConeRadialScale * sp);
+            } else {
+                float r = 0.5f * sqrt(max(0.0f, u1));
+                float phi = kTwoPi * u2;
+                pLocal = float3(r * cos(phi), -0.5f, r * sin(phi));
+                nLocal = float3(0.0f, -1.0f, 0.0f);
+            }
+        }
+
+        samplePos = float3(dot(emObj.modelRow0.xyz, pLocal) + emObj.modelRow0.w,
+                           dot(emObj.modelRow1.xyz, pLocal) + emObj.modelRow1.w,
+                           dot(emObj.modelRow2.xyz, pLocal) + emObj.modelRow2.w);
+        outwardWorldN = safeNormalize(float3(dot(emObj.normRow0.xyz, nLocal),
+                                             dot(emObj.normRow1.xyz, nLocal),
+                                             dot(emObj.normRow2.xyz, nLocal)),
+                                      float3(0.0f, 1.0f, 0.0f));
+    }
+
+    float3 toLight = samplePos - hitPos;
+    float distSq = dot(toLight, toLight);
+    if (!(distSq > kMinEmissiveDistSq) || !isFiniteFloat(distSq)) {
+        return float3(0.0f);
+    }
+    float dist = sqrt(distSq);
+    float3 L = toLight / dist;
+
+    float ndotl = dot(N, L);
+    if (ndotl <= 1e-6f || dot(geomN, L) <= 1e-6f) {
+        return float3(0.0f);
+    }
+
+    float3 lightRadiance = max(emObj.emissionRoughness.rgb, float3(0.0f)) * max(emObj.coatParams.w, 0.0f);
+    int emissiveTexIdx = emObj.primAndTex1.x;
+    if (hasSampleUv && emissiveTexIdx >= 0 && uint(emissiveTexIdx) < params.textureCount) {
+        float4 s = sampleTextureBilinear(emissiveTexIdx, sampleUv, textures, params.textureCount);
+        lightRadiance *= max(s.rgb, float3(0.0f));
+    }
+    if (!isFiniteVec3(lightRadiance) ||
+        max(lightRadiance.r, max(lightRadiance.g, lightRadiance.b)) <= 1e-9f) {
+        return float3(0.0f);
+    }
+
+    float lightMetallic = clamp(emObj.albedoMetallic.w, 0.0f, 1.0f);
+    int mrTexIdx = emObj.meshAndTex0.w;
+    if (hasSampleUv && mrTexIdx >= 0 && uint(mrTexIdx) < params.textureCount) {
+        float4 mr = sampleTextureBilinear(mrTexIdx, sampleUv, textures, params.textureCount);
+        lightMetallic = clamp(lightMetallic * mr.b, 0.0f, 1.0f);
+    }
+    float lightTrans =
+        (params.enableRefractions != 0u) ? clamp(emObj.pbrParams.x, 0.0f, 1.0f) : 0.0f;
+    bool lightIsDielectric = ((1.0f - lightMetallic) * lightTrans) > 1e-4f;
+
+    float cosLightRaw = dot(outwardWorldN, -L);
+    if (lightIsDielectric && cosLightRaw <= kMinEmissiveCosLight) {
+        return float3(0.0f);
+    }
+    float cosLight = lightIsDielectric ? cosLightRaw : abs(cosLightRaw);
+    if (cosLight <= kMinEmissiveCosLight) {
+        return float3(0.0f);
+    }
+
+    float pA = evalEmissiveAreaPdf(emObj, emitter, outwardWorldN);
+    if (!(pA > 0.0f)) {
+        return float3(0.0f);
+    }
+    float pNee = (emitter.pmf * pA * distSq) / cosLight;
+    if (!(pNee > 1e-12f) || !isFiniteFloat(pNee)) {
+        return float3(0.0f);
+    }
+
+    float3 wiLocal = float3(dot(L, T), dot(L, B), ndotl);
+    float pdfBsdf = 0.0f;
+    float3 f = evalReflectionBsdf(mat, woLocal, wiLocal, pdfBsdf);
+    if (max(f.r, max(f.g, f.b)) <= 1e-12f) {
+        return float3(0.0f);
+    }
+
+    if (params.enableShadows != 0u) {
+        float3 facingLightN = (cosLightRaw >= 0.0f) ? outwardWorldN : -outwardWorldN;
+        float sampleBias = kBaseRayBias * max(1.0f, maxAbsComponent(samplePos));
+        float3 shadowOrigin = hitPos + geomN * rayBias;
+        float3 shadowTarget = samplePos + facingLightN * sampleBias;
+        float3 shadowDelta = shadowTarget - shadowOrigin;
+        float shadowDistSq = dot(shadowDelta, shadowDelta);
+        if (shadowDistSq > kBiasedRayTMin * kBiasedRayTMin && isFiniteFloat(shadowDistSq)) {
+            float shadowDist = sqrt(shadowDistSq);
+            Ray shadowRay{shadowOrigin, shadowDelta / shadowDist};
+            float shadowMaxT = shadowDist * (1.0f - 1e-5f);
+            if (shadowMaxT > kBiasedRayTMin) {
+                if (traceOccluded(objects, bvhNodes, bvhPrims, meshes, params, shadowRay,
+                                  shadowMaxT, rayCount RS_HWRT_ARGS)) {
+                    return float3(0.0f);
+                }
+                if (params.hasAreaLights != 0u) {
+                    AreaLightHit blocker = intersectAreaLights(
+                        lights, params.lightCount, shadowRay, kBiasedRayTMin, shadowMaxT,
+                        0xFFFFFFFFu);
+                    if (blocker.hit) {
+                        return float3(0.0f);
+                    }
+                }
+            }
+        }
+    }
+
+    float misW = (!isTerminalBounce && params.enableShadows != 0u)
+                     ? powerHeuristic(pNee, pdfBsdf)
+                     : 1.0f;
+    float3 contrib = lightRadiance * f * ((ndotl * misW) / pNee);
+    return isFiniteVec3(contrib) ? max(contrib, float3(0.0f)) : float3(0.0f);
+}
+
 static inline float3 evaluateDirectLighting(
     float3 hitPos, float3 geomN, float3 T, float3 B, float3 N, float3 woLocal, BsdfMaterial mat,
     float rayBias, bool isTerminalBounce, const device GpuPtObject* objects,
     const device GpuPtLight* lights, const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
-    MeshBuffers meshes, TextureBuffers textures, HdriCdfBuffers hdri,
+    MeshBuffers meshes, TextureBuffers textures, HdriCdfBuffers hdri, EmissiveBuffers emissives,
     constant GpuPtRenderParams& params, bool hdriNeeActive, thread PcgRng& rng,
     thread uint& rayCount RS_HWRT_PARAMS) {
 
@@ -2876,6 +3206,13 @@ static inline float3 evaluateDirectLighting(
                                              mat, rayBias, isTerminalBounce, objects, bvhNodes,
                                              bvhPrims, meshes, params, rng, rayCount RS_HWRT_ARGS);
         }
+    }
+
+    // 2. Power-weighted Emissive Geometry NEE + Veach Power-Heuristic MIS
+    if (params.emissiveCount > 0u) {
+        direct += evaluateEmissiveGeometryNee(
+            hitPos, geomN, T, B, N, woLocal, mat, rayBias, isTerminalBounce, objects, lights,
+            bvhNodes, bvhPrims, meshes, textures, emissives, params, rng, rayCount RS_HWRT_ARGS);
     }
 
     // 2. 2D CDF HDRI Environment Importance Sampling + Power-Heuristic MIS
@@ -2931,8 +3268,9 @@ struct PrimaryAov {
 static inline float3 tracePath(const device GpuPtObject* objects, const device GpuPtLight* lights,
                                const device GpuBvhNode* bvhNodes, const device uint* bvhPrims,
                                MeshBuffers meshes, TextureBuffers textures, HdriCdfBuffers hdri,
-                               constant GpuPtRenderParams& params, Ray ray, thread PcgRng& rng,
-                               thread uint& rayCount, thread PrimaryAov& outAov RS_HWRT_PARAMS) {
+                               EmissiveBuffers emissives, constant GpuPtRenderParams& params,
+                               Ray ray, thread PcgRng& rng, thread uint& rayCount,
+                               thread PrimaryAov& outAov RS_HWRT_PARAMS) {
     float3 radiance = float3(0.0f);
     float3 throughput = float3(1.0f);
     float etaScale = 1.0f;
@@ -3159,12 +3497,28 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
             aovCaptured = true;
         }
 
-        // Emissive surface contribution (with finite guard before accumulation — C4-015)
+        // Emissive surface contribution (with finite guard before accumulation — C4-015),
+        // weighted by Veach Power-Heuristic MIS when emissive geometry NEE is active.
         if (!isInternalExit) {
             float3 surfEmission = emission * emissiveStrength;
             if (isFiniteVec3(surfEmission) &&
                 max(surfEmission.r, max(surfEmission.g, surfEmission.b)) > 0.0f) {
-                addPathRadiance(radiance, throughput * surfEmission, bounce, params.fireflyClamp);
+                float misW = 1.0f;
+                if (bounce > 0u && !prevWasDelta && params.enableNee != 0u &&
+                    params.emissiveCount > 0u) {
+                    if (params.enableShadows == 0u) {
+                        misW = 0.0f;
+                    } else {
+                        float cosLight = abs(dot(hit.geometricNormal, -ray.dir));
+                        float pNee =
+                            evalEmissiveHitNeePdf(objects, emissives, params, hit, cosLight);
+                        if (pNee > 0.0f) {
+                            misW = powerHeuristic(prevBsdfPdf, pNee);
+                        }
+                    }
+                }
+                addPathRadiance(radiance, throughput * surfEmission * misW, bounce,
+                                params.fireflyClamp);
             }
         }
 
@@ -3229,8 +3583,8 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
         if (!isInternalExit && params.enableNee != 0u) {
             float3 direct = evaluateDirectLighting(
                 hit.position, geomN, T, B, N, woLocal, mat, rayBias, isTerminalBounce, objects,
-                lights, bvhNodes, bvhPrims, meshes, textures, hdri, params, hdriNeeActive, rng,
-                rayCount RS_HWRT_ARGS);
+                lights, bvhNodes, bvhPrims, meshes, textures, hdri, emissives, params,
+                hdriNeeActive, rng, rayCount RS_HWRT_ARGS);
             addPathRadiance(radiance, throughput * direct, bounce, params.fireflyClamp);
         }
 
@@ -3389,12 +3743,15 @@ kernel void pathtracePassKernel(
 #endif
     device float2* auxMomentBuf [[buffer(24)]],
     const device uint* progressiveCells [[buffer(25)]],
+    const device GpuEmissiveEmitter* emissiveEmitters [[buffer(26)]],
+    const device float* emissiveCdf [[buffer(27)]],
     uint2 gid [[thread_position_in_grid]],
     uint simdLane [[thread_index_in_simdgroup]]) {
 
     MeshBuffers meshes{meshDescs, meshVertices, meshIndices, blasNodes, blasPrims};
     TextureBuffers textures{texDescs, texLdrPixels, texHdrPixels};
     HdriCdfBuffers hdri{hdriMarginalCdf, hdriConditionalCdf, hdriPixelPdf};
+    EmissiveBuffers emissives{emissiveEmitters, emissiveCdf};
 
     uint localRays = 0u;
     uint localSamples = 0u;
@@ -3479,7 +3836,7 @@ kernel void pathtracePassKernel(
 
             PrimaryAov sampleAov{float3(0.0f), float3(0.0f)};
             float3 sampleColor = tracePath(objects, lights, bvhNodes, bvhPrims, meshes, textures,
-                                           hdri, params, primary, rng, localRays,
+                                           hdri, emissives, params, primary, rng, localRays,
                                            sampleAov RS_HWRT_ARGS);
             ++localSamples;
 

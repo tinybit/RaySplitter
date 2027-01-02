@@ -63,9 +63,18 @@ struct alignas(16) GpuPtObject {
     float coatParams[4];    // x = clearcoat, y = clearcoatRoughness, z = normalStrength, w = emissiveStrength
     float volumeParams[4];  // rgb = volumeAttenuationColor, w = volumeAttenuationDistance
     int32_t meshAndTex0[4]; // x = meshIndex, y = albedoTex, z = normalTex, w = mrTex
-    int32_t primAndTex1[4]; // x = emissiveTex, y = primitiveType, z = 0, w = 0
+    int32_t primAndTex1[4]; // x = emissiveTex, y = primitiveType, z = emissiveOffset, w = 0
 };
 static_assert(sizeof(GpuPtObject) == 288, "GpuPtObject must match Metal layout (288 bytes)");
+
+struct alignas(16) GpuEmissiveEmitter {
+    uint32_t objectIndex;
+    uint32_t triangleIndex;
+    float pmf;
+    float invAreaOrScale;
+};
+static_assert(sizeof(GpuEmissiveEmitter) == 16,
+              "GpuEmissiveEmitter must match Metal layout (16 bytes)");
 
 struct alignas(16) GpuPtLight {
     float posAndType[4];       // xyz = position, w = type (0 = Point, 1 = Directional, 2 = Area)
@@ -172,7 +181,7 @@ struct alignas(16) GpuPtRenderParams {
     float orthoNear;
 
     uint32_t gridDimY;
-    uint32_t pad0;
+    uint32_t emissiveCount;
     uint32_t pad1;
     uint32_t pad2;
 
@@ -367,13 +376,17 @@ using MtlUnretainedResource = __unsafe_unretained id<MTLResource>;
 /// per-vertex NEE light evaluations so high-bounce/multi-light scenes never exceed the macOS GPU
 /// watchdog.
 [[nodiscard]] uint64_t computeMaxPathsPerDispatch(uint32_t maxBounces, size_t lightCount,
-                                                  bool enableNee, bool hdriNeeActive) noexcept {
+                                                  bool enableNee, bool hdriNeeActive,
+                                                  bool emissiveNeeActive) noexcept {
     const uint64_t vertices = static_cast<uint64_t>(maxBounces) + 1ull;
     uint64_t neeChecks = 0ull;
     if (enableNee) {
         neeChecks += std::min<uint64_t>(static_cast<uint64_t>(lightCount),
                                         static_cast<uint64_t>(kMaxDirectLoopLights));
         if (hdriNeeActive) {
+            neeChecks += 1ull;
+        }
+        if (emissiveNeeActive) {
             neeChecks += 1ull;
         }
     }
@@ -1201,17 +1214,17 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         dst.modelRow0[0] = src.modelMatrix[0][0];
                         dst.modelRow0[1] = src.modelMatrix[1][0];
                         dst.modelRow0[2] = src.modelMatrix[2][0];
-                        dst.modelRow0[3] = 0.0f;
+                        dst.modelRow0[3] = src.modelMatrix[3][0];
 
                         dst.modelRow1[0] = src.modelMatrix[0][1];
                         dst.modelRow1[1] = src.modelMatrix[1][1];
                         dst.modelRow1[2] = src.modelMatrix[2][1];
-                        dst.modelRow1[3] = 0.0f;
+                        dst.modelRow1[3] = src.modelMatrix[3][1];
 
                         dst.modelRow2[0] = src.modelMatrix[0][2];
                         dst.modelRow2[1] = src.modelMatrix[1][2];
                         dst.modelRow2[2] = src.modelMatrix[2][2];
-                        dst.modelRow2[3] = 0.0f;
+                        dst.modelRow2[3] = src.modelMatrix[3][2];
 
                         dst.aabbMin[0] = src.worldAabb.min.x;
                         dst.aabbMin[1] = src.worldAabb.min.y;
@@ -1282,7 +1295,10 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
 
                         dst.primAndTex1[0] = src.emissiveTexIndex;
                         dst.primAndTex1[1] = static_cast<int32_t>(primitiveTypeToU32(src.primitive));
-                        dst.primAndTex1[2] = 0;
+                        dst.primAndTex1[2] =
+                            (i < snapshot->emissiveTable.objectOffsets.size())
+                                ? snapshot->emissiveTable.objectOffsets[i]
+                                : -1;
                         dst.primAndTex1[3] = 0;
                     }
 
@@ -1974,6 +1990,49 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         std::memset(hdriPdfBuf.contents, 0, sizeof(float));
                     }
 
+                    // 1h. Pack Power-Weighted Emissive Geometry NEE+MIS buffers (>= 1 dummy elem).
+                    const bool emissiveTableValid = snapshot->emissiveTable.valid();
+                    const uint32_t emissiveCount =
+                        emissiveTableValid
+                            ? static_cast<uint32_t>(snapshot->emissiveTable.emitters.size())
+                            : 0u;
+                    const size_t allocEmissiveEmitters =
+                        std::max<size_t>(1u, static_cast<size_t>(emissiveCount));
+                    const size_t allocEmissiveCdf =
+                        emissiveTableValid
+                            ? std::max<size_t>(1u, snapshot->emissiveTable.cdf.size())
+                            : 1u;
+
+                    MtlBuffer emissiveEmitterBuf = allocTypedBuffer(
+                        device, allocEmissiveEmitters, sizeof(GpuEmissiveEmitter),
+                        MTLResourceStorageModeShared, "emissiveEmitters", bufErr);
+                    MtlBuffer emissiveCdfBuf =
+                        (emissiveEmitterBuf != nil)
+                            ? allocTypedBuffer(device, allocEmissiveCdf, sizeof(float),
+                                               MTLResourceStorageModeShared, "emissiveCdf", bufErr)
+                            : nil;
+                    if (emissiveEmitterBuf == nil || emissiveCdfBuf == nil) {
+                        markFailed(bufErr);
+                        return;
+                    }
+                    if (emissiveTableValid) {
+                        static_assert(sizeof(EmissiveEmitter) == sizeof(GpuEmissiveEmitter),
+                                      "EmissiveEmitter must match GpuEmissiveEmitter layout");
+                        auto* gpuEm = static_cast<GpuEmissiveEmitter*>(emissiveEmitterBuf.contents);
+                        for (size_t i = 0; i < static_cast<size_t>(emissiveCount); ++i) {
+                            const EmissiveEmitter& src = snapshot->emissiveTable.emitters[i];
+                            gpuEm[i].objectIndex = src.objectIndex;
+                            gpuEm[i].triangleIndex = src.triangleIndex;
+                            gpuEm[i].pmf = src.pmf;
+                            gpuEm[i].invAreaOrScale = src.invAreaOrScale;
+                        }
+                        std::memcpy(emissiveCdfBuf.contents, snapshot->emissiveTable.cdf.data(),
+                                    snapshot->emissiveTable.cdf.size() * sizeof(float));
+                    } else {
+                        std::memset(emissiveEmitterBuf.contents, 0, sizeof(GpuEmissiveEmitter));
+                        std::memset(emissiveCdfBuf.contents, 0, sizeof(float));
+                    }
+
                     // 2. Build sampling schedule, progressive Morton grid table, and GPU
                     //    accumulation/output buffers (scaled inversely with bounce & light work
                     //    budget to stay well inside the GPU watchdog — C4-018, C4-033, C4-041).
@@ -1986,6 +2045,8 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     const bool hdriNeeActive = config.enableNextEventEstimation &&
                                                config.enableHdriImportanceSampling &&
                                                hdriCdfValid && !fogActive;
+                    const bool emissiveNeeActive =
+                        config.enableNextEventEstimation && emissiveTableValid;
 
                     const uint32_t gridDimX =
                         (totalSpp > 1u)
@@ -2016,7 +2077,7 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         static_cast<size_t>(config.width) * static_cast<size_t>(config.height);
                     const uint64_t maxPathsPerDispatch = computeMaxPathsPerDispatch(
                         clampedMaxBounces, lightCount, config.enableNextEventEstimation,
-                        hdriNeeActive);
+                        hdriNeeActive, emissiveNeeActive);
                     const uint64_t stripPixelLimit =
                         std::min<uint64_t>(kMaxPixelsPerSingleStrip, maxPathsPerDispatch);
                     const uint32_t stripRows =
@@ -2183,7 +2244,7 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
 
                     params.orthoNear = orthoNear;
                     params.gridDimY = gridDimY;
-                    params.pad0 = 0u;
+                    params.emissiveCount = emissiveCount;
                     params.pad1 = 0u;
                     params.pad2 = 0u;
 
@@ -2329,6 +2390,8 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                                         }
                                         [enc setBuffer:auxMomentBuf offset:0 atIndex:24];
                                         [enc setBuffer:progressiveCellsBuf offset:0 atIndex:25];
+                                        [enc setBuffer:emissiveEmitterBuf offset:0 atIndex:26];
+                                        [enc setBuffer:emissiveCdfBuf offset:0 atIndex:27];
 
                                         const MTLSize gridSize = MTLSizeMake(config.width, h, 1u);
                                         [enc dispatchThreads:gridSize threadsPerThreadgroup:tgSize];
@@ -2430,6 +2493,8 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     hdriMarginalBuf = nil;
                     hdriCondBuf = nil;
                     hdriPdfBuf = nil;
+                    emissiveEmitterBuf = nil;
+                    emissiveCdfBuf = nil;
                     progressiveCellsBuf = nil;
                     activeTlas = nil;
                     activeBlasResources.clear();

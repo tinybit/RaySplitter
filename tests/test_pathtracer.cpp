@@ -1993,3 +1993,491 @@ TEST_CASE("PathTracer CPU & Metal eliminate black grazing rims on smooth-shaded 
         CHECK(lum > 0.35f);
     }
 }
+
+TEST_CASE("SceneSnapshot EmissiveTable builds valid power-weighted CDF and O(1) object offsets",
+          "[render][pathtracer][emissive]") {
+    using rs::core::Transform;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+    using rs::scene::Texture;
+    using rs::scene::TextureColorSpace;
+    using rs::scene::TriangleMesh;
+
+    SECTION("Scene with no emissive objects leaves EmissiveTable empty and invalid") {
+        Scene scene;
+        Material matte{};
+        matte.albedo = glm::vec3{0.5f};
+        const auto matId = scene.addMaterial(matte);
+        scene.addObject(PrimitiveType::Sphere, "MatteSphere", Transform{}, matId);
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+        REQUIRE(snap != nullptr);
+        CHECK_FALSE(snap->emissiveTable.valid());
+        CHECK(snap->emissiveTable.emitters.empty());
+        CHECK(snap->emissiveTable.objectOffsets.size() == snap->objects.size());
+        CHECK(snap->emissiveTable.objectOffsets[0] == -1);
+    }
+
+    SECTION(
+        "Mixed analytic primitives, mesh with degenerate triangle, black & textured emissives") {
+        Scene scene;
+
+        // 1. Non-emissive floor
+        Material matte{};
+        matte.albedo = glm::vec3{0.7f};
+        const auto matteId = scene.addMaterial(matte);
+        scene.addObject(PrimitiveType::Plane, "Floor", Transform{}, matteId);
+
+        // 2. Invisible emissive sphere (must be skipped)
+        Material glow{};
+        glow.albedo = glm::vec3{0.0f};
+        glow.emission = glm::vec3{1.0f, 0.8f, 0.4f};
+        glow.emissiveStrength = 5.0f;
+        const auto glowId = scene.addMaterial(glow);
+        const auto hiddenObjId =
+            scene.addObject(PrimitiveType::Sphere, "HiddenGlow", Transform{}, glowId);
+        scene.findObject(hiddenObjId)->visible = false;
+
+        // 3. Visible emissive primitives (all 5 types, non-uniformly scaled)
+        Transform xfSphere{};
+        xfSphere.scale = glm::vec3{2.0f, 0.5f, 1.5f};
+        scene.addObject(PrimitiveType::Sphere, "GlowEllipsoid", xfSphere, glowId);
+
+        Transform xfBox{};
+        xfBox.scale = glm::vec3{3.0f, 0.1f, 2.0f};
+        scene.addObject(PrimitiveType::Box, "GlowBox", xfBox, glowId);
+
+        scene.addObject(PrimitiveType::Plane, "GlowPlane", Transform{}, glowId);
+        scene.addObject(PrimitiveType::Cylinder, "GlowCyl", Transform{}, glowId);
+        scene.addObject(PrimitiveType::Cone, "GlowCone", Transform{}, glowId);
+
+        // 4. Emissive mesh containing 1 valid triangle + 1 degenerate zero-area triangle
+        TriangleMesh degMesh{};
+        degMesh.name = "MeshWithDegenerate";
+        degMesh.positions = {
+            glm::vec3{0.0f, 2.0f, 0.0f},
+            glm::vec3{1.0f, 2.0f, 0.0f},
+            glm::vec3{0.0f, 2.0f, 1.0f},
+            glm::vec3{0.5f, 2.0f, 0.0f}, // collinear with (0,2,0)-(1,2,0)
+        };
+        degMesh.indices = {0u, 1u, 2u, 0u, 1u, 3u};
+        degMesh.finalize();
+        const auto degMeshId = scene.addMesh(std::move(degMesh));
+        scene.addMeshObject(degMeshId, "GlowMesh", Transform{}, glowId);
+
+        // 5. Emissive mesh with an all-black emissive texture (must be skipped)
+        Texture blackTex{};
+        blackTex.width = 4;
+        blackTex.height = 4;
+        blackTex.colorSpace = TextureColorSpace::Srgb;
+        blackTex.rgba8.assign(4u * 4u * 4u, 0u);
+        for (size_t i = 0; i < 16u; ++i) {
+            blackTex.rgba8[i * 4u + 3u] = 255u;
+        }
+        const auto blackTexId = scene.addTexture(std::move(blackTex));
+        Material blackTexGlow = glow;
+        blackTexGlow.emissiveTextureId = blackTexId;
+        const auto blackTexMatId = scene.addMaterial(blackTexGlow);
+
+        TriangleMesh quadMesh{};
+        quadMesh.name = "TexturedQuad";
+        quadMesh.positions = {
+            glm::vec3{-1.0f, 3.0f, -1.0f},
+            glm::vec3{1.0f, 3.0f, -1.0f},
+            glm::vec3{1.0f, 3.0f, 1.0f},
+            glm::vec3{-1.0f, 3.0f, 1.0f},
+        };
+        quadMesh.texCoords = {
+            glm::vec2{0.0f, 0.0f},
+            glm::vec2{1.0f, 0.0f},
+            glm::vec2{1.0f, 1.0f},
+            glm::vec2{0.0f, 1.0f},
+        };
+        quadMesh.hasTexCoords = true;
+        quadMesh.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+        quadMesh.finalize();
+        const auto quadMeshId = scene.addMesh(std::move(quadMesh));
+        scene.addMeshObject(quadMeshId, "BlackTexMesh", Transform{}, blackTexMatId);
+
+        // 6. Emissive mesh with dark corners and bright center texel (must stay positive!)
+        Texture centerGlowTex{};
+        centerGlowTex.width = 3;
+        centerGlowTex.height = 3;
+        centerGlowTex.colorSpace = TextureColorSpace::Srgb;
+        centerGlowTex.rgba8.assign(3u * 3u * 4u, 0u);
+        for (size_t i = 0; i < 9u; ++i) {
+            centerGlowTex.rgba8[i * 4u + 3u] = 255u;
+        }
+        // Center texel (1, 1) bright white; all 4 corner UVs black
+        const size_t cOff = (1u * 3u + 1u) * 4u;
+        centerGlowTex.rgba8[cOff + 0u] = 255u;
+        centerGlowTex.rgba8[cOff + 1u] = 255u;
+        centerGlowTex.rgba8[cOff + 2u] = 255u;
+        const auto centerTexId = scene.addTexture(std::move(centerGlowTex));
+        Material centerTexGlow = glow;
+        centerTexGlow.emissiveTextureId = centerTexId;
+        const auto centerTexMatId = scene.addMaterial(centerTexGlow);
+        scene.addMeshObject(quadMeshId, "CenterTexMesh", Transform{}, centerTexMatId);
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+        REQUIRE(snap != nullptr);
+        const auto& tbl = snap->emissiveTable;
+        REQUIRE(tbl.valid());
+        REQUIRE(tbl.objectOffsets.size() == snap->objects.size());
+
+        // Floor (idx 0) and BlackTexMesh (idx 7) must not be emissive.
+        CHECK(tbl.objectOffsets[0] == -1);
+        for (size_t oi = 0; oi < snap->objects.size(); ++oi) {
+            if (snap->objects[oi].sourceObjectName == "BlackTexMesh") {
+                CHECK(tbl.objectOffsets[oi] == -1);
+            } else if (snap->objects[oi].sourceObjectName == "CenterTexMesh") {
+                const int32_t off = tbl.objectOffsets[oi];
+                REQUIRE(off >= 0);
+                // Both triangles must have strictly positive PMF despite dark corners.
+                CHECK(tbl.emitters[static_cast<size_t>(off) + 0u].pmf > 0.0f);
+                CHECK(tbl.emitters[static_cast<size_t>(off) + 1u].pmf > 0.0f);
+            } else if (snap->objects[oi].sourceObjectName == "GlowMesh") {
+                const int32_t off = tbl.objectOffsets[oi];
+                REQUIRE(off >= 0);
+                CHECK(tbl.emitters[static_cast<size_t>(off) + 0u].pmf > 0.0f);
+                // Degenerate triangle (tri 1) must have 0 pmf and 0 invArea.
+                CHECK(tbl.emitters[static_cast<size_t>(off) + 1u].pmf == 0.0f);
+                CHECK(tbl.emitters[static_cast<size_t>(off) + 1u].invAreaOrScale == 0.0f);
+            }
+        }
+
+        // Strict CDF monotonicity & exact PMF agreement
+        REQUIRE(tbl.cdf.size() == tbl.emitters.size() + 1u);
+        CHECK(tbl.cdf.front() == 0.0f);
+        CHECK(tbl.cdf.back() == 1.0f);
+        double pmfSum = 0.0;
+        for (size_t i = 0; i < tbl.emitters.size(); ++i) {
+            CHECK(tbl.cdf[i] <= tbl.cdf[i + 1u]);
+            const float expectedPmf = tbl.cdf[i + 1u] - tbl.cdf[i];
+            CHECK(tbl.emitters[i].pmf == Catch::Approx(expectedPmf).margin(1e-7f));
+            pmfSum += static_cast<double>(tbl.emitters[i].pmf);
+        }
+        CHECK(pmfSum == Catch::Approx(1.0).margin(1e-5));
+    }
+}
+
+TEST_CASE("PathTracer Emissive Geometry NEE + Veach MIS reduces variance unbiasedly with CPU/Metal "
+          "parity",
+          "[render][pathtracer][emissive]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+    using rs::scene::Texture;
+    using rs::scene::TextureColorSpace;
+    using rs::scene::TriangleMesh;
+
+    auto renderWith = [](std::string_view engId, const std::shared_ptr<const SceneSnapshot>& snap,
+                         const RenderConfig& cfg, Framebuffer& fb) {
+        auto engRes = rs::render::createRenderEngine(engId);
+        REQUIRE(engRes.isOk());
+        REQUIRE(engRes.value()->startRender(snap, cfg, fb).isOk());
+        engRes.value()->wait();
+        REQUIRE(engRes.value()->progress().state == RenderState::Completed);
+    };
+
+    std::vector<std::string> engines = {"pathtracer_cpu"};
+    if (rs::render::createRenderEngine("pathtracer_metal_gpu").isOk()) {
+        engines.emplace_back("pathtracer_metal_gpu");
+    }
+
+    auto makeFloorScene = []() {
+        Scene scene;
+        Material floorMat{};
+        floorMat.name = "MatteFloor";
+        floorMat.albedo = glm::vec3{0.8f, 0.8f, 0.8f};
+        floorMat.roughness = 0.95f;
+        const auto floorId = scene.addMaterial(floorMat);
+
+        Transform floorXf{};
+        floorXf.scale = glm::vec3{12.0f, 1.0f, 12.0f};
+        scene.addObject(PrimitiveType::Plane, "Floor", floorXf, floorId);
+
+        scene.renderCamera().position = glm::vec3{0.0f, 3.0f, 4.0f};
+        scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.6f};
+        scene.renderCamera().fovYDeg = 35.0f;
+        return scene;
+    };
+
+    auto makeBaseCfg = [](uint32_t spp, bool nee) {
+        RenderConfig cfg{};
+        cfg.width = 48;
+        cfg.height = 36;
+        cfg.samplesPerPixel = spp;
+        cfg.pathTracerBounces = 2;
+        cfg.fireflyClamp = 0.0f; // Unclamped for strict unbiasedness verification
+        cfg.useSkyGradient = false;
+        cfg.backgroundColor = glm::vec3{0.0f};
+        cfg.acesToneMap = false;
+        cfg.enableNextEventEstimation = nee;
+        return cfg;
+    };
+
+    SECTION("Emissive triangle mesh (with negative scale) matches unbiased reference and cuts "
+            "variance >5x") {
+        Scene scene = makeFloorScene();
+        Material emMat{};
+        emMat.name = "EmissiveSoftbox";
+        emMat.albedo = glm::vec3{0.0f};
+        emMat.emission = glm::vec3{1.0f, 0.8f, 0.5f};
+        emMat.emissiveStrength = 16.0f;
+        const auto emMatId = scene.addMaterial(emMat);
+
+        TriangleMesh quad{};
+        quad.name = "SoftboxQuad";
+        quad.positions = {
+            glm::vec3{-0.75f, 0.0f, -0.5f},
+            glm::vec3{0.75f, 0.0f, -0.5f},
+            glm::vec3{0.75f, 0.0f, 0.5f},
+            glm::vec3{-0.75f, 0.0f, 0.5f},
+        };
+        quad.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+        quad.finalize();
+        const auto meshId = scene.addMesh(std::move(quad));
+
+        Transform meshXf{};
+        meshXf.position = glm::vec3{0.0f, 2.8f, -0.2f};
+        meshXf.rotationDeg = glm::vec3{10.0f, -18.0f, 6.0f};
+        meshXf.scale = glm::vec3{-1.2f, 1.0f, 1.0f}; // Mirrored negative scale
+        scene.addMeshObject(meshId, "Softbox", meshXf, emMatId);
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+
+        // Reference unbiased brute-force mean on CPU
+        Framebuffer fbNoNeeRef;
+        renderWith("pathtracer_cpu", snap, makeBaseCfg(256u, false), fbNoNeeRef);
+        const float refLum = luminance(averageRegion(fbNoNeeRef, 8, 8, 39, 27));
+        REQUIRE(refLum > 0.05f);
+
+        Framebuffer fbNoNee16;
+        renderWith("pathtracer_cpu", snap, makeBaseCfg(16u, false), fbNoNee16);
+        const float varNoNee16 = regionLuminanceVariance(fbNoNee16, 8, 8, 39, 27);
+
+        for (const std::string& engId : engines) {
+            INFO("Engine: " << engId);
+            Framebuffer fbNee16;
+            renderWith(engId, snap, makeBaseCfg(16u, true), fbNee16);
+            const float lumNee16 = luminance(averageRegion(fbNee16, 8, 8, 39, 27));
+            const float varNee16 = regionLuminanceVariance(fbNee16, 8, 8, 39, 27);
+
+            // Unbiased mean matches brute-force reference closely
+            CHECK(lumNee16 == Catch::Approx(refLum).epsilon(0.08f));
+            // Huge variance reduction from Emissive Mesh NEE + MIS
+            CHECK(varNee16 < varNoNee16 * 0.20f);
+        }
+    }
+
+    SECTION("All 5 non-uniformly scaled emissive analytic primitives stay unbiased across CPU & "
+            "Metal") {
+        struct PrimCase {
+            const char* name;
+            PrimitiveType type;
+            glm::vec3 scale;
+            glm::vec3 rot;
+        };
+        const PrimCase cases[] = {
+            {"Ellipsoid", PrimitiveType::Sphere, glm::vec3{2.0f, 0.6f, 1.1f},
+             glm::vec3{15.0f, 30.0f, -10.0f}},
+            {"ThinBox", PrimitiveType::Box, glm::vec3{2.2f, 0.08f, 1.5f},
+             glm::vec3{8.0f, 20.0f, 0.0f}},
+            {"DoubleSidedPlane", PrimitiveType::Plane, glm::vec3{1.8f, 1.0f, 1.4f},
+             glm::vec3{5.0f, 15.0f, 0.0f}},
+            {"NeonCylinder", PrimitiveType::Cylinder, glm::vec3{0.35f, 2.2f, 0.55f},
+             glm::vec3{15.0f, 10.0f, 70.0f}},
+            {"GlowCone", PrimitiveType::Cone, glm::vec3{1.2f, 1.6f, 0.8f},
+             glm::vec3{140.0f, 20.0f, 15.0f}},
+        };
+
+        for (const PrimCase& pc : cases) {
+            INFO("Primitive: " << pc.name);
+            Scene scene = makeFloorScene();
+            Material emMat{};
+            emMat.albedo = glm::vec3{0.0f};
+            emMat.emission = glm::vec3{1.0f, 0.9f, 0.7f};
+            emMat.emissiveStrength = 14.0f;
+            const auto emId = scene.addMaterial(emMat);
+
+            Transform xf{};
+            xf.position = glm::vec3{0.1f, 2.6f, -0.3f};
+            xf.rotationDeg = pc.rot;
+            xf.scale = pc.scale;
+            scene.addObject(pc.type, pc.name, xf, emId);
+
+            const auto snap = SceneSnapshot::buildFromScene(scene);
+
+            Framebuffer fbRef;
+            renderWith("pathtracer_cpu", snap, makeBaseCfg(256u, false), fbRef);
+            const float refLum = luminance(averageRegion(fbRef, 8, 8, 39, 27));
+            REQUIRE(refLum > 0.05f);
+
+            for (const std::string& engId : engines) {
+                INFO("Engine: " << engId);
+                Framebuffer fbNee;
+                renderWith(engId, snap, makeBaseCfg(64u, true), fbNee);
+                const float neeLum = luminance(averageRegion(fbNee, 8, 8, 39, 27));
+                CHECK(neeLum == Catch::Approx(refLum).epsilon(0.08f));
+            }
+        }
+    }
+
+    SECTION(
+        "Emissive mesh occluder casts crisp shadows across CPU, Metal HW RT, and Metal SW BVH") {
+        Scene scene = makeFloorScene();
+
+        // Bright overhead emissive mesh directly above origin
+        Material emMat{};
+        emMat.albedo = glm::vec3{0.0f};
+        emMat.emission = glm::vec3{1.0f, 1.0f, 1.0f};
+        emMat.emissiveStrength = 20.0f;
+        const auto emMatId = scene.addMaterial(emMat);
+
+        TriangleMesh quad{};
+        quad.positions = {
+            glm::vec3{-0.5f, 0.0f, -0.5f},
+            glm::vec3{0.5f, 0.0f, -0.5f},
+            glm::vec3{0.5f, 0.0f, 0.5f},
+            glm::vec3{-0.5f, 0.0f, 0.5f},
+        };
+        quad.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+        quad.finalize();
+        const auto meshId = scene.addMesh(std::move(quad));
+        Transform lightXf{};
+        lightXf.position = glm::vec3{0.0f, 3.0f, 0.0f};
+        scene.addMeshObject(meshId, "OverheadMesh", lightXf, emMatId);
+
+        // Opaque blocker directly between overhead mesh and floor center (0, 0, 0)
+        Material blockerMat{};
+        blockerMat.albedo = glm::vec3{0.05f};
+        blockerMat.roughness = 0.9f;
+        const auto blockerMatId = scene.addMaterial(blockerMat);
+        Transform blockerXf{};
+        blockerXf.position = glm::vec3{0.0f, 1.2f, 0.0f};
+        blockerXf.scale = glm::vec3{1.8f, 0.15f, 1.8f};
+        scene.addObject(PrimitiveType::Box, "Blocker", blockerXf, blockerMatId);
+
+        // Camera at y = 0.7 looking cleanly beneath the floating blocker directly at (0, 0, 0).
+        // Center pixels (x=20..27, y=16..20) see the floor directly under the blocker's umbra;
+        // outer left pixels (x=1..6, y=16..20) see unoccluded lit floor.
+        scene.renderCamera().position = glm::vec3{0.0f, 0.7f, 4.0f};
+        scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+        scene.renderCamera().fovYDeg = 55.0f;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+
+        for (const std::string& engId : engines) {
+            for (const bool useBvh : {true, false}) {
+                INFO("Engine: " << engId << " useBvh=" << useBvh);
+                RenderConfig cfg = makeBaseCfg(32u, true);
+                cfg.useBvh = useBvh;
+                Framebuffer fb;
+                renderWith(engId, snap, cfg, fb);
+
+                const float shadowLum = luminance(averageRegion(fb, 20, 16, 27, 20));
+                const float litLum = luminance(averageRegion(fb, 1, 16, 6, 20));
+                CHECK(litLum > 0.05f);
+                CHECK(shadowLum < litLum * 0.25f);
+            }
+        }
+    }
+
+    SECTION("Textured emissive mesh and transmissive emissive glass stay unbiased with CPU/Metal "
+            "parity") {
+        Scene scene = makeFloorScene();
+
+        // Emissive texture with black corners and bright glowing center
+        Texture emTex{};
+        emTex.width = 4;
+        emTex.height = 4;
+        emTex.colorSpace = TextureColorSpace::Srgb;
+        emTex.rgba8.assign(4u * 4u * 4u, 0u);
+        for (size_t i = 0; i < 16u; ++i) {
+            emTex.rgba8[i * 4u + 3u] = 255u;
+        }
+        for (uint32_t y = 1u; y <= 2u; ++y) {
+            for (uint32_t x = 1u; x <= 2u; ++x) {
+                const size_t off = (static_cast<size_t>(y) * 4u + static_cast<size_t>(x)) * 4u;
+                emTex.rgba8[off + 0u] = 255u;
+                emTex.rgba8[off + 1u] = 220u;
+                emTex.rgba8[off + 2u] = 160u;
+            }
+        }
+        const auto texId = scene.addTexture(std::move(emTex));
+
+        Material texEmMat{};
+        texEmMat.albedo = glm::vec3{0.0f};
+        texEmMat.emission = glm::vec3{1.0f};
+        texEmMat.emissiveStrength = 25.0f;
+        texEmMat.emissiveTextureId = texId;
+        const auto texEmMatId = scene.addMaterial(texEmMat);
+
+        TriangleMesh quad{};
+        quad.positions = {
+            glm::vec3{-1.0f, 0.0f, -1.0f},
+            glm::vec3{1.0f, 0.0f, -1.0f},
+            glm::vec3{1.0f, 0.0f, 1.0f},
+            glm::vec3{-1.0f, 0.0f, 1.0f},
+        };
+        quad.texCoords = {
+            glm::vec2{0.0f, 0.0f},
+            glm::vec2{1.0f, 0.0f},
+            glm::vec2{1.0f, 1.0f},
+            glm::vec2{0.0f, 1.0f},
+        };
+        quad.hasTexCoords = true;
+        quad.indices = {0u, 1u, 2u, 0u, 2u, 3u};
+        quad.finalize();
+        const auto quadId = scene.addMesh(std::move(quad));
+        Transform quadXf{};
+        quadXf.position = glm::vec3{-0.8f, 2.6f, -0.2f};
+        scene.addMeshObject(quadId, "TexturedEmitter", quadXf, texEmMatId);
+
+        // Transmissive emissive glass orb (emits on exterior front face only)
+        Material glassEmMat{};
+        glassEmMat.albedo = glm::vec3{0.95f};
+        glassEmMat.roughness = 0.05f;
+        glassEmMat.transmission = 0.85f;
+        glassEmMat.ior = 1.5f;
+        glassEmMat.emission = glm::vec3{0.2f, 0.7f, 1.0f};
+        glassEmMat.emissiveStrength = 10.0f;
+        const auto glassEmId = scene.addMaterial(glassEmMat);
+        Transform orbXf{};
+        orbXf.position = glm::vec3{1.1f, 2.2f, -0.2f};
+        orbXf.scale = glm::vec3{1.0f};
+        scene.addObject(PrimitiveType::Sphere, "GlassEmitter", orbXf, glassEmId);
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+
+        Framebuffer fbRef;
+        renderWith("pathtracer_cpu", snap, makeBaseCfg(256u, false), fbRef);
+        const float refLum = luminance(averageRegion(fbRef, 8, 8, 39, 27));
+        REQUIRE(refLum > 0.05f);
+
+        for (const std::string& engId : engines) {
+            INFO("Engine: " << engId);
+            Framebuffer fbNee;
+            renderWith(engId, snap, makeBaseCfg(64u, true), fbNee);
+            const float neeLum = luminance(averageRegion(fbNee, 8, 8, 39, 27));
+            CHECK(neeLum == Catch::Approx(refLum).epsilon(0.08f));
+
+            // Also verify enableShadows = false remains finite and non-zero without double-counting
+            RenderConfig noShadowCfg = makeBaseCfg(16u, true);
+            noShadowCfg.enableShadows = false;
+            Framebuffer fbNoShadow;
+            renderWith(engId, snap, noShadowCfg, fbNoShadow);
+            const float noShadowLum = luminance(averageRegion(fbNoShadow, 8, 8, 39, 27));
+            CHECK(std::isfinite(noShadowLum));
+            CHECK(noShadowLum > 0.05f);
+        }
+    }
+}

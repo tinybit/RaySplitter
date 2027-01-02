@@ -1,4 +1,5 @@
 #include "core/log.hpp"
+#include "io/image_io.hpp"
 #include "io/io_utils.hpp"
 #include "render/diagnostics.hpp"
 #include "scene/scene.hpp"
@@ -640,4 +641,67 @@ TEST_CASE("LuaEngine rs.render.tracePixels batch matches single tracePixel ident
     )lua");
     INFO((res.isErr() ? res.error() : std::string{}));
     REQUIRE(res.isOk());
+}
+
+TEST_CASE("LuaEngine rs.scene.loadTexture and material texture slot bindings work end-to-end",
+          "[lua][script]") {
+    namespace fs = std::filesystem;
+    const fs::path pngPath = fs::temp_directory_path() / "rs_lua_load_texture_test.png";
+    std::error_code ec;
+    fs::remove(pngPath, ec);
+
+    // Save a tiny 4x4 bright cyan PNG via Framebuffer -> saveRgba8ToPng
+    std::vector<uint8_t> pixels(4u * 4u * 4u, 255u);
+    for (size_t i = 0; i < 16u; ++i) {
+        pixels[i * 4u + 0u] = 20u;
+        pixels[i * 4u + 1u] = 220u;
+        pixels[i * 4u + 2u] = 255u;
+        pixels[i * 4u + 3u] = 255u;
+    }
+    REQUIRE(rs::io::saveRgba8ToPng(4u, 4u, pixels, pngPath).isOk());
+
+    rs::scene::Scene scene;
+    rs::script::LuaEngine engine(scene);
+    const std::string script = "local p = [=[" + pngPath.string() + "]=]\n" + R"lua(
+        local tidSrgb = rs.scene.loadTexture(p)
+        local tidLin = rs.scene.loadTexture(p, "linear")
+        assert(tidSrgb > 0 and tidLin > tidSrgb)
+
+        local mid = rs.scene.addMaterial({
+            name = "TexturedGlow",
+            albedo = {1, 1, 1},
+            emission = {1, 1, 1},
+            emissiveStrength = 5.0,
+            normalStrength = 1.5,
+            albedoTextureId = tidSrgb,
+            normalTextureId = tidLin,
+            metallicRoughnessTextureId = tidLin,
+            emissiveTextureId = tidSrgb,
+        })
+        assert(mid > 0)
+
+        -- Invalid texture ID and invalid colorSpace must error cleanly
+        assert(not pcall(rs.scene.addMaterial, { emissiveTextureId = 999999 }))
+        assert(not pcall(rs.scene.loadTexture, p, "bogus_space"))
+    )lua";
+
+    const auto res = engine.runString(script);
+    fs::remove(pngPath, ec);
+    INFO((res.isErr() ? res.error() : std::string{}));
+    REQUIRE(res.isOk());
+
+    REQUIRE(scene.textures().size() == 2u);
+    const rs::scene::Material* mat = nullptr;
+    for (const auto& m : scene.materials()) {
+        if (m.name == "TexturedGlow") {
+            mat = &m;
+            break;
+        }
+    }
+    REQUIRE(mat != nullptr);
+    CHECK(mat->albedoTextureId.valid());
+    CHECK(mat->normalTextureId.valid());
+    CHECK(mat->metallicRoughnessTextureId.valid());
+    CHECK(mat->emissiveTextureId.valid());
+    CHECK(mat->normalStrength == Catch::Approx(1.5f));
 }

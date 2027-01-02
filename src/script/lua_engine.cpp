@@ -1045,6 +1045,60 @@ struct LuaEngine::Impl {
         return 1;
     }
 
+    static int luaSceneLoadTexture(lua_State* L) {
+        auto* self = fromUpvalue(L);
+        size_t len = 0;
+        const char* raw = luaL_checklstring(L, 1, &len);
+        if (len == 0u || std::string_view{raw, len}.find('\0') != std::string_view::npos) {
+            return luaL_argerror(L, 1, "texture path must be non-empty without embedded NUL bytes");
+        }
+
+        scene::TextureColorSpace colorSpace = scene::TextureColorSpace::Srgb;
+        if (!lua_isnoneornil(L, 2)) {
+            size_t csLen = 0;
+            const char* csRaw = luaL_checklstring(L, 2, &csLen);
+            const std::string cs = toLowerAscii(std::string_view{csRaw, csLen});
+            if (cs == "srgb") {
+                colorSpace = scene::TextureColorSpace::Srgb;
+            } else if (cs == "linear") {
+                colorSpace = scene::TextureColorSpace::Linear;
+            } else if (cs == "hdr" || cs == "hdrfloat") {
+                colorSpace = scene::TextureColorSpace::HdrFloat;
+            } else {
+                return luaL_argerror(L, 2, "colorSpace must be 'srgb', 'linear', or 'hdr'");
+            }
+        }
+
+        bool failed = false;
+        {
+            std::string err;
+            try {
+                const std::filesystem::path p = io::utf8ToPathSafe(std::string_view{raw, len});
+                auto texRes = (colorSpace == scene::TextureColorSpace::HdrFloat)
+                                  ? io::loadEnvironmentMapFromFile(p)
+                                  : io::loadTextureFromFile(p, colorSpace);
+                if (texRes.isErr()) {
+                    err = "rs.scene.loadTexture failed: " + texRes.error();
+                    failed = true;
+                } else {
+                    const core::TextureId texId = self->scene.addTexture(std::move(texRes.value()));
+                    self->notifySceneMutated();
+                    lua_pushinteger(L, static_cast<lua_Integer>(texId.value));
+                }
+            } catch (const std::exception& ex) {
+                err = std::string("rs.scene.loadTexture: ") + ex.what();
+                failed = true;
+            }
+            if (failed) {
+                lua_pushlstring(L, err.data(), err.size());
+            }
+        }
+        if (failed) {
+            return lua_error(L);
+        }
+        return 1;
+    }
+
     static int luaSceneAddMaterial(lua_State* L) {
         auto* self = fromUpvalue(L);
         if (!lua_isnoneornil(L, 1)) {
@@ -1058,6 +1112,15 @@ struct LuaEngine::Impl {
                 scene::Material mat{};
                 if (!lua_isnoneornil(L, 1)) {
                     bool nameSet = false;
+                    uint64_t albedoTexRaw = 0;
+                    uint64_t normalTexRaw = 0;
+                    uint64_t mrTexRaw = 0;
+                    uint64_t emissiveTexRaw = 0;
+                    bool albedoTexSet = false;
+                    bool normalTexSet = false;
+                    bool mrTexSet = false;
+                    bool emissiveTexSet = false;
+
                     if (!readOptionalStringField(L, 1, "name", mat.name, nameSet, err) ||
                         !readOptionalVec3Field(L, 1, "albedo", mat.albedo, err) ||
                         !readOptionalVec3Field(L, 1, "specular", mat.specular, err) ||
@@ -1085,9 +1148,42 @@ struct LuaEngine::Impl {
                         !readOptionalVec3Field(L, 1, "volumeAttenuationColor",
                                                mat.volumeAttenuationColor, err) ||
                         !readOptionalFloatField(L, 1, "volumeAttenuationDistance",
-                                                mat.volumeAttenuationDistance, err, 0.0f, 1e6f)) {
+                                                mat.volumeAttenuationDistance, err, 0.0f, 1e6f) ||
+                        !readOptionalFloatField(L, 1, "normalStrength", mat.normalStrength, err,
+                                                0.0f, 4.0f) ||
+                        !readOptionalUint64Field(L, 1, "albedoTextureId", albedoTexRaw,
+                                                 albedoTexSet, err) ||
+                        !readOptionalUint64Field(L, 1, "normalTextureId", normalTexRaw,
+                                                 normalTexSet, err) ||
+                        !readOptionalUint64Field(L, 1, "metallicRoughnessTextureId", mrTexRaw,
+                                                 mrTexSet, err) ||
+                        !readOptionalUint64Field(L, 1, "emissiveTextureId", emissiveTexRaw,
+                                                 emissiveTexSet, err)) {
                         failed = true;
                     }
+
+                    auto bindOptionalTex = [&](const char* field, uint64_t rawId, bool isSet,
+                                               core::TextureId& dst) {
+                        if (failed || !isSet || rawId == 0u) {
+                            return;
+                        }
+                        const core::TextureId tid{rawId};
+                        if (!self->scene.findTexture(tid)) {
+                            err = std::string("rs.scene.addMaterial: unknown ") + field + " " +
+                                  std::to_string(rawId);
+                            failed = true;
+                            return;
+                        }
+                        dst = tid;
+                    };
+                    bindOptionalTex("albedoTextureId", albedoTexRaw, albedoTexSet,
+                                    mat.albedoTextureId);
+                    bindOptionalTex("normalTextureId", normalTexRaw, normalTexSet,
+                                    mat.normalTextureId);
+                    bindOptionalTex("metallicRoughnessTextureId", mrTexRaw, mrTexSet,
+                                    mat.metallicRoughnessTextureId);
+                    bindOptionalTex("emissiveTextureId", emissiveTexRaw, emissiveTexSet,
+                                    mat.emissiveTextureId);
                 }
                 if (!failed) {
                     const core::MaterialId id = self->scene.addMaterial(std::move(mat));
@@ -2595,6 +2691,7 @@ struct LuaEngine::Impl {
         bindMethod("save", &Impl::luaSceneSave);
         bindMethod("importModel", &Impl::luaSceneImportModel);
         bindMethod("loadHdri", &Impl::luaSceneLoadHdri);
+        bindMethod("loadTexture", &Impl::luaSceneLoadTexture);
         bindMethod("addMaterial", &Impl::luaSceneAddMaterial);
         bindMethod("addObject", &Impl::luaSceneAddObject);
         bindMethod("addMesh", &Impl::luaSceneAddMesh);

@@ -155,8 +155,11 @@ struct SceneHit {
     glm::vec2 texCoord{0.0f, 0.0f};
     glm::vec4 tangent{1.0f, 0.0f, 0.0f, 1.0f};
     bool frontFace = true;
+    bool isMesh = false;
     bool hasTexCoord = false;
     bool hasTangent = false;
+    uint32_t objectIndex = 0u;
+    uint32_t triangleIndex = 0u;
     const CompiledObject* object = nullptr;
 };
 
@@ -166,6 +169,7 @@ struct LocalObjectHit {
     glm::vec3 localGeometricNormal{0.0f, 1.0f, 0.0f};
     glm::vec2 texCoord{0.0f, 0.0f};
     glm::vec4 localTangent{1.0f, 0.0f, 0.0f, 1.0f};
+    uint32_t triangleIndex = 0u;
     bool frontFace = true;
     bool isMesh = false;
     bool hasTexCoord = false;
@@ -698,6 +702,7 @@ struct SkyLut {
         outHit.localGeometricNormal = mhit.geometricNormal;
         outHit.texCoord = mhit.texCoord;
         outHit.localTangent = mhit.tangent;
+        outHit.triangleIndex = mhit.triangleIndex;
         outHit.frontFace = mhit.frontFace;
         outHit.isMesh = true;
         outHit.hasTexCoord = mesh.hasTexCoords;
@@ -713,6 +718,7 @@ struct SkyLut {
 
     outHit.t = localHit.t;
     outHit.localShadingNormal = localHit.normal;
+    outHit.triangleIndex = 0u;
     outHit.frontFace = localHit.frontFace;
     outHit.isMesh = false;
     return true;
@@ -801,6 +807,9 @@ struct SkyLut {
     best.t = bestT;
     best.position = worldRay.at(bestT);
     best.frontFace = bestLocalHit.frontFace;
+    best.isMesh = bestLocalHit.isMesh;
+    best.objectIndex = bestObjIndex;
+    best.triangleIndex = bestLocalHit.triangleIndex;
     best.object = bestObject;
 
     if (bestLocalHit.isMesh) {
@@ -1549,6 +1558,7 @@ struct PathRenderContext {
     float fireflyClamp = 10.0f;
     bool neeLightsActive = false;
     bool neeHdriActive = false;
+    bool neeEmissiveActive = false;
     float lightSelectPdf = 1.0f;
 
     float invWidth = 1.0f;
@@ -1715,6 +1725,353 @@ struct PathRenderContext {
     }
 
     const glm::vec3 contrib = f * lightRadiance * (wiLocal.z * geomWeight * misW);
+    return isFiniteVec3(contrib) ? glm::max(contrib, glm::vec3{0.0f}) : glm::vec3{0.0f};
+}
+
+/// Evaluates the exact world-space surface-area PDF `p_A` at a point with unit world geometric
+/// normal `worldGeomN` on `emitter`.
+/// - Mesh triangles, Planes, and Boxes are sampled uniformly in world area -> constant `1 / A`.
+/// - Spheres, Cylinders, and Cones are sampled uniformly in local area -> exact Jacobian
+///   `p_A = ||L^T * n_world|| / (A_local * |det(L)|)` for arbitrary non-uniform scale & shear.
+[[nodiscard]] inline float evalEmissiveAreaPdf(const CompiledObject& obj,
+                                               const EmissiveEmitter& emitter,
+                                               const glm::vec3& worldGeomN) noexcept {
+    if (emitter.invAreaOrScale <= 0.0f || !std::isfinite(emitter.invAreaOrScale)) {
+        return 0.0f;
+    }
+    if (obj.primitive == scene::PrimitiveType::Mesh ||
+        obj.primitive == scene::PrimitiveType::Plane ||
+        obj.primitive == scene::PrimitiveType::Box) {
+        return emitter.invAreaOrScale;
+    }
+    const glm::vec3 c0{obj.modelMatrix[0]};
+    const glm::vec3 c1{obj.modelMatrix[1]};
+    const glm::vec3 c2{obj.modelMatrix[2]};
+    const glm::vec3 ltN{glm::dot(c0, worldGeomN), glm::dot(c1, worldGeomN),
+                        glm::dot(c2, worldGeomN)};
+    const float pA = emitter.invAreaOrScale * glm::length(ltN);
+    return (std::isfinite(pA) && pA > 0.0f) ? pA : 0.0f;
+}
+
+/// Evaluates the exact solid-angle NEE PDF for a BSDF ray that struck an emissive scene object
+/// at `hit` (`cosLight = |dot(geomN, -ray.dir)|`) for Veach Power-Heuristic MIS.
+[[nodiscard]] inline float evalEmissiveHitNeePdf(const SceneSnapshot& snapshot, const SceneHit& hit,
+                                                 float cosLight) noexcept {
+    constexpr float kMinEmissiveCosLight = 1e-4f;
+    constexpr float kMinEmissiveDistSq = 1e-8f;
+    const EmissiveTable& table = snapshot.emissiveTable;
+    if (!table.valid() || hit.object == nullptr || cosLight <= kMinEmissiveCosLight) {
+        return 0.0f;
+    }
+    const float distSq = hit.t * hit.t;
+    if (!(distSq > kMinEmissiveDistSq) || !std::isfinite(distSq)) {
+        return 0.0f;
+    }
+    if (hit.objectIndex >= table.objectOffsets.size()) {
+        return 0.0f;
+    }
+    const int32_t baseOffset = table.objectOffsets[hit.objectIndex];
+    if (baseOffset < 0) {
+        return 0.0f;
+    }
+    const size_t emitterIdx = static_cast<size_t>(baseOffset) +
+                              (hit.isMesh ? static_cast<size_t>(hit.triangleIndex) : 0u);
+    if (emitterIdx >= table.emitters.size()) {
+        return 0.0f;
+    }
+    const EmissiveEmitter& emitter = table.emitters[emitterIdx];
+    if (!(emitter.pmf > 0.0f)) {
+        return 0.0f;
+    }
+    const float pA = evalEmissiveAreaPdf(*hit.object, emitter, hit.geometricNormal);
+    if (!(pA > 0.0f)) {
+        return 0.0f;
+    }
+    const float pNee = (emitter.pmf * pA * distSq) / cosLight;
+    return (std::isfinite(pNee) && pNee > 1e-12f) ? pNee : 0.0f;
+}
+
+/// Evaluates Next-Event Estimation (power-weighted CDF + Veach Power-Heuristic MIS) for all
+/// visible emissive scene geometry (mesh triangles and analytic primitives).
+[[nodiscard]] glm::vec3 evalEmissiveGeometryNee(const PathRenderContext& ctx, const SceneHit& hit,
+                                                const BsdfState& bsdf, const glm::vec3& T,
+                                                const glm::vec3& B, const glm::vec3& N,
+                                                const glm::vec3& woLocal, float rayBias,
+                                                bool isTerminalBounce, Pcg32Rng& rng,
+                                                uint64_t& rayCount) noexcept {
+    constexpr float kMinEmissiveCosLight = 1e-4f;
+    constexpr float kMinEmissiveDistSq = 1e-8f;
+    const SceneSnapshot& snapshot = *ctx.snapshot;
+    const RenderConfig& config = *ctx.config;
+    const EmissiveTable& table = snapshot.emissiveTable;
+    if (!table.valid()) {
+        return glm::vec3{0.0f};
+    }
+
+    const uint32_t emitterCount = static_cast<uint32_t>(table.emitters.size());
+    const float uPick = std::clamp(rng.nextFloat(), 0.0f, 0.99999994f);
+    float unusedSub = 0.5f;
+    const uint32_t emitterIdx = sampleCdfIndex(table.cdf.data(), emitterCount, uPick, unusedSub);
+    if (emitterIdx >= emitterCount) {
+        return glm::vec3{0.0f};
+    }
+    const EmissiveEmitter& emitter = table.emitters[emitterIdx];
+    if (!(emitter.pmf > 0.0f) || !(emitter.invAreaOrScale > 0.0f) ||
+        emitter.objectIndex >= snapshot.objects.size()) {
+        return glm::vec3{0.0f};
+    }
+
+    const CompiledObject& emObj = snapshot.objects[emitter.objectIndex];
+    const scene::Material& emMat = emObj.material;
+
+    const float uPart = rng.nextFloat();
+    const glm::vec2 uSurf = rng.next2D();
+
+    glm::vec3 samplePos{0.0f};
+    glm::vec3 outwardWorldN{0.0f, 1.0f, 0.0f};
+    glm::vec2 sampleUv{0.0f};
+    bool hasSampleUv = false;
+
+    if (emObj.primitive == scene::PrimitiveType::Mesh) {
+        if (emObj.meshIndex < 0 || static_cast<size_t>(emObj.meshIndex) >= snapshot.meshes.size()) {
+            return glm::vec3{0.0f};
+        }
+        const auto& meshPtr = snapshot.meshes[static_cast<size_t>(emObj.meshIndex)];
+        if (!meshPtr || emitter.triangleIndex >= meshPtr->triangleCount()) {
+            return glm::vec3{0.0f};
+        }
+        const scene::TriangleMesh& mesh = *meshPtr;
+        const size_t base = static_cast<size_t>(emitter.triangleIndex) * 3u;
+        const uint32_t i0 = mesh.indices[base + 0u];
+        const uint32_t i1 = mesh.indices[base + 1u];
+        const uint32_t i2 = mesh.indices[base + 2u];
+        if (i0 >= mesh.positions.size() || i1 >= mesh.positions.size() ||
+            i2 >= mesh.positions.size()) {
+            return glm::vec3{0.0f};
+        }
+
+        const float su0 = std::sqrt(std::max(0.0f, uSurf.x));
+        const float b0 = 1.0f - su0;
+        const float b1 = uSurf.y * su0;
+        const float b2 = 1.0f - b0 - b1;
+
+        const glm::vec3& p0 = mesh.positions[i0];
+        const glm::vec3& p1 = mesh.positions[i1];
+        const glm::vec3& p2 = mesh.positions[i2];
+        const glm::vec3 pLocal = p0 * b0 + p1 * b1 + p2 * b2;
+        const glm::vec3 localGeomN =
+            safeNormalize(glm::cross(p1 - p0, p2 - p0), glm::vec3{0.0f, 1.0f, 0.0f});
+        samplePos = glm::vec3{emObj.modelMatrix * glm::vec4{pLocal, 1.0f}};
+        outwardWorldN = safeNormalize(emObj.normalMatrix * localGeomN, glm::vec3{0.0f, 1.0f, 0.0f});
+
+        if (mesh.hasTexCoords && i0 < mesh.texCoords.size() && i1 < mesh.texCoords.size() &&
+            i2 < mesh.texCoords.size()) {
+            sampleUv = mesh.texCoords[i0] * b0 + mesh.texCoords[i1] * b1 + mesh.texCoords[i2] * b2;
+            hasSampleUv = true;
+        }
+    } else {
+        glm::vec3 pLocal{0.0f};
+        glm::vec3 nLocal{0.0f, 1.0f, 0.0f};
+        switch (emObj.primitive) {
+        case scene::PrimitiveType::Plane: {
+            pLocal = glm::vec3{uSurf.x - 0.5f, 0.0f, uSurf.y - 0.5f};
+            nLocal = glm::vec3{0.0f, 1.0f, 0.0f};
+            break;
+        }
+        case scene::PrimitiveType::Box: {
+            const glm::vec3 c0{emObj.modelMatrix[0]};
+            const glm::vec3 c1{emObj.modelMatrix[1]};
+            const glm::vec3 c2{emObj.modelMatrix[2]};
+            const float aX = glm::length(glm::cross(c1, c2));
+            const float aY = glm::length(glm::cross(c2, c0));
+            const float aZ = glm::length(glm::cross(c0, c1));
+            const float halfSum = aX + aY + aZ;
+            if (!(halfSum > 1e-12f) || !std::isfinite(halfSum)) {
+                return glm::vec3{0.0f};
+            }
+            const float pick = uPart * halfSum;
+            if (pick < aX) {
+                const float sign = (pick < 0.5f * aX) ? -1.0f : 1.0f;
+                pLocal = glm::vec3{0.5f * sign, uSurf.x - 0.5f, uSurf.y - 0.5f};
+                nLocal = glm::vec3{sign, 0.0f, 0.0f};
+            } else if (pick < aX + aY) {
+                const float sign = ((pick - aX) < 0.5f * aY) ? -1.0f : 1.0f;
+                pLocal = glm::vec3{uSurf.x - 0.5f, 0.5f * sign, uSurf.y - 0.5f};
+                nLocal = glm::vec3{0.0f, sign, 0.0f};
+            } else {
+                const float sign = ((pick - aX - aY) < 0.5f * aZ) ? -1.0f : 1.0f;
+                pLocal = glm::vec3{uSurf.x - 0.5f, uSurf.y - 0.5f, 0.5f * sign};
+                nLocal = glm::vec3{0.0f, 0.0f, sign};
+            }
+            break;
+        }
+        case scene::PrimitiveType::Sphere: {
+            const float z = 1.0f - 2.0f * uSurf.x;
+            const float r = std::sqrt(std::max(0.0f, 1.0f - z * z));
+            const float phi = core::kTwoPi * uSurf.y;
+            nLocal = glm::vec3{r * std::cos(phi), z, r * std::sin(phi)};
+            pLocal = 0.5f * nLocal;
+            break;
+        }
+        case scene::PrimitiveType::Cylinder: {
+            // Local area ratios: side = pi (2/3), top = pi/4 (1/6), bottom = pi/4 (1/6).
+            if (uPart < (2.0f / 3.0f)) {
+                const float phi = core::kTwoPi * uSurf.x;
+                const float cp = std::cos(phi);
+                const float sp = std::sin(phi);
+                pLocal = glm::vec3{0.5f * cp, uSurf.y - 0.5f, 0.5f * sp};
+                nLocal = glm::vec3{cp, 0.0f, sp};
+            } else {
+                const float sign = (uPart < (5.0f / 6.0f)) ? 1.0f : -1.0f;
+                const float r = 0.5f * std::sqrt(std::max(0.0f, uSurf.x));
+                const float phi = core::kTwoPi * uSurf.y;
+                pLocal = glm::vec3{r * std::cos(phi), 0.5f * sign, r * std::sin(phi)};
+                nLocal = glm::vec3{0.0f, sign, 0.0f};
+            }
+            break;
+        }
+        case scene::PrimitiveType::Cone: {
+            // Local area ratios: side = sqrt(5)/(1 + sqrt(5)), base = 1/(1 + sqrt(5)).
+            constexpr float kConeSideFrac = 0.6909830056f;
+            constexpr float kConeNormalY = 0.4472135955f;     // 1 / sqrt(5)
+            constexpr float kConeRadialScale = 0.8944271910f; // 2 / sqrt(5)
+            if (uPart < kConeSideFrac) {
+                const float s = std::sqrt(std::max(0.0f, uSurf.x));
+                const float phi = core::kTwoPi * uSurf.y;
+                const float cp = std::cos(phi);
+                const float sp = std::sin(phi);
+                const float r = 0.5f * s;
+                pLocal = glm::vec3{r * cp, 0.5f - s, r * sp};
+                nLocal = glm::vec3{kConeRadialScale * cp, kConeNormalY, kConeRadialScale * sp};
+            } else {
+                const float r = 0.5f * std::sqrt(std::max(0.0f, uSurf.x));
+                const float phi = core::kTwoPi * uSurf.y;
+                pLocal = glm::vec3{r * std::cos(phi), -0.5f, r * std::sin(phi)};
+                nLocal = glm::vec3{0.0f, -1.0f, 0.0f};
+            }
+            break;
+        }
+        case scene::PrimitiveType::Mesh:
+            return glm::vec3{0.0f};
+        }
+        samplePos = glm::vec3{emObj.modelMatrix * glm::vec4{pLocal, 1.0f}};
+        outwardWorldN = safeNormalize(emObj.normalMatrix * nLocal, glm::vec3{0.0f, 1.0f, 0.0f});
+    }
+
+    const glm::vec3 toLight = samplePos - hit.position;
+    const float distSq = glm::dot(toLight, toLight);
+    if (!(distSq > kMinEmissiveDistSq) || !std::isfinite(distSq)) {
+        return glm::vec3{0.0f};
+    }
+    const float dist = std::sqrt(distSq);
+    const glm::vec3 wiWorld = toLight / dist;
+
+    if (glm::dot(wiWorld, hit.geometricNormal) <= 1e-6f) {
+        return glm::vec3{0.0f};
+    }
+    const glm::vec3 wiLocal{glm::dot(wiWorld, T), glm::dot(wiWorld, B), glm::dot(wiWorld, N)};
+    if (wiLocal.z <= 1e-6f) {
+        return glm::vec3{0.0f};
+    }
+
+    // Evaluate surface emission (including emissive texture modulation on textured meshes).
+    const float safeStrength =
+        (std::isfinite(emMat.emissiveStrength) && emMat.emissiveStrength >= 0.0f)
+            ? emMat.emissiveStrength
+            : 0.0f;
+    glm::vec3 lightRadiance = sanitizeNonNegVec3(emMat.emission) * safeStrength;
+    if (hasSampleUv && emObj.emissiveTexIndex >= 0 &&
+        static_cast<size_t>(emObj.emissiveTexIndex) < snapshot.textures.size()) {
+        const glm::vec4 s =
+            snapshot.textures[static_cast<size_t>(emObj.emissiveTexIndex)]->sampleBilinear(
+                sampleUv);
+        lightRadiance *= sanitizeNonNegVec3(glm::vec3{s});
+    }
+    if (std::max({lightRadiance.r, lightRadiance.g, lightRadiance.b}) <= 1e-9f) {
+        return glm::vec3{0.0f};
+    }
+
+    // Match front-face / double-sided emission condition strictly with `!isInternalExit` on hits.
+    float lightMetallic =
+        std::isfinite(emMat.metallic) ? std::clamp(emMat.metallic, 0.0f, 1.0f) : 0.0f;
+    if (hasSampleUv && emObj.metallicRoughnessTexIndex >= 0 &&
+        static_cast<size_t>(emObj.metallicRoughnessTexIndex) < snapshot.textures.size()) {
+        const glm::vec4 mr =
+            snapshot.textures[static_cast<size_t>(emObj.metallicRoughnessTexIndex)]->sampleBilinear(
+                sampleUv);
+        if (std::isfinite(mr.b)) {
+            lightMetallic = std::clamp(lightMetallic * mr.b, 0.0f, 1.0f);
+        }
+    }
+    const float lightEffTrans =
+        config.enableRefractions
+            ? (std::isfinite(emMat.transmission) ? std::clamp(emMat.transmission, 0.0f, 1.0f)
+                                                 : 0.0f)
+            : 0.0f;
+    const bool lightIsDielectric = ((1.0f - lightMetallic) * lightEffTrans) > 1e-4f;
+
+    const float cosLightRaw = glm::dot(outwardWorldN, -wiWorld);
+    if (lightIsDielectric && cosLightRaw <= kMinEmissiveCosLight) {
+        return glm::vec3{0.0f};
+    }
+    const float cosLight = lightIsDielectric ? cosLightRaw : std::abs(cosLightRaw);
+    if (cosLight <= kMinEmissiveCosLight) {
+        return glm::vec3{0.0f};
+    }
+
+    const float pA = evalEmissiveAreaPdf(emObj, emitter, outwardWorldN);
+    if (!(pA > 0.0f)) {
+        return glm::vec3{0.0f};
+    }
+    const float pNee = (emitter.pmf * pA * distSq) / cosLight;
+    if (!(pNee > 1e-12f) || !std::isfinite(pNee)) {
+        return glm::vec3{0.0f};
+    }
+
+    const glm::vec3 f = evalBsdf(bsdf, woLocal, wiLocal);
+    if (std::max({f.r, f.g, f.b}) <= 1e-8f) {
+        return glm::vec3{0.0f};
+    }
+
+    // PBRT-style endpoint-biased visibility segment (SpawnRayTo) avoids grazing self-intersection
+    // on both curved analytic primitives and triangle meshes without per-object exclusion flags.
+    if (config.enableShadows) {
+        const glm::vec3 facingLightN = (cosLightRaw >= 0.0f) ? outwardWorldN : -outwardWorldN;
+        const float sampleMaxCoord = maxAbsComponent(samplePos);
+        const float sampleBias =
+            kBaseRayBias * (std::isfinite(sampleMaxCoord) ? std::max(1.0f, sampleMaxCoord) : 1.0f);
+        const glm::vec3 shadowOrigin = hit.position + hit.geometricNormal * rayBias;
+        const glm::vec3 shadowTarget = samplePos + facingLightN * sampleBias;
+        const glm::vec3 shadowDelta = shadowTarget - shadowOrigin;
+        const float shadowDistSq = glm::dot(shadowDelta, shadowDelta);
+        if (shadowDistSq > kBiasedRayTMin * kBiasedRayTMin && std::isfinite(shadowDistSq)) {
+            const float shadowDist = std::sqrt(shadowDistSq);
+            const core::Ray shadowRay{shadowOrigin, shadowDelta / shadowDist};
+            const float shadowMaxT = shadowDist * (1.0f - 1e-5f);
+            if (shadowMaxT > kBiasedRayTMin) {
+                if (traceShadowOccluded(snapshot, shadowRay, kBiasedRayTMin, shadowMaxT,
+                                        config.useBvh, rayCount)) {
+                    return glm::vec3{0.0f};
+                }
+                if (!ctx.areaLightIndices->empty()) {
+                    const AreaLightHit blocker =
+                        intersectAreaLights(snapshot, *ctx.areaLightIndices, shadowRay,
+                                            kBiasedRayTMin, shadowMaxT, kInvalidLightIndex);
+                    if (blocker.hit) {
+                        return glm::vec3{0.0f};
+                    }
+                }
+            }
+        }
+    }
+
+    float misW = 1.0f;
+    if (!isTerminalBounce && config.enableShadows) {
+        const float pBsdf = pdfBsdf(bsdf, woLocal, wiLocal);
+        misW = misPowerHeuristic(pNee, pBsdf);
+    }
+
+    const glm::vec3 contrib = f * lightRadiance * ((wiLocal.z / pNee) * misW);
     return isFiniteVec3(contrib) ? glm::max(contrib, glm::vec3{0.0f}) : glm::vec3{0.0f};
 }
 
@@ -2039,9 +2396,22 @@ struct PathRenderContext {
             baseColor, metallic, regRoughness, mat.anisotropy, mat.clearcoat, regCoatRoughness,
             effTransmission, mat.ior, hit.frontFace, config.enableReflections, woLocal);
 
-        // Self-emission on exterior/non-internal surfaces (evaluated even if albedo is black).
+        // Self-emission on exterior/non-internal surfaces (evaluated even if albedo is black),
+        // weighted by Veach Power-Heuristic MIS when emissive geometry NEE is active.
         if (!bsdf.isInternalGlass && std::max({emission.r, emission.g, emission.b}) > 0.0f) {
-            addRadiance(throughput * emission, bounce);
+            float misW = 1.0f;
+            if (bounce > 0u && !prevWasDelta && ctx.neeEmissiveActive) {
+                if (!config.enableShadows) {
+                    misW = 0.0f;
+                } else {
+                    const float cosLight = std::abs(glm::dot(hit.geometricNormal, -ray.dir));
+                    const float pNee = evalEmissiveHitNeePdf(snapshot, hit, cosLight);
+                    if (pNee > 0.0f) {
+                        misW = misPowerHeuristic(prevBsdfPdf, pNee);
+                    }
+                }
+            }
+            addRadiance(throughput * emission * misW, bounce);
         }
 
         if (!bsdf.valid) {
@@ -2081,6 +2451,14 @@ struct PathRenderContext {
                     if (isFiniteVec3(c)) {
                         direct += glm::max(c, glm::vec3{0.0f});
                     }
+                }
+            }
+
+            if (ctx.neeEmissiveActive) {
+                const glm::vec3 c = evalEmissiveGeometryNee(
+                    ctx, hit, bsdf, T, B, N, woLocal, rayBias, isTerminalBounce, rng, rayCount);
+                if (isFiniteVec3(c)) {
+                    direct += glm::max(c, glm::vec3{0.0f});
                 }
             }
 
@@ -2478,6 +2856,8 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                                        : 0.0f;
                 ctx.neeLightsActive =
                     cfg.enableNextEventEstimation && !snap->compiledLights.empty();
+                ctx.neeEmissiveActive =
+                    cfg.enableNextEventEstimation && snap->emissiveTable.valid();
                 ctx.lightSelectPdf = (snap->compiledLights.size() <= kDirectLightLoopCutoff)
                                          ? 1.0f
                                          : (1.0f / static_cast<float>(snap->compiledLights.size()));

@@ -269,6 +269,321 @@ safeFiniteVec3(const glm::vec3& v, const glm::vec3& fallback = glm::vec3{0.0f}) 
     return bounds;
 }
 
+struct TextureEmissionStats {
+    double avgLum = 0.0;
+    double maxLum = 0.0;
+    bool computed = false;
+};
+
+[[nodiscard]] TextureEmissionStats computeTextureEmissionStats(const scene::Texture& tex) noexcept {
+    TextureEmissionStats stats{};
+    stats.computed = true;
+    if (!tex.valid()) {
+        return stats;
+    }
+    const uint64_t totalTexels =
+        static_cast<uint64_t>(tex.width) * static_cast<uint64_t>(tex.height);
+    if (totalTexels == 0u) {
+        return stats;
+    }
+    double sumLum = 0.0;
+    double maxLum = 0.0;
+    for (uint32_t y = 0u; y < tex.height; ++y) {
+        for (uint32_t x = 0u; x < tex.width; ++x) {
+            const double lum = texelLuminanceSafe(tex, x, y);
+            sumLum += lum;
+            if (lum > maxLum) {
+                maxLum = lum;
+            }
+        }
+    }
+    stats.avgLum = std::isfinite(sumLum) ? (sumLum / static_cast<double>(totalTexels)) : 0.0;
+    stats.maxLum = std::isfinite(maxLum) ? maxLum : 0.0;
+    return stats;
+}
+
+/// Builds a power-weighted 1D CDF over all visible emissive geometry (mesh triangles and analytic
+/// primitives) with exact area-PDF factors and O(1) per-object offsets for Veach MIS.
+[[nodiscard]] EmissiveTable buildEmissiveTable(const SceneSnapshot& snapshot) {
+    EmissiveTable table{};
+    const size_t objCount = snapshot.objects.size();
+    table.objectOffsets.assign(objCount, -1);
+    if (objCount == 0u) {
+        return table;
+    }
+
+    constexpr double kPiD = 3.14159265358979323846;
+    constexpr double kSphereLocalAreaD = kPiD;
+    constexpr double kCylinderLocalAreaD = 1.5 * kPiD;
+    // Cone: base area pi/4 + slant lateral area pi*0.5*sqrt(1.25) = pi*sqrt(5)/4.
+    const double kConeLocalAreaD = 0.25 * (1.0 + std::sqrt(5.0)) * kPiD;
+    constexpr double kMinAreaD = 1e-12;
+    constexpr double kMinDetD = 1e-18;
+    constexpr double kMaxWeightD = 1e18;
+    constexpr size_t kMaxTotalEmitters = static_cast<size_t>(std::numeric_limits<int32_t>::max());
+
+    std::vector<TextureEmissionStats> texStatsCache(snapshot.textures.size());
+    auto getTexStats = [&](int32_t texIdx) -> const TextureEmissionStats& {
+        TextureEmissionStats& entry = texStatsCache[static_cast<size_t>(texIdx)];
+        if (!entry.computed) {
+            const auto& texPtr = snapshot.textures[static_cast<size_t>(texIdx)];
+            if (texPtr && texPtr->valid()) {
+                entry = computeTextureEmissionStats(*texPtr);
+            } else {
+                entry.computed = true;
+            }
+        }
+        return entry;
+    };
+
+    std::vector<double> weights;
+
+    for (size_t objIdx = 0u; objIdx < objCount; ++objIdx) {
+        const CompiledObject& obj = snapshot.objects[objIdx];
+        const scene::Material& mat = obj.material;
+        const glm::vec3 baseEm =
+            safeNonNegVec3(mat.emission) * safeNonNegFinite(mat.emissiveStrength, 0.0f);
+        const float maxBaseEm = std::max({baseEm.r, baseEm.g, baseEm.b});
+        if (!(maxBaseEm > 1e-8f) || !std::isfinite(maxBaseEm)) {
+            continue;
+        }
+        const double baseLum = 0.2126 * static_cast<double>(baseEm.r) +
+                               0.7152 * static_cast<double>(baseEm.g) +
+                               0.0722 * static_cast<double>(baseEm.b);
+        // Preserve strictly positive luminance weight even for extreme pure-blue emitters.
+        const double effectiveBaseLum = std::max(baseLum, 0.01 * static_cast<double>(maxBaseEm));
+
+        if (obj.primitive == scene::PrimitiveType::Mesh) {
+            if (obj.meshIndex < 0 || static_cast<size_t>(obj.meshIndex) >= snapshot.meshes.size()) {
+                continue;
+            }
+            const auto& meshPtr = snapshot.meshes[static_cast<size_t>(obj.meshIndex)];
+            if (!meshPtr || meshPtr->empty()) {
+                continue;
+            }
+            const scene::TriangleMesh& mesh = *meshPtr;
+            const uint32_t triCount = mesh.triangleCount();
+            if (triCount == 0u ||
+                static_cast<size_t>(triCount) > (kMaxTotalEmitters - table.emitters.size())) {
+                continue;
+            }
+
+            const bool useEmissiveTex =
+                mesh.hasTexCoords && obj.emissiveTexIndex >= 0 &&
+                static_cast<size_t>(obj.emissiveTexIndex) < snapshot.textures.size() &&
+                snapshot.textures[static_cast<size_t>(obj.emissiveTexIndex)] &&
+                snapshot.textures[static_cast<size_t>(obj.emissiveTexIndex)]->valid();
+            double texAvgLum = 1.0;
+            const scene::Texture* emTex = nullptr;
+            if (useEmissiveTex) {
+                const TextureEmissionStats& ts = getTexStats(obj.emissiveTexIndex);
+                if (!(ts.maxLum > 1e-12)) {
+                    continue;
+                }
+                texAvgLum = std::max(ts.avgLum, 1e-4 * ts.maxLum);
+                emTex = snapshot.textures[static_cast<size_t>(obj.emissiveTexIndex)].get();
+            }
+
+            const glm::dmat4 mD{obj.modelMatrix};
+            const size_t baseOffset = table.emitters.size();
+            table.emitters.reserve(baseOffset + static_cast<size_t>(triCount));
+            weights.reserve(baseOffset + static_cast<size_t>(triCount));
+
+            bool anyPositive = false;
+            for (uint32_t tri = 0u; tri < triCount; ++tri) {
+                const uint32_t i0 = mesh.indices[static_cast<size_t>(tri) * 3u + 0u];
+                const uint32_t i1 = mesh.indices[static_cast<size_t>(tri) * 3u + 1u];
+                const uint32_t i2 = mesh.indices[static_cast<size_t>(tri) * 3u + 2u];
+                if (i0 >= mesh.positions.size() || i1 >= mesh.positions.size() ||
+                    i2 >= mesh.positions.size()) {
+                    table.emitters.push_back(
+                        EmissiveEmitter{static_cast<uint32_t>(objIdx), tri, 0.0f, 0.0f});
+                    weights.push_back(0.0);
+                    continue;
+                }
+
+                const glm::dvec3 w0{mD * glm::dvec4{mesh.positions[i0], 1.0}};
+                const glm::dvec3 w1{mD * glm::dvec4{mesh.positions[i1], 1.0}};
+                const glm::dvec3 w2{mD * glm::dvec4{mesh.positions[i2], 1.0}};
+                const double areaD = 0.5 * glm::length(glm::cross(w1 - w0, w2 - w0));
+
+                if (!std::isfinite(areaD) || areaD <= kMinAreaD) {
+                    table.emitters.push_back(
+                        EmissiveEmitter{static_cast<uint32_t>(objIdx), tri, 0.0f, 0.0f});
+                    weights.push_back(0.0);
+                    continue;
+                }
+
+                const double invAreaD = 1.0 / areaD;
+                const float invAreaF = static_cast<float>(invAreaD);
+                if (!std::isfinite(invAreaF) || invAreaF <= 0.0f) {
+                    table.emitters.push_back(
+                        EmissiveEmitter{static_cast<uint32_t>(objIdx), tri, 0.0f, 0.0f});
+                    weights.push_back(0.0);
+                    continue;
+                }
+
+                double triLum = effectiveBaseLum;
+                if (emTex != nullptr && i0 < mesh.texCoords.size() && i1 < mesh.texCoords.size() &&
+                    i2 < mesh.texCoords.size()) {
+                    const glm::vec2 uv0 = mesh.texCoords[i0];
+                    const glm::vec2 uv1 = mesh.texCoords[i1];
+                    const glm::vec2 uv2 = mesh.texCoords[i2];
+                    const glm::vec2 uvC = (uv0 + uv1 + uv2) * (1.0f / 3.0f);
+                    auto evalSampleLum = [&](const glm::vec2& uv) noexcept -> double {
+                        const glm::vec4 s = emTex->sampleBilinear(uv);
+                        const glm::vec3 em = baseEm * safeNonNegVec3(glm::vec3{s});
+                        return 0.2126 * static_cast<double>(em.r) +
+                               0.7152 * static_cast<double>(em.g) +
+                               0.0722 * static_cast<double>(em.b);
+                    };
+                    const double avg4 = 0.25 * (evalSampleLum(uv0) + evalSampleLum(uv1) +
+                                                evalSampleLum(uv2) + evalSampleLum(uvC));
+                    // Floor by 25% of global texture average luminance so triangles with dark
+                    // vertices but bright interior texels never receive zero CDF probability.
+                    triLum = std::max(avg4, 0.25 * effectiveBaseLum * texAvgLum);
+                }
+
+                const double flux = std::clamp(areaD * triLum, 0.0, kMaxWeightD);
+                if (flux > 0.0 && std::isfinite(flux)) {
+                    anyPositive = true;
+                    table.emitters.push_back(
+                        EmissiveEmitter{static_cast<uint32_t>(objIdx), tri, 0.0f, invAreaF});
+                    weights.push_back(flux);
+                } else {
+                    table.emitters.push_back(
+                        EmissiveEmitter{static_cast<uint32_t>(objIdx), tri, 0.0f, 0.0f});
+                    weights.push_back(0.0);
+                }
+            }
+
+            if (anyPositive) {
+                table.objectOffsets[objIdx] = static_cast<int32_t>(baseOffset);
+            } else {
+                table.emitters.resize(baseOffset);
+                weights.resize(baseOffset);
+            }
+            continue;
+        }
+
+        // Analytic primitives (Sphere, Box, Cylinder, Cone, Plane)
+        if (table.emitters.size() >= kMaxTotalEmitters) {
+            continue;
+        }
+
+        const glm::dvec3 c0{obj.modelMatrix[0]};
+        const glm::dvec3 c1{obj.modelMatrix[1]};
+        const glm::dvec3 c2{obj.modelMatrix[2]};
+        const double sx = glm::length(c0);
+        const double sy = glm::length(c1);
+        const double sz = glm::length(c2);
+        const double absDetL = std::abs(glm::dot(c0, glm::cross(c1, c2)));
+
+        double areaEstD = 0.0;
+        double invAreaOrScaleD = 0.0;
+
+        switch (obj.primitive) {
+        case scene::PrimitiveType::Plane: {
+            const double areaD = glm::length(glm::cross(c0, c2));
+            if (std::isfinite(areaD) && areaD > kMinAreaD) {
+                areaEstD = areaD;
+                invAreaOrScaleD = 1.0 / areaD;
+            }
+            break;
+        }
+        case scene::PrimitiveType::Box: {
+            const double aX = glm::length(glm::cross(c1, c2));
+            const double aY = glm::length(glm::cross(c2, c0));
+            const double aZ = glm::length(glm::cross(c0, c1));
+            const double areaD = 2.0 * (aX + aY + aZ);
+            if (std::isfinite(areaD) && areaD > kMinAreaD) {
+                areaEstD = areaD;
+                invAreaOrScaleD = 1.0 / areaD;
+            }
+            break;
+        }
+        case scene::PrimitiveType::Sphere: {
+            if (std::isfinite(absDetL) && absDetL > kMinDetD) {
+                invAreaOrScaleD = 1.0 / (kSphereLocalAreaD * absDetL);
+                // Knud Thomsen ellipsoid surface area estimate (exact for uniform spheres).
+                constexpr double kP = 1.6075;
+                const double term =
+                    (std::pow(sx * sy, kP) + std::pow(sy * sz, kP) + std::pow(sz * sx, kP)) / 3.0;
+                areaEstD = kPiD * std::pow(std::max(term, 0.0), 1.0 / kP);
+            }
+            break;
+        }
+        case scene::PrimitiveType::Cylinder: {
+            if (std::isfinite(absDetL) && absDetL > kMinDetD) {
+                invAreaOrScaleD = 1.0 / (kCylinderLocalAreaD * absDetL);
+                areaEstD = 0.5 * kPiD * (sx + sz) * sy + 0.5 * kPiD * sx * sz;
+            }
+            break;
+        }
+        case scene::PrimitiveType::Cone: {
+            if (std::isfinite(absDetL) && absDetL > kMinDetD) {
+                invAreaOrScaleD = 1.0 / (kConeLocalAreaD * absDetL);
+                const double rAvg = 0.25 * (sx + sz);
+                const double slantEst = std::hypot(rAvg, sy);
+                areaEstD = kPiD * rAvg * slantEst + 0.25 * kPiD * sx * sz;
+            }
+            break;
+        }
+        case scene::PrimitiveType::Mesh:
+            break;
+        }
+
+        const float invAreaOrScaleF = static_cast<float>(invAreaOrScaleD);
+        const double flux = std::clamp(areaEstD * effectiveBaseLum, 0.0, kMaxWeightD);
+        if (std::isfinite(invAreaOrScaleF) && invAreaOrScaleF > 0.0f && std::isfinite(flux) &&
+            flux > 0.0) {
+            table.objectOffsets[objIdx] = static_cast<int32_t>(table.emitters.size());
+            table.emitters.push_back(
+                EmissiveEmitter{static_cast<uint32_t>(objIdx), 0u, 0.0f, invAreaOrScaleF});
+            weights.push_back(flux);
+        }
+    }
+
+    const size_t count = table.emitters.size();
+    if (count == 0u) {
+        return table;
+    }
+
+    double totalSum = 0.0;
+    for (const double w : weights) {
+        totalSum += w;
+    }
+    if (!(totalSum > 0.0) || !std::isfinite(totalSum)) {
+        table.emitters.clear();
+        table.cdf.clear();
+        table.objectOffsets.assign(objCount, -1);
+        table.totalWeight = 0.0f;
+        return table;
+    }
+
+    table.totalWeight = static_cast<float>(
+        std::min<double>(totalSum, static_cast<double>(std::numeric_limits<float>::max())));
+    table.cdf.assign(count + 1u, 0.0f);
+
+    const double invTotal = 1.0 / totalSum;
+    double running = 0.0;
+    for (size_t i = 0u; i < count; ++i) {
+        running += weights[i];
+        const float prev = table.cdf[i];
+        const float c = static_cast<float>(running * invTotal);
+        table.cdf[i + 1u] = std::clamp(c, prev, 1.0f);
+    }
+    table.cdf[count] = 1.0f;
+
+    // Derive discrete emitter PMFs strictly from the quantized float32 CDF steps so MIS PDF
+    // evaluation agrees 100% with binary search sampling on `table.cdf`.
+    for (size_t i = 0u; i < count; ++i) {
+        table.emitters[i].pmf = std::max(0.0f, table.cdf[i + 1u] - table.cdf[i]);
+    }
+
+    return table;
+}
+
 } // namespace
 
 std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::Scene& scene) {
@@ -420,6 +735,8 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
             snapshot->hdriImportance = buildHdriImportanceTable(*envTex);
         }
     }
+
+    snapshot->emissiveTable = buildEmissiveTable(*snapshot);
 
     // Pack world AABBs into 4-wide SoA blocks (empty trailing lanes stay finite 0.0f and are
     // masked out by `validMask`) so small scenes (< kMinObjectsForBvh) test 4 boxes/SIMD pass.
