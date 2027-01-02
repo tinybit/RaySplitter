@@ -187,7 +187,7 @@ struct alignas(16) GpuPtRenderParams {
     uint32_t gridDimY;
     uint32_t emissiveCount;
     uint32_t hasAlphaObjects;
-    uint32_t pad2;
+    uint32_t enableVolumetricFog;
 
     float backgroundColor[4];
     float fogColor[4];
@@ -198,11 +198,14 @@ struct alignas(16) GpuPtRenderParams {
     float camTopLeft[4];
     float camStepU[4];
     float camStepV[4];
+    float volumeScatterAndAniso[4]; // rgb = ptVolumeScatterAlbedo, w = ptVolumeAnisotropy
+    float volumeHeteroParams[4];    // x = heightFalloff, y = baseHeight, z = noiseStrength, w = noiseScale
+    float volumeExtraParams[4];     // x = float(ptMaxVolumeBounces), y = 0, z = 0, w = 0
 };
 static_assert(offsetof(GpuPtRenderParams, backgroundColor) == 192,
               "GpuPtRenderParams float4 block must start on a 16-byte boundary matching MSL");
-static_assert(sizeof(GpuPtRenderParams) == 336,
-              "GpuPtRenderParams must match Metal layout (336 bytes)");
+static_assert(sizeof(GpuPtRenderParams) == 384,
+              "GpuPtRenderParams must match Metal layout (384 bytes)");
 static_assert(sizeof(GpuPtRenderParams) % 16 == 0, "GpuPtRenderParams must be 16-byte aligned");
 
 struct alignas(16) GpuPtCounters {
@@ -394,7 +397,8 @@ using MtlUnretainedResource = __unsafe_unretained id<MTLResource>;
 [[nodiscard]] uint64_t computeMaxPathsPerDispatch(uint32_t maxBounces, size_t lightCount,
                                                   bool enableNee, bool hdriNeeActive,
                                                   bool emissiveNeeActive,
-                                                  bool hasSssObjects) noexcept {
+                                                  bool hasSssObjects,
+                                                  bool volumetricActive) noexcept {
     const uint64_t vertices = static_cast<uint64_t>(maxBounces) + 1ull;
     uint64_t neeChecks = 0ull;
     if (enableNee) {
@@ -408,8 +412,9 @@ using MtlUnretainedResource = __unsafe_unretained id<MTLResource>;
         }
     }
     const uint64_t sssOverhead = hasSssObjects ? 6ull : 0ull;
+    const uint64_t volOverhead = volumetricActive ? 4ull : 0ull;
     const uint64_t workPerPath =
-        std::max<uint64_t>(1ull, vertices * (1ull + neeChecks + sssOverhead));
+        std::max<uint64_t>(1ull, vertices * (1ull + neeChecks + sssOverhead + volOverhead));
     return std::clamp<uint64_t>(kTargetRayUnitsPerDispatch / workPerPath, kMinPathsPerDispatch,
                                 kTargetPathsPerDispatch);
 }
@@ -2125,9 +2130,10 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         std::clamp(config.pathTracerBounces, kMinBounces, kMaxBounces);
                     const bool fogActive = config.enableFog && std::isfinite(config.fogDensity) &&
                                            config.fogDensity > 0.0f;
+                    const bool volumetricActive = fogActive && config.ptEnableVolumetricFog;
                     const bool hdriNeeActive = config.enableNextEventEstimation &&
                                                config.enableHdriImportanceSampling &&
-                                               hdriCdfValid && !fogActive;
+                                               hdriCdfValid && (!fogActive || volumetricActive);
                     const bool emissiveNeeActive =
                         config.enableNextEventEstimation && emissiveTableValid;
 
@@ -2168,7 +2174,7 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         static_cast<size_t>(config.width) * static_cast<size_t>(config.height);
                     const uint64_t maxPathsPerDispatch = computeMaxPathsPerDispatch(
                         clampedMaxBounces, lightCount, config.enableNextEventEstimation,
-                        hdriNeeActive, emissiveNeeActive, hasSssObjects);
+                        hdriNeeActive, emissiveNeeActive, hasSssObjects, volumetricActive);
                     const uint64_t stripPixelLimit =
                         std::min<uint64_t>(kMaxPixelsPerSingleStrip, maxPathsPerDispatch);
                     const uint32_t stripRows =
@@ -2337,7 +2343,7 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     params.gridDimY = gridDimY;
                     params.emissiveCount = emissiveCount;
                     params.hasAlphaObjects = anyAlphaObjects ? 1u : 0u;
-                    params.pad2 = 0u;
+                    params.enableVolumetricFog = volumetricActive ? 1u : 0u;
 
                     params.backgroundColor[0] = safeBgColor.r;
                     params.backgroundColor[1] = safeBgColor.g;
@@ -2362,6 +2368,37 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     copyVec3(params.camTopLeft, camTopLeft);
                     copyVec3(params.camStepU, camStepU);
                     copyVec3(params.camStepV, camStepV);
+
+                    const glm::vec3 safeVolAlbedo = glm::clamp(
+                        sanitizeColorNonNeg(config.ptVolumeScatterAlbedo), glm::vec3{0.0f},
+                        glm::vec3{0.99f});
+                    const float safeVolAniso =
+                        std::clamp(sanitizeFinite(config.ptVolumeAnisotropy, 0.55f), -0.9f, 0.9f);
+                    const float safeVolHeightFalloff =
+                        std::clamp(sanitizeFinite(config.ptVolumeHeightFalloff, 0.0f), 0.0f, 5.0f);
+                    const float safeVolBaseHeight = std::clamp(
+                        sanitizeFinite(config.ptVolumeBaseHeight, 0.0f), -1000.0f, 1000.0f);
+                    const float safeVolNoiseStrength =
+                        std::clamp(sanitizeFinite(config.ptVolumeNoiseStrength, 0.0f), 0.0f, 1.0f);
+                    const float safeVolNoiseScale =
+                        std::clamp(sanitizeFinite(config.ptVolumeNoiseScale, 0.5f), 0.01f, 50.0f);
+                    const uint32_t safeMaxVolBounces =
+                        std::clamp(config.ptMaxVolumeBounces, 1u, 16u);
+
+                    params.volumeScatterAndAniso[0] = safeVolAlbedo.r;
+                    params.volumeScatterAndAniso[1] = safeVolAlbedo.g;
+                    params.volumeScatterAndAniso[2] = safeVolAlbedo.b;
+                    params.volumeScatterAndAniso[3] = safeVolAniso;
+
+                    params.volumeHeteroParams[0] = safeVolHeightFalloff;
+                    params.volumeHeteroParams[1] = safeVolBaseHeight;
+                    params.volumeHeteroParams[2] = safeVolNoiseStrength;
+                    params.volumeHeteroParams[3] = safeVolNoiseScale;
+
+                    params.volumeExtraParams[0] = static_cast<float>(safeMaxVolBounces);
+                    params.volumeExtraParams[1] = 0.0f;
+                    params.volumeExtraParams[2] = 0.0f;
+                    params.volumeExtraParams[3] = 0.0f;
 
                     if (isCancelled()) {
                         markCancelled();

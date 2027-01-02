@@ -94,6 +94,17 @@ struct PathTracerSettings {
     float denoiseStrength = 1.0f; // [0.25, 2.5] edge-stopping multiplier (1.0 = balanced)
     uint32_t denoisePasses = 3u;  // [1, 5] multi-scale A-Trous bilateral iterations
 
+    // Unbiased Volumetric Path Tracing (Delta / Ratio Tracking — Issue #79)
+    // Active when shared `RenderSettings::enableFog && fogDensity > 0` and `enableVolumetricFog`.
+    bool enableVolumetricFog = false;
+    glm::vec3 volumeScatterAlbedo{0.85f, 0.88f, 0.92f}; // [0, 0.99] single-scattering albedo
+    float volumeAnisotropy = 0.55f;                     // [-0.9, 0.9] Henyey-Greenstein g
+    float volumeHeightFalloff = 0.0f;                   // [0, 5] m^-1 exponential Y decay (0=homog)
+    float volumeBaseHeight = 0.0f;                      // [-1000, 1000] reference Y height
+    float volumeNoiseStrength = 0.0f;                   // [0, 1] 3D fBm heterogeneous modulation
+    float volumeNoiseScale = 0.5f;                      // [0.01, 50] spatial frequency (m^-1)
+    uint32_t maxVolumeBounces = 4u;                     // [1, 16] max volume scatter events/path
+
     [[nodiscard]] bool operator==(const PathTracerSettings&) const noexcept = default;
 };
 

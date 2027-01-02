@@ -3252,3 +3252,151 @@ TEST_CASE("PathTracer Random-Walk SSS transmits backlit glow and conserves energ
         }
     }
 }
+
+TEST_CASE("PathTracer Unbiased Volumetric Path Tracing renders homogeneous god-rays and "
+          "heterogeneous delta/ratio tracking with CPU/Metal parity",
+          "[render][pathtracer][volumetric]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+
+    auto renderWith = [](std::string_view engId, const std::shared_ptr<const SceneSnapshot>& snap,
+                         const RenderConfig& cfg, Framebuffer& fb) {
+        auto engRes = rs::render::createRenderEngine(engId);
+        REQUIRE(engRes.isOk());
+        REQUIRE(engRes.value()->startRender(snap, cfg, fb).isOk());
+        engRes.value()->wait();
+        REQUIRE(engRes.value()->progress().state == RenderState::Completed);
+    };
+
+    std::vector<std::string> engines = {"pathtracer_cpu"};
+    if (rs::render::createRenderEngine("pathtracer_metal_gpu").isOk()) {
+        engines.emplace_back("pathtracer_metal_gpu");
+    }
+
+    SECTION("Homogeneous fog renders bright volumetric god-ray shaft beside dark occluded shadow "
+            "beam") {
+        Scene scene;
+        Material darkMat{};
+        darkMat.albedo = glm::vec3{0.02f};
+        darkMat.roughness = 0.9f;
+        const auto darkId = scene.addMaterial(darkMat);
+
+        // Large opaque roof covering the LEFT half (x < 0, z in [-35, +5]) at y = 3.0;
+        // RIGHT half (x > 0) is open to overhead sunlight.
+        Transform roofXf{};
+        roofXf.position = glm::vec3{-6.0f, 3.0f, -15.0f};
+        roofXf.scale = glm::vec3{12.0f, 0.2f, 40.0f};
+        scene.addObject(PrimitiveType::Box, "RoofBlocker", roofXf, darkId);
+
+        // Overhead directional sunlight pointing straight down (-Y)
+        Transform sunXf{};
+        sunXf.rotationDeg = glm::vec3{0.0f, 0.0f, 0.0f};
+        const auto sunId = scene.addLight(LightType::Directional, "OverheadSun", sunXf);
+        auto* sun = scene.findLight(sunId);
+        sun->color = glm::vec3{1.0f, 0.95f, 0.85f};
+        sun->intensity = 4.0f;
+
+        // Camera looking horizontally at y = 1.0 across both shadowed left and sunlit right air
+        scene.renderCamera().position = glm::vec3{0.0f, 1.0f, 4.5f};
+        scene.renderCamera().target = glm::vec3{0.0f, 1.0f, 0.0f};
+        scene.renderCamera().fovYDeg = 45.0f;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+        RenderConfig cfg{};
+        cfg.width = 48;
+        cfg.height = 32;
+        cfg.samplesPerPixel = 48;
+        cfg.pathTracerBounces = 4;
+        cfg.useSkyGradient = false;
+        cfg.backgroundColor = glm::vec3{0.0f};
+        cfg.acesToneMap = false;
+        cfg.enableFog = true;
+        cfg.fogDensity = 0.14f;
+        cfg.ptEnableVolumetricFog = true;
+        cfg.ptVolumeScatterAlbedo = glm::vec3{0.75f};
+        cfg.ptVolumeAnisotropy = 0.3f;
+        cfg.ptMaxVolumeBounces = 2u;
+
+        float cpuRightLum = 0.0f;
+        for (const std::string& engId : engines) {
+            INFO("Engine: " << engId);
+            Framebuffer fb;
+            renderWith(engId, snap, cfg, fb);
+
+            const float leftShadowAir = luminance(averageRegion(fb, 4, 10, 14, 22));
+            const float rightSunShaft = luminance(averageRegion(fb, 32, 10, 42, 22));
+            CHECK(rightSunShaft > 0.15f);
+            CHECK(rightSunShaft > leftShadowAir * 2.5f);
+            if (engId == "pathtracer_cpu") {
+                cpuRightLum = rightSunShaft;
+            } else {
+                CHECK(rightSunShaft == Catch::Approx(cpuRightLum).epsilon(0.12f));
+            }
+        }
+    }
+
+    SECTION("Heterogeneous delta/ratio tracking (height falloff + 3D fBm noise) matches across CPU "
+            "& Metal") {
+        Scene scene;
+        Transform lightXf{};
+        lightXf.position = glm::vec3{0.0f, 3.0f, -0.5f};
+        const auto lid = scene.addLight(LightType::Point, "Lantern", lightXf);
+        auto* l = scene.findLight(lid);
+        l->color = glm::vec3{1.0f, 0.85f, 0.6f};
+        l->intensity = 45.0f;
+        l->radius = 0.25f;
+
+        Material floorMat{};
+        floorMat.albedo = glm::vec3{0.25f};
+        floorMat.roughness = 0.85f;
+        const auto floorId = scene.addMaterial(floorMat);
+        Transform floorXf{};
+        floorXf.scale = glm::vec3{16.0f, 1.0f, 16.0f};
+        scene.addObject(PrimitiveType::Plane, "Floor", floorXf, floorId);
+
+        scene.renderCamera().position = glm::vec3{0.0f, 1.4f, 5.2f};
+        scene.renderCamera().target = glm::vec3{0.0f, 1.0f, 0.0f};
+        scene.renderCamera().fovYDeg = 42.0f;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+        RenderConfig cfg{};
+        cfg.width = 40;
+        cfg.height = 30;
+        cfg.samplesPerPixel = 48;
+        cfg.pathTracerBounces = 4;
+        cfg.useSkyGradient = false;
+        cfg.backgroundColor = glm::vec3{0.0f};
+        cfg.acesToneMap = false;
+        cfg.enableFog = true;
+        cfg.fogDensity = 0.25f;
+        cfg.ptEnableVolumetricFog = true;
+        cfg.ptVolumeScatterAlbedo = glm::vec3{0.85f, 0.88f, 0.92f};
+        cfg.ptVolumeAnisotropy = 0.55f;
+        cfg.ptVolumeHeightFalloff = 0.65f;
+        cfg.ptVolumeBaseHeight = 0.0f;
+        cfg.ptVolumeNoiseStrength = 0.75f;
+        cfg.ptVolumeNoiseScale = 0.8f;
+        cfg.ptMaxVolumeBounces = 4u;
+
+        float cpuLum = 0.0f;
+        for (const std::string& engId : engines) {
+            INFO("Engine: " << engId);
+            Framebuffer fb;
+            renderWith(engId, snap, cfg, fb);
+            const float avgLum = luminance(averageRegion(fb, 8, 6, 31, 23));
+            CHECK(avgLum > 0.08f);
+            if (engId == "pathtracer_cpu") {
+                cpuLum = avgLum;
+            } else {
+                CHECK(avgLum == Catch::Approx(cpuLum).epsilon(0.10f));
+            }
+        }
+    }
+}
