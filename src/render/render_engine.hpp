@@ -108,6 +108,11 @@ struct RenderConfig {
     float ptCausticGatherRadius = 0.08f;
     float ptCausticIntensity = 1.0f;
 
+    // Issue #81: ReSTIR DI Direct-Lighting Reservoir Resampling
+    bool ptEnableRestirDi = false;
+    uint32_t ptRestirCandidates = 16u;
+    uint32_t ptRestirSpatialPasses = 1u;
+
     [[nodiscard]] static RenderConfig fromSceneSettings(const scene::RenderSettings& s,
                                                         std::string_view engineId = {}) noexcept {
         auto safeClamp = [](float v, float lo, float hi, float fallback) noexcept -> float {
@@ -197,6 +202,9 @@ struct RenderConfig {
         cfg.ptCausticPhotonCount = std::clamp(pt.causticPhotonCount, 1000u, 2000000u);
         cfg.ptCausticGatherRadius = safeClamp(pt.causticGatherRadius, 0.005f, 2.0f, 0.08f);
         cfg.ptCausticIntensity = safeClamp(pt.causticIntensity, 0.0f, 5.0f, 1.0f);
+        cfg.ptEnableRestirDi = pt.enableRestirDi;
+        cfg.ptRestirCandidates = std::clamp(pt.restirCandidates, 4u, 64u);
+        cfg.ptRestirSpatialPasses = std::clamp(pt.restirSpatialPasses, 0u, 3u);
         return cfg;
     }
 };

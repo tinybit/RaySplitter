@@ -111,6 +111,11 @@ struct PathTracerSettings {
     float causticGatherRadius = 0.08f;     // [0.005, 2.0] meters cone-filter gather radius
     float causticIntensity = 1.0f;         // [0.0, 5.0] physical multiplier (1.0 = unbiased)
 
+    // ReSTIR DI Direct-Lighting Reservoir Resampling (Issue #81)
+    bool enableRestirDi = false;
+    uint32_t restirCandidates = 16u;   // [4, 64] initial RIS light candidates M per pixel
+    uint32_t restirSpatialPasses = 1u; // [0, 3] unbiased spatial neighbor reuse iterations
+
     [[nodiscard]] bool operator==(const PathTracerSettings&) const noexcept = default;
 };
 

@@ -1671,6 +1671,10 @@ struct LuaEngine::Impl {
         setNumberField(L, "causticGatherRadius",
                        static_cast<double>(s.pathTracer.causticGatherRadius));
         setNumberField(L, "causticIntensity", static_cast<double>(s.pathTracer.causticIntensity));
+        setBoolField(L, "enableRestirDi", s.pathTracer.enableRestirDi);
+        setIntField(L, "restirCandidates", static_cast<lua_Integer>(s.pathTracer.restirCandidates));
+        setIntField(L, "restirSpatialPasses",
+                    static_cast<lua_Integer>(s.pathTracer.restirSpatialPasses));
         lua_setfield(L, -2, "pathTracer");
 
         lua_newtable(L);
@@ -1780,7 +1784,13 @@ struct LuaEngine::Impl {
                             !readOptionalFloatField(L, ptIdx, "causticGatherRadius",
                                                     pt.causticGatherRadius, err, 0.005f, 2.0f) ||
                             !readOptionalFloatField(L, ptIdx, "causticIntensity",
-                                                    pt.causticIntensity, err, 0.0f, 5.0f)) {
+                                                    pt.causticIntensity, err, 0.0f, 5.0f) ||
+                            !readOptionalBoolFieldStrict(L, ptIdx, "enableRestirDi",
+                                                         pt.enableRestirDi, err) ||
+                            !readOptionalUintField(L, ptIdx, "restirCandidates",
+                                                   pt.restirCandidates, err, 4u, 64u) ||
+                            !readOptionalUintField(L, ptIdx, "restirSpatialPasses",
+                                                   pt.restirSpatialPasses, err, 0u, 3u)) {
                             failed = true;
                         }
                         if (!failed) {
@@ -2386,6 +2396,11 @@ struct LuaEngine::Impl {
                                                 err, 0.005f, 2.0f) ||
                         !readOptionalFloatField(L, 1, "causticIntensity", cfg.ptCausticIntensity,
                                                 err, 0.0f, 5.0f) ||
+                        !readOptionalBoolFieldStrict(L, 1, "restirDi", cfg.ptEnableRestirDi, err) ||
+                        !readOptionalUintField(L, 1, "restirCandidates", cfg.ptRestirCandidates,
+                                               err, 4u, 64u) ||
+                        !readOptionalUintField(L, 1, "restirSpatialPasses",
+                                               cfg.ptRestirSpatialPasses, err, 0u, 3u) ||
                         !readOptionalFloatField(L, 1, "exposure", cfg.exposure, err, 1e-4f, 1e4f) ||
                         !readOptionalBoolFieldStrict(L, 1, "acesToneMap", cfg.acesToneMap, err) ||
                         !readOptionalUintField(L, 1, "threads", cfg.threadCount, err, 0u, 256u)) {

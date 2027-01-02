@@ -119,6 +119,9 @@ void requireSceneEquivalent(const rs::scene::Scene& actual, const rs::scene::Sce
     REQUIRE(apt.causticPhotonCount == ept.causticPhotonCount);
     REQUIRE(apt.causticGatherRadius == Catch::Approx(ept.causticGatherRadius).margin(kFloatMargin));
     REQUIRE(apt.causticIntensity == Catch::Approx(ept.causticIntensity).margin(kFloatMargin));
+    REQUIRE(apt.enableRestirDi == ept.enableRestirDi);
+    REQUIRE(apt.restirCandidates == ept.restirCandidates);
+    REQUIRE(apt.restirSpatialPasses == ept.restirSpatialPasses);
 
     // Render camera
     const auto& actualCam = actual.renderCamera();
@@ -302,6 +305,9 @@ TEST_CASE("Scene JSON round-trips all primitives, lights, and orthographic camer
     settings.pathTracer.causticPhotonCount = 250000u;
     settings.pathTracer.causticGatherRadius = 0.12f;
     settings.pathTracer.causticIntensity = 1.35f;
+    settings.pathTracer.enableRestirDi = true;
+    settings.pathTracer.restirCandidates = 32u;
+    settings.pathTracer.restirSpatialPasses = 2u;
 
     auto& cam = scene.renderCamera();
     cam.projection = rs::scene::ProjectionType::Orthographic;
@@ -2524,5 +2530,115 @@ TEST_CASE("PathTracer caustic photon map fields round-trip, default, clamp, and 
                 std::numeric_limits<float>::infinity();
             REQUIRE(rs::io::serializeSceneToJson(badScene).isErr());
         }
+    }
+}
+
+TEST_CASE("PathTracer ReSTIR DI fields round-trip, default, clamp, and validate",
+          "[io][scene_json][restir]") {
+    SECTION("All 3 PathTracer ReSTIR DI fields round-trip losslessly and feed RenderConfig") {
+        rs::scene::Scene scene;
+        auto& pt = scene.renderSettings().pathTracer;
+        pt.enableRestirDi = true;
+        pt.restirCandidates = 32u;
+        pt.restirSpatialPasses = 2u;
+
+        const auto serialized = rs::io::serializeSceneToJson(scene);
+        REQUIRE(serialized.isOk());
+        REQUIRE(serialized.value().find("\"enableRestirDi\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"restirCandidates\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"restirSpatialPasses\"") != std::string::npos);
+
+        const auto loadedRes = rs::io::deserializeSceneFromJson(serialized.value());
+        REQUIRE(loadedRes.isOk());
+        const auto& lpt = loadedRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.enableRestirDi == true);
+        REQUIRE(lpt.restirCandidates == 32u);
+        REQUIRE(lpt.restirSpatialPasses == 2u);
+
+        const auto ptCfg = rs::render::RenderConfig::fromSceneSettings(
+            loadedRes.value().renderSettings(), "pathtracer_cpu");
+        REQUIRE(ptCfg.ptEnableRestirDi == true);
+        REQUIRE(ptCfg.ptRestirCandidates == 32u);
+        REQUIRE(ptCfg.ptRestirSpatialPasses == 2u);
+    }
+
+    SECTION("Omitted PathTracer ReSTIR DI fields load with exact safe defaults") {
+        constexpr std::string_view kOlderJson = R"({
+            "schemaVersion": 1,
+            "renderSettings": {
+                "enableRestirDi": true,
+                "pathTracer": {
+                    "samplesPerPixel": 32,
+                    "maxBounces": 6
+                }
+            }
+        })";
+        const auto loadedRes = rs::io::deserializeSceneFromJson(kOlderJson);
+        REQUIRE(loadedRes.isOk());
+
+        const rs::scene::PathTracerSettings defaults{};
+        const auto& lpt = loadedRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.enableRestirDi == defaults.enableRestirDi);
+        REQUIRE(lpt.restirCandidates == defaults.restirCandidates);
+        REQUIRE(lpt.restirSpatialPasses == defaults.restirSpatialPasses);
+    }
+
+    SECTION("Out-of-range ReSTIR DI fields clamp safely and invalid types fail") {
+        constexpr std::string_view kClampedHigh = R"({
+            "schemaVersion": 1,
+            "renderSettings": {
+                "pathTracer": {
+                    "enableRestirDi": true,
+                    "restirCandidates": 128,
+                    "restirSpatialPasses": 9
+                }
+            }
+        })";
+        const auto highRes = rs::io::deserializeSceneFromJson(kClampedHigh);
+        REQUIRE(highRes.isOk());
+        const auto& hpt = highRes.value().renderSettings().pathTracer;
+        REQUIRE(hpt.enableRestirDi == true);
+        REQUIRE(hpt.restirCandidates == 64u);
+        REQUIRE(hpt.restirSpatialPasses == 3u);
+
+        constexpr std::string_view kClampedLow = R"({
+            "schemaVersion": 1,
+            "renderSettings": {
+                "pathTracer": {
+                    "restirCandidates": 0,
+                    "restirSpatialPasses": 0
+                }
+            }
+        })";
+        const auto lowRes = rs::io::deserializeSceneFromJson(kClampedLow);
+        REQUIRE(lowRes.isOk());
+        const auto& lpt = lowRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.restirCandidates == 4u);
+        REQUIRE(lpt.restirSpatialPasses == 0u);
+
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"enableRestirDi": "yes"}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"restirCandidates": -1}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"restirCandidates": 16.5}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"restirSpatialPasses": -1}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"restirSpatialPasses": 1.5}}})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "renderSettings": {"pathTracer": {"restirSpatialPasses": "2"}}})")
+                .isErr());
     }
 }

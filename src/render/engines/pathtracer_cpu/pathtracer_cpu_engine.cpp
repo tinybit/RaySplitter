@@ -51,6 +51,14 @@ constexpr int kMaxMediumStack = 6;
 constexpr uint32_t kMaxSssWalkSteps = 48u;
 constexpr float kMaxVolumeDist = 250.0f;
 constexpr uint32_t kMaxDeltaTrackingSteps = 128u;
+constexpr uint32_t kRestirMinCandidates = 4u;
+constexpr uint32_t kRestirMaxCandidates = 64u;
+constexpr uint32_t kRestirMaxSpatialPasses = 3u;
+constexpr uint32_t kRestirSpatialNeighbors = 5u;
+constexpr float kRestirSpatialRadiusPx = 12.0f;
+constexpr float kRestirDepthThreshold = 0.10f;
+constexpr float kRestirNormalDotMin = 0.85f;
+constexpr uint32_t kRestirSampleCountCapFactor = 20u;
 
 [[nodiscard]] inline bool isFiniteVec3(const glm::vec3& v) noexcept {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
@@ -2312,6 +2320,10 @@ struct PathRenderContext {
 
     bool causticsActive = false;
 
+    bool restirDiActive = false;
+    uint32_t restirCandidates = 16u;
+    uint32_t restirSpatialPasses = 1u;
+
     float invWidth = 1.0f;
     float invHeight = 1.0f;
     float aspect = 1.0f;
@@ -2559,19 +2571,14 @@ struct EmissivePointSample {
     bool hasUv = false;
 };
 
-/// Samples a point on an emissive scene primitive or mesh triangle from `snapshot.emissiveTable`.
-[[nodiscard]] bool sampleEmissiveEmitterPoint(const SceneSnapshot& snapshot, Pcg32Rng& rng,
-                                              EmissivePointSample& out) noexcept {
+/// Evaluates a deterministic surface point on `snapshot.emissiveTable.emitters[emitterIdx]`
+/// parameterized by `(uPart, uSurf0, uSurf1)` in `[0, 1)^3`. Shared identically by standard
+/// Emissive Geometry NEE and ReSTIR DI candidate evaluation / spatial reuse.
+[[nodiscard]] bool evalEmissiveEmitterPoint(const SceneSnapshot& snapshot, uint32_t emitterIdx,
+                                            float uPart, float uSurf0, float uSurf1,
+                                            EmissivePointSample& out) noexcept {
     const EmissiveTable& table = snapshot.emissiveTable;
-    if (!table.valid()) {
-        return false;
-    }
-
-    const uint32_t emitterCount = static_cast<uint32_t>(table.emitters.size());
-    const float uPick = std::clamp(rng.nextFloat(), 0.0f, 0.99999994f);
-    float unusedSub = 0.5f;
-    const uint32_t emitterIdx = sampleCdfIndex(table.cdf.data(), emitterCount, uPick, unusedSub);
-    if (emitterIdx >= emitterCount) {
+    if (!table.valid() || emitterIdx >= table.emitters.size()) {
         return false;
     }
     const EmissiveEmitter& emitter = table.emitters[emitterIdx];
@@ -2581,9 +2588,7 @@ struct EmissivePointSample {
     }
 
     const CompiledObject& emObj = snapshot.objects[emitter.objectIndex];
-
-    const float uPart = rng.nextFloat();
-    const glm::vec2 uSurf = rng.next2D();
+    const glm::vec2 uSurf{uSurf0, uSurf1};
 
     glm::vec3 samplePos{0.0f};
     glm::vec3 outwardWorldN{0.0f, 1.0f, 0.0f};
@@ -2723,6 +2728,32 @@ struct EmissivePointSample {
     out.uv = sampleUv;
     out.hasUv = hasSampleUv;
     return true;
+}
+
+/// Samples a point on an emissive scene primitive or mesh triangle from `snapshot.emissiveTable`.
+[[nodiscard]] bool sampleEmissiveEmitterPoint(const SceneSnapshot& snapshot, Pcg32Rng& rng,
+                                              EmissivePointSample& out) noexcept {
+    const EmissiveTable& table = snapshot.emissiveTable;
+    if (!table.valid()) {
+        return false;
+    }
+
+    const uint32_t emitterCount = static_cast<uint32_t>(table.emitters.size());
+    const float uPick = std::clamp(rng.nextFloat(), 0.0f, 0.99999994f);
+    float unusedSub = 0.5f;
+    const uint32_t emitterIdx = sampleCdfIndex(table.cdf.data(), emitterCount, uPick, unusedSub);
+    if (emitterIdx >= emitterCount) {
+        return false;
+    }
+    const EmissiveEmitter& emitter = table.emitters[emitterIdx];
+    if (!(emitter.pmf > 0.0f) || !(emitter.invAreaOrScale > 0.0f) ||
+        emitter.objectIndex >= snapshot.objects.size()) {
+        return false;
+    }
+
+    const float uPart = rng.nextFloat();
+    const glm::vec2 uSurf = rng.next2D();
+    return evalEmissiveEmitterPoint(snapshot, emitterIdx, uPart, uSurf.x, uSurf.y, out);
 }
 
 /// Evaluates surface emission radiance and dielectric-emitter flag at a sampled emissive point.
@@ -2896,6 +2927,54 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
     return isFiniteVec3(contrib) ? glm::max(contrib, glm::vec3{0.0f}) : glm::vec3{0.0f};
 }
 
+/// Evaluates 2D-CDF importance-sampled HDRI environment Next-Event Estimation with Veach
+/// Power-Heuristic MIS at a non-delta exterior surface vertex.
+[[nodiscard]] glm::vec3 evalHdriNee(const PathRenderContext& ctx, const SceneHit& hit,
+                                    const BsdfState& bsdf, const glm::vec3& T, const glm::vec3& B,
+                                    const glm::vec3& N, const glm::vec3& woLocal, float rayBias,
+                                    bool isTerminalBounce, Pcg32Rng& rng,
+                                    uint64_t& rayCount) noexcept {
+    const SceneSnapshot& snapshot = *ctx.snapshot;
+    const RenderConfig& config = *ctx.config;
+    const auto& areaLights = *ctx.areaLightIndices;
+
+    const glm::vec2 uEnv = rng.next2D();
+    float envPdf = 0.0f;
+    const glm::vec3 wiWorld = sampleHdriImportance(snapshot, config, uEnv.x, uEnv.y, envPdf);
+    if (envPdf > 1e-8f && glm::dot(wiWorld, hit.geometricNormal) > 1e-6f) {
+        const glm::vec3 wiLocal{glm::dot(wiWorld, T), glm::dot(wiWorld, B), glm::dot(wiWorld, N)};
+        if (wiLocal.z > 1e-6f) {
+            const glm::vec3 f = evalBsdf(bsdf, woLocal, wiLocal);
+            if (std::max({f.r, f.g, f.b}) > 1e-8f) {
+                float shadowTrans = 1.0f;
+                const core::Ray shadowRay{hit.position + hit.geometricNormal * rayBias, wiWorld};
+                if (config.enableShadows) {
+                    shadowTrans =
+                        traceShadowTransmittance(snapshot, areaLights, shadowRay, kBiasedRayTMin,
+                                                 std::numeric_limits<float>::infinity(),
+                                                 config.useBvh, kInvalidLightIndex, rayCount);
+                }
+                if (shadowTrans > 0.0f && ctx.volumetricActive) {
+                    shadowTrans *= evalVolumeTransmittance(config, shadowRay, kMaxVolumeDist, rng);
+                }
+                if (shadowTrans > 0.0f) {
+                    const glm::vec3 envRad = sampleEnvironmentRadiance(snapshot, config, wiWorld);
+                    const float wMis =
+                        (isTerminalBounce || !config.enableShadows)
+                            ? 1.0f
+                            : misPowerHeuristic(envPdf, pdfBsdf(bsdf, woLocal, wiLocal));
+                    const glm::vec3 envContrib =
+                        f * envRad * ((wiLocal.z / envPdf) * wMis * shadowTrans);
+                    if (isFiniteVec3(envContrib)) {
+                        return glm::max(envContrib, glm::vec3{0.0f});
+                    }
+                }
+            }
+        }
+    }
+    return glm::vec3{0.0f};
+}
+
 /// Evaluates full Next-Event Estimation (explicit lights, emissive geometry, and importance-sampled
 /// HDRI environment) with Veach Power-Heuristic MIS at a non-delta exterior surface vertex.
 [[nodiscard]] glm::vec3 evalNextEventEstimation(const PathRenderContext& ctx, const SceneHit& hit,
@@ -2905,8 +2984,6 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
                                                 bool isTerminalBounce, Pcg32Rng& rng,
                                                 uint64_t& rayCount) noexcept {
     const SceneSnapshot& snapshot = *ctx.snapshot;
-    const RenderConfig& config = *ctx.config;
-    const auto& areaLights = *ctx.areaLightIndices;
     glm::vec3 direct{0.0f};
 
     if (ctx.neeLightsActive) {
@@ -2941,44 +3018,8 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
     }
 
     if (ctx.neeHdriActive) {
-        const glm::vec2 uEnv = rng.next2D();
-        float envPdf = 0.0f;
-        const glm::vec3 wiWorld = sampleHdriImportance(snapshot, config, uEnv.x, uEnv.y, envPdf);
-        if (envPdf > 1e-8f && glm::dot(wiWorld, hit.geometricNormal) > 1e-6f) {
-            const glm::vec3 wiLocal{glm::dot(wiWorld, T), glm::dot(wiWorld, B),
-                                    glm::dot(wiWorld, N)};
-            if (wiLocal.z > 1e-6f) {
-                const glm::vec3 f = evalBsdf(bsdf, woLocal, wiLocal);
-                if (std::max({f.r, f.g, f.b}) > 1e-8f) {
-                    float shadowTrans = 1.0f;
-                    const core::Ray shadowRay{hit.position + hit.geometricNormal * rayBias,
-                                              wiWorld};
-                    if (config.enableShadows) {
-                        shadowTrans = traceShadowTransmittance(
-                            snapshot, areaLights, shadowRay, kBiasedRayTMin,
-                            std::numeric_limits<float>::infinity(), config.useBvh,
-                            kInvalidLightIndex, rayCount);
-                    }
-                    if (shadowTrans > 0.0f && ctx.volumetricActive) {
-                        shadowTrans *=
-                            evalVolumeTransmittance(config, shadowRay, kMaxVolumeDist, rng);
-                    }
-                    if (shadowTrans > 0.0f) {
-                        const glm::vec3 envRad =
-                            sampleEnvironmentRadiance(snapshot, config, wiWorld);
-                        const float wMis =
-                            (isTerminalBounce || !config.enableShadows)
-                                ? 1.0f
-                                : misPowerHeuristic(envPdf, pdfBsdf(bsdf, woLocal, wiLocal));
-                        const glm::vec3 envContrib =
-                            f * envRad * ((wiLocal.z / envPdf) * wMis * shadowTrans);
-                        if (isFiniteVec3(envContrib)) {
-                            direct += glm::max(envContrib, glm::vec3{0.0f});
-                        }
-                    }
-                }
-            }
-        }
+        direct +=
+            evalHdriNee(ctx, hit, bsdf, T, B, N, woLocal, rayBias, isTerminalBounce, rng, rayCount);
     }
 
     return direct;
@@ -3372,12 +3413,622 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
     return irradiance * (kInvConeNorm / rSq) * map.intensity;
 }
 
+// ============================================================================
+// ReSTIR DI Direct-Lighting Reservoir Resampling (Issue #81)
+// Unbiased RIS + Bitterli et al. (2021) Pairwise MIS Spatial Reuse
+// ============================================================================
+
+struct RestirSample {
+    uint32_t lightIndex = 0u;
+    uint32_t isEmissive = 0u;
+    float uPart = 0.0f;
+    float uSurf0 = 0.0f;
+    float uSurf1 = 0.0f;
+};
+
+struct RestirReservoir {
+    RestirSample sample{};
+    float weightSum = 0.0f;
+    float pHat = 0.0f;
+    float W = 0.0f;
+    uint32_t sampleCount = 0u;
+};
+
+struct RestirSurface {
+    glm::vec3 position{0.0f};
+    glm::vec3 geomN{0.0f, 1.0f, 0.0f};
+    glm::vec3 shadingN{0.0f, 1.0f, 0.0f};
+    glm::vec3 T{1.0f, 0.0f, 0.0f};
+    glm::vec3 B{0.0f, 0.0f, 1.0f};
+    glm::vec3 woLocal{0.0f, 0.0f, 1.0f};
+    glm::vec3 directScale{1.0f};
+    float hitT = 0.0f;
+    float rayBias = kBaseRayBias;
+    BsdfState bsdf{};
+    bool valid = false;
+};
+
+struct RestirPrimaryCapture {
+    RestirSurface* surface = nullptr;
+    RestirReservoir* reservoir = nullptr;
+};
+
+/// Draws one unified many-light ReSTIR DI candidate from explicit `compiledLights` and/or
+/// power-weighted `emissiveTable` with exact proposal probability `outProposalPdf`.
+[[nodiscard]] bool sampleRestirCandidate(const SceneSnapshot& snapshot, Pcg32Rng& rng,
+                                         RestirSample& outSample, float& outProposalPdf) noexcept {
+    const bool hasExp = !snapshot.compiledLights.empty();
+    const bool hasEm = snapshot.emissiveTable.valid();
+    if (!hasExp && !hasEm) {
+        outProposalPdf = 0.0f;
+        return false;
+    }
+
+    const float pExpGroup = (hasExp && hasEm) ? 0.5f : (hasExp ? 1.0f : 0.0f);
+    const float pEmGroup = (hasExp && hasEm) ? 0.5f : (hasEm ? 1.0f : 0.0f);
+
+    if (hasExp && (!hasEm || rng.nextFloat() < pExpGroup)) {
+        const uint32_t lightCount = static_cast<uint32_t>(snapshot.compiledLights.size());
+        const uint32_t idx =
+            std::min(static_cast<uint32_t>(rng.nextFloat() * static_cast<float>(lightCount)),
+                     lightCount - 1u);
+        outSample.lightIndex = idx;
+        outSample.isEmissive = 0u;
+        outSample.uPart = rng.nextFloat();
+        outSample.uSurf0 = rng.nextFloat();
+        outSample.uSurf1 = rng.nextFloat();
+        outProposalPdf = pExpGroup / static_cast<float>(lightCount);
+        return std::isfinite(outProposalPdf) && outProposalPdf > 0.0f;
+    }
+
+    const EmissiveTable& table = snapshot.emissiveTable;
+    const uint32_t emitterCount = static_cast<uint32_t>(table.emitters.size());
+    const float uPick = std::clamp(rng.nextFloat(), 0.0f, 0.99999994f);
+    float unusedSub = 0.5f;
+    const uint32_t emitterIdx = sampleCdfIndex(table.cdf.data(), emitterCount, uPick, unusedSub);
+    if (emitterIdx >= emitterCount) {
+        outProposalPdf = 0.0f;
+        return false;
+    }
+    const EmissiveEmitter& emitter = table.emitters[emitterIdx];
+    if (!(emitter.pmf > 0.0f) || !(emitter.invAreaOrScale > 0.0f) ||
+        emitter.objectIndex >= snapshot.objects.size()) {
+        outProposalPdf = 0.0f;
+        return false;
+    }
+
+    outSample.lightIndex = emitterIdx;
+    outSample.isEmissive = 1u;
+    outSample.uPart = rng.nextFloat();
+    outSample.uSurf0 = rng.nextFloat();
+    outSample.uSurf1 = rng.nextFloat();
+    outProposalPdf = pEmGroup * emitter.pmf;
+    return std::isfinite(outProposalPdf) && outProposalPdf > 0.0f;
+}
+
+/// Evaluates the exact unshadowed direct-lighting integrand `f(wo, wi) * L_e * wiLocal.z *
+/// geomFactor` for a unified ReSTIR DI candidate at surface `surf` and outputs its shadow ray.
+[[nodiscard]] glm::vec3 evalRestirCandidateUnshadowed(
+    const SceneSnapshot& snapshot, const RenderConfig& config, const RestirSurface& surf,
+    const RestirSample& sample, glm::vec3& outShadowOrigin, glm::vec3& outShadowDir,
+    float& outShadowMaxT, float& outVolDist, size_t& outExcludeAreaLightIdx) noexcept {
+    outShadowOrigin = surf.position + surf.geomN * surf.rayBias;
+    outShadowDir = glm::vec3{0.0f, 1.0f, 0.0f};
+    outShadowMaxT = 0.0f;
+    outVolDist = 0.0f;
+    outExcludeAreaLightIdx = kInvalidLightIndex;
+
+    if (!surf.valid || !surf.bsdf.valid || !surf.bsdf.hasNonDeltaLobe) {
+        return glm::vec3{0.0f};
+    }
+
+    if (sample.isEmissive == 0u) {
+        if (sample.lightIndex >= snapshot.compiledLights.size()) {
+            return glm::vec3{0.0f};
+        }
+        const CompiledLight& light = snapshot.compiledLights[sample.lightIndex];
+        const glm::vec3 lightRadiance = sanitizeNonNegVec3(light.radiance);
+        if (std::max({lightRadiance.r, lightRadiance.g, lightRadiance.b}) <= 1e-9f) {
+            return glm::vec3{0.0f};
+        }
+
+        glm::vec3 wiWorld{0.0f};
+        float geomFactor = 0.0f;
+
+        if (light.type == scene::LightType::Point) {
+            glm::vec3 targetPos = light.position;
+            if (light.radius > 1e-5f && std::isfinite(light.radius)) {
+                const glm::vec3 toCenter = light.position - surf.position;
+                const float centerDistSq = glm::dot(toCenter, toCenter);
+                if (std::isfinite(centerDistSq) && centerDistSq > light.radius * light.radius) {
+                    const glm::vec3 diskN = -toCenter / std::sqrt(centerDistSq);
+                    const glm::vec3 dT = makeFallbackTangent(diskN);
+                    const glm::vec3 dB = glm::cross(diskN, dT);
+                    const glm::vec2 disk =
+                        sampleConcentricDisk(glm::vec2{sample.uSurf0, sample.uSurf1}) *
+                        light.radius;
+                    targetPos = light.position + dT * disk.x + dB * disk.y;
+                }
+            }
+            const glm::vec3 toLight = targetPos - surf.position;
+            const float distSq = glm::dot(toLight, toLight);
+            if (distSq < 1e-10f || !std::isfinite(distSq)) {
+                return glm::vec3{0.0f};
+            }
+            const float dist = std::sqrt(distSq);
+            wiWorld = toLight / dist;
+            outShadowDir = wiWorld;
+            outShadowMaxT = std::max(dist - 2.0f * surf.rayBias, 0.0f);
+            outVolDist = dist;
+            geomFactor = 1.0f / std::max(distSq, 1e-4f);
+        } else if (light.type == scene::LightType::Directional) {
+            const glm::vec3 baseDir = safeNormalize(light.dirToLight, glm::vec3{0.0f, 1.0f, 0.0f});
+            wiWorld = baseDir;
+            if (light.angularRadiusRad > 1e-5f && std::isfinite(light.angularRadiusRad)) {
+                const float clampedHalfAngle =
+                    std::clamp(light.angularRadiusRad, 0.0f, 0.49f * core::kPi);
+                const float cosMax = std::cos(clampedHalfAngle);
+                const float cosAlpha = 1.0f - sample.uSurf0 * (1.0f - cosMax);
+                const float sinAlpha = std::sqrt(std::max(0.0f, 1.0f - cosAlpha * cosAlpha));
+                const float phi = core::kTwoPi * sample.uSurf1;
+                const glm::vec3 uAxis = makeFallbackTangent(baseDir);
+                const glm::vec3 vAxis = glm::cross(baseDir, uAxis);
+                wiWorld = safeNormalize(uAxis * (sinAlpha * std::cos(phi)) +
+                                            vAxis * (sinAlpha * std::sin(phi)) + baseDir * cosAlpha,
+                                        baseDir);
+            }
+            outShadowDir = wiWorld;
+            outShadowMaxT = std::numeric_limits<float>::infinity();
+            outVolDist = (config.ptVolumeHeightFalloff > 1e-5f) ? kMaxVolumeDist : 0.0f;
+            geomFactor = 1.0f;
+        } else {
+            // Rectangular Area softbox light
+            const float u = sample.uSurf0 - 0.5f;
+            const float v = sample.uSurf1 - 0.5f;
+            const glm::vec3 samplePos =
+                light.position + light.axisU * (u * light.width) + light.axisV * (v * light.height);
+            const glm::vec3 toLight = samplePos - surf.position;
+            const float distSq = glm::dot(toLight, toLight);
+            if (distSq < 1e-10f || !std::isfinite(distSq)) {
+                return glm::vec3{0.0f};
+            }
+            const float dist = std::sqrt(distSq);
+            wiWorld = toLight / dist;
+
+            const float cosLightRaw = glm::dot(light.emitNormal, -wiWorld);
+            if (!light.doubleSided && cosLightRaw <= 1e-6f) {
+                return glm::vec3{0.0f};
+            }
+            const float cosLight = light.doubleSided ? std::abs(cosLightRaw) : cosLightRaw;
+            if (cosLight <= 1e-6f) {
+                return glm::vec3{0.0f};
+            }
+
+            const float safeArea = std::max(light.area, light.width * light.height);
+            if (safeArea <= 1e-8f || !std::isfinite(safeArea)) {
+                return glm::vec3{0.0f};
+            }
+
+            outShadowDir = wiWorld;
+            outShadowMaxT = std::max(dist - 2.0f * surf.rayBias, 0.0f);
+            outVolDist = dist;
+            outExcludeAreaLightIdx = static_cast<size_t>(sample.lightIndex);
+            geomFactor = (safeArea * cosLight) / distSq;
+            if (!(geomFactor > 0.0f) || !std::isfinite(geomFactor)) {
+                return glm::vec3{0.0f};
+            }
+        }
+
+        if (glm::dot(wiWorld, surf.geomN) <= 1e-6f) {
+            return glm::vec3{0.0f};
+        }
+        const glm::vec3 wiLocal{glm::dot(wiWorld, surf.T), glm::dot(wiWorld, surf.B),
+                                glm::dot(wiWorld, surf.shadingN)};
+        if (wiLocal.z <= 1e-6f) {
+            return glm::vec3{0.0f};
+        }
+
+        const glm::vec3 f = evalBsdf(surf.bsdf, surf.woLocal, wiLocal);
+        if (std::max({f.r, f.g, f.b}) <= 1e-8f) {
+            return glm::vec3{0.0f};
+        }
+
+        const glm::vec3 contrib = f * lightRadiance * (wiLocal.z * geomFactor);
+        return isFiniteVec3(contrib) ? glm::max(contrib, glm::vec3{0.0f}) : glm::vec3{0.0f};
+    }
+
+    // Emissive geometry emitter from `snapshot.emissiveTable`
+    constexpr float kMinEmissiveCosLight = 1e-4f;
+    constexpr float kMinEmissiveDistSq = 1e-8f;
+
+    EmissivePointSample emSample{};
+    if (!evalEmissiveEmitterPoint(snapshot, sample.lightIndex, sample.uPart, sample.uSurf0,
+                                  sample.uSurf1, emSample)) {
+        return glm::vec3{0.0f};
+    }
+    const EmissiveEmitter& emitter = *emSample.emitter;
+    const CompiledObject& emObj = *emSample.obj;
+
+    const glm::vec3 toLight = emSample.pos - surf.position;
+    const float distSq = glm::dot(toLight, toLight);
+    if (!(distSq > kMinEmissiveDistSq) || !std::isfinite(distSq)) {
+        return glm::vec3{0.0f};
+    }
+    const float dist = std::sqrt(distSq);
+    const glm::vec3 wiWorld = toLight / dist;
+
+    if (glm::dot(wiWorld, surf.geomN) <= 1e-6f) {
+        return glm::vec3{0.0f};
+    }
+    const glm::vec3 wiLocal{glm::dot(wiWorld, surf.T), glm::dot(wiWorld, surf.B),
+                            glm::dot(wiWorld, surf.shadingN)};
+    if (wiLocal.z <= 1e-6f) {
+        return glm::vec3{0.0f};
+    }
+
+    glm::vec3 lightRadiance{0.0f};
+    bool lightIsDielectric = false;
+    if (!evalEmissiveSampleRadiance(snapshot, config, emObj, emSample.uv, emSample.hasUv,
+                                    lightRadiance, lightIsDielectric)) {
+        return glm::vec3{0.0f};
+    }
+
+    const float cosLightRaw = glm::dot(emSample.outwardWorldN, -wiWorld);
+    if (lightIsDielectric && cosLightRaw <= kMinEmissiveCosLight) {
+        return glm::vec3{0.0f};
+    }
+    const float cosLight = lightIsDielectric ? cosLightRaw : std::abs(cosLightRaw);
+    if (cosLight <= kMinEmissiveCosLight) {
+        return glm::vec3{0.0f};
+    }
+
+    const float pA = evalEmissiveAreaPdf(emObj, emitter, emSample.outwardWorldN);
+    if (!(pA > 0.0f)) {
+        return glm::vec3{0.0f};
+    }
+    const float geomFactor = cosLight / (pA * distSq);
+    if (!(geomFactor > 0.0f) || !std::isfinite(geomFactor)) {
+        return glm::vec3{0.0f};
+    }
+
+    const glm::vec3 f = evalBsdf(surf.bsdf, surf.woLocal, wiLocal);
+    if (std::max({f.r, f.g, f.b}) <= 1e-8f) {
+        return glm::vec3{0.0f};
+    }
+
+    // Exact PBRT-style SpawnRayTo endpoint-biased shadow segment for emissive geometry.
+    const glm::vec3 facingLightN =
+        (cosLightRaw >= 0.0f) ? emSample.outwardWorldN : -emSample.outwardWorldN;
+    const float sampleMaxCoord = maxAbsComponent(emSample.pos);
+    const float sampleBias =
+        kBaseRayBias * (std::isfinite(sampleMaxCoord) ? std::max(1.0f, sampleMaxCoord) : 1.0f);
+    const glm::vec3 shadowOrigin = surf.position + surf.geomN * surf.rayBias;
+    const glm::vec3 shadowTarget = emSample.pos + facingLightN * sampleBias;
+    const glm::vec3 shadowDelta = shadowTarget - shadowOrigin;
+    const float shadowDistSq = glm::dot(shadowDelta, shadowDelta);
+    outShadowOrigin = shadowOrigin;
+    if (glm::dot(shadowDelta, wiWorld) > 0.0f && shadowDistSq > kBiasedRayTMin * kBiasedRayTMin &&
+        std::isfinite(shadowDistSq)) {
+        const float shadowDist = std::sqrt(shadowDistSq);
+        outShadowDir = shadowDelta / shadowDist;
+        outShadowMaxT = shadowDist * (1.0f - 1e-5f);
+    } else {
+        outShadowDir = wiWorld;
+        outShadowMaxT = 0.0f;
+    }
+    outVolDist = dist;
+    outExcludeAreaLightIdx = kInvalidLightIndex;
+
+    const glm::vec3 contrib = f * lightRadiance * (wiLocal.z * geomFactor);
+    return isFiniteVec3(contrib) ? glm::max(contrib, glm::vec3{0.0f}) : glm::vec3{0.0f};
+}
+
+/// Runs `M = ctx.restirCandidates` initial RIS candidates using Weighted Reservoir Sampling and
+/// validates the winning sample with 1 visibility ray.
+[[nodiscard]] RestirReservoir runRestirInitialRis(const PathRenderContext& ctx,
+                                                  const RestirSurface& surf,
+                                                  bool applyVolumetricTrans, Pcg32Rng& rng,
+                                                  uint64_t& rayCount, glm::vec3& outChosenContrib,
+                                                  float& outShadowTrans) noexcept {
+    const SceneSnapshot& snapshot = *ctx.snapshot;
+    const RenderConfig& config = *ctx.config;
+
+    RestirReservoir res{};
+    glm::vec3 chosenContrib{0.0f};
+    glm::vec3 chosenShadowOrigin{0.0f};
+    glm::vec3 chosenShadowDir{0.0f, 1.0f, 0.0f};
+    float chosenShadowMaxT = 0.0f;
+    float chosenVolDist = 0.0f;
+    size_t chosenExcludeAreaLightIdx = kInvalidLightIndex;
+
+    for (uint32_t m = 0u; m < ctx.restirCandidates; ++m) {
+        RestirSample cand{};
+        float proposalPdf = 0.0f;
+        res.sampleCount += 1u;
+        if (!sampleRestirCandidate(snapshot, rng, cand, proposalPdf) || !(proposalPdf > 1e-12f) ||
+            !std::isfinite(proposalPdf)) {
+            continue;
+        }
+
+        glm::vec3 shOrigin{0.0f};
+        glm::vec3 shDir{0.0f, 1.0f, 0.0f};
+        float shMaxT = 0.0f;
+        float volDist = 0.0f;
+        size_t excludeIdx = kInvalidLightIndex;
+        const glm::vec3 contrib = evalRestirCandidateUnshadowed(
+            snapshot, config, surf, cand, shOrigin, shDir, shMaxT, volDist, excludeIdx);
+        const float pHat = std::max(0.0f, rec709Luminance(contrib));
+        const float w = (pHat > 0.0f && std::isfinite(pHat)) ? (pHat / proposalPdf) : 0.0f;
+
+        if (w > 0.0f && std::isfinite(w)) {
+            res.weightSum += w;
+            if (res.pHat <= 0.0f || rng.nextFloat() * res.weightSum < w) {
+                res.sample = cand;
+                res.pHat = pHat;
+                chosenContrib = contrib;
+                chosenShadowOrigin = shOrigin;
+                chosenShadowDir = shDir;
+                chosenShadowMaxT = shMaxT;
+                chosenVolDist = volDist;
+                chosenExcludeAreaLightIdx = excludeIdx;
+            }
+        }
+    }
+
+    outChosenContrib = glm::vec3{0.0f};
+    outShadowTrans = 0.0f;
+
+    if (res.sampleCount > 0u && res.pHat > 0.0f && res.weightSum > 0.0f &&
+        std::isfinite(res.weightSum)) {
+        float shadowTrans = 1.0f;
+        if (config.enableShadows && chosenShadowMaxT > kBiasedRayTMin) {
+            const core::Ray shadowRay{chosenShadowOrigin, chosenShadowDir};
+            shadowTrans = traceShadowTransmittance(snapshot, *ctx.areaLightIndices, shadowRay,
+                                                   kBiasedRayTMin, chosenShadowMaxT, config.useBvh,
+                                                   chosenExcludeAreaLightIdx, rayCount);
+        }
+        if (applyVolumetricTrans && shadowTrans > 0.0f && ctx.volumetricActive &&
+            chosenVolDist > 1e-6f) {
+            const core::Ray volRay{chosenShadowOrigin, chosenShadowDir};
+            shadowTrans *= evalVolumeTransmittance(config, volRay, chosenVolDist, rng);
+        }
+
+        if (shadowTrans <= 0.0f || !std::isfinite(shadowTrans)) {
+            res.W = 0.0f;
+            res.pHat = 0.0f;
+            res.weightSum = 0.0f;
+        } else {
+            const float W = res.weightSum / (static_cast<float>(res.sampleCount) * res.pHat);
+            if (std::isfinite(W) && W > 0.0f) {
+                res.W = W;
+                outChosenContrib = chosenContrib;
+                outShadowTrans = shadowTrans;
+            } else {
+                res.W = 0.0f;
+                res.pHat = 0.0f;
+                res.weightSum = 0.0f;
+            }
+        }
+    } else {
+        res.W = 0.0f;
+        res.pHat = 0.0f;
+        res.weightSum = 0.0f;
+    }
+
+    return res;
+}
+
+/// Executes one unbiased Bitterli et al. (2021) Pairwise MIS spatial reservoir reuse step at pixel
+/// `(px, py)` sampling `k = 5` neighbors in a 12 px disk with depth (<= 10%) & normal (>= 0.85)
+/// rejection and visibility-consistent pairwise MIS weights.
+[[nodiscard]] RestirReservoir
+runRestirSpatialReusePixel(const PathRenderContext& ctx, const std::vector<RestirSurface>& surfaces,
+                           const std::vector<RestirReservoir>& srcReservoirs, uint32_t px,
+                           uint32_t py, uint32_t width, uint32_t height, Pcg32Rng& spatialRng,
+                           uint64_t& rayCount) noexcept {
+    const SceneSnapshot& snapshot = *ctx.snapshot;
+    const RenderConfig& config = *ctx.config;
+    const size_t fbIdx = static_cast<size_t>(py) * static_cast<size_t>(width) + px;
+    const RestirSurface& cSurf = surfaces[fbIdx];
+    const RestirReservoir& cRes = srcReservoirs[fbIdx];
+
+    if (!cSurf.valid) {
+        return RestirReservoir{};
+    }
+
+    const uint32_t maxSampleCount = kRestirSampleCountCapFactor * ctx.restirCandidates;
+    const uint32_t M_c = std::min(cRes.sampleCount, maxSampleCount);
+    if (M_c == 0u) {
+        return RestirReservoir{};
+    }
+
+    std::array<size_t, kRestirSpatialNeighbors> validNeighbors{};
+    uint32_t validCount = 0u;
+
+    for (uint32_t i = 0u; i < kRestirSpatialNeighbors; ++i) {
+        const glm::vec2 disk = sampleConcentricDisk(spatialRng.next2D()) * kRestirSpatialRadiusPx;
+        const int32_t nx = static_cast<int32_t>(px) + static_cast<int32_t>(std::lround(disk.x));
+        const int32_t ny = static_cast<int32_t>(py) + static_cast<int32_t>(std::lround(disk.y));
+        if (nx < 0 || ny < 0 || nx >= static_cast<int32_t>(width) ||
+            ny >= static_cast<int32_t>(height)) {
+            continue;
+        }
+        const uint32_t ux = static_cast<uint32_t>(nx);
+        const uint32_t uy = static_cast<uint32_t>(ny);
+        if (ux == px && uy == py) {
+            continue;
+        }
+
+        const size_t nIdx = static_cast<size_t>(uy) * static_cast<size_t>(width) + ux;
+        bool duplicate = false;
+        for (uint32_t j = 0u; j < validCount; ++j) {
+            if (validNeighbors[j] == nIdx) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            continue;
+        }
+
+        const RestirSurface& nSurf = surfaces[nIdx];
+        if (!nSurf.valid || srcReservoirs[nIdx].sampleCount == 0u) {
+            continue;
+        }
+        if (std::abs(nSurf.hitT - cSurf.hitT) > kRestirDepthThreshold * cSurf.hitT) {
+            continue;
+        }
+        if (glm::dot(nSurf.shadingN, cSurf.shadingN) < kRestirNormalDotMin) {
+            continue;
+        }
+
+        validNeighbors[validCount++] = nIdx;
+    }
+
+    if (validCount == 0u) {
+        RestirReservoir passthrough = cRes;
+        passthrough.sampleCount = M_c;
+        return passthrough;
+    }
+
+    const double invK = 1.0 / static_cast<double>(validCount);
+    const double mCd = static_cast<double>(M_c);
+
+    RestirReservoir outRes{};
+    uint64_t totalM = M_c;
+
+    // 1. Stream valid neighbor reservoirs `Y_i` with Pairwise MIS weights `m_i`.
+    for (uint32_t j = 0u; j < validCount; ++j) {
+        const size_t nIdx = validNeighbors[j];
+        const RestirReservoir& nRes = srcReservoirs[nIdx];
+        const uint32_t M_i = std::min(nRes.sampleCount, maxSampleCount);
+        totalM += M_i;
+
+        if (!(nRes.W > 0.0f) || !(nRes.pHat > 0.0f) || M_i == 0u) {
+            continue;
+        }
+
+        glm::vec3 shOrigin{0.0f};
+        glm::vec3 shDir{0.0f, 1.0f, 0.0f};
+        float shMaxT = 0.0f;
+        float volDist = 0.0f;
+        size_t excludeIdx = kInvalidLightIndex;
+        const glm::vec3 contribC = evalRestirCandidateUnshadowed(
+            snapshot, config, cSurf, nRes.sample, shOrigin, shDir, shMaxT, volDist, excludeIdx);
+        const float pHatC_Yi = std::max(0.0f, rec709Luminance(contribC));
+        if (!(pHatC_Yi > 0.0f) || !std::isfinite(pHatC_Yi)) {
+            continue;
+        }
+
+        float visC = 1.0f;
+        if (config.enableShadows && shMaxT > kBiasedRayTMin) {
+            const core::Ray shadowRay{shOrigin, shDir};
+            visC =
+                traceShadowTransmittance(snapshot, *ctx.areaLightIndices, shadowRay, kBiasedRayTMin,
+                                         shMaxT, config.useBvh, excludeIdx, rayCount);
+        }
+        if (!(visC > 0.0f)) {
+            continue;
+        }
+
+        const double num = static_cast<double>(M_i) * static_cast<double>(nRes.pHat);
+        const double denom = mCd * static_cast<double>(pHatC_Yi) + num;
+        if (!(denom > 0.0) || !std::isfinite(denom)) {
+            continue;
+        }
+        const float m_i = static_cast<float>(invK * (num / denom));
+        const float w_i = m_i * pHatC_Yi * nRes.W;
+        if (w_i > 0.0f && std::isfinite(w_i)) {
+            outRes.weightSum += w_i;
+            if (outRes.pHat <= 0.0f || spatialRng.nextFloat() * outRes.weightSum < w_i) {
+                outRes.sample = nRes.sample;
+                outRes.pHat = pHatC_Yi;
+            }
+        }
+    }
+
+    // 2. Stream center pixel's canonical reservoir `Y_c` with exact visibility-consistent `m_c`.
+    if (cRes.W > 0.0f && cRes.pHat > 0.0f) {
+        double m_c = 0.0;
+        const double cNum = mCd * static_cast<double>(cRes.pHat);
+        for (uint32_t j = 0u; j < validCount; ++j) {
+            const size_t nIdx = validNeighbors[j];
+            const RestirSurface& nSurf = surfaces[nIdx];
+            const uint32_t M_i = std::min(srcReservoirs[nIdx].sampleCount, maxSampleCount);
+
+            glm::vec3 nShOrigin{0.0f};
+            glm::vec3 nShDir{0.0f, 1.0f, 0.0f};
+            float nShMaxT = 0.0f;
+            float nVolDist = 0.0f;
+            size_t nExcludeIdx = kInvalidLightIndex;
+            const glm::vec3 contribN =
+                evalRestirCandidateUnshadowed(snapshot, config, nSurf, cRes.sample, nShOrigin,
+                                              nShDir, nShMaxT, nVolDist, nExcludeIdx);
+            float pHatN_Yc = std::max(0.0f, rec709Luminance(contribN));
+            if (pHatN_Yc > 0.0f && std::isfinite(pHatN_Yc)) {
+                if (config.enableShadows && nShMaxT > kBiasedRayTMin) {
+                    const core::Ray nShadowRay{nShOrigin, nShDir};
+                    const float visN = traceShadowTransmittance(
+                        snapshot, *ctx.areaLightIndices, nShadowRay, kBiasedRayTMin, nShMaxT,
+                        config.useBvh, nExcludeIdx, rayCount);
+                    if (!(visN > 0.0f)) {
+                        pHatN_Yc = 0.0f;
+                    }
+                }
+            } else {
+                pHatN_Yc = 0.0f;
+            }
+
+            const double denom = cNum + static_cast<double>(M_i) * static_cast<double>(pHatN_Yc);
+            m_c += (denom > 0.0 && std::isfinite(denom)) ? (invK * (cNum / denom)) : invK;
+        }
+
+        const float w_c = static_cast<float>(m_c) * cRes.pHat * cRes.W;
+        if (w_c > 0.0f && std::isfinite(w_c)) {
+            outRes.weightSum += w_c;
+            if (outRes.pHat <= 0.0f || spatialRng.nextFloat() * outRes.weightSum < w_c) {
+                outRes.sample = cRes.sample;
+                outRes.pHat = cRes.pHat;
+            }
+        }
+    }
+
+    outRes.sampleCount =
+        static_cast<uint32_t>(std::min<uint64_t>(totalM, static_cast<uint64_t>(maxSampleCount)));
+
+    if (outRes.pHat > 0.0f && outRes.weightSum > 0.0f && std::isfinite(outRes.weightSum)) {
+        const float W = outRes.weightSum / outRes.pHat;
+        if (std::isfinite(W) && W > 0.0f) {
+            outRes.W = W;
+        } else {
+            outRes.W = 0.0f;
+            outRes.pHat = 0.0f;
+            outRes.weightSum = 0.0f;
+        }
+    } else {
+        outRes.W = 0.0f;
+        outRes.pHat = 0.0f;
+        outRes.weightSum = 0.0f;
+    }
+
+    return outRes;
+}
+
 /// Traces a single Monte Carlo path starting from `primaryRay` and returns linear HDR radiance.
 [[nodiscard]] glm::vec3 tracePath(const PathRenderContext& ctx, const core::Ray& primaryRay,
                                   Pcg32Rng& rng, uint64_t& rayCount,
-                                  PrimaryAov* outPrimaryAov = nullptr) noexcept {
+                                  PrimaryAov* outPrimaryAov = nullptr,
+                                  RestirPrimaryCapture* outRestir = nullptr) noexcept {
     if (outPrimaryAov != nullptr) {
         *outPrimaryAov = PrimaryAov{};
+    }
+    if (outRestir != nullptr) {
+        if (outRestir->surface != nullptr) {
+            *outRestir->surface = RestirSurface{};
+        }
+        if (outRestir->reservoir != nullptr) {
+            *outRestir->reservoir = RestirReservoir{};
+        }
     }
     bool aovCaptured = (outPrimaryAov == nullptr);
 
@@ -3390,6 +4041,7 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
     glm::vec3 radiance{0.0f};
     glm::vec3 throughput{1.0f};
     bool prevWasDelta = true;
+    bool prevWasRestir = false;
     bool seenDiffuse = false;
     float prevBsdfPdf = 0.0f;
     // Path-space roughness regularization (Filter Glossy, Kaplanyan & Dachsbacher 2013):
@@ -3639,6 +4291,7 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
                 prevBsdfPdf =
                     evalHenyeyGreenstein(glm::dot(ray.dir, nextDir), ctx.volumeAnisotropy);
                 prevWasDelta = false;
+                prevWasRestir = false;
                 ray = core::Ray{scatterPos, nextDir};
                 ++volumeBounces;
 
@@ -3679,7 +4332,9 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
             }
             if (!(ctx.causticsActive && seenDiffuse && prevWasDelta)) {
                 float misW = 1.0f;
-                if (bounce > 0u && !prevWasDelta && ctx.neeLightsActive) {
+                if (bounce == 1u && prevWasRestir && !prevWasDelta && ctx.neeLightsActive) {
+                    misW = 0.0f;
+                } else if (bounce > 0u && !prevWasDelta && ctx.neeLightsActive) {
                     if (!config.enableShadows) {
                         misW = 0.0f;
                     } else {
@@ -4012,11 +4667,22 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
                            mat.subsurfaceWeight, hit.frontFace, config.enableReflections, woLocal);
 
         // Self-emission on exterior/non-internal surfaces (evaluated even if albedo is black),
-        // weighted by Veach Power-Heuristic MIS when emissive geometry NEE is active.
+        // weighted by Veach Power-Heuristic MIS when emissive geometry NEE is active (and
+        // suppressed at bounce 1 when bounce 0 used ReSTIR DI on a non-delta BSDF bounce).
         if (!bsdf.isInternalGlass && std::max({emission.r, emission.g, emission.b}) > 0.0f) {
             if (!(ctx.causticsActive && seenDiffuse && prevWasDelta)) {
                 float misW = 1.0f;
-                if (bounce > 0u && !prevWasDelta && ctx.neeEmissiveActive) {
+                if (bounce == 1u && prevWasRestir && !prevWasDelta && ctx.neeEmissiveActive) {
+                    if (!config.enableShadows) {
+                        misW = 0.0f;
+                    } else {
+                        const float cosLight = std::abs(glm::dot(hit.geometricNormal, -ray.dir));
+                        const float pNee = evalEmissiveHitNeePdf(snapshot, hit, cosLight);
+                        if (pNee > 0.0f) {
+                            misW = 0.0f;
+                        }
+                    }
+                } else if (bounce > 0u && !prevWasDelta && ctx.neeEmissiveActive) {
                     if (!config.enableShadows) {
                         misW = 0.0f;
                     } else {
@@ -4041,13 +4707,52 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
         const float rayBias = kBaseRayBias * posScale;
         const bool isTerminalBounce = (bounce >= ctx.maxBounces);
 
-        // Next-Event Estimation (NEE) + Power-Heuristic MIS for non-delta exterior hits
-        // (at terminal vertex `bounce == maxBounces`, MIS weight is 1.0 because no BSDF
+        // Next-Event Estimation (NEE) + Power-Heuristic MIS for non-delta exterior hits, or
+        // ReSTIR DI reservoir resampling at bounce 0 when enabled (Issue #81).
+        // (At terminal vertex `bounce == maxBounces`, MIS weight is 1.0 because no BSDF
         // continuation ray will be traced, C4-004 / C4-005).
+        bool usedRestirThisBounce = false;
         if (!bsdf.isInternalGlass && config.enableNextEventEstimation && bsdf.hasNonDeltaLobe) {
-            const glm::vec3 direct = evalNextEventEstimation(
-                ctx, hit, bsdf, T, B, N, woLocal, rayBias, isTerminalBounce, rng, rayCount);
-            addRadiance(throughput * direct, bounce);
+            if (bounce == 0u && ctx.restirDiActive) {
+                RestirSurface surf{};
+                surf.position = hit.position;
+                surf.geomN = hit.geometricNormal;
+                surf.shadingN = N;
+                surf.T = T;
+                surf.B = B;
+                surf.woLocal = woLocal;
+                surf.directScale = throughput;
+                surf.hitT = hit.t;
+                surf.rayBias = rayBias;
+                surf.bsdf = bsdf;
+                surf.valid = true;
+
+                glm::vec3 chosenContrib{0.0f};
+                float shadowTrans = 0.0f;
+                const bool deferSpatial = (outRestir != nullptr && outRestir->surface != nullptr &&
+                                           outRestir->reservoir != nullptr);
+                const RestirReservoir initRes = runRestirInitialRis(
+                    ctx, surf, !deferSpatial, rng, rayCount, chosenContrib, shadowTrans);
+                if (deferSpatial) {
+                    *outRestir->surface = surf;
+                    *outRestir->reservoir = initRes;
+                } else if (initRes.W > 0.0f && shadowTrans > 0.0f) {
+                    addRadiance(throughput * chosenContrib * (initRes.W * shadowTrans), bounce);
+                }
+
+                // Evaluate 2D-CDF HDRI NEE independently (ReSTIR DI handles explicit + emissive
+                // lights; HDRI already has exact 2D-CDF MIS).
+                if (ctx.neeHdriActive) {
+                    const glm::vec3 hdriDirect = evalHdriNee(
+                        ctx, hit, bsdf, T, B, N, woLocal, rayBias, isTerminalBounce, rng, rayCount);
+                    addRadiance(throughput * hdriDirect, bounce);
+                }
+                usedRestirThisBounce = true;
+            } else {
+                const glm::vec3 direct = evalNextEventEstimation(
+                    ctx, hit, bsdf, T, B, N, woLocal, rayBias, isTerminalBounce, rng, rayCount);
+                addRadiance(throughput * direct, bounce);
+            }
         }
 
         // Caustic Photon Map gather on exterior diffuse/rough receivers (Issue #80).
@@ -4230,6 +4935,7 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
                             eT * exitLocal.x + eB * exitLocal.y + exitN * exitLocal.z, exitN);
                         ray = core::Ray{exitPos + exitN * exitBias, exitWorldDir};
                         prevWasDelta = false;
+                        prevWasRestir = false;
                         prevBsdfPdf = exitLocal.z * (1.0f / core::kPi);
                         pathMinRoughness = std::max(pathMinRoughness, 0.5f);
                         exited = true;
@@ -4325,6 +5031,7 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
                                          : (hit.position + hit.geometricNormal * rayBias);
         ray = core::Ray{nextOrigin, wiWorld};
         prevWasDelta = sample.isDelta;
+        prevWasRestir = usedRestirThisBounce && !sample.isDelta;
         prevBsdfPdf = sample.pdf;
 
         // Only apply roughness regularization after a rough bounce (`alpha > 0.15f`), never after
@@ -4361,8 +5068,14 @@ evalEmissiveSampleRadiance(const SceneSnapshot& snapshot, const RenderConfig& co
         const glm::vec3 safeFogColor =
             sanitizeNonNegVec3(config.fogColor, glm::vec3{0.10f, 0.12f, 0.16f});
         radiance = glm::mix(radiance, safeFogColor, fogFactor);
+        if (outRestir != nullptr && outRestir->surface != nullptr && outRestir->surface->valid) {
+            outRestir->surface->directScale *= (1.0f - fogFactor);
+        }
     }
 
+    if (outRestir != nullptr) {
+        return isFiniteVec3(radiance) ? glm::max(radiance, glm::vec3{0.0f}) : glm::vec3{0.0f};
+    }
     return sanitizeRgb(radiance);
 }
 
@@ -4430,7 +5143,22 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
     // - With denoise: engine accumulators are freed via `.swap` before denoising, so peak RAM
     //   occurs inside `applyEdgePreservingDenoise`: Framebuffer linear/RGBA8/AOV/variance
     //   (44 B/px) + denoiser snapshot/guide/ping-pong/variance buffers (113 B/px) = 157 B/px.
-    const uint64_t estimatedBytesPerPixel = config.enableDenoise ? 157ULL : 28ULL;
+    // - With ReSTIR DI spatial reuse: per-pixel primary surface + ping-pong reservoirs + base rad
+    //   are allocated during rendering and freed via `.swap` before denoising.
+    const bool restirSpatialActive =
+        config.ptEnableRestirDi && config.enableNextEventEstimation &&
+        (config.ptRestirSpatialPasses > 0u) &&
+        (!snapshot->compiledLights.empty() || snapshot->emissiveTable.valid());
+    const uint64_t restirBytesPerPixel =
+        restirSpatialActive
+            ? static_cast<uint64_t>(sizeof(RestirSurface) + 2u * sizeof(RestirReservoir) +
+                                    sizeof(glm::vec3))
+            : 0ULL;
+    const uint64_t renderPhaseBytesPerPixel =
+        (config.enableDenoise ? 60ULL : 28ULL) + restirBytesPerPixel;
+    const uint64_t denoisePhaseBytesPerPixel = config.enableDenoise ? 157ULL : 28ULL;
+    const uint64_t estimatedBytesPerPixel =
+        std::max(renderPhaseBytesPerPixel, denoisePhaseBytesPerPixel);
     const uint32_t clampedTileSize = std::clamp(config.tileSize, kMinTileSize, kMaxTileSize);
     const uint32_t tilesX = 1u + (config.width - 1u) / clampedTileSize;
     const uint32_t tilesY = 1u + (config.height - 1u) / clampedTileSize;
@@ -4547,7 +5275,8 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
         scene::Framebuffer* framebufferPtr = &targetFramebuffer;
         m_coordinatorThread = std::thread([this, snap = std::move(snapshot), cfg = config,
                                            framebufferPtr, tileList = std::move(tiles),
-                                           batchList = std::move(batches), clampedSpp, safeExposure,
+                                           batchList = std::move(batches), clampedSpp,
+                                           weightBySamples, safeExposure,
                                            renderBeginTime]() mutable {
             struct CoordinatorExitGuard {
                 PathTracerCpuEngine* self;
@@ -4632,6 +5361,12 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                                            : 0.0f;
                 ctx.maxVolumeBounces = std::clamp(cfg.ptMaxVolumeBounces, 1u, kHardMaxBounces);
                 ctx.causticsActive = causticMap.valid();
+                ctx.restirDiActive = cfg.ptEnableRestirDi && cfg.enableNextEventEstimation &&
+                                     (!snap->compiledLights.empty() || snap->emissiveTable.valid());
+                ctx.restirCandidates =
+                    std::clamp(cfg.ptRestirCandidates, kRestirMinCandidates, kRestirMaxCandidates);
+                ctx.restirSpatialPasses =
+                    std::min(cfg.ptRestirSpatialPasses, kRestirMaxSpatialPasses);
 
                 ctx.invWidth = 1.0f / static_cast<float>(cfg.width);
                 ctx.invHeight = 1.0f / static_cast<float>(cfg.height);
@@ -4690,6 +5425,19 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                     accAlbedo.assign(totalPixels, glm::vec3{0.0f});
                     accNormal.assign(totalPixels, glm::vec3{0.0f});
                     accMoments.assign(totalPixels, glm::vec2{0.0f});
+                }
+
+                const bool restirSpatialPassesActive =
+                    ctx.restirDiActive && (ctx.restirSpatialPasses > 0u);
+                std::vector<RestirSurface> restirSurfaces;
+                std::vector<RestirReservoir> restirReservoirsA;
+                std::vector<RestirReservoir> restirReservoirsB;
+                std::vector<glm::vec3> restirBaseRad;
+                if (restirSpatialPassesActive) {
+                    restirSurfaces.resize(totalPixels);
+                    restirReservoirsA.resize(totalPixels);
+                    restirReservoirsB.resize(totalPixels);
+                    restirBaseRad.assign(totalPixels, glm::vec3{0.0f});
                 }
 
                 const uint32_t tileCount = static_cast<uint32_t>(tileList.size());
@@ -4881,21 +5629,444 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                     }
                 };
 
-                if (numThreads == 1u) {
+                auto runRestirPrimaryTiles = [&](uint32_t sampleIdx) {
+                    const bool centerSubpixel = (ctx.spp == 1u);
+                    const bool needPixelState = (!centerSubpixel || ctx.dofActive);
+
+                    while (!m_cancelRequested.load(std::memory_order_acquire)) {
+                        const uint32_t tileIdx = nextTile.fetch_add(1u, std::memory_order_relaxed);
+                        if (tileIdx >= tileCount) {
+                            break;
+                        }
+
+                        const TileRect& tile = tileList[tileIdx];
+                        uint64_t tileRays = 0u;
+                        bool aborted = false;
+
+                        for (uint32_t ty = 0u; ty < tile.height; ++ty) {
+                            if (m_cancelRequested.load(std::memory_order_acquire)) {
+                                aborted = true;
+                                break;
+                            }
+                            const uint32_t py = tile.y0 + ty;
+                            const size_t accumRow =
+                                static_cast<size_t>(py) * static_cast<size_t>(cfg.width);
+
+                            for (uint32_t tx = 0u; tx < tile.width; ++tx) {
+                                if (m_cancelRequested.load(std::memory_order_relaxed)) {
+                                    aborted = true;
+                                    break;
+                                }
+                                const uint32_t px = tile.x0 + tx;
+                                const PerPixelSampleState pixelState =
+                                    needPixelState ? makePerPixelSampleState(
+                                                         px, py, ctx.samplerGrid, ctx.dofActive)
+                                                   : PerPixelSampleState{};
+
+                                const glm::vec2 sub =
+                                    centerSubpixel
+                                        ? glm::vec2{0.5f, 0.5f}
+                                        : generatePixelSample(cfg.samplePattern, px, py, sampleIdx,
+                                                              ctx.samplerGrid, pixelState);
+                                const float sx = static_cast<float>(px) + sub.x;
+                                const float sy = static_cast<float>(py) + sub.y;
+
+                                core::Ray primary = ctx.makePrimaryRay(sx, sy);
+                                if (ctx.dofActive) {
+                                    const glm::vec2 disk =
+                                        sampleConcentricDisk(sampleLens2D(pixelState, sampleIdx));
+                                    primary = applyThinLensDof(primary, disk, ctx.clampedAperture,
+                                                               ctx.focusDist, ctx.camForward,
+                                                               ctx.camRight, ctx.camUp);
+                                }
+
+                                const size_t fbIdx = accumRow + px;
+                                Pcg32Rng rng{px, py, sampleIdx};
+                                RestirPrimaryCapture capture{&restirSurfaces[fbIdx],
+                                                             &restirReservoirsA[fbIdx]};
+                                if (cfg.enableDenoise) {
+                                    PrimaryAov sampleAov{};
+                                    const glm::vec3 baseRad = tracePath(ctx, primary, rng, tileRays,
+                                                                        &sampleAov, &capture);
+                                    restirBaseRad[fbIdx] =
+                                        isFiniteVec3(baseRad) ? baseRad : glm::vec3{0.0f};
+                                    if (isFiniteVec3(sampleAov.albedo)) {
+                                        accAlbedo[fbIdx] += sampleAov.albedo;
+                                    }
+                                    if (isFiniteVec3(sampleAov.normal)) {
+                                        accNormal[fbIdx] += sampleAov.normal;
+                                    }
+                                } else {
+                                    const glm::vec3 baseRad =
+                                        tracePath(ctx, primary, rng, tileRays, nullptr, &capture);
+                                    restirBaseRad[fbIdx] =
+                                        isFiniteVec3(baseRad) ? baseRad : glm::vec3{0.0f};
+                                }
+                            }
+                            if (aborted) {
+                                break;
+                            }
+                        }
+
+                        if (aborted) {
+                            break;
+                        }
+                        m_raysCast.fetch_add(tileRays, std::memory_order_release);
+                    }
+                };
+
+                auto runRestirSpatialTiles = [&](uint32_t sampleIdx, uint32_t spatialPassIdx) {
+                    const auto& srcRes =
+                        ((spatialPassIdx & 1u) == 0u) ? restirReservoirsA : restirReservoirsB;
+                    auto& dstRes =
+                        ((spatialPassIdx & 1u) == 0u) ? restirReservoirsB : restirReservoirsA;
+                    const uint32_t passSeed =
+                        pcgHash(sampleIdx * 0x9e3779b9u + (spatialPassIdx + 1u) * 0x85ebca6bu +
+                                0x517cc1b7u);
+
+                    while (!m_cancelRequested.load(std::memory_order_acquire)) {
+                        const uint32_t tileIdx = nextTile.fetch_add(1u, std::memory_order_relaxed);
+                        if (tileIdx >= tileCount) {
+                            break;
+                        }
+
+                        const TileRect& tile = tileList[tileIdx];
+                        uint64_t tileRays = 0u;
+                        bool aborted = false;
+
+                        for (uint32_t ty = 0u; ty < tile.height; ++ty) {
+                            if (m_cancelRequested.load(std::memory_order_acquire)) {
+                                aborted = true;
+                                break;
+                            }
+                            const uint32_t py = tile.y0 + ty;
+                            const size_t accumRow =
+                                static_cast<size_t>(py) * static_cast<size_t>(cfg.width);
+
+                            for (uint32_t tx = 0u; tx < tile.width; ++tx) {
+                                if (m_cancelRequested.load(std::memory_order_relaxed)) {
+                                    aborted = true;
+                                    break;
+                                }
+                                const uint32_t px = tile.x0 + tx;
+                                const size_t fbIdx = accumRow + px;
+                                if (!restirSurfaces[fbIdx].valid) {
+                                    dstRes[fbIdx] = RestirReservoir{};
+                                    continue;
+                                }
+                                Pcg32Rng spatialRng{px, py, passSeed};
+                                dstRes[fbIdx] = runRestirSpatialReusePixel(
+                                    ctx, restirSurfaces, srcRes, px, py, cfg.width, cfg.height,
+                                    spatialRng, tileRays);
+                            }
+                            if (aborted) {
+                                break;
+                            }
+                        }
+
+                        if (aborted) {
+                            break;
+                        }
+                        m_raysCast.fetch_add(tileRays, std::memory_order_release);
+                    }
+                };
+
+                auto runRestirShadeTiles = [&](uint32_t sampleIdx, bool flushTile, bool writeAux,
+                                               uint32_t progressWeight) {
+                    const auto& finalRes = ((ctx.restirSpatialPasses & 1u) == 0u)
+                                               ? restirReservoirsA
+                                               : restirReservoirsB;
+                    const uint32_t samplesSoFar = sampleIdx + 1u;
+                    const float invSamplesSoFar = 1.0f / static_cast<float>(samplesSoFar);
+                    const uint32_t shadeSeed = pcgHash(sampleIdx * 0x27d4eb2du + 0x7f4a7c15u);
+
+                    std::vector<glm::vec3> tileLinear;
+                    std::vector<glm::vec3> tileAlbedo;
+                    std::vector<glm::vec3> tileNormal;
+                    std::vector<float> tileVariance;
+
+                    while (!m_cancelRequested.load(std::memory_order_acquire)) {
+                        const uint32_t tileIdx = nextTile.fetch_add(1u, std::memory_order_relaxed);
+                        if (tileIdx >= tileCount) {
+                            break;
+                        }
+
+                        const TileRect& tile = tileList[tileIdx];
+                        const size_t tilePixelCount =
+                            static_cast<size_t>(tile.width) * static_cast<size_t>(tile.height);
+                        if (flushTile) {
+                            tileLinear.resize(tilePixelCount);
+                        }
+                        if (writeAux) {
+                            tileAlbedo.resize(tilePixelCount);
+                            tileNormal.resize(tilePixelCount);
+                            tileVariance.resize(tilePixelCount);
+                        }
+
+                        uint64_t tileRays = 0u;
+                        uint64_t tileSamples = 0u;
+                        uint64_t tilePixels = 0u;
+                        bool aborted = false;
+
+                        for (uint32_t ty = 0u; ty < tile.height; ++ty) {
+                            if (m_cancelRequested.load(std::memory_order_acquire)) {
+                                aborted = true;
+                                break;
+                            }
+                            const uint32_t py = tile.y0 + ty;
+                            const size_t accumRow =
+                                static_cast<size_t>(py) * static_cast<size_t>(cfg.width);
+                            const size_t tileRow =
+                                static_cast<size_t>(ty) * static_cast<size_t>(tile.width);
+
+                            for (uint32_t tx = 0u; tx < tile.width; ++tx) {
+                                if (m_cancelRequested.load(std::memory_order_relaxed)) {
+                                    aborted = true;
+                                    break;
+                                }
+                                const uint32_t px = tile.x0 + tx;
+                                const size_t fbIdx = accumRow + px;
+                                const RestirSurface& cSurf = restirSurfaces[fbIdx];
+                                glm::vec3 directRad{0.0f};
+
+                                if (cSurf.valid) {
+                                    const RestirReservoir& r = finalRes[fbIdx];
+                                    if (r.W > 0.0f && r.pHat > 0.0f && std::isfinite(r.W)) {
+                                        glm::vec3 shOrigin{0.0f};
+                                        glm::vec3 shDir{0.0f, 1.0f, 0.0f};
+                                        float shMaxT = 0.0f;
+                                        float volDist = 0.0f;
+                                        size_t excludeIdx = kInvalidLightIndex;
+                                        const glm::vec3 contrib = evalRestirCandidateUnshadowed(
+                                            *snap, cfg, cSurf, r.sample, shOrigin, shDir, shMaxT,
+                                            volDist, excludeIdx);
+                                        if (std::max({contrib.r, contrib.g, contrib.b}) > 0.0f) {
+                                            float shadowTrans = 1.0f;
+                                            if (snap->hasAlphaObjects && cfg.enableShadows &&
+                                                shMaxT > kBiasedRayTMin) {
+                                                const core::Ray shadowRay{shOrigin, shDir};
+                                                shadowTrans = traceShadowTransmittance(
+                                                    *snap, areaLightIndices, shadowRay,
+                                                    kBiasedRayTMin, shMaxT, cfg.useBvh, excludeIdx,
+                                                    tileRays);
+                                            }
+                                            if (shadowTrans > 0.0f && ctx.volumetricActive &&
+                                                volDist > 1e-6f) {
+                                                Pcg32Rng shadeRng{px, py, shadeSeed};
+                                                const core::Ray volRay{shOrigin, shDir};
+                                                shadowTrans *= evalVolumeTransmittance(
+                                                    cfg, volRay, volDist, shadeRng);
+                                            }
+                                            if (shadowTrans > 0.0f && std::isfinite(shadowTrans)) {
+                                                const glm::vec3 scaled = cSurf.directScale *
+                                                                         contrib *
+                                                                         (r.W * shadowTrans);
+                                                if (isFiniteVec3(scaled)) {
+                                                    directRad = glm::max(scaled, glm::vec3{0.0f});
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                const glm::vec3 sampleRad =
+                                    sanitizeRgb(restirBaseRad[fbIdx] + directRad);
+                                glm::vec3& accPixel = accum[fbIdx];
+                                accPixel += sampleRad;
+
+                                if (cfg.enableDenoise) {
+                                    const float lum = std::max(0.0f, rec709Luminance(sampleRad));
+                                    const float yPerceptual = std::sqrt(lum / (1.0f + lum));
+                                    const float n = static_cast<float>(samplesSoFar);
+                                    glm::vec2& mom = accMoments[fbIdx];
+                                    const float delta = yPerceptual - mom.x;
+                                    mom.x += delta / n;
+                                    const float delta2 = yPerceptual - mom.x;
+                                    mom.y += delta * delta2;
+                                }
+
+                                if (flushTile) {
+                                    tileLinear[tileRow + tx] = accPixel * invSamplesSoFar;
+                                }
+                                if (writeAux) {
+                                    tileAlbedo[tileRow + tx] = accAlbedo[fbIdx] * invSamplesSoFar;
+                                    const glm::vec3 avgN = accNormal[fbIdx] * invSamplesSoFar;
+                                    const float nLenSq = glm::dot(avgN, avgN);
+                                    tileNormal[tileRow + tx] =
+                                        (nLenSq > 1e-6f && std::isfinite(nLenSq))
+                                            ? (avgN / std::sqrt(nLenSq))
+                                            : glm::vec3{0.0f};
+                                    if (samplesSoFar >= 2u) {
+                                        const double nD = static_cast<double>(samplesSoFar);
+                                        const double meanVar = static_cast<double>(std::max(
+                                                                   0.0f, accMoments[fbIdx].y)) /
+                                                               (nD * (nD - 1.0));
+                                        tileVariance[tileRow + tx] =
+                                            std::isfinite(meanVar) ? static_cast<float>(meanVar)
+                                                                   : 0.0f;
+                                    } else {
+                                        tileVariance[tileRow + tx] = -1.0f;
+                                    }
+                                }
+                                ++tileSamples;
+                                if (sampleIdx == 0u) {
+                                    ++tilePixels;
+                                }
+                            }
+                            if (aborted) {
+                                break;
+                            }
+                        }
+
+                        if (aborted) {
+                            break;
+                        }
+
+                        if (flushTile) {
+                            framebufferPtr->writeTile(tile.x0, tile.y0, tile.width, tile.height,
+                                                      tileLinear, safeExposure, cfg.acesToneMap);
+                        }
+                        if (writeAux) {
+                            framebufferPtr->writeAuxTile(tile.x0, tile.y0, tile.width, tile.height,
+                                                         tileAlbedo, tileNormal, tileVariance);
+                        }
+                        m_raysCast.fetch_add(tileRays, std::memory_order_release);
+                        m_samplesEvaluated.fetch_add(tileSamples, std::memory_order_release);
+                        if (tilePixels > 0u) {
+                            m_pixelsCompleted.fetch_add(tilePixels, std::memory_order_release);
+                        }
+                        if (progressWeight > 0u) {
+                            m_tilesCompleted.fetch_add(progressWeight, std::memory_order_release);
+                        }
+                    }
+                };
+
+                enum class WorkerTaskKind : uint8_t {
+                    StandardBatch,
+                    RestirPrimary,
+                    RestirSpatial,
+                    RestirShade,
+                };
+
+                struct WorkerTask {
+                    WorkerTaskKind kind = WorkerTaskKind::StandardBatch;
+                    PassBatch batch{};
+                    uint32_t sampleIdx = 0u;
+                    uint32_t spatialPassIdx = 0u;
+                    bool flushTile = false;
+                    bool writeAux = false;
+                    uint32_t progressWeight = 0u;
+                };
+
+                auto runWorkerTask = [&](const WorkerTask& task) {
+                    switch (task.kind) {
+                    case WorkerTaskKind::StandardBatch:
+                        runPassTiles(task.batch);
+                        break;
+                    case WorkerTaskKind::RestirPrimary:
+                        runRestirPrimaryTiles(task.sampleIdx);
+                        break;
+                    case WorkerTaskKind::RestirSpatial:
+                        runRestirSpatialTiles(task.sampleIdx, task.spatialPassIdx);
+                        break;
+                    case WorkerTaskKind::RestirShade:
+                        runRestirShadeTiles(task.sampleIdx, task.flushTile, task.writeAux,
+                                            task.progressWeight);
+                        break;
+                    }
+                };
+
+                auto executeAllBatches = [&](auto&& dispatchTask) {
+                    if (!restirSpatialPassesActive) {
+                        for (const PassBatch& batch : batchList) {
+                            if (m_cancelRequested.load(std::memory_order_acquire)) {
+                                break;
+                            }
+                            WorkerTask task{};
+                            task.kind = WorkerTaskKind::StandardBatch;
+                            task.batch = batch;
+                            if (!dispatchTask(task)) {
+                                break;
+                            }
+
+                            const auto now = std::chrono::steady_clock::now();
+                            const double elapsed =
+                                std::chrono::duration<double, std::milli>(now - renderBeginTime)
+                                    .count();
+                            std::scoped_lock lock(m_stateMutex);
+                            m_progress.elapsedMs = elapsed;
+                        }
+                        return;
+                    }
+
                     for (const PassBatch& batch : batchList) {
                         if (m_cancelRequested.load(std::memory_order_acquire)) {
                             break;
                         }
-                        nextTile.store(0u, std::memory_order_relaxed);
-                        runPassTiles(batch);
+                        bool failed = false;
+                        for (uint32_t s = batch.sampleStart; s < batch.sampleEnd; ++s) {
+                            if (m_cancelRequested.load(std::memory_order_acquire)) {
+                                break;
+                            }
 
-                        const auto now = std::chrono::steady_clock::now();
-                        const double elapsed =
-                            std::chrono::duration<double, std::milli>(now - renderBeginTime)
-                                .count();
-                        std::scoped_lock lock(m_stateMutex);
-                        m_progress.elapsedMs = elapsed;
+                            WorkerTask primaryTask{};
+                            primaryTask.kind = WorkerTaskKind::RestirPrimary;
+                            primaryTask.sampleIdx = s;
+                            if (!dispatchTask(primaryTask)) {
+                                failed = true;
+                                break;
+                            }
+
+                            for (uint32_t p = 0u; p < ctx.restirSpatialPasses; ++p) {
+                                if (m_cancelRequested.load(std::memory_order_acquire)) {
+                                    break;
+                                }
+                                WorkerTask spatialTask{};
+                                spatialTask.kind = WorkerTaskKind::RestirSpatial;
+                                spatialTask.sampleIdx = s;
+                                spatialTask.spatialPassIdx = p;
+                                if (!dispatchTask(spatialTask)) {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                            if (failed || m_cancelRequested.load(std::memory_order_acquire)) {
+                                break;
+                            }
+
+                            const bool isBatchLast = (s + 1u == batch.sampleEnd);
+                            const bool isFinalSample = (s + 1u == clampedSpp);
+                            WorkerTask shadeTask{};
+                            shadeTask.kind = WorkerTaskKind::RestirShade;
+                            shadeTask.sampleIdx = s;
+                            shadeTask.flushTile = isBatchLast;
+                            shadeTask.writeAux = cfg.enableDenoise && isFinalSample;
+                            shadeTask.progressWeight =
+                                weightBySamples ? 1u : (isBatchLast ? 1u : 0u);
+                            if (!dispatchTask(shadeTask)) {
+                                failed = true;
+                                break;
+                            }
+
+                            const auto now = std::chrono::steady_clock::now();
+                            const double elapsed =
+                                std::chrono::duration<double, std::milli>(now - renderBeginTime)
+                                    .count();
+                            std::scoped_lock lock(m_stateMutex);
+                            m_progress.elapsedMs = elapsed;
+                        }
+                        if (failed) {
+                            break;
+                        }
                     }
+                };
+
+                if (numThreads == 1u) {
+                    executeAllBatches([&](const WorkerTask& task) {
+                        nextTile.store(0u, std::memory_order_relaxed);
+                        runWorkerTask(task);
+                        return true;
+                    });
                 } else {
                     std::mutex passMutex;
                     std::condition_variable cvStart;
@@ -4903,7 +6074,7 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                     uint32_t generation = 0u;
                     uint32_t activeWorkers = 0u;
                     bool stopWorkers = false;
-                    PassBatch currentBatch{};
+                    WorkerTask currentTask{};
                     std::string workerError;
                     const char* workerStaticError = nullptr;
 
@@ -4945,7 +6116,7 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                         helpers.emplace_back([&]() {
                             uint32_t seenGen = 0u;
                             for (;;) {
-                                PassBatch batch{};
+                                WorkerTask task{};
                                 {
                                     std::unique_lock<std::mutex> lock(passMutex);
                                     cvStart.wait(lock, [&]() {
@@ -4955,10 +6126,10 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                                         break;
                                     }
                                     seenGen = generation;
-                                    batch = currentBatch;
+                                    task = currentTask;
                                 }
                                 try {
-                                    runPassTiles(batch);
+                                    runWorkerTask(task);
                                 } catch (const std::bad_alloc&) {
                                     // Allocation-free OOM reporting (C4-042).
                                     m_cancelRequested.store(true, std::memory_order_release);
@@ -4996,21 +6167,18 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                         });
                     }
 
-                    for (const PassBatch& batch : batchList) {
-                        if (m_cancelRequested.load(std::memory_order_acquire)) {
-                            break;
-                        }
+                    executeAllBatches([&](const WorkerTask& task) {
                         nextTile.store(0u, std::memory_order_relaxed);
                         {
                             std::scoped_lock lock(passMutex);
-                            currentBatch = batch;
+                            currentTask = task;
                             activeWorkers = helperCount;
                             ++generation;
                         }
                         cvStart.notify_all();
 
                         // Coordinator participates as worker #0 for full core utilization.
-                        runPassTiles(batch);
+                        runWorkerTask(task);
 
                         {
                             std::unique_lock<std::mutex> lock(passMutex);
@@ -5034,16 +6202,10 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                                         "Path tracer worker failed: out of memory.";
                                 }
                             }
-                            break;
+                            return false;
                         }
-
-                        const auto now = std::chrono::steady_clock::now();
-                        const double elapsed =
-                            std::chrono::duration<double, std::milli>(now - renderBeginTime)
-                                .count();
-                        std::scoped_lock lock(m_stateMutex);
-                        m_progress.elapsedMs = elapsed;
-                    }
+                        return true;
+                    });
 
                     joinGuard.completedNormally = true;
                 }
@@ -5054,6 +6216,10 @@ core::Result<void> PathTracerCpuEngine::startRender(std::shared_ptr<const SceneS
                 std::vector<glm::vec3>{}.swap(accAlbedo);
                 std::vector<glm::vec3>{}.swap(accNormal);
                 std::vector<glm::vec2>{}.swap(accMoments);
+                std::vector<RestirSurface>{}.swap(restirSurfaces);
+                std::vector<RestirReservoir>{}.swap(restirReservoirsA);
+                std::vector<RestirReservoir>{}.swap(restirReservoirsB);
+                std::vector<glm::vec3>{}.swap(restirBaseRad);
                 std::vector<TileRect>{}.swap(tileList);
                 std::vector<uint32_t>{}.swap(ctx.samplerGrid.progressiveCells);
 

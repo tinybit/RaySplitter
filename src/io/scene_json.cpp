@@ -964,6 +964,9 @@ pathTracerSettingsToJson(const scene::PathTracerSettings& pathTracer, std::strin
     out["causticPhotonCount"] = pathTracer.causticPhotonCount;
     out["causticGatherRadius"] = causticGatherRadiusRes.value();
     out["causticIntensity"] = causticIntensityRes.value();
+    out["enableRestirDi"] = pathTracer.enableRestirDi;
+    out["restirCandidates"] = pathTracer.restirCandidates;
+    out["restirSpatialPasses"] = pathTracer.restirSpatialPasses;
     return core::Result<Json>::ok(std::move(out));
 }
 
@@ -2151,6 +2154,22 @@ parseWhittedSettings(const Json& obj, scene::WhittedSettings& whitted, std::stri
             return res;
         }
         pathTracer.causticIntensity = std::clamp(pathTracer.causticIntensity, 0.0f, 5.0f);
+        if (auto res = readOptionalBool(obj, "enableRestirDi", pathTracer.enableRestirDi, ctx);
+            !res) {
+            return res;
+        }
+        if (auto res =
+                readOptionalUInt32(obj, "restirCandidates", pathTracer.restirCandidates, ctx);
+            !res) {
+            return res;
+        }
+        pathTracer.restirCandidates = std::clamp(pathTracer.restirCandidates, 4u, 64u);
+        if (auto res =
+                readOptionalUInt32(obj, "restirSpatialPasses", pathTracer.restirSpatialPasses, ctx);
+            !res) {
+            return res;
+        }
+        pathTracer.restirSpatialPasses = std::clamp(pathTracer.restirSpatialPasses, 0u, 3u);
     }
     return core::Result<void>::ok();
 }

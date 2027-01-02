@@ -714,6 +714,9 @@ TEST_CASE(".raysplitter archive lossless round-trip survives complete source del
     rsCfg.pathTracer.causticPhotonCount = 250000u;
     rsCfg.pathTracer.causticGatherRadius = 0.12f;
     rsCfg.pathTracer.causticIntensity = 1.35f;
+    rsCfg.pathTracer.enableRestirDi = true;
+    rsCfg.pathTracer.restirCandidates = 32u;
+    rsCfg.pathTracer.restirSpatialPasses = 2u;
 
     // Save to project.raysplitter
     const auto saveRes = rs::io::saveProjectToFile(original, archivePath);
@@ -969,6 +972,9 @@ TEST_CASE(".raysplitter archive lossless round-trip survives complete source del
     REQUIRE(loadedCfg.pathTracer.causticPhotonCount == 250000u);
     REQUIRE(loadedCfg.pathTracer.causticGatherRadius == Catch::Approx(0.12f).margin(kStrictEps));
     REQUIRE(loadedCfg.pathTracer.causticIntensity == Catch::Approx(1.35f).margin(kStrictEps));
+    REQUIRE(loadedCfg.pathTracer.enableRestirDi == true);
+    REQUIRE(loadedCfg.pathTracer.restirCandidates == 32u);
+    REQUIRE(loadedCfg.pathTracer.restirSpatialPasses == 2u);
 
     // Verify ID high-water marks synced (no collisions when adding new entities)
     const auto newObjId = loaded.addObject(rs::scene::PrimitiveType::Cone, "Post-Load Cone");
@@ -3017,5 +3023,124 @@ TEST_CASE(".raysplitter archive round-trips, defaults, clamps, and validates Pat
             std::numeric_limits<float>::infinity();
         REQUIRE(rs::io::saveSceneArchiveToFile(badScene, tmp.dir / "pt_caustics_inf.raysplitter")
                     .isErr());
+    }
+}
+
+TEST_CASE(".raysplitter archive round-trips, defaults, clamps, and validates PathTracer "
+          "ReSTIR DI fields",
+          "[io][scene_archive][restir]") {
+    TempDirGuard tmp("pt_restir_di_roundtrip");
+
+    rs::scene::Scene original;
+    original.addObject(rs::scene::PrimitiveType::Sphere, "S");
+    auto& pt = original.renderSettings().pathTracer;
+    pt.enableRestirDi = true;
+    pt.restirCandidates = 32u;
+    pt.restirSpatialPasses = 2u;
+
+    const auto glbRes = rs::io::serializeSceneToGlb(original);
+    REQUIRE(glbRes.isOk());
+    const std::string glbStr(reinterpret_cast<const char*>(glbRes.value().glbBytes.data()),
+                             glbRes.value().glbBytes.size());
+
+    // 1. Full archive round-trip preserves all 3 ReSTIR DI fields losslessly.
+    {
+        const std::filesystem::path archivePath = tmp.dir / "pt_restir_full.raysplitter";
+        REQUIRE(rs::io::saveSceneArchiveToFile(original, archivePath).isOk());
+
+        const auto loadedRes = rs::io::loadSceneArchiveFromFile(archivePath);
+        REQUIRE(loadedRes.isOk());
+        const auto& lpt = loadedRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.enableRestirDi == true);
+        REQUIRE(lpt.restirCandidates == 32u);
+        REQUIRE(lpt.restirSpatialPasses == 2u);
+    }
+
+    // 2. Older archive omitting ReSTIR DI fields under pathTracer loads with exact safe defaults.
+    {
+        const std::string legacyStudio =
+            R"({"archiveVersion":1,"renderSettings":{"enableRestirDi":true,"pathTracer":{"samplesPerPixel":64}},"objects":[],"lights":[]})";
+        const std::filesystem::path legacyPath = tmp.dir / "pt_restir_omitted.raysplitter";
+        writeZipWithEntries(legacyPath, {{"scene.glb", glbStr}, {"studio.json", legacyStudio}});
+
+        const auto loadedRes = rs::io::loadSceneArchiveFromFile(legacyPath);
+        REQUIRE(loadedRes.isOk());
+        const rs::scene::PathTracerSettings defaults{};
+        const auto& lpt = loadedRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.enableRestirDi == defaults.enableRestirDi);
+        REQUIRE(lpt.restirCandidates == defaults.restirCandidates);
+        REQUIRE(lpt.restirSpatialPasses == defaults.restirSpatialPasses);
+    }
+
+    // 3. Out-of-range ReSTIR DI values clamp safely and bad types fail cleanly.
+    {
+        const nlohmann::json highStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings",
+             {{"pathTracer",
+               {{"enableRestirDi", true},
+                {"restirCandidates", 256},
+                {"restirSpatialPasses", 12}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path highPath = tmp.dir / "pt_restir_clamp_high.raysplitter";
+        writeZipWithEntries(highPath, {{"scene.glb", glbStr}, {"studio.json", highStudio.dump()}});
+
+        const auto highRes = rs::io::loadSceneArchiveFromFile(highPath);
+        REQUIRE(highRes.isOk());
+        const auto& hpt = highRes.value().renderSettings().pathTracer;
+        REQUIRE(hpt.enableRestirDi == true);
+        REQUIRE(hpt.restirCandidates == 64u);
+        REQUIRE(hpt.restirSpatialPasses == 3u);
+
+        const nlohmann::json lowStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings",
+             {{"pathTracer", {{"restirCandidates", 1}, {"restirSpatialPasses", 0}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path lowPath = tmp.dir / "pt_restir_clamp_low.raysplitter";
+        writeZipWithEntries(lowPath, {{"scene.glb", glbStr}, {"studio.json", lowStudio.dump()}});
+
+        const auto lowRes = rs::io::loadSceneArchiveFromFile(lowPath);
+        REQUIRE(lowRes.isOk());
+        const auto& lpt = lowRes.value().renderSettings().pathTracer;
+        REQUIRE(lpt.restirCandidates == 4u);
+        REQUIRE(lpt.restirSpatialPasses == 0u);
+
+        const nlohmann::json badTypeStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings", {{"pathTracer", {{"enableRestirDi", "yes"}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path badTypePath = tmp.dir / "pt_restir_bad_type.raysplitter";
+        writeZipWithEntries(badTypePath,
+                            {{"scene.glb", glbStr}, {"studio.json", badTypeStudio.dump()}});
+        REQUIRE(rs::io::loadSceneArchiveFromFile(badTypePath).isErr());
+
+        const nlohmann::json badCandidatesStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings", {{"pathTracer", {{"restirCandidates", -4}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path badCandPath = tmp.dir / "pt_restir_bad_candidates.raysplitter";
+        writeZipWithEntries(badCandPath,
+                            {{"scene.glb", glbStr}, {"studio.json", badCandidatesStudio.dump()}});
+        REQUIRE(rs::io::loadSceneArchiveFromFile(badCandPath).isErr());
+
+        const nlohmann::json badPassesStudio = {
+            {"archiveVersion", 1},
+            {"renderSettings", {{"pathTracer", {{"restirSpatialPasses", 1.5}}}}},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path badPassesPath = tmp.dir / "pt_restir_bad_passes.raysplitter";
+        writeZipWithEntries(badPassesPath,
+                            {{"scene.glb", glbStr}, {"studio.json", badPassesStudio.dump()}});
+        REQUIRE(rs::io::loadSceneArchiveFromFile(badPassesPath).isErr());
     }
 }

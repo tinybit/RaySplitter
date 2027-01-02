@@ -3522,3 +3522,128 @@ TEST_CASE("PathTracer Caustic Photon Map focuses glass, Beer-Lambert aqua, and d
         }
     }
 }
+
+TEST_CASE(
+    "PathTracer ReSTIR DI reduces many-light low-SPP variance unbiasedly with CPU/Metal parity",
+    "[render][pathtracer][restir]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+
+    auto renderWith = [](std::string_view engId, const std::shared_ptr<const SceneSnapshot>& snap,
+                         const RenderConfig& cfg, Framebuffer& fb) {
+        auto engRes = rs::render::createRenderEngine(engId);
+        REQUIRE(engRes.isOk());
+        REQUIRE(engRes.value()->startRender(snap, cfg, fb).isOk());
+        engRes.value()->wait();
+        REQUIRE(engRes.value()->progress().state == RenderState::Completed);
+    };
+
+    std::vector<std::string> engines = {"pathtracer_cpu"};
+    if (rs::render::createRenderEngine("pathtracer_metal_gpu").isOk()) {
+        engines.emplace_back("pathtracer_metal_gpu");
+    }
+
+    // 40-light scene: 32 colored point lights + 8 glowing emissive spheres over a matte floor
+    // with a central occluder box (tests shadow visibility + unbiased Pairwise MIS spatial reuse!)
+    Scene scene;
+    Material floorMat{};
+    floorMat.albedo = glm::vec3{0.78f};
+    floorMat.roughness = 0.85f;
+    const auto floorId = scene.addMaterial(floorMat);
+    Transform floorXf{};
+    floorXf.scale = glm::vec3{18.0f, 1.0f, 18.0f};
+    scene.addObject(PrimitiveType::Plane, "Floor", floorXf, floorId);
+
+    Material boxMat{};
+    boxMat.albedo = glm::vec3{0.55f, 0.58f, 0.62f};
+    boxMat.roughness = 0.8f;
+    const auto boxId = scene.addMaterial(boxMat);
+    Transform boxXf{};
+    boxXf.position = glm::vec3{0.0f, 0.5f, 0.0f};
+    boxXf.scale = glm::vec3{1.0f, 1.0f, 1.0f};
+    scene.addObject(PrimitiveType::Box, "Blocker", boxXf, boxId);
+
+    for (int i = 0; i < 32; ++i) {
+        const float ang = static_cast<float>(i) * (rs::core::kTwoPi / 32.0f);
+        const float rad = (i % 2 == 0) ? 2.2f : 4.2f;
+        Transform lxf{};
+        lxf.position = glm::vec3{rad * std::cos(ang), 1.6f + 0.4f * static_cast<float>(i % 3),
+                                 rad * std::sin(ang)};
+        const auto lid = scene.addLight(LightType::Point, "Pt_" + std::to_string(i), lxf);
+        auto* l = scene.findLight(lid);
+        l->color = glm::vec3{0.5f + 0.5f * std::cos(ang), 0.5f + 0.5f * std::sin(ang),
+                             0.5f + 0.5f * std::cos(ang + 2.0f)};
+        // Make a few lights much brighter so standard 1-of-32 uniform selection is super noisy!
+        l->intensity = (i % 8 == 0) ? 6.0f : 0.4f;
+        l->radius = 0.08f;
+    }
+
+    Material emMat{};
+    emMat.albedo = glm::vec3{0.0f};
+    emMat.emission = glm::vec3{1.0f, 0.85f, 0.55f};
+    emMat.emissiveStrength = 10.0f;
+    const auto emMatId = scene.addMaterial(emMat);
+    for (int i = 0; i < 8; ++i) {
+        const float ang = static_cast<float>(i) * (rs::core::kTwoPi / 8.0f) + 0.25f;
+        Transform exf{};
+        exf.position = glm::vec3{3.0f * std::cos(ang), 2.4f, 3.0f * std::sin(ang)};
+        exf.scale = glm::vec3{0.35f};
+        scene.addObject(PrimitiveType::Sphere, "EmOrb_" + std::to_string(i), exf, emMatId);
+    }
+
+    scene.renderCamera().position = glm::vec3{0.0f, 3.8f, 5.2f};
+    scene.renderCamera().target = glm::vec3{0.0f, 0.2f, 0.0f};
+    scene.renderCamera().fovYDeg = 44.0f;
+
+    const auto snap = SceneSnapshot::buildFromScene(scene);
+
+    RenderConfig refCfg{};
+    refCfg.width = 48;
+    refCfg.height = 36;
+    refCfg.samplesPerPixel = 128;
+    refCfg.pathTracerBounces = 2;
+    refCfg.fireflyClamp = 0.0f;
+    refCfg.useSkyGradient = false;
+    refCfg.backgroundColor = glm::vec3{0.0f};
+    refCfg.acesToneMap = false;
+    refCfg.ptEnableRestirDi = false;
+
+    Framebuffer fbRef;
+    renderWith("pathtracer_cpu", snap, refCfg, fbRef);
+    const float refLum = luminance(averageRegion(fbRef, 4, 10, 43, 33));
+    REQUIRE(refLum > 0.10f);
+
+    RenderConfig stdLow = refCfg;
+    stdLow.samplesPerPixel = 4;
+    Framebuffer fbStdLow;
+    renderWith("pathtracer_cpu", snap, stdLow, fbStdLow);
+    const float stdVar = regionLuminanceVariance(fbStdLow, 4, 22, 43, 33);
+
+    for (const std::string& engId : engines) {
+        for (const uint32_t spatialPasses : {0u, 2u}) {
+            INFO("Engine: " << engId << " spatialPasses=" << spatialPasses);
+            RenderConfig restirCfg = stdLow;
+            restirCfg.samplesPerPixel = 8;
+            restirCfg.ptEnableRestirDi = true;
+            restirCfg.ptRestirCandidates = 16u;
+            restirCfg.ptRestirSpatialPasses = spatialPasses;
+
+            Framebuffer fbRestir;
+            renderWith(engId, snap, restirCfg, fbRestir);
+            const float restirLum = luminance(averageRegion(fbRestir, 4, 10, 43, 33));
+            const float restirVar = regionLuminanceVariance(fbRestir, 4, 22, 43, 33);
+
+            // Unbiased mean matches standard NEE reference closely
+            CHECK(restirLum == Catch::Approx(refLum).epsilon(0.10f));
+            // Much lower low-SPP variance than standard NEE
+            CHECK(restirVar < stdVar * 0.65f);
+        }
+    }
+}
