@@ -1334,6 +1334,8 @@ buildStudioJson(const scene::Scene& scene, const GlbExportResult& glbRes,
         const float iridescenceIor = srcMat ? srcMat->iridescenceIor : 1.3f;
         const float iridescenceThicknessMin = srcMat ? srcMat->iridescenceThicknessMin : 100.0f;
         const float iridescenceThicknessMax = srcMat ? srcMat->iridescenceThicknessMax : 400.0f;
+        const float dispersion = srcMat ? srcMat->dispersion : 0.0f;
+        const int32_t mediumPriority = srcMat ? srcMat->mediumPriority : 0;
         const float normalStrength = srcMat ? srcMat->normalStrength : 1.0f;
 
         auto albedoRes = vec3ToJson(albedo, joinContext(ctx, "albedo"));
@@ -1439,6 +1441,10 @@ buildStudioJson(const scene::Scene& scene, const GlbExportResult& glbRes,
         if (!iridescenceThickMaxRes) {
             return core::Result<std::string>::err(iridescenceThickMaxRes.error());
         }
+        auto dispersionRes = finiteFloatToJson(dispersion, joinContext(ctx, "dispersion"));
+        if (!dispersionRes) {
+            return core::Result<std::string>::err(dispersionRes.error());
+        }
         auto normStrRes = finiteFloatToJson(normalStrength, joinContext(ctx, "normalStrength"));
         if (!normStrRes) {
             return core::Result<std::string>::err(normStrRes.error());
@@ -1472,6 +1478,8 @@ buildStudioJson(const scene::Scene& scene, const GlbExportResult& glbRes,
         item["iridescenceIor"] = iridescenceIorRes.value();
         item["iridescenceThicknessMin"] = iridescenceThickMinRes.value();
         item["iridescenceThicknessMax"] = iridescenceThickMaxRes.value();
+        item["dispersion"] = dispersionRes.value();
+        item["mediumPriority"] = mediumPriority;
         item["normalStrength"] = normStrRes.value();
         if (srcMat != nullptr) {
             item["albedoTextureId"] = resolveValidCatalogTexId(srcMat->albedoTextureId);
@@ -1650,6 +1658,26 @@ buildStudioJson(const scene::Scene& scene, const GlbExportResult& glbRes,
     return core::Result<uint32_t>::ok(static_cast<uint32_t>(raw));
 }
 
+[[nodiscard]] core::Result<int32_t> parseInt32(const Json& value, std::string_view context) {
+    if (!value.is_number_integer()) {
+        return core::Result<int32_t>::err(std::string(context) + ": expected an integer");
+    }
+    if (value.is_number_unsigned()) {
+        const uint64_t raw = value.get<uint64_t>();
+        if (raw > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+            return core::Result<int32_t>::err(std::string(context) +
+                                              ": integer exceeds int32 range");
+        }
+        return core::Result<int32_t>::ok(static_cast<int32_t>(raw));
+    }
+    const int64_t raw = value.get<int64_t>();
+    if (raw < static_cast<int64_t>(std::numeric_limits<int32_t>::min()) ||
+        raw > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+        return core::Result<int32_t>::err(std::string(context) + ": integer out of int32 range");
+    }
+    return core::Result<int32_t>::ok(static_cast<int32_t>(raw));
+}
+
 [[nodiscard]] core::Result<uint64_t> parseUInt64(const Json& value, std::string_view context) {
     if (!value.is_number_integer()) {
         return core::Result<uint64_t>::err(std::string(context) +
@@ -1711,6 +1739,20 @@ buildStudioJson(const scene::Scene& scene, const GlbExportResult& glbRes,
         return core::Result<void>::ok();
     }
     auto res = parseFiniteFloat(obj.at(key), joinContext(parent, key));
+    if (!res) {
+        return core::Result<void>::err(res.error());
+    }
+    out = res.value();
+    return core::Result<void>::ok();
+}
+
+[[nodiscard]] core::Result<void> readOptionalOptInt32(const Json& obj, const char* key,
+                                                      std::optional<int32_t>& out,
+                                                      std::string_view parent) {
+    if (!obj.contains(key)) {
+        return core::Result<void>::ok();
+    }
+    auto res = parseInt32(obj.at(key), joinContext(parent, key));
     if (!res) {
         return core::Result<void>::err(res.error());
     }
@@ -2253,6 +2295,8 @@ struct MaterialOverride {
     std::optional<float> iridescenceIor;
     std::optional<float> iridescenceThicknessMin;
     std::optional<float> iridescenceThicknessMax;
+    std::optional<float> dispersion;
+    std::optional<int32_t> mediumPriority;
     std::optional<float> normalStrength;
     std::optional<core::TextureId> albedoTextureId;
     std::optional<core::TextureId> normalTextureId;
@@ -2528,6 +2572,18 @@ struct LightOverride {
     }
     if (ov.iridescenceThicknessMax.has_value()) {
         ov.iridescenceThicknessMax = std::clamp(*ov.iridescenceThicknessMax, 0.0f, 2000.0f);
+    }
+    if (auto res = readOptionalOptFloat(obj, "dispersion", ov.dispersion, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (ov.dispersion.has_value()) {
+        ov.dispersion = std::clamp(*ov.dispersion, 0.0f, 5.0f);
+    }
+    if (auto res = readOptionalOptInt32(obj, "mediumPriority", ov.mediumPriority, ctx); !res) {
+        return core::Result<MaterialOverride>::err(res.error());
+    }
+    if (ov.mediumPriority.has_value()) {
+        ov.mediumPriority = std::clamp(*ov.mediumPriority, -100, 100);
     }
     if (auto res = readOptionalOptFloat(obj, "normalStrength", ov.normalStrength, ctx); !res) {
         return core::Result<MaterialOverride>::err(res.error());
@@ -3764,6 +3820,10 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
                 return core::Result<scene::Scene>::err(res.error());
             }
 
+            if (gltfMat.has_dispersion != 0) {
+                mat.dispersion = clampFinite(gltfMat.dispersion.dispersion, 0.0f, 5.0f, 0.0f);
+            }
+
             if (ov != nullptr) {
                 mat.id = ov->id;
                 mat.specular = ov->specular;
@@ -3834,6 +3894,12 @@ core::Result<scene::Scene> loadSceneArchiveFromFile(const std::filesystem::path&
                 }
                 if (ov->iridescenceThicknessMax.has_value()) {
                     mat.iridescenceThicknessMax = *ov->iridescenceThicknessMax;
+                }
+                if (ov->dispersion.has_value()) {
+                    mat.dispersion = *ov->dispersion;
+                }
+                if (ov->mediumPriority.has_value()) {
+                    mat.mediumPriority = *ov->mediumPriority;
                 }
                 if (ov->normalStrength.has_value()) {
                     mat.normalStrength = *ov->normalStrength;

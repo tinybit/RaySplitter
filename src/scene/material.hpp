@@ -62,6 +62,10 @@ struct Material {
     float iridescenceThicknessMin = 100.0f; // [0, 2000] nm (used with thickness texture)
     float iridescenceThicknessMax = 400.0f; // [0, 2000] nm (constant thickness when no texture)
 
+    // glTF 2.0 Chromatic Dispersion & Nested Dielectrics (KHR_materials_dispersion — Issue #77)
+    float dispersion = 0.0f;    // [0, 5.0] glTF 2.0 dispersion = 20 / V_d (0 = non-dispersive)
+    int32_t mediumPriority = 0; // [-100, 100] nested dielectric priority (higher wins on overlap)
+
     // Epic 3 & 4 surface texture asset slots (invalid TextureId = unset / constant factor only)
     core::TextureId albedoTextureId{};
     core::TextureId normalTextureId{};

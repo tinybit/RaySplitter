@@ -2368,6 +2368,9 @@ struct GltfPrimitiveKeyHash {
                 scene::TextureColorSpace::Linear, baseDir, scene, imageCache, fileCache, summary);
         }
     }
+    if (gltfMat->has_dispersion) {
+        mat.dispersion = clampFinite(gltfMat->dispersion.dispersion, 0.0f, 5.0f, 0.0f);
+    }
 
     const core::MaterialId matId = scene.addMaterial(std::move(mat));
     summary.addedMaterials.push_back(matId);

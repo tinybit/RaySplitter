@@ -888,3 +888,86 @@ TEST_CASE("LuaEngine rs.scene.addMaterial supports sheen, iridescence, and exten
     CHECK_FALSE(def->iridescenceTextureId.valid());
     CHECK_FALSE(def->iridescenceThicknessTextureId.valid());
 }
+
+TEST_CASE("LuaEngine rs.scene.addMaterial supports dispersion and mediumPriority",
+          "[lua][script][dispersion][nested_dielectrics]") {
+    rs::scene::Scene scene;
+    rs::script::LuaEngine engine(scene);
+    const std::string script = R"lua(
+        local prismId = rs.scene.addMaterial({
+            name = "LuaPrism",
+            transmission = 1.0,
+            ior = 1.62,
+            dispersion = 0.55,
+            mediumPriority = 12,
+        })
+        assert(prismId > 0)
+
+        local bubbleId = rs.scene.addMaterial({
+            name = "LuaBubble",
+            transmission = 1.0,
+            ior = 1.0,
+            dispersion = 5.0,
+            mediumPriority = -100,
+        })
+        assert(bubbleId > 0)
+
+        local topId = rs.scene.addMaterial({
+            name = "LuaTopPriority",
+            dispersion = 0.0,
+            mediumPriority = 100,
+        })
+        assert(topId > 0)
+
+        local defaultId = rs.scene.addMaterial({
+            name = "LuaDefaultDispersion",
+        })
+        assert(defaultId > 0)
+
+        -- Invalid dispersion and mediumPriority values must fail cleanly
+        assert(not pcall(rs.scene.addMaterial, { dispersion = -0.01 }))
+        assert(not pcall(rs.scene.addMaterial, { dispersion = 5.01 }))
+        assert(not pcall(rs.scene.addMaterial, { dispersion = 0/0 }))
+        assert(not pcall(rs.scene.addMaterial, { dispersion = 1/0 }))
+        assert(not pcall(rs.scene.addMaterial, { dispersion = "0.5" }))
+        assert(not pcall(rs.scene.addMaterial, { mediumPriority = -101 }))
+        assert(not pcall(rs.scene.addMaterial, { mediumPriority = 101 }))
+        assert(not pcall(rs.scene.addMaterial, { mediumPriority = 1.5 }))
+        assert(not pcall(rs.scene.addMaterial, { mediumPriority = 0/0 }))
+        assert(not pcall(rs.scene.addMaterial, { mediumPriority = "10" }))
+        assert(not pcall(rs.scene.addMaterial, { mediumPriority = true }))
+    )lua";
+
+    const auto res = engine.runString(script);
+    INFO((res.isErr() ? res.error() : std::string{}));
+    REQUIRE(res.isOk());
+
+    const auto findByName = [&](std::string_view name) -> const rs::scene::Material* {
+        for (const auto& m : scene.materials()) {
+            if (m.name == name) {
+                return &m;
+            }
+        }
+        return nullptr;
+    };
+
+    const auto* prism = findByName("LuaPrism");
+    REQUIRE(prism != nullptr);
+    CHECK(prism->dispersion == Catch::Approx(0.55f));
+    CHECK(prism->mediumPriority == 12);
+
+    const auto* bubble = findByName("LuaBubble");
+    REQUIRE(bubble != nullptr);
+    CHECK(bubble->dispersion == Catch::Approx(5.0f));
+    CHECK(bubble->mediumPriority == -100);
+
+    const auto* top = findByName("LuaTopPriority");
+    REQUIRE(top != nullptr);
+    CHECK(top->dispersion == 0.0f);
+    CHECK(top->mediumPriority == 100);
+
+    const auto* def = findByName("LuaDefaultDispersion");
+    REQUIRE(def != nullptr);
+    CHECK(def->dispersion == 0.0f);
+    CHECK(def->mediumPriority == 0);
+}

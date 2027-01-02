@@ -45,6 +45,8 @@ constexpr float kSmoothGlassRoughnessCutoff = 0.03f;
 constexpr size_t kDirectLightLoopCutoff = 4u;
 constexpr size_t kInvalidLightIndex = std::numeric_limits<size_t>::max();
 constexpr uint32_t kMaxAlphaPassThroughs = 32u;
+constexpr uint32_t kMaxFalseBoundaryPassThroughs = 16u;
+constexpr int kMaxMediumStack = 6;
 
 [[nodiscard]] inline bool isFiniteVec3(const glm::vec3& v) noexcept {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
@@ -1056,6 +1058,126 @@ intersectAreaLights(const SceneSnapshot& snapshot, const std::vector<size_t>& ar
 }
 
 // ============================================================================
+// Chromatic Dispersion (KHR_materials_dispersion) & Nested Dielectric Stack
+// ============================================================================
+
+/// Evaluates three overlapping raised-cosine spectral bands on [0, 1] whose integrals over [0, 1)
+/// are each identically 1.0: Blue [0, 0.5], Green [0.25, 0.75], Red [0.5, 1.0].
+[[nodiscard]] inline glm::vec3 evalSpectralRgbWeight(float u) noexcept {
+    auto band = [](float x, float lo, float hi) noexcept -> float {
+        if (x <= lo || x >= hi) {
+            return 0.0f;
+        }
+        const float t = (x - lo) / (hi - lo); // in (0, 1)
+        return 2.0f * (1.0f - std::cos(core::kTwoPi * t));
+    };
+    return glm::vec3{band(u, 0.5f, 1.0f), band(u, 0.25f, 0.75f), band(u, 0.0f, 0.5f)};
+}
+
+/// Evaluates wavelength-dependent IOR using the Cauchy / Fraunhofer relation matching glTF 2.0
+/// `KHR_materials_dispersion` (`dispersion = 20 / V_d`, `lambda_d = 587.6 nm`).
+[[nodiscard]] inline float evalDispersiveIor(float baseIor, float dispersion,
+                                             float lambdaNm) noexcept {
+    const float safeIor = std::isfinite(baseIor) ? std::max(baseIor, 1.0001f) : 1.5f;
+    if (!std::isfinite(lambdaNm) || lambdaNm <= 0.0f || !std::isfinite(dispersion) ||
+        dispersion <= 1e-5f) {
+        return safeIor;
+    }
+    const float invLamSq = 1.0f / (lambdaNm * lambdaNm);
+    constexpr float kInvLambdaDSq = 1.0f / (587.6f * 587.6f);
+    constexpr float kCauchyScale = 26172.5f;
+    const float n =
+        safeIor + (safeIor - 1.0f) * dispersion * kCauchyScale * (invLamSq - kInvLambdaDSq);
+    return std::isfinite(n) ? std::max(n, 1.0001f) : safeIor;
+}
+
+struct DielectricMedium {
+    uint32_t objectIndex = std::numeric_limits<uint32_t>::max();
+    float ior = 1.0f;
+    float dispersion = 0.0f;
+    glm::vec3 sigmaA{0.0f, 0.0f, 0.0f};
+    int32_t priority = -1000;
+};
+
+constexpr DielectricMedium kAirMedium{std::numeric_limits<uint32_t>::max(), 1.0f, 0.0f,
+                                      glm::vec3{0.0f, 0.0f, 0.0f}, -1000};
+
+[[nodiscard]] inline glm::vec3 computeMediumSigmaA(const scene::Material& mat) noexcept {
+    const float dist = mat.volumeAttenuationDistance;
+    if (!(dist > 1e-6f) || !std::isfinite(dist)) {
+        return glm::vec3{0.0f};
+    }
+    const glm::vec3 safeTint =
+        glm::clamp(sanitizeNonNegVec3(mat.volumeAttenuationColor, glm::vec3{1.0f}),
+                   glm::vec3{1e-4f}, glm::vec3{1.0f});
+    const glm::vec3 sigmaA = -glm::log(safeTint) / dist;
+    return isFiniteVec3(sigmaA) ? glm::max(sigmaA, glm::vec3{0.0f}) : glm::vec3{0.0f};
+}
+
+[[nodiscard]] inline DielectricMedium
+getActiveMedium(const std::array<DielectricMedium, kMaxMediumStack>& stack, int depth) noexcept {
+    if (depth <= 0) {
+        return kAirMedium;
+    }
+    int bestIdx = 0;
+    for (int i = 1; i < depth; ++i) {
+        if (stack[static_cast<size_t>(i)].priority >=
+            stack[static_cast<size_t>(bestIdx)].priority) {
+            bestIdx = i;
+        }
+    }
+    return stack[static_cast<size_t>(bestIdx)];
+}
+
+[[nodiscard]] inline DielectricMedium
+getActiveMediumExcluding(const std::array<DielectricMedium, kMaxMediumStack>& stack, int depth,
+                         uint32_t objIdx) noexcept {
+    int bestIdx = -1;
+    for (int i = 0; i < depth; ++i) {
+        if (stack[static_cast<size_t>(i)].objectIndex == objIdx) {
+            continue;
+        }
+        if (bestIdx < 0 || stack[static_cast<size_t>(i)].priority >=
+                               stack[static_cast<size_t>(bestIdx)].priority) {
+            bestIdx = i;
+        }
+    }
+    return (bestIdx >= 0) ? stack[static_cast<size_t>(bestIdx)] : kAirMedium;
+}
+
+inline void pushMedium(std::array<DielectricMedium, kMaxMediumStack>& stack, int& depth,
+                       const DielectricMedium& m) noexcept {
+    if (depth < kMaxMediumStack) {
+        stack[static_cast<size_t>(depth++)] = m;
+        return;
+    }
+    int minIdx = 0;
+    for (int i = 1; i < kMaxMediumStack; ++i) {
+        if (stack[static_cast<size_t>(i)].priority < stack[static_cast<size_t>(minIdx)].priority) {
+            minIdx = i;
+        }
+    }
+    for (int i = minIdx; i + 1 < kMaxMediumStack; ++i) {
+        stack[static_cast<size_t>(i)] = stack[static_cast<size_t>(i + 1)];
+    }
+    stack[static_cast<size_t>(kMaxMediumStack - 1)] = m;
+}
+
+inline bool popMediumByObject(std::array<DielectricMedium, kMaxMediumStack>& stack, int& depth,
+                              uint32_t objIdx) noexcept {
+    for (int i = depth - 1; i >= 0; --i) {
+        if (stack[static_cast<size_t>(i)].objectIndex == objIdx) {
+            for (int j = i; j + 1 < depth; ++j) {
+                stack[static_cast<size_t>(j)] = stack[static_cast<size_t>(j + 1)];
+            }
+            --depth;
+            return true;
+        }
+    }
+    return false;
+}
+
+// ============================================================================
 // Physically-Based Principled BSDF (Heitz 2018 VNDF Anisotropic GGX, Clearcoat,
 // Estevez & Kulla 2017 Charlie Cloth Sheen, Belcour & Barla 2017 Airy Thin-Film
 // Iridescence, Smooth & Rough Dielectric Glass, Lambertian Diffuse)
@@ -1310,7 +1432,6 @@ constexpr float kSheenAlbedoLut[64] = {
 struct BsdfState {
     glm::vec3 baseColor{0.8f};
     float metallic = 0.0f;
-    float ior = 1.5f;
     float ax = 0.25f;
     float ay = 0.25f;
     float clearcoat = 0.0f;
@@ -1356,13 +1477,12 @@ struct BsdfSample {
     bool valid = false;
 };
 
-[[nodiscard]] BsdfState buildBsdfState(const glm::vec3& baseColor, float metallic,
-                                       float rawRoughness, float anisotropy, float clearcoat,
-                                       float clearcoatRoughness, float transmission, float ior,
-                                       const glm::vec3& sheenColor, float sheenRoughness,
-                                       float iridescence, float iridescenceIor,
-                                       float iridescenceThickness, bool frontFace,
-                                       bool enableReflections, const glm::vec3& woLocal) noexcept {
+[[nodiscard]] BsdfState
+buildBsdfState(const glm::vec3& baseColor, float metallic, float rawRoughness, float anisotropy,
+               float clearcoat, float clearcoatRoughness, float transmission, float etaI,
+               float etaT, const glm::vec3& sheenColor, float sheenRoughness, float iridescence,
+               float iridescenceIor, float iridescenceThickness, bool frontFace,
+               bool enableReflections, const glm::vec3& woLocal) noexcept {
     BsdfState bsdf{};
     bsdf.baseColor = sanitizeClamp01(baseColor);
     bsdf.metallic = std::isfinite(metallic) ? std::clamp(metallic, 0.0f, 1.0f) : 0.0f;
@@ -1377,10 +1497,10 @@ struct BsdfSample {
     bsdf.ax = std::max(alpha * (1.0f + clampedAniso), kMinAlpha);
     bsdf.ay = std::max(alpha * (1.0f - clampedAniso), kMinAlpha);
 
-    const float safeIor = std::isfinite(ior) ? std::max(ior, 1.0001f) : 1.5f;
-    bsdf.ior = safeIor;
-    bsdf.etaI = frontFace ? 1.0f : safeIor;
-    bsdf.etaT = frontFace ? safeIor : 1.0f;
+    const float safeEtaI = std::isfinite(etaI) ? std::max(etaI, 1.0001f) : 1.0001f;
+    const float safeEtaT = std::isfinite(etaT) ? std::max(etaT, 1.0001f) : 1.5f;
+    bsdf.etaI = safeEtaI;
+    bsdf.etaT = safeEtaT;
     bsdf.isSmoothGlass = (clampedRawRough < kSmoothGlassRoughnessCutoff);
 
     const float clampedTrans =
@@ -1437,8 +1557,8 @@ struct BsdfSample {
     bsdf.iridescenceThickness = std::isfinite(iridescenceThickness)
                                     ? std::clamp(iridescenceThickness, 0.0f, 2000.0f)
                                     : 0.0f;
-    bsdf.outsideIor = glm::mix(1.0f, 1.5f, bsdf.clearcoat);
-    const float iorRatio = (safeIor - 1.0f) / (safeIor + 1.0f);
+    bsdf.outsideIor = glm::mix(safeEtaI, 1.5f, bsdf.clearcoat);
+    const float iorRatio = (safeEtaT - safeEtaI) / (safeEtaT + safeEtaI);
     bsdf.f0Diel = iorRatio * iorRatio;
     bsdf.hasIridescence = (bsdf.iridescence > 1e-4f && bsdf.iridescenceThickness > 1e-3f);
 
@@ -1448,9 +1568,10 @@ struct BsdfSample {
     bsdf.opaqueDielWeight = (1.0f - bsdf.metallic) * (1.0f - clampedTrans);
     bsdf.glassWeight = gWeight;
 
-    const float fDielView = fresnelDielectric(cosO, 1.0f, safeIor);
+    const float fDielView = fresnelDielectric(cosO, bsdf.etaI, bsdf.etaT);
     glm::vec3 fDielViewVec{fDielView};
-    if (bsdf.hasIridescence && (bsdf.opaqueDielWeight > 1e-4f || bsdf.glassWeight > 1e-4f)) {
+    if (bsdf.hasIridescence && fDielView < 1.0f &&
+        (bsdf.opaqueDielWeight > 1e-4f || bsdf.glassWeight > 1e-4f)) {
         const glm::vec3 irrDielView =
             evalIridescence(bsdf.outsideIor, bsdf.iridescenceIor, cosO, bsdf.iridescenceThickness,
                             glm::vec3{bsdf.f0Diel});
@@ -1567,9 +1688,10 @@ struct BsdfSample {
     }
 
     const float baseAtten = coatAtten * sheenAtten;
-    const float fDielH = fresnelDielectric(vDotH, 1.0f, bsdf.ior);
+    const float fDielH = fresnelDielectric(vDotH, bsdf.etaI, bsdf.etaT);
     glm::vec3 fDielIrr{fDielH};
-    if (bsdf.hasIridescence && (bsdf.opaqueDielWeight > 1e-4f || bsdf.glassWeight > 1e-4f)) {
+    if (bsdf.hasIridescence && fDielH < 1.0f &&
+        (bsdf.opaqueDielWeight > 1e-4f || bsdf.glassWeight > 1e-4f)) {
         const glm::vec3 irrDiel =
             evalIridescence(bsdf.outsideIor, bsdf.iridescenceIor, vDotH, bsdf.iridescenceThickness,
                             glm::vec3{bsdf.f0Diel});
@@ -1606,8 +1728,8 @@ struct BsdfSample {
         // - Energy-conserving (`<= 1.0`) even at smooth grazing (`roughness = 0, wo.z = 0.05`)
         // - Eliminates >75% grazing dark-rim loss on rough dielectrics (`roughness -> 1`).
         const float avgAlpha = std::clamp(0.5f * (bsdf.ax + bsdf.ay), 0.0f, 1.0f);
-        const float fEffO = fresnelDielectric(glm::mix(wo.z, 0.5f, avgAlpha), 1.0f, bsdf.ior);
-        const float fEffI = fresnelDielectric(glm::mix(wi.z, 0.5f, avgAlpha), 1.0f, bsdf.ior);
+        const float fEffO = fresnelDielectric(glm::mix(wo.z, 0.5f, avgAlpha), bsdf.etaI, bsdf.etaT);
+        const float fEffI = fresnelDielectric(glm::mix(wi.z, 0.5f, avgAlpha), bsdf.etaI, bsdf.etaT);
         const float fDielMax = std::max({fDielIrr.r, fDielIrr.g, fDielIrr.b});
         const float fDiffAtten = std::max({fDielMax, fEffO, fEffI});
         f += (baseAtten * bsdf.opaqueDielWeight * std::max(1.0f - fDiffAtten, 0.0f) *
@@ -1655,7 +1777,7 @@ struct BsdfSample {
         if (evalRoughGlassRefl) {
             const float vDotH = std::clamp(glm::dot(wo, h), 0.0f, 1.0f);
             float fGlassProb = fresnelDielectric(vDotH, bsdf.etaI, bsdf.etaT);
-            if (bsdf.frontFace && bsdf.hasIridescence) {
+            if (bsdf.frontFace && bsdf.hasIridescence && fGlassProb < 1.0f) {
                 const glm::vec3 irrDiel =
                     evalIridescence(bsdf.outsideIor, bsdf.iridescenceIor, vDotH,
                                     bsdf.iridescenceThickness, glm::vec3{bsdf.f0Diel});
@@ -1792,10 +1914,11 @@ struct BsdfSample {
         const float cosI = std::clamp(wo.z, 0.0f, 1.0f);
         const float f = fresnelDielectric(cosI, bsdf.etaI, bsdf.etaT);
         const float sin2T = eta2 * std::max(0.0f, 1.0f - cosI * cosI);
+        const bool useIrr = irrGlass && (sin2T < 1.0f) && (f < 1.0f);
 
         glm::vec3 fRefl{f};
         float pRefl = f;
-        if (irrGlass) {
+        if (useIrr) {
             const glm::vec3 irrDiel =
                 evalIridescence(bsdf.outsideIor, bsdf.iridescenceIor, cosI,
                                 bsdf.iridescenceThickness, glm::vec3{bsdf.f0Diel});
@@ -1831,7 +1954,7 @@ struct BsdfSample {
         }
         if (uFresnel < pRefl) {
             out.wiLocal = glm::vec3{-wo.x, -wo.y, wo.z};
-            out.weight = irrGlass ? (fRefl * (lobeScale / pRefl)) : glm::vec3{lobeScale};
+            out.weight = useIrr ? (fRefl * (lobeScale / pRefl)) : glm::vec3{lobeScale};
             out.pdf = 0.0f;
             out.sampledAlpha = 0.0f;
             out.isDelta = true;
@@ -1841,8 +1964,8 @@ struct BsdfSample {
         }
         const float cosT = std::sqrt(std::max(0.0f, 1.0f - sin2T));
         out.wiLocal = glm::vec3{-eta * wo.x, -eta * wo.y, -cosT};
-        out.weight = irrGlass ? (transTint * fTrans * ((lobeScale * eta2) / (1.0f - pRefl)))
-                              : (transTint * (lobeScale * eta2));
+        out.weight = useIrr ? (transTint * fTrans * ((lobeScale * eta2) / (1.0f - pRefl)))
+                            : (transTint * (lobeScale * eta2));
         out.pdf = 0.0f;
         out.sampledAlpha = 0.0f;
         out.isDelta = true;
@@ -1857,10 +1980,11 @@ struct BsdfSample {
     const float f = fresnelDielectric(vDotH, bsdf.etaI, bsdf.etaT);
     const float sin2T = eta2 * std::max(0.0f, 1.0f - vDotH * vDotH);
     const float glassAlpha = 0.5f * (bsdf.ax + bsdf.ay);
+    const bool useIrr = irrGlass && (sin2T < 1.0f) && (f < 1.0f);
 
     glm::vec3 fRefl{f};
     float pRefl = f;
-    if (irrGlass) {
+    if (useIrr) {
         const glm::vec3 irrDiel =
             evalIridescence(bsdf.outsideIor, bsdf.iridescenceIor, vDotH, bsdf.iridescenceThickness,
                             glm::vec3{bsdf.f0Diel});
@@ -1948,8 +2072,8 @@ struct BsdfSample {
     const float g1 = std::max(ggxG1Aniso(wo, bsdf.ax, bsdf.ay), 1e-6f);
     const float g2 = ggxG2Aniso(wo, wi, bsdf.ax, bsdf.ay);
     out.wiLocal = wi;
-    out.weight = irrGlass ? (transTint * fTrans * ((lobeScale * (g2 / g1) * eta2) / (1.0f - pRefl)))
-                          : (transTint * (lobeScale * (g2 / g1) * eta2));
+    out.weight = useIrr ? (transTint * fTrans * ((lobeScale * (g2 / g1) * eta2) / (1.0f - pRefl)))
+                        : (transTint * (lobeScale * (g2 / g1) * eta2));
     out.pdf = 0.0f;
     out.sampledAlpha = glassAlpha;
     out.isDelta = true; // Transmitted ray: NEE only samples upper hemisphere -> w_mis = 1.0
@@ -2524,16 +2648,14 @@ struct PathRenderContext {
     bool hitPrimaryFog = false;
     float primaryHitT = 0.0f;
 
-    // Active Beer-Lambert dielectric absorption medium tracked along the path (C4-024).
-    bool inMedium = false;
-    glm::vec3 mediumColor{1.0f};
-    float mediumDist = 0.0f;
+    // Unified nested dielectric medium priority stack & chromatic dispersion state (Issue #77).
+    std::array<DielectricMedium, kMaxMediumStack> mediumStack{};
+    int mediumDepth = 0;
+    float heroLambdaNm = 0.0f;
 
-    auto applyMediumAbsorption = [&](const glm::vec3& color, float dist, float travelT) noexcept {
-        if (dist > 1e-6f && std::isfinite(dist) && std::isfinite(travelT) && travelT > 0.0f) {
-            const glm::vec3 safeTint = glm::clamp(sanitizeNonNegVec3(color, glm::vec3{1.0f}),
-                                                  glm::vec3{1e-4f}, glm::vec3{1.0f});
-            const glm::vec3 sigmaA = -glm::log(safeTint) / dist;
+    auto applySigmaAAbsorption = [&](const glm::vec3& sigmaA, float travelT) noexcept {
+        if (std::max({sigmaA.r, sigmaA.g, sigmaA.b}) > 0.0f && std::isfinite(travelT) &&
+            travelT > 0.0f) {
             throughput *= glm::exp(-sigmaA * travelT);
         }
     };
@@ -2555,11 +2677,15 @@ struct PathRenderContext {
         AreaLightHit lightHit{};
         float accumT = 0.0f;
         bool hitAreaLight = false;
+        bool pathTerminated = false;
         uint32_t alphaPassThroughs = 0u;
+        uint32_t falseBoundaryPassThroughs = 0u;
 
         for (;;) {
             const float stepTMin =
-                (bounce == 0u && alphaPassThroughs == 0u) ? kBaseRayBias : kBiasedRayTMin;
+                (bounce == 0u && alphaPassThroughs == 0u && falseBoundaryPassThroughs == 0u)
+                    ? kBaseRayBias
+                    : kBiasedRayTMin;
             hit = traceClosest(snapshot, ray, stepTMin, std::numeric_limits<float>::infinity(),
                                config.useBvh, rayCount);
 
@@ -2578,47 +2704,125 @@ struct PathRenderContext {
             }
 
             const scene::Material& hitMat = hit.object->material;
-            if (!snapshot.hasAlphaObjects || hitMat.alphaMode == scene::AlphaMode::Opaque) {
-                break;
+            if (snapshot.hasAlphaObjects && hitMat.alphaMode != scene::AlphaMode::Opaque) {
+                const float effAlpha =
+                    evalSurfaceAlpha(snapshot, *hit.object, hit.texCoord, hit.hasTexCoord);
+                bool passThrough = false;
+                if (hitMat.alphaMode == scene::AlphaMode::Mask) {
+                    const float cutoff = std::isfinite(hitMat.alphaCutoff)
+                                             ? std::clamp(hitMat.alphaCutoff, 0.0f, 1.0f)
+                                             : 0.5f;
+                    passThrough = (effAlpha < cutoff);
+                } else if (hitMat.alphaMode == scene::AlphaMode::Blend) {
+                    passThrough =
+                        (effAlpha <= 0.0f) || (effAlpha < 1.0f && rng.nextFloat() >= effAlpha);
+                }
+
+                if (passThrough) {
+                    if (alphaPassThroughs >= kMaxAlphaPassThroughs) {
+                        hit = SceneHit{};
+                        break;
+                    }
+
+                    const float passHitMaxCoord = maxAbsComponent(hit.position);
+                    const float passBias =
+                        kBaseRayBias *
+                        (std::isfinite(passHitMaxCoord) ? std::max(1.0f, passHitMaxCoord) : 1.0f);
+                    const float forwardAdvance =
+                        std::max(0.0f, -glm::dot(hit.geometricNormal, ray.dir)) * passBias;
+                    accumT += hit.t + forwardAdvance;
+                    ray.origin = hit.position - hit.geometricNormal * passBias;
+                    ++alphaPassThroughs;
+                    continue;
+                }
             }
 
-            const float effAlpha =
-                evalSurfaceAlpha(snapshot, *hit.object, hit.texCoord, hit.hasTexCoord);
-            bool passThrough = false;
-            if (hitMat.alphaMode == scene::AlphaMode::Mask) {
-                const float cutoff = std::isfinite(hitMat.alphaCutoff)
-                                         ? std::clamp(hitMat.alphaCutoff, 0.0f, 1.0f)
-                                         : 0.5f;
-                passThrough = (effAlpha < cutoff);
-            } else if (hitMat.alphaMode == scene::AlphaMode::Blend) {
-                passThrough =
-                    (effAlpha <= 0.0f) || (effAlpha < 1.0f && rng.nextFloat() >= effAlpha);
+            // Nested dielectric false-boundary overlap check (Issue #77):
+            // lower-priority boundaries inside a higher-priority medium update the stack and
+            // pass straight through without consuming a scatter bounce.
+            if (mediumDepth > 0 && config.enableRefractions) {
+                const float hitEffTrans = std::isfinite(hitMat.transmission)
+                                              ? std::clamp(hitMat.transmission, 0.0f, 1.0f)
+                                              : 0.0f;
+                if (hitEffTrans > 1e-4f) {
+                    float hitMetallic = std::isfinite(hitMat.metallic)
+                                            ? std::clamp(hitMat.metallic, 0.0f, 1.0f)
+                                            : 0.0f;
+                    if (hit.hasTexCoord && hit.object->metallicRoughnessTexIndex >= 0 &&
+                        static_cast<size_t>(hit.object->metallicRoughnessTexIndex) <
+                            snapshot.textures.size()) {
+                        const glm::vec4 mr = snapshot
+                                                 .textures[static_cast<size_t>(
+                                                     hit.object->metallicRoughnessTexIndex)]
+                                                 ->sampleBilinear(hit.texCoord);
+                        if (std::isfinite(mr.b)) {
+                            hitMetallic = std::clamp(hitMetallic * mr.b, 0.0f, 1.0f);
+                        }
+                    }
+
+                    if (((1.0f - hitMetallic) * hitEffTrans) > 1e-4f) {
+                        const int32_t hitPriority = std::clamp(hitMat.mediumPriority, -100, 100);
+                        bool isFalseBoundary = false;
+                        if (hit.frontFace) {
+                            const DielectricMedium activeMed =
+                                getActiveMedium(mediumStack, mediumDepth);
+                            if (hitPriority < activeMed.priority) {
+                                const DielectricMedium hitMed{
+                                    hit.objectIndex,
+                                    std::isfinite(hitMat.ior) ? std::max(hitMat.ior, 1.0001f)
+                                                              : 1.5f,
+                                    std::isfinite(hitMat.dispersion)
+                                        ? std::clamp(hitMat.dispersion, 0.0f, 5.0f)
+                                        : 0.0f,
+                                    computeMediumSigmaA(hitMat),
+                                    hitPriority,
+                                };
+                                pushMedium(mediumStack, mediumDepth, hitMed);
+                                isFalseBoundary = true;
+                            }
+                        } else {
+                            const DielectricMedium nextMed =
+                                getActiveMediumExcluding(mediumStack, mediumDepth, hit.objectIndex);
+                            if (hitPriority < nextMed.priority) {
+                                popMediumByObject(mediumStack, mediumDepth, hit.objectIndex);
+                                isFalseBoundary = true;
+                            }
+                        }
+
+                        if (isFalseBoundary) {
+                            if (falseBoundaryPassThroughs >= kMaxFalseBoundaryPassThroughs) {
+                                pathTerminated = true;
+                                break;
+                            }
+
+                            const float passHitMaxCoord = maxAbsComponent(hit.position);
+                            const float passBias =
+                                kBaseRayBias * (std::isfinite(passHitMaxCoord)
+                                                    ? std::max(1.0f, passHitMaxCoord)
+                                                    : 1.0f);
+                            const float forwardAdvance =
+                                std::max(0.0f, -glm::dot(hit.geometricNormal, ray.dir)) * passBias;
+                            accumT += hit.t + forwardAdvance;
+                            ray.origin = hit.position - hit.geometricNormal * passBias;
+                            ++falseBoundaryPassThroughs;
+                            continue;
+                        }
+                    }
+                }
             }
 
-            if (!passThrough) {
-                break;
-            }
+            break;
+        }
 
-            if (alphaPassThroughs >= kMaxAlphaPassThroughs) {
-                hit = SceneHit{};
-                break;
-            }
-
-            const float passHitMaxCoord = maxAbsComponent(hit.position);
-            const float passBias =
-                kBaseRayBias *
-                (std::isfinite(passHitMaxCoord) ? std::max(1.0f, passHitMaxCoord) : 1.0f);
-            const float forwardAdvance =
-                std::max(0.0f, -glm::dot(hit.geometricNormal, ray.dir)) * passBias;
-            accumT += hit.t + forwardAdvance;
-            ray.origin = hit.position - hit.geometricNormal * passBias;
-            ++alphaPassThroughs;
+        if (pathTerminated) {
+            break;
         }
 
         if (hitAreaLight) {
             const float totalT = accumT + lightHit.t;
-            if (inMedium) {
-                applyMediumAbsorption(mediumColor, mediumDist, totalT);
+            if (mediumDepth > 0) {
+                const DielectricMedium activeMed = getActiveMedium(mediumStack, mediumDepth);
+                applySigmaAAbsorption(activeMed.sigmaA, totalT);
             }
             if (bounce == 0u) {
                 hitPrimaryFog = true;
@@ -2685,21 +2889,6 @@ struct PathRenderContext {
                 ? (std::isfinite(mat.transmission) ? std::clamp(mat.transmission, 0.0f, 1.0f)
                                                    : 0.0f)
                 : 0.0f;
-        const bool isInternalExit = !hit.frontFace && (effTransmission > 1e-4f);
-
-        // Apply primary-ray fog only on exterior/non-internal hits (C4-003).
-        if (bounce == 0u && !isInternalExit) {
-            hitPrimaryFog = true;
-            primaryHitT = hit.t;
-        }
-
-        // Beer-Lambert volume absorption along segments traveling inside a transmissive medium,
-        // including rays that strike an embedded opaque object inside glass (C4-024).
-        if (inMedium) {
-            applyMediumAbsorption(mediumColor, mediumDist, hit.t);
-        } else if (isInternalExit) {
-            applyMediumAbsorption(mat.volumeAttenuationColor, mat.volumeAttenuationDistance, hit.t);
-        }
 
         // Evaluate surface textures & shading frame.
         glm::vec3 baseColor = sanitizeNonNegVec3(mat.albedo);
@@ -2847,6 +3036,26 @@ struct PathRenderContext {
             }
         }
 
+        const bool isDielectricHit = ((1.0f - metallic) * effTransmission) > 1e-4f;
+        const bool isInternalExit = !hit.frontFace && isDielectricHit;
+
+        // Apply primary-ray fog only on exterior/non-internal hits (C4-003).
+        if (bounce == 0u && !isInternalExit) {
+            hitPrimaryFog = true;
+            primaryHitT = hit.t;
+        }
+
+        // Beer-Lambert volume absorption along segments traveling inside a transmissive medium,
+        // including rays that strike an embedded opaque object inside glass (C4-024 / Issue #77).
+        const DielectricMedium activeMed = getActiveMedium(mediumStack, mediumDepth);
+        const glm::vec3 hitSigmaA = isDielectricHit ? computeMediumSigmaA(mat) : glm::vec3{0.0f};
+        if (mediumDepth > 0) {
+            applySigmaAAbsorption(activeMed.sigmaA, hit.t);
+        } else if (isInternalExit) {
+            // Fallback when camera starts inside glass: apply hit medium absorption along segment.
+            applySigmaAAbsorption(hitSigmaA, hit.t);
+        }
+
         // Ensure shading normal produces valid grazing reflections above the geometric triangle
         // plane (eliminates pitch-black rim bands on smooth-shaded beveled glass/glossy meshes).
         N = ensureValidShadingNormal(hit.geometricNormal, -ray.dir, N);
@@ -2916,6 +3125,39 @@ struct PathRenderContext {
             }
         }
 
+        const DielectricMedium hitMed{
+            hit.objectIndex,
+            std::isfinite(mat.ior) ? std::max(mat.ior, 1.0001f) : 1.5f,
+            (isDielectricHit && std::isfinite(mat.dispersion))
+                ? std::clamp(mat.dispersion, 0.0f, 5.0f)
+                : 0.0f,
+            hitSigmaA,
+            std::clamp(mat.mediumPriority, -100, 100),
+        };
+
+        DielectricMedium medI = activeMed;
+        DielectricMedium medT = hitMed;
+        if (isDielectricHit && !hit.frontFace) {
+            medI = hitMed;
+            medT = getActiveMediumExcluding(mediumStack, mediumDepth, hit.objectIndex);
+        }
+
+        // Lock a continuous hero wavelength on the first dispersive dielectric interface.
+        if (isDielectricHit && heroLambdaNm <= 0.0f &&
+            (medI.dispersion > 1e-5f || medT.dispersion > 1e-5f)) {
+            const float uSpec = rng.nextFloat();
+            heroLambdaNm = 420.0f + 260.0f * uSpec;
+            throughput *= evalSpectralRgbWeight(uSpec);
+            if (!isFiniteVec3(throughput) ||
+                std::max({throughput.r, throughput.g, throughput.b}) <= 0.0f) {
+                captureHitAov();
+                break;
+            }
+        }
+
+        const float etaI = evalDispersiveIor(medI.ior, medI.dispersion, heroLambdaNm);
+        const float etaT = evalDispersiveIor(medT.ior, medT.dispersion, heroLambdaNm);
+
         const float regRoughness =
             (bounce > 0u) ? std::max(rawRoughness, pathMinRoughness) : rawRoughness;
         const float regCoatRoughness = (bounce > 0u)
@@ -2923,7 +3165,7 @@ struct PathRenderContext {
                                            : mat.clearcoatRoughness;
         const BsdfState bsdf = buildBsdfState(
             baseColor, metallic, regRoughness, mat.anisotropy, mat.clearcoat, regCoatRoughness,
-            effTransmission, mat.ior, sheenColor, sheenRoughness, iridescence, iridescenceIor,
+            effTransmission, etaI, etaT, sheenColor, sheenRoughness, iridescence, iridescenceIor,
             iridescenceThickness, hit.frontFace, config.enableReflections, woLocal);
 
         // Self-emission on exterior/non-internal surfaces (evaluated even if albedo is black),
@@ -3082,23 +3324,18 @@ struct PathRenderContext {
             throughput /= pSurvive;
         }
 
-        // Track dielectric absorption medium entry/exit across refractions (C4-024).
+        // Track nested dielectric medium entry/exit across refractions and internal TIR (Issue
+        // #77).
         if (sample.isTransmission) {
             if (hit.frontFace) {
-                inMedium = true;
-                mediumColor = mat.volumeAttenuationColor;
-                mediumDist = mat.volumeAttenuationDistance;
+                pushMedium(mediumStack, mediumDepth, hitMed);
             } else {
-                inMedium = false;
-                mediumColor = glm::vec3{1.0f};
-                mediumDist = 0.0f;
+                popMediumByObject(mediumStack, mediumDepth, hit.objectIndex);
             }
-        } else if (!inMedium && isInternalExit) {
+        } else if (!hit.frontFace && mediumDepth == 0 && isDielectricHit) {
             // Camera started inside glass and hit internal reflection/TIR: continue tracking
             // medium.
-            inMedium = true;
-            mediumColor = mat.volumeAttenuationColor;
-            mediumDist = mat.volumeAttenuationDistance;
+            pushMedium(mediumStack, mediumDepth, hitMed);
         }
 
         const glm::vec3 nextOrigin = sample.isTransmission

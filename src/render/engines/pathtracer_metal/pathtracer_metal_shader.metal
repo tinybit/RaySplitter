@@ -25,8 +25,8 @@ struct GpuPtObject {
     float4 modelRow0;         // xyz = modelMatrix row 0 (for local->world tangent transform)
     float4 modelRow1;         // xyz = modelMatrix row 1
     float4 modelRow2;         // xyz = modelMatrix row 2
-    float4 aabbMin;           // xyz = world AABB min
-    float4 aabbMax;           // xyz = world AABB max
+    float4 aabbMin;           // xyz = world AABB min, w = dispersion ([0, 5.0])
+    float4 aabbMax;           // xyz = world AABB max, w = float(mediumPriority) ([-100, 100])
     float4 albedoMetallic;    // rgb = albedo, w = metallic
     float4 emissionRoughness; // rgb = emission, w = roughness
     float4 pbrParams;         // x = transmission, y = ior, z = anisotropy, w = anisotropyRotRad
@@ -230,6 +230,7 @@ constant uint kAlphaOpaque = 0u;
 constant uint kAlphaMask = 1u;
 constant uint kAlphaBlend = 2u;
 constant uint kMaxAlphaPassThroughs = 32u;
+constant uint kMaxFalseBoundaryPassThroughs = 16u;
 
 constant float kMaxRayT = 1e30f; // Finite ray-bound sentinel (safe under all FP modes)
 constant float kBaseRayBias = 1e-4f;
@@ -2572,6 +2573,8 @@ struct BsdfMaterial {
     float roughness;
     float transmission;
     float ior;
+    float etaI;
+    float etaT;
     float ax;
     float ay;
     float clearcoat;
@@ -2616,14 +2619,14 @@ static inline LobeProbs computeLobeProbs(BsdfMaterial mat, float3 wo) {
     float baseAttenView = coatAtten * sheenAttenView;
     float opaqueDielWeight = (1.0f - mat.metallic) * (1.0f - mat.transmission);
 
-    float fDielV = fresnelDielectric(cosV, 1.0f, mat.ior);
+    float fDielV = fresnelDielectric(cosV, mat.etaI, mat.etaT);
     float3 fDielVVec = float3(fDielV);
     float3 fMetalVVec = fresnelSchlick(cosV, mat.albedo);
     bool hasIridescence = (mat.iridescence > 1e-4f && mat.iridescenceThickness > 1e-3f);
     if (hasIridescence) {
-        float outsideIor = mix(1.0f, 1.5f, mat.enableSpecular ? mat.clearcoat : 0.0f);
-        if (1.0f - mat.metallic > 1e-4f) {
-            float dielF0 = iorToF0Scalar(mat.ior, 1.0f);
+        float outsideIor = mix(mat.etaI, 1.5f, mat.enableSpecular ? mat.clearcoat : 0.0f);
+        if (1.0f - mat.metallic > 1e-4f && fDielV < 0.999999f) {
+            float dielF0 = iorToF0Scalar(mat.etaT, mat.etaI);
             float3 iridDielV = evalIridescence(outsideIor, mat.iridescenceIor, cosV,
                                                mat.iridescenceThickness, float3(dielF0));
             fDielVVec = mix(fDielVVec, iridDielV, mat.iridescence);
@@ -2638,11 +2641,16 @@ static inline LobeProbs computeLobeProbs(BsdfMaterial mat, float3 wo) {
     float3 fBaseV = mix(fDielVVec, fMetalVVec, mat.metallic);
     float fBaseMax = maxComp(fBaseV);
 
+    bool smoothGlass = (mat.roughness < kSmoothGlassRoughnessCutoff);
     float wSpec = 0.0f;
     if (mat.enableSpecular) {
-        float specBase = (mat.transmission > 1e-4f && mat.metallic < 0.01f)
-                             ? fDielVMax
-                             : max(fBaseMax, 0.04f);
+        float specBase;
+        if (mat.transmission > 1e-4f && mat.metallic < 0.01f) {
+            bool indexMatched = (abs(mat.etaI - mat.etaT) <= 1e-6f);
+            specBase = (smoothGlass || indexMatched) ? fDielVMax : max(fDielVMax, 0.05f);
+        } else {
+            specBase = max(fBaseMax, 0.04f);
+        }
         wSpec = baseAttenView * specBase;
     }
 
@@ -2651,8 +2659,7 @@ static inline LobeProbs computeLobeProbs(BsdfMaterial mat, float3 wo) {
         hasIridescence ? max(1.0f - fDielVMax, 0.15f) : max(1.0f - fDielVMax, 0.0f);
     float wDiff = baseAttenView * opaqueDielWeight * diffFresnelTerm * albedoMax;
 
-    float transTerm = (mat.roughness < kSmoothGlassRoughnessCutoff) ? max(1.0f - fDielVMax, 0.0f)
-                                                                    : max(1.0f - fDielVMax, 0.05f);
+    float transTerm = smoothGlass ? max(1.0f - fDielVMax, 0.0f) : max(1.0f - fDielVMax, 0.05f);
     float wTrans = baseAttenView * (1.0f - mat.metallic) * mat.transmission * transTerm;
 
     float sum = wCoat + wSheen + wSpec + wDiff + wTrans;
@@ -2726,13 +2733,13 @@ static inline float3 evalReflectionBsdf(BsdfMaterial mat, float3 wo, float3 wi,
     float diffScale = (1.0f - mat.metallic) * (1.0f - mat.transmission);
 
     // 3. Base Anisotropic GGX Specular lobe (with Belcour-Barla Airy Thin-Film Iridescence)
-    float fDielH = fresnelDielectric(voh, 1.0f, mat.ior);
+    float fDielH = fresnelDielectric(voh, mat.etaI, mat.etaT);
     float3 fDielIrr = float3(fDielH);
     float3 fMetalIrr = fresnelSchlick(voh, mat.albedo);
     if (mat.iridescence > 1e-4f && mat.iridescenceThickness > 1e-3f) {
-        float outsideIor = mix(1.0f, 1.5f, mat.enableSpecular ? mat.clearcoat : 0.0f);
-        if (1.0f - mat.metallic > 1e-4f) {
-            float dielF0 = iorToF0Scalar(mat.ior, 1.0f);
+        float outsideIor = mix(mat.etaI, 1.5f, mat.enableSpecular ? mat.clearcoat : 0.0f);
+        if (1.0f - mat.metallic > 1e-4f && fDielH < 0.999999f) {
+            float dielF0 = iorToF0Scalar(mat.etaT, mat.etaI);
             float3 iridDiel = evalIridescence(outsideIor, mat.iridescenceIor, voh,
                                               mat.iridescenceThickness, float3(dielF0));
             fDielIrr = mix(float3(fDielH), iridDiel, mat.iridescence);
@@ -2759,8 +2766,8 @@ static inline float3 evalReflectionBsdf(BsdfMaterial mat, float3 wo, float3 wi,
     //    (strictly reciprocal, energy-conserving <= 1.0 at smooth grazing, no rough dark rim — C4-012).
     if (diffScale > 1e-5f) {
         float avgAlpha = clamp(0.5f * (mat.ax + mat.ay), 0.0f, 1.0f);
-        float fDielO = fresnelDielectric(mix(wo.z, 0.5f, avgAlpha), 1.0f, mat.ior);
-        float fDielI = fresnelDielectric(mix(wi.z, 0.5f, avgAlpha), 1.0f, mat.ior);
+        float fDielO = fresnelDielectric(mix(wo.z, 0.5f, avgAlpha), mat.etaI, mat.etaT);
+        float fDielI = fresnelDielectric(mix(wi.z, 0.5f, avgAlpha), mat.etaI, mat.etaT);
         float fDiffAtten = max(maxComp(fDielIrr), max(fDielO, fDielI));
         float3 kd = baseAtten * diffScale * max(1.0f - fDiffAtten, 0.0f) * mat.albedo;
         result += kd * kInvPi;
@@ -2899,9 +2906,12 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
     float3 h = smoothGlass ? float3(0.0f, 0.0f, 1.0f)
                            : sampleGgxVndfAniso(wo, mat.ax, mat.ay, u1, u2);
     float cosI = clamp(dot(wo, h), 0.0f, 1.0f);
-    float eta = 1.0f / mat.ior;
+    float eta = mat.etaI / mat.etaT;
     float sin2T = eta * eta * max(0.0f, 1.0f - cosI * cosI);
     if (sin2T >= 1.0f) {
+        // Total Internal Reflection at etaI > etaT (e.g., gel -> air bubble) has 1 - F == 0
+        // transmittance; 100% of TIR reflection energy is integrated unbiasedly by Branch 3
+        // (`fDielH == 1.0` in `evalReflectionBsdf` + `computeLobeProbs`).
         return out;
     }
     float cosT = sqrt(max(0.0f, 1.0f - sin2T));
@@ -2910,11 +2920,11 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
         return out;
     }
 
-    float fDiel = fresnelDielectric(cosI, 1.0f, mat.ior);
+    float fDiel = fresnelDielectric(cosI, mat.etaI, mat.etaT);
     float3 fDielVec = float3(fDiel);
-    if (mat.iridescence > 1e-4f && mat.iridescenceThickness > 1e-3f) {
-        float outsideIor = mix(1.0f, 1.5f, mat.enableSpecular ? mat.clearcoat : 0.0f);
-        float f0Diel = iorToF0Scalar(mat.ior, 1.0f);
+    if (mat.iridescence > 1e-4f && mat.iridescenceThickness > 1e-3f && fDiel < 0.999999f) {
+        float outsideIor = mix(mat.etaI, 1.5f, mat.enableSpecular ? mat.clearcoat : 0.0f);
+        float f0Diel = iorToF0Scalar(mat.etaT, mat.etaI);
         float3 iridDiel = evalIridescence(outsideIor, mat.iridescenceIor, cosI,
                                           mat.iridescenceThickness, float3(f0Diel));
         fDielVec = mix(fDielVec, iridDiel, mat.iridescence);
@@ -2931,7 +2941,7 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
                                   max(ggxAnisoG1(wo, mat.ax, mat.ay), 1e-6f));
     float3 transEnergy = coatAtten * sheenAtten * (1.0f - mat.metallic) * mat.transmission *
                          max(float3(1.0f) - fDielVec, float3(0.0f));
-    // Radiance transport Jacobian `(etaI / etaT)^2` across air -> dielectric interface (C4-025),
+    // Radiance transport Jacobian `(etaI / etaT)^2` across dielectric interface (C4-025),
     // dividing directly by consistent `lp.pTrans > 1e-8f` (C4-038).
     float etaSq = eta * eta;
 
@@ -2947,7 +2957,7 @@ static inline BsdfSample sampleFrontBsdf(BsdfMaterial mat, float3 wo, thread Pcg
     return out;
 }
 
-/// Internal dielectric exit interface (ray traveling inside glass hitting boundary back to air).
+/// Internal dielectric exit interface (ray exiting active dielectric medium `etaI` -> `etaT`).
 static inline BsdfSample sampleInternalDielectric(BsdfMaterial mat, float3 wo, thread PcgRng& rng) {
     BsdfSample out;
     out.valid = false;
@@ -2970,7 +2980,7 @@ static inline BsdfSample sampleInternalDielectric(BsdfMaterial mat, float3 wo, t
     float3 h = smoothGlass ? float3(0.0f, 0.0f, 1.0f)
                            : sampleGgxVndfAniso(wo, mat.ax, mat.ay, u1, u2);
     float cosI = clamp(dot(wo, h), 0.0f, 1.0f);
-    float f = fresnelDielectric(cosI, mat.ior, 1.0f);
+    float f = fresnelDielectric(cosI, mat.etaI, mat.etaT);
     bool roughGlass = (!smoothGlass && sqrt(mat.ax * mat.ay) > 0.15f);
 
     if (rngNextFloat(rng) < f) {
@@ -2992,8 +3002,8 @@ static inline BsdfSample sampleInternalDielectric(BsdfMaterial mat, float3 wo, t
         return out;
     }
 
-    // Refract back out into air (eta = etaI / etaT = ior / 1.0)
-    float eta = mat.ior;
+    // Refract from incident medium `etaI` into transmitted medium `etaT` (eta = etaI / etaT)
+    float eta = mat.etaI / mat.etaT;
     float sin2T = eta * eta * max(0.0f, 1.0f - cosI * cosI);
     if (sin2T >= 1.0f) {
         // Fallback TIR reflection
@@ -3001,13 +3011,16 @@ static inline BsdfSample sampleInternalDielectric(BsdfMaterial mat, float3 wo, t
         if (wi.z <= 1e-6f) {
             return out;
         }
+        float gRatio = smoothGlass ? 1.0f
+                                   : (ggxAnisoG2(wo, wi, mat.ax, mat.ay) /
+                                      max(ggxAnisoG1(wo, mat.ax, mat.ay), 1e-6f));
         out.valid = true;
         out.isDelta = true;
         out.isTransmission = false;
         out.isRoughBounce = roughGlass;
         out.nextMinRoughness = clamp(mat.roughness * 0.70f, 0.30f, 0.65f);
         out.wi = wi;
-        out.weight = float3(1.0f);
+        out.weight = float3(gRatio);
         return out;
     }
 
@@ -3019,7 +3032,7 @@ static inline BsdfSample sampleInternalDielectric(BsdfMaterial mat, float3 wo, t
     float gRatio = smoothGlass ? 1.0f
                                : (ggxAnisoG2(wo, wi, mat.ax, mat.ay) /
                                   max(ggxAnisoG1(wo, mat.ax, mat.ay), 1e-6f));
-    // Radiance transport Jacobian `(etaI / etaT)^2 = ior^2` exiting dielectric -> air (C4-025).
+    // Radiance transport Jacobian `(etaI / etaT)^2` exiting dielectric interface (C4-025).
     float etaSq = eta * eta;
     out.valid = true;
     out.isDelta = true;
@@ -3626,6 +3639,144 @@ static inline float3 evaluateDirectLighting(
 }
 
 // -----------------------------------------------------------------------------
+// Chromatic Dispersion (KHR_materials_dispersion) & Nested Dielectric Stack
+// -----------------------------------------------------------------------------
+
+/// Evaluates three overlapping raised-cosine spectral bands on [0, 1] whose analytical integrals
+/// over [0, 1] are each identically 1.0: Red [0.5, 1.0], Green [0.25, 0.75], Blue [0.0, 0.5].
+static inline float3 evalSpectralRgbWeight(float u) {
+    float r = 0.0f;
+    float g = 0.0f;
+    float b = 0.0f;
+    if (u > 0.5f && u < 1.0f) {
+        float t = (u - 0.5f) * 2.0f;
+        r = 2.0f * max(1.0f - cos(kTwoPi * t), 0.0f);
+    }
+    if (u > 0.25f && u < 0.75f) {
+        float t = (u - 0.25f) * 2.0f;
+        g = 2.0f * max(1.0f - cos(kTwoPi * t), 0.0f);
+    }
+    if (u > 0.0f && u < 0.5f) {
+        float t = u * 2.0f;
+        b = 2.0f * max(1.0f - cos(kTwoPi * t), 0.0f);
+    }
+    return float3(r, g, b);
+}
+
+/// Evaluates wavelength-dependent IOR using the Cauchy / Fraunhofer relation matching glTF 2.0
+/// `KHR_materials_dispersion` (`dispersion = 20 / V_d`, `lambda_d = 587.6 nm`).
+static inline float evalDispersiveIor(float baseIor, float dispersion, float lambdaNm) {
+    float safeIor = isFiniteFloat(baseIor) ? max(baseIor, 1.0001f) : 1.5f;
+    if (!isFiniteFloat(lambdaNm) || lambdaNm <= 0.0f || !isFiniteFloat(dispersion) ||
+        dispersion <= 1e-5f) {
+        return safeIor;
+    }
+    float invLamSq = 1.0f / (lambdaNm * lambdaNm);
+    const float kInvLambdaDSq = 1.0f / (587.6f * 587.6f);
+    const float kCauchyScale = 26172.5f;
+    float n = safeIor + (safeIor - 1.0f) * dispersion * kCauchyScale * (invLamSq - kInvLambdaDSq);
+    return isFiniteFloat(n) ? max(n, 1.0001f) : safeIor;
+}
+
+struct DielectricMedium {
+    uint objectIndex;
+    float ior;
+    float dispersion;
+    float3 sigmaA;
+    int priority;
+};
+constant int kMaxMediumStack = 6;
+
+static inline DielectricMedium makeAirMedium() {
+    DielectricMedium air;
+    air.objectIndex = 0xFFFFFFFFu;
+    air.ior = 1.0f;
+    air.dispersion = 0.0f;
+    air.sigmaA = float3(0.0f);
+    air.priority = -1000;
+    return air;
+}
+
+static inline float3 computeMediumSigmaA(float3 volumeColor, float volumeDist) {
+    if (!isFiniteFloat(volumeDist) || volumeDist <= 1e-6f) {
+        return float3(0.0f);
+    }
+    float3 safeColor = clamp(volumeColor, float3(1e-4f), float3(1.0f));
+    float3 sigmaA = -log(safeColor) / volumeDist;
+    return isFiniteVec3(sigmaA) ? max(sigmaA, float3(0.0f)) : float3(0.0f);
+}
+
+static inline DielectricMedium makeObjectMedium(const device GpuPtObject& obj, uint objIdx) {
+    DielectricMedium m;
+    m.objectIndex = objIdx;
+    m.ior = isFiniteFloat(obj.pbrParams.y) ? max(obj.pbrParams.y, 1.0001f) : 1.5f;
+    m.dispersion = isFiniteFloat(obj.aabbMin.w) ? clamp(obj.aabbMin.w, 0.0f, 5.0f) : 0.0f;
+    m.sigmaA = computeMediumSigmaA(obj.volumeParams.rgb, obj.volumeParams.w);
+    m.priority =
+        isFiniteFloat(obj.aabbMax.w) ? int(clamp(rint(obj.aabbMax.w), -100.0f, 100.0f)) : 0;
+    return m;
+}
+
+static inline DielectricMedium getActiveMedium(thread const DielectricMedium* stack, int depth) {
+    if (depth <= 0) {
+        return makeAirMedium();
+    }
+    int bestIdx = 0;
+    for (int i = 1; i < depth; ++i) {
+        if (stack[i].priority >= stack[bestIdx].priority) {
+            bestIdx = i;
+        }
+    }
+    return stack[bestIdx];
+}
+
+static inline DielectricMedium getActiveMediumExcluding(thread const DielectricMedium* stack,
+                                                        int depth, uint objIdx) {
+    int bestIdx = -1;
+    for (int i = 0; i < depth; ++i) {
+        if (stack[i].objectIndex == objIdx) {
+            continue;
+        }
+        if (bestIdx < 0 || stack[i].priority >= stack[bestIdx].priority) {
+            bestIdx = i;
+        }
+    }
+    return (bestIdx >= 0) ? stack[bestIdx] : makeAirMedium();
+}
+
+static inline void pushMedium(thread DielectricMedium* stack, thread int& depth,
+                              DielectricMedium m) {
+    if (depth < kMaxMediumStack) {
+        stack[depth++] = m;
+        return;
+    }
+    int minIdx = 0;
+    for (int i = 1; i < kMaxMediumStack; ++i) {
+        if (stack[i].priority < stack[minIdx].priority) {
+            minIdx = i;
+        }
+    }
+    for (int i = minIdx; i + 1 < kMaxMediumStack; ++i) {
+        stack[i] = stack[i + 1];
+    }
+    stack[kMaxMediumStack - 1] = m;
+}
+
+static inline bool popMediumByObject(thread DielectricMedium* stack, thread int& depth,
+                                     uint objIdx) {
+    for (int i = depth - 1; i >= 0; --i) {
+        if (stack[i].objectIndex == objIdx) {
+            for (int j = i; j + 1 < depth; ++j) {
+                stack[j] = stack[j + 1];
+            }
+            --depth;
+            return true;
+        }
+    }
+    return false;
+}
+
+// -----------------------------------------------------------------------------
 // Unidirectional Monte Carlo Path Integrator (Full PBR + MIS + Volume + RR)
 // -----------------------------------------------------------------------------
 
@@ -3654,9 +3805,14 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
     // smooth mirrors, clearcoats, and crystal-clear glass reflections/refractions sharp (C4-006).
     float pathMinRoughness = 0.0f;
 
-    // Active absorption medium stack so Beer-Lambert attenuation applies to embedded opaque objects
-    // and lights inside transmissive glass as well as direct glass exit segments (C4-024).
-    float3 mediumSigmaStack[4];
+    // Continuous rainbow Cauchy spectral dispersion state (KHR_materials_dispersion — Issue #77):
+    // <= 0.0 = broadband RGB; once locked at first dispersive dielectric interface, [420, 680] nm.
+    float heroLambdaNm = 0.0f;
+
+    // Unified nested dielectric medium priority stack (Schmidt & Buddhiraju 2002 — Issue #77):
+    // tracks active dielectric volumes for Beer-Lambert absorption, relative IOR, dispersion, and
+    // false-boundary elimination across overlapping glass/liquid/bubble volumes (C4-024).
+    DielectricMedium mediumStack[kMaxMediumStack];
     int mediumDepth = 0;
 
     bool fogActive = (params.enableFog != 0u && params.fogDensity > 0.0f);
@@ -3675,10 +3831,14 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
         SceneHit hit;
         hit.hit = false;
         bool hitAreaLight = false;
+        bool pathTerminated = false;
+        uint alphaSteps = 0u;
+        uint falseBoundarySteps = 0u;
         const uint maxAlphaPassThroughs =
             (params.hasAlphaObjects != 0u) ? kMaxAlphaPassThroughs : 0u;
+        const uint maxTotalSteps = maxAlphaPassThroughs + kMaxFalseBoundaryPassThroughs;
 
-        for (uint alphaStep = 0u; alphaStep <= maxAlphaPassThroughs; ++alphaStep) {
+        for (uint step = 0u; step <= maxTotalSteps; ++step) {
             hit = traceClosest(objects, bvhNodes, bvhPrims, meshes, params, ray, rayTMin, kMaxRayT,
                                rayCount RS_HWRT_ARGS);
 
@@ -3701,8 +3861,10 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
                         aovCaptured = true;
                     }
                     if (mediumDepth > 0) {
-                        throughput *=
-                            exp(-mediumSigmaStack[mediumDepth - 1] * max(totalT, 0.0f));
+                        DielectricMedium activeMed = getActiveMedium(mediumStack, mediumDepth);
+                        if (maxComp(activeMed.sigmaA) > 0.0f) {
+                            throughput *= exp(-activeMed.sigmaA * max(totalT, 0.0f));
+                        }
                     }
                     if (bounce == 0u) {
                         applyPrimaryFog = true;
@@ -3740,12 +3902,71 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
                          (effAlpha <= 0.0f ||
                           (effAlpha < 1.0f && rngNextFloat(rng) >= effAlpha)));
                     if (passThrough) {
-                        accumT += hit.t;
-                        float passBias = kBaseRayBias * max(1.0f, maxAbsComponent(hit.position));
-                        ray.origin = hit.position - hit.geometricNormal * passBias;
-                        rayTMin = kBiasedRayTMin;
+                        if (alphaSteps < maxAlphaPassThroughs) {
+                            ++alphaSteps;
+                            float passBias =
+                                kBaseRayBias * max(1.0f, maxAbsComponent(hit.position));
+                            float forwardAdvance =
+                                max(0.0f, -dot(hit.geometricNormal, ray.dir)) * passBias;
+                            accumT += hit.t + forwardAdvance;
+                            ray.origin = hit.position - hit.geometricNormal * passBias;
+                            rayTMin = kBiasedRayTMin;
+                            hit.hit = false;
+                            continue;
+                        }
                         hit.hit = false;
-                        continue;
+                        break;
+                    }
+                }
+            }
+
+            // Nested dielectric false-boundary overlap check (Issue #77):
+            // lower-priority boundaries embedded inside a higher-priority medium update the stack
+            // and pass straight through without consuming a scatter bounce.
+            if (mediumDepth > 0 && params.enableRefractions != 0u) {
+                const device GpuPtObject& hitObj = objects[hit.objIndex];
+                float rawTrans = clamp(hitObj.pbrParams.x, 0.0f, 1.0f);
+                if (rawTrans > 1e-4f) {
+                    float effMetallic = clamp(hitObj.albedoMetallic.w, 0.0f, 1.0f);
+                    int mrTexIdx = hitObj.meshAndTex0.w;
+                    if (hit.hasTexCoords && mrTexIdx >= 0 && uint(mrTexIdx) < params.textureCount) {
+                        float4 mr = sampleTextureBilinear(mrTexIdx, hit.texCoord, textures,
+                                                          params.textureCount);
+                        effMetallic = clamp(effMetallic * mr.b, 0.0f, 1.0f);
+                    }
+                    if ((1.0f - effMetallic) * rawTrans > 1e-4f) {
+                        DielectricMedium hitMed = makeObjectMedium(hitObj, hit.objIndex);
+                        bool isFalseBoundary = false;
+                        if (hit.frontFace) {
+                            DielectricMedium activeMed = getActiveMedium(mediumStack, mediumDepth);
+                            if (hitMed.priority < activeMed.priority) {
+                                pushMedium(mediumStack, mediumDepth, hitMed);
+                                isFalseBoundary = true;
+                            }
+                        } else {
+                            DielectricMedium nextMed =
+                                getActiveMediumExcluding(mediumStack, mediumDepth, hit.objIndex);
+                            if (hitMed.priority < nextMed.priority) {
+                                popMediumByObject(mediumStack, mediumDepth, hit.objIndex);
+                                isFalseBoundary = true;
+                            }
+                        }
+                        if (isFalseBoundary) {
+                            if (falseBoundarySteps >= kMaxFalseBoundaryPassThroughs) {
+                                pathTerminated = true;
+                                break;
+                            }
+                            ++falseBoundarySteps;
+                            float passBias =
+                                kBaseRayBias * max(1.0f, maxAbsComponent(hit.position));
+                            float forwardAdvance =
+                                max(0.0f, -dot(hit.geometricNormal, ray.dir)) * passBias;
+                            accumT += hit.t + forwardAdvance;
+                            ray.origin = hit.position - hit.geometricNormal * passBias;
+                            rayTMin = kBiasedRayTMin;
+                            hit.hit = false;
+                            continue;
+                        }
                     }
                 }
             }
@@ -3754,7 +3975,7 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
             break;
         }
 
-        if (hitAreaLight) {
+        if (hitAreaLight || pathTerminated) {
             break;
         }
 
@@ -3931,12 +4152,16 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
         }
 
         // Beer-Lambert absorption along the incoming segment using tracked active medium (or
-        // fallback to hit material if the camera started inside glass — C4-024).
+        // fallback to hit material if the camera started inside glass — C4-024 / Issue #77).
+        DielectricMedium activeMed = getActiveMedium(mediumStack, mediumDepth);
+        float3 hitSigmaA = isDielectric ? computeMediumSigmaA(volumeColor, volumeDist)
+                                        : float3(0.0f);
         if (mediumDepth > 0) {
-            throughput *= exp(-mediumSigmaStack[mediumDepth - 1] * max(hit.t, 0.0f));
-        } else if (isInternalExit && volumeDist > 1e-6f) {
-            float3 sigmaA = -log(volumeColor) / volumeDist;
-            throughput *= exp(-sigmaA * max(hit.t, 0.0f));
+            if (maxComp(activeMed.sigmaA) > 0.0f) {
+                throughput *= exp(-activeMed.sigmaA * max(hit.t, 0.0f));
+            }
+        } else if (isInternalExit && maxComp(hitSigmaA) > 0.0f) {
+            throughput *= exp(-hitSigmaA * max(hit.t, 0.0f));
         }
 
         // Capture noise-free deterministic first-hit AOVs right after textures & normal mapping.
@@ -4012,6 +4237,36 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
             woLocal = safeNormalize(woLocal, float3(0.0f, 0.0f, 1.0f));
         }
 
+        // Resolve nested dielectric interface media and lock hero wavelength on first dispersive
+        // dielectric boundary (KHR_materials_dispersion / Issue #77).
+        DielectricMedium hitMed;
+        hitMed.objectIndex = hit.objIndex;
+        hitMed.ior = ior;
+        hitMed.dispersion =
+            (isDielectric && isFiniteFloat(obj.aabbMin.w)) ? clamp(obj.aabbMin.w, 0.0f, 5.0f) : 0.0f;
+        hitMed.sigmaA = hitSigmaA;
+        hitMed.priority =
+            isFiniteFloat(obj.aabbMax.w) ? int(clamp(rint(obj.aabbMax.w), -100.0f, 100.0f)) : 0;
+
+        float matEtaI = 1.0f;
+        float matEtaT = ior;
+        if (isDielectric) {
+            DielectricMedium medI = isInternalExit ? hitMed : activeMed;
+            DielectricMedium medT =
+                isInternalExit ? getActiveMediumExcluding(mediumStack, mediumDepth, hit.objIndex)
+                               : hitMed;
+            if (heroLambdaNm <= 0.0f && (medI.dispersion > 1e-5f || medT.dispersion > 1e-5f)) {
+                float uSpec = rngNextFloat(rng);
+                heroLambdaNm = 420.0f + 260.0f * uSpec;
+                throughput *= evalSpectralRgbWeight(uSpec);
+                if (!isFiniteVec3(throughput) || maxComp(throughput) <= 0.0f) {
+                    break;
+                }
+            }
+            matEtaI = evalDispersiveIor(medI.ior, medI.dispersion, heroLambdaNm);
+            matEtaT = evalDispersiveIor(medT.ior, medT.dispersion, heroLambdaNm);
+        }
+
         // Apply path-space roughness regularization strictly on indirect bounces after rough hits,
         // and apply GGX kMinAlpha BEFORE anisotropy stretch (C4-006, C4-021).
         float regRoughness = (bounce > 0u) ? max(roughness, pathMinRoughness) : roughness;
@@ -4025,6 +4280,8 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
         mat.roughness = regRoughness;
         mat.transmission = transmission;
         mat.ior = ior;
+        mat.etaI = matEtaI;
+        mat.etaT = matEtaT;
         mat.ax = max(alpha * (1.0f + anisotropy), kMinAlpha);
         mat.ay = max(alpha * (1.0f - anisotropy), kMinAlpha);
         mat.clearcoat = clearcoat;
@@ -4093,24 +4350,17 @@ static inline float3 tracePath(const device GpuPtObject* objects, const device G
             throughput /= pSurvive;
         }
 
-        // Update active absorption medium stack when entering/exiting a dielectric volume (C4-024).
+        // Update nested dielectric medium priority stack when entering/exiting a dielectric
+        // volume or TIR-reflecting when the camera started inside glass (Issue #77 / C4-024).
         if (bsdf.isTransmission) {
             if (hit.frontFace && isDielectric) {
-                float3 enterSigma =
-                    (volumeDist > 1e-6f) ? (-log(volumeColor) / volumeDist) : float3(0.0f);
-                if (mediumDepth < 4) {
-                    mediumSigmaStack[mediumDepth++] = enterSigma;
-                } else {
-                    mediumSigmaStack[3] = enterSigma;
-                }
-            } else if (isInternalExit && mediumDepth > 0) {
-                --mediumDepth;
+                pushMedium(mediumStack, mediumDepth, hitMed);
+            } else if (isInternalExit) {
+                popMediumByObject(mediumStack, mediumDepth, hit.objIndex);
             }
         } else if (isInternalExit && mediumDepth == 0) {
             // Camera started inside glass and TIR reflected back inside: push medium for next seg.
-            float3 tirSigma =
-                (volumeDist > 1e-6f) ? (-log(volumeColor) / volumeDist) : float3(0.0f);
-            mediumSigmaStack[mediumDepth++] = tirSigma;
+            pushMedium(mediumStack, mediumDepth, hitMed);
         }
 
         prevWasDelta = bsdf.isDelta;

@@ -2398,3 +2398,152 @@ TEST_CASE("GLB export and .raysplitter archive round-trip sheen and iridescence 
         REQUIRE(ovSoap.iridescenceThicknessMax == Catch::Approx(800.0f).margin(kEps));
     }
 }
+
+TEST_CASE("GLB export and .raysplitter archive round-trip dispersion and mediumPriority",
+          "[io][gltf_export][scene_archive][dispersion][nested_dielectrics]") {
+    TempDirGuard tmp("dispersion_priority_roundtrip");
+
+    rs::scene::Scene original;
+
+    rs::scene::Material diamondMat{};
+    diamondMat.name = "Dispersive Diamond";
+    diamondMat.albedo = {1.0f, 1.0f, 1.0f};
+    diamondMat.transmission = 1.0f;
+    diamondMat.ior = 2.417f;
+    diamondMat.dispersion = 0.45f;
+    diamondMat.mediumPriority = 10;
+    const auto diamondMatId = original.addMaterial(diamondMat);
+
+    rs::scene::Material liquidMat{};
+    liquidMat.name = "Nested Liquid";
+    liquidMat.albedo = {0.95f, 0.98f, 1.0f};
+    liquidMat.transmission = 1.0f;
+    liquidMat.ior = 1.333f;
+    liquidMat.dispersion = 0.0f; // non-dispersive: must not emit KHR_materials_dispersion
+    liquidMat.mediumPriority = -4;
+    const auto liquidMatId = original.addMaterial(liquidMat);
+
+    original.addObject(rs::scene::PrimitiveType::Sphere, "DiamondSphere", rs::core::Transform{},
+                       diamondMatId);
+    original.addObject(rs::scene::PrimitiveType::Box, "LiquidBox", rs::core::Transform{},
+                       liquidMatId);
+
+    // 1. Standalone GLB export passes cgltf_validate and emits KHR_materials_dispersion only
+    // for materials with dispersion > kExtThreshold.
+    const auto glbRes = rs::io::serializeSceneToGlb(original);
+    REQUIRE(glbRes.isOk());
+    CgltfDataPtr data = parseAndValidateGlb(glbRes.value().glbBytes);
+
+    const uint32_t jsonChunkLen = readLeU32(glbRes.value().glbBytes, 12u);
+    const std::string jsonChunk(reinterpret_cast<const char*>(glbRes.value().glbBytes.data() + 20u),
+                                jsonChunkLen);
+    const auto glbJson = nlohmann::json::parse(jsonChunk);
+    REQUIRE(glbJson.contains("extensionsUsed"));
+    const auto& extsUsed = glbJson["extensionsUsed"];
+    REQUIRE(std::find(extsUsed.begin(), extsUsed.end(), "KHR_materials_dispersion") !=
+            extsUsed.end());
+
+    auto findGltfMatIdx = [&](rs::core::MaterialId id) -> uint32_t {
+        for (const auto& m : glbRes.value().materials) {
+            if (m.materialId == id) {
+                return m.gltfMaterialIndex;
+            }
+        }
+        FAIL("MaterialId missing from GLB export mappings");
+        return 0u;
+    };
+
+    const uint32_t diamondIdx = findGltfMatIdx(diamondMatId);
+    const uint32_t liquidIdx = findGltfMatIdx(liquidMatId);
+
+    REQUIRE(data->materials[diamondIdx].has_dispersion != 0);
+    REQUIRE(data->materials[diamondIdx].dispersion.dispersion == Catch::Approx(0.45f).margin(kEps));
+    REQUIRE(data->materials[liquidIdx].has_dispersion == 0);
+
+    // 2. Full .raysplitter archive round-trip preserves both dispersion and mediumPriority.
+    const std::filesystem::path archivePath = tmp.dir / "dispersion_priority.raysplitter";
+    REQUIRE(rs::io::saveSceneArchiveToFile(original, archivePath).isOk());
+
+    const auto loadedRes = rs::io::loadSceneArchiveFromFile(archivePath);
+    REQUIRE(loadedRes.isOk());
+    const auto& loaded = loadedRes.value();
+
+    const auto* loadedDiamond = loaded.findMaterial(diamondMatId);
+    REQUIRE(loadedDiamond != nullptr);
+    REQUIRE(loadedDiamond->dispersion == Catch::Approx(0.45f).margin(kStrictEps));
+    REQUIRE(loadedDiamond->mediumPriority == 10);
+
+    const auto* loadedLiquid = loaded.findMaterial(liquidMatId);
+    REQUIRE(loadedLiquid != nullptr);
+    REQUIRE(loadedLiquid->dispersion == 0.0f);
+    REQUIRE(loadedLiquid->mediumPriority == -4);
+
+    // 3. Loading a .raysplitter archive whose studio.json omits material overrides still reads
+    // KHR_materials_dispersion directly from embedded scene.glb (mediumPriority defaults to 0).
+    {
+        const std::string minimalStudio = R"({"archiveVersion":1,"objects":[],"lights":[]})";
+        const std::filesystem::path glbOnlyArchive = tmp.dir / "dispersion_glb_only.raysplitter";
+        writeZipWithEntries(glbOnlyArchive,
+                            {{"scene.glb", std::string(reinterpret_cast<const char*>(
+                                                           glbRes.value().glbBytes.data()),
+                                                       glbRes.value().glbBytes.size())},
+                             {"studio.json", minimalStudio}});
+
+        const auto fbRes = rs::io::loadSceneArchiveFromFile(glbOnlyArchive);
+        REQUIRE(fbRes.isOk());
+        REQUIRE(fbRes.value().materials().size() == original.materials().size());
+
+        const auto& fbDiamond = fbRes.value().materials()[diamondIdx];
+        REQUIRE(fbDiamond.dispersion == Catch::Approx(0.45f).margin(kEps));
+        REQUIRE(fbDiamond.mediumPriority == 0);
+
+        const auto& fbLiquid = fbRes.value().materials()[liquidIdx];
+        REQUIRE(fbLiquid.dispersion == 0.0f);
+        REQUIRE(fbLiquid.mediumPriority == 0);
+    }
+
+    // 4. Explicit studio.json overrides supersede scene.glb dispersion and clamp cleanly;
+    // non-integer mediumPriority values are rejected.
+    {
+        const nlohmann::json overrideStudio = {
+            {"archiveVersion", 1},
+            {"materials",
+             nlohmann::json::array({
+                 {{"gltfMaterialIndex", diamondIdx}, {"dispersion", 0.0}, {"mediumPriority", 250}},
+                 {{"gltfMaterialIndex", liquidIdx}, {"dispersion", 7.5}, {"mediumPriority", -250}},
+             })},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path ovPath = tmp.dir / "dispersion_override.raysplitter";
+        writeZipWithEntries(ovPath, {{"scene.glb", std::string(reinterpret_cast<const char*>(
+                                                                   glbRes.value().glbBytes.data()),
+                                                               glbRes.value().glbBytes.size())},
+                                     {"studio.json", overrideStudio.dump()}});
+
+        const auto ovRes = rs::io::loadSceneArchiveFromFile(ovPath);
+        REQUIRE(ovRes.isOk());
+        const auto& ovDiamond = ovRes.value().materials()[diamondIdx];
+        REQUIRE(ovDiamond.dispersion == 0.0f);
+        REQUIRE(ovDiamond.mediumPriority == 100);
+
+        const auto& ovLiquid = ovRes.value().materials()[liquidIdx];
+        REQUIRE(ovLiquid.dispersion == Catch::Approx(5.0f).margin(kEps));
+        REQUIRE(ovLiquid.mediumPriority == -100);
+
+        const nlohmann::json badPrioStudio = {
+            {"archiveVersion", 1},
+            {"materials", nlohmann::json::array({
+                              {{"gltfMaterialIndex", diamondIdx}, {"mediumPriority", 1.5}},
+                          })},
+            {"objects", nlohmann::json::array()},
+            {"lights", nlohmann::json::array()},
+        };
+        const std::filesystem::path badPath = tmp.dir / "dispersion_bad_prio.raysplitter";
+        writeZipWithEntries(badPath, {{"scene.glb", std::string(reinterpret_cast<const char*>(
+                                                                    glbRes.value().glbBytes.data()),
+                                                                glbRes.value().glbBytes.size())},
+                                      {"studio.json", badPrioStudio.dump()}});
+        REQUIRE(rs::io::loadSceneArchiveFromFile(badPath).isErr());
+    }
+}

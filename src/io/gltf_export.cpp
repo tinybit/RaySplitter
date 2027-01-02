@@ -1277,6 +1277,14 @@ private:
                 addExtensionUsed("KHR_materials_iridescence");
             }
 
+            const float dispersion = clampFinite(mat.dispersion, 0.0f, 5.0f, 0.0f);
+            if (dispersion > kExtThreshold) {
+                Json ext = Json::object();
+                ext["dispersion"] = static_cast<double>(dispersion);
+                matExtensions["KHR_materials_dispersion"] = std::move(ext);
+                addExtensionUsed("KHR_materials_dispersion");
+            }
+
             if (!matExtensions.empty()) {
                 matJson["extensions"] = std::move(matExtensions);
             }

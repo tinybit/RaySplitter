@@ -1356,3 +1356,99 @@ TEST_CASE("glTF import loads KHR_materials_sheen and KHR_materials_iridescence e
     REQUIRE(clamped->iridescenceThicknessMin == Catch::Approx(100.0f).margin(kEps));
     REQUIRE(clamped->iridescenceThicknessMax == Catch::Approx(400.0f).margin(kEps));
 }
+
+TEST_CASE("glTF import loads KHR_materials_dispersion extension",
+          "[io][mesh_import][gltf][dispersion]") {
+    TempDirGuard tmp("gltf_dispersion");
+
+    std::vector<uint8_t> bin;
+    const std::array<float, 9> pos = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+    const std::array<uint16_t, 3> idx = {0u, 1u, 2u};
+    const size_t posOff = bin.size();
+    appendBytes(bin, pos.data(), sizeof(pos));
+    const size_t idxOff = bin.size();
+    appendBytes(bin, idx.data(), sizeof(idx));
+    while ((bin.size() % 4u) != 0u) {
+        bin.push_back(0u);
+    }
+    writeBinaryFile(tmp.dir / "tri.bin", bin);
+
+    nlohmann::json gltf = {
+        {"asset", {{"version", "2.0"}}},
+        {"extensionsUsed",
+         {"KHR_materials_transmission", "KHR_materials_ior", "KHR_materials_dispersion"}},
+        {"scene", 0},
+        {"scenes", nlohmann::json::array({{{"nodes", {0}}}})},
+        {"nodes", nlohmann::json::array({{{"name", "DispersionPrism"}, {"mesh", 0}}})},
+        {"meshes", nlohmann::json::array({{
+                       {"name", "PrismMesh"},
+                       {"primitives",
+                        nlohmann::json::array({
+                            {{"attributes", {{"POSITION", 0}}}, {"indices", 1}, {"material", 0}},
+                            {{"attributes", {{"POSITION", 0}}}, {"indices", 1}, {"material", 1}},
+                            {{"attributes", {{"POSITION", 0}}}, {"indices", 1}, {"material", 2}},
+                            {{"attributes", {{"POSITION", 0}}}, {"indices", 1}, {"material", 3}},
+                        })},
+                   }})},
+        {"materials",
+         nlohmann::json::array({
+             {
+                 {"name", "FlintGlass"},
+                 {"extensions",
+                  {{"KHR_materials_transmission", {{"transmissionFactor", 1.0}}},
+                   {"KHR_materials_ior", {{"ior", 1.62}}},
+                   {"KHR_materials_dispersion", {{"dispersion", 0.55}}}}},
+             },
+             {
+                 {"name", "ClampedHigh"},
+                 {"extensions", {{"KHR_materials_dispersion", {{"dispersion", 12.5}}}}},
+             },
+             {
+                 {"name", "ClampedLow"},
+                 {"extensions", {{"KHR_materials_dispersion", {{"dispersion", -0.8}}}}},
+             },
+             {
+                 {"name", "NonDispersive"},
+                 {"extensions", {{"KHR_materials_transmission", {{"transmissionFactor", 1.0}}}}},
+             },
+         })},
+        {"buffers", nlohmann::json::array({{{"uri", "tri.bin"}, {"byteLength", bin.size()}}})},
+        {"bufferViews", nlohmann::json::array({
+                            {{"buffer", 0}, {"byteOffset", posOff}, {"byteLength", sizeof(pos)}},
+                            {{"buffer", 0}, {"byteOffset", idxOff}, {"byteLength", sizeof(idx)}},
+                        })},
+        {"accessors",
+         nlohmann::json::array({
+             {{"bufferView", 0}, {"componentType", 5126}, {"count", 3}, {"type", "VEC3"}},
+             {{"bufferView", 1}, {"componentType", 5123}, {"count", 3}, {"type", "SCALAR"}},
+         })},
+    };
+    const std::filesystem::path gltfPath = tmp.dir / "dispersion.gltf";
+    writeTextFile(gltfPath, gltf.dump(2));
+
+    rs::scene::Scene scene;
+    const auto res = rs::io::importModelIntoScene(gltfPath, scene);
+    REQUIRE(res.isOk());
+    REQUIRE(res.value().addedMaterials.size() == 4u);
+
+    const auto* flint = scene.findMaterial(res.value().addedMaterials[0]);
+    REQUIRE(flint != nullptr);
+    REQUIRE(flint->name == "FlintGlass");
+    REQUIRE(flint->transmission == Catch::Approx(1.0f).margin(kEps));
+    REQUIRE(flint->ior == Catch::Approx(1.62f).margin(kEps));
+    REQUIRE(flint->dispersion == Catch::Approx(0.55f).margin(kEps));
+    REQUIRE(flint->mediumPriority == 0);
+
+    const auto* high = scene.findMaterial(res.value().addedMaterials[1]);
+    REQUIRE(high != nullptr);
+    REQUIRE(high->dispersion == Catch::Approx(5.0f).margin(kEps));
+
+    const auto* low = scene.findMaterial(res.value().addedMaterials[2]);
+    REQUIRE(low != nullptr);
+    REQUIRE(low->dispersion == 0.0f);
+
+    const auto* nonDisp = scene.findMaterial(res.value().addedMaterials[3]);
+    REQUIRE(nonDisp != nullptr);
+    REQUIRE(nonDisp->dispersion == 0.0f);
+    REQUIRE(nonDisp->mediumPriority == 0);
+}

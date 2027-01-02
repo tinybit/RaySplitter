@@ -1539,6 +1539,49 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
                     }
                 }
 
+                {
+                    const float prev = mat->dispersion;
+                    bool edited = ImGui::SliderFloat("Dispersion (20/Vd)", &mat->dispersion, 0.0f,
+                                                     3.0f, "%.3f", ImGuiSliderFlags_None);
+                    if (edited) {
+                        mat->dispersion = sanitizeClampedFloat(mat->dispersion, prev, 0.0f, 5.0f);
+                        if (mat->dispersion != prev) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
+                    }
+                    trackLazyFieldUndo(scene, mat->dispersion, prev, edited, undoStack,
+                                       "Edit Material Dispersion");
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip(
+                            "glTF 2.0 KHR_materials_dispersion (20 / Abbe V_d): 0 = none, "
+                            "~0.35 crown glass, ~0.55 flint, ~0.45 diamond (Ctrl+Click up to 5.0)");
+                    }
+                }
+
+                {
+                    const int32_t prev = mat->mediumPriority;
+                    int prio = static_cast<int>(mat->mediumPriority);
+                    bool edited = ImGui::DragInt("Medium Priority", &prio, 0.25f, -100, 100, "%d",
+                                                 ImGuiSliderFlags_AlwaysClamp);
+                    if (edited) {
+                        mat->mediumPriority = static_cast<int32_t>(std::clamp(prio, -100, 100));
+                        if (mat->mediumPriority != prev) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
+                    }
+                    trackLazyFieldUndo(scene, mat->mediumPriority, prev, edited, undoStack,
+                                       "Edit Medium Priority");
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip(
+                            "Nested dielectric overlap priority [-100..100]: higher value wins "
+                            "where transmissive volumes overlap");
+                    }
+                }
+
                 ImGui::TreePop();
             }
 

@@ -303,6 +303,29 @@ void setDVec3Field(lua_State* L, const char* key, const glm::dvec3& v) {
     return true;
 }
 
+[[nodiscard]] bool readOptionalIntField(lua_State* L, int tableIdx, const char* key, int32_t& inOut,
+                                        std::string& err,
+                                        int32_t minVal = std::numeric_limits<int32_t>::min(),
+                                        int32_t maxVal = std::numeric_limits<int32_t>::max()) {
+    const int absIdx = lua_absindex(L, tableIdx);
+    rawGetField(L, absIdx, key);
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        return true;
+    }
+    int isInt = 0;
+    const lua_Integer val = (lua_type(L, -1) == LUA_TNUMBER) ? lua_tointegerx(L, -1, &isInt) : 0;
+    lua_pop(L, 1);
+    if (isInt == 0 || val < static_cast<lua_Integer>(minVal) ||
+        val > static_cast<lua_Integer>(maxVal)) {
+        err = std::string("field '") + key + "' must be an integer in range [" +
+              std::to_string(minVal) + ", " + std::to_string(maxVal) + "]";
+        return false;
+    }
+    inOut = static_cast<int32_t>(val);
+    return true;
+}
+
 [[nodiscard]] bool readOptionalUint64Field(lua_State* L, int tableIdx, const char* key,
                                            uint64_t& inOut, bool& wasSet, std::string& err) {
     wasSet = false;
@@ -1192,6 +1215,10 @@ struct LuaEngine::Impl {
                                                 mat.iridescenceThicknessMin, err, 0.0f, 2000.0f) ||
                         !readOptionalFloatField(L, 1, "iridescenceThicknessMax",
                                                 mat.iridescenceThicknessMax, err, 0.0f, 2000.0f) ||
+                        !readOptionalFloatField(L, 1, "dispersion", mat.dispersion, err, 0.0f,
+                                                5.0f) ||
+                        !readOptionalIntField(L, 1, "mediumPriority", mat.mediumPriority, err, -100,
+                                              100) ||
                         !readOptionalFloatField(L, 1, "normalStrength", mat.normalStrength, err,
                                                 0.0f, 4.0f) ||
                         !readOptionalUint64Field(L, 1, "albedoTextureId", albedoTexRaw,
