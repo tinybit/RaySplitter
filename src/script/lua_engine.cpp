@@ -406,6 +406,23 @@ void setDVec3Field(lua_State* L, const char* key, const glm::dvec3& v) {
     return false;
 }
 
+[[nodiscard]] bool parseAlphaMode(std::string_view raw, scene::AlphaMode& outMode) {
+    const std::string lower = toLowerAscii(raw);
+    if (lower == "opaque") {
+        outMode = scene::AlphaMode::Opaque;
+        return true;
+    }
+    if (lower == "mask") {
+        outMode = scene::AlphaMode::Mask;
+        return true;
+    }
+    if (lower == "blend") {
+        outMode = scene::AlphaMode::Blend;
+        return true;
+    }
+    return false;
+}
+
 void pushImageStatsTable(lua_State* L, const render::ImageQualityStats& st) {
     lua_newtable(L);
     setIntField(L, "width", static_cast<lua_Integer>(st.width));
@@ -1112,6 +1129,8 @@ struct LuaEngine::Impl {
                 scene::Material mat{};
                 if (!lua_isnoneornil(L, 1)) {
                     bool nameSet = false;
+                    std::string alphaModeStr;
+                    bool alphaModeSet = false;
                     uint64_t albedoTexRaw = 0;
                     uint64_t normalTexRaw = 0;
                     uint64_t mrTexRaw = 0;
@@ -1149,6 +1168,11 @@ struct LuaEngine::Impl {
                                                mat.volumeAttenuationColor, err) ||
                         !readOptionalFloatField(L, 1, "volumeAttenuationDistance",
                                                 mat.volumeAttenuationDistance, err, 0.0f, 1e6f) ||
+                        !readOptionalStringField(L, 1, "alphaMode", alphaModeStr, alphaModeSet,
+                                                 err) ||
+                        !readOptionalFloatField(L, 1, "alphaCutoff", mat.alphaCutoff, err, 0.0f,
+                                                1.0f) ||
+                        !readOptionalFloatField(L, 1, "opacity", mat.opacity, err, 0.0f, 1.0f) ||
                         !readOptionalFloatField(L, 1, "normalStrength", mat.normalStrength, err,
                                                 0.0f, 4.0f) ||
                         !readOptionalUint64Field(L, 1, "albedoTextureId", albedoTexRaw,
@@ -1160,6 +1184,14 @@ struct LuaEngine::Impl {
                         !readOptionalUint64Field(L, 1, "emissiveTextureId", emissiveTexRaw,
                                                  emissiveTexSet, err)) {
                         failed = true;
+                    }
+
+                    if (!failed && alphaModeSet) {
+                        if (!parseAlphaMode(alphaModeStr, mat.alphaMode)) {
+                            err = "rs.scene.addMaterial: unknown alphaMode '" + alphaModeStr +
+                                  "' (expected 'opaque', 'mask', or 'blend')";
+                            failed = true;
+                        }
                     }
 
                     auto bindOptionalTex = [&](const char* field, uint64_t rawId, bool isSet,

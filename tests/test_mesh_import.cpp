@@ -978,3 +978,222 @@ TEST_CASE("Audit Wave 2: mesh_import security, UTF-8/JSON escaping, sparse acces
         CHECK(mat->roughness == Catch::Approx(1.0f));
     }
 }
+
+TEST_CASE("glTF 2.0 and OBJ/MTL import alphaMode, alphaCutoff, opacity, and map_d opacity maps",
+          "[io][mesh_import][alpha]") {
+    TempDirGuard tmp("alpha_import");
+
+    SECTION("glTF 2.0 MASK, BLEND, and OPAQUE materials import alphaCutoff and baseColorFactor "
+            "alpha") {
+        std::vector<uint8_t> bin;
+        const std::array<float, 9> pos = {
+            0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f,
+        };
+        const std::array<uint16_t, 3> idx = {0u, 1u, 2u};
+        const size_t posOff = bin.size();
+        appendBytes(bin, pos.data(), sizeof(pos));
+        const size_t idxOff = bin.size();
+        appendBytes(bin, idx.data(), sizeof(idx));
+        while ((bin.size() % 4u) != 0u) {
+            bin.push_back(0u);
+        }
+        writeBinaryFile(tmp.dir / "alpha_tri.bin", bin);
+
+        nlohmann::json gltf = {
+            {"asset", {{"version", "2.0"}}},
+            {"scene", 0},
+            {"scenes", nlohmann::json::array({{{"nodes", {0}}}})},
+            {"nodes", nlohmann::json::array({{{"name", "AlphaTri"}, {"mesh", 0}}})},
+            {"meshes",
+             nlohmann::json::array({{
+                 {"name", "AlphaMesh"},
+                 {"primitives",
+                  nlohmann::json::array({
+                      {{"attributes", {{"POSITION", 0}}}, {"indices", 1}, {"material", 0}},
+                      {{"attributes", {{"POSITION", 0}}}, {"indices", 1}, {"material", 1}},
+                      {{"attributes", {{"POSITION", 0}}}, {"indices", 1}, {"material", 2}},
+                  })},
+             }})},
+            {"materials", nlohmann::json::array({
+                              {
+                                  {"name", "LeafMask"},
+                                  {"alphaMode", "MASK"},
+                                  {"alphaCutoff", 0.35},
+                                  {"pbrMetallicRoughness",
+                                   {{"baseColorFactor", {0.2, 0.8, 0.3, 0.9}},
+                                    {"metallicFactor", 0.0},
+                                    {"roughnessFactor", 0.6}}},
+                              },
+                              {
+                                  {"name", "CurtainBlend"},
+                                  {"alphaMode", "BLEND"},
+                                  {"pbrMetallicRoughness",
+                                   {{"baseColorFactor", {0.9, 0.95, 1.0, 0.4}},
+                                    {"metallicFactor", 0.0},
+                                    {"roughnessFactor", 0.5}}},
+                              },
+                              {
+                                  {"name", "DefaultOpaque"},
+                                  {"pbrMetallicRoughness",
+                                   {{"baseColorFactor", {0.5, 0.5, 0.5, 0.75}},
+                                    {"metallicFactor", 0.1},
+                                    {"roughnessFactor", 0.4}}},
+                              },
+                          })},
+            {"buffers",
+             nlohmann::json::array({{{"uri", "alpha_tri.bin"}, {"byteLength", bin.size()}}})},
+            {"bufferViews",
+             nlohmann::json::array({
+                 {{"buffer", 0}, {"byteOffset", posOff}, {"byteLength", sizeof(pos)}},
+                 {{"buffer", 0}, {"byteOffset", idxOff}, {"byteLength", sizeof(idx)}},
+             })},
+            {"accessors",
+             nlohmann::json::array({
+                 {{"bufferView", 0}, {"componentType", 5126}, {"count", 3}, {"type", "VEC3"}},
+                 {{"bufferView", 1}, {"componentType", 5123}, {"count", 3}, {"type", "SCALAR"}},
+             })},
+        };
+        const std::filesystem::path gltfPath = tmp.dir / "alpha_modes.gltf";
+        writeTextFile(gltfPath, gltf.dump(2));
+
+        rs::scene::Scene scene;
+        const auto res = rs::io::importModelIntoScene(gltfPath, scene);
+        REQUIRE(res.isOk());
+        REQUIRE(res.value().addedMaterials.size() == 3u);
+
+        const auto* maskMat = scene.findMaterial(res.value().addedMaterials[0]);
+        REQUIRE(maskMat != nullptr);
+        REQUIRE(maskMat->name == "LeafMask");
+        REQUIRE(maskMat->alphaMode == rs::scene::AlphaMode::Mask);
+        REQUIRE(maskMat->alphaCutoff == Catch::Approx(0.35f).margin(kEps));
+        REQUIRE(maskMat->opacity == Catch::Approx(0.9f).margin(kEps));
+
+        const auto* blendMat = scene.findMaterial(res.value().addedMaterials[1]);
+        REQUIRE(blendMat != nullptr);
+        REQUIRE(blendMat->name == "CurtainBlend");
+        REQUIRE(blendMat->alphaMode == rs::scene::AlphaMode::Blend);
+        REQUIRE(blendMat->alphaCutoff == Catch::Approx(0.5f).margin(kEps));
+        REQUIRE(blendMat->opacity == Catch::Approx(0.4f).margin(kEps));
+
+        const auto* opaqueMat = scene.findMaterial(res.value().addedMaterials[2]);
+        REQUIRE(opaqueMat != nullptr);
+        REQUIRE(opaqueMat->name == "DefaultOpaque");
+        REQUIRE(opaqueMat->alphaMode == rs::scene::AlphaMode::Opaque);
+        REQUIRE(opaqueMat->alphaCutoff == Catch::Approx(0.5f).margin(kEps));
+        REQUIRE(opaqueMat->opacity == Catch::Approx(0.75f).margin(kEps));
+    }
+
+    SECTION("OBJ/MTL map_d opacity map packs luminance into alpha channel and blocks traversal") {
+        // 4x4 albedo: solid red (top) / blue (bottom)
+        writeTestPng(tmp.dir / "leaf_color.png");
+
+        // 4x4 opacity mask: left 2 columns white (255), right 2 columns black (0)
+        std::vector<uint8_t> maskRgba(4u * 4u * 4u, 255u);
+        for (uint32_t y = 0u; y < 4u; ++y) {
+            for (uint32_t x = 0u; x < 4u; ++x) {
+                const size_t base = (static_cast<size_t>(y) * 4u + x) * 4u;
+                const uint8_t v = (x < 2u) ? 255u : 0u;
+                maskRgba[base + 0u] = v;
+                maskRgba[base + 1u] = v;
+                maskRgba[base + 2u] = v;
+                maskRgba[base + 3u] = 255u;
+            }
+        }
+        REQUIRE(rs::io::saveRgba8ToPng(4u, 4u, maskRgba, tmp.dir / "leaf_mask.png").isOk());
+
+        constexpr std::string_view kMtl = R"(
+newmtl LeafWithAlbedo
+Kd 1.0 1.0 1.0
+map_Kd leaf_color.png
+map_d leaf_mask.png
+
+newmtl MaskOnly
+Kd 0.2 0.7 0.3
+map_d leaf_mask.png
+
+newmtl TraversalBlocked
+Kd 0.6 0.6 0.6
+map_d ../secret_mask.png
+)";
+        writeTextFile(tmp.dir / "leaves.mtl", kMtl);
+
+        constexpr std::string_view kObj = R"(
+mtllib leaves.mtl
+v 0 0 0
+v 1 0 0
+v 0 1 0
+vt 0 0
+vt 1 0
+vt 0 1
+usemtl LeafWithAlbedo
+f 1/1 2/2 3/3
+usemtl MaskOnly
+f 1/1 2/2 3/3
+usemtl TraversalBlocked
+f 1/1 2/2 3/3
+)";
+        const std::filesystem::path objPath = tmp.dir / "leaves.obj";
+        writeTextFile(objPath, kObj);
+
+        rs::scene::Scene scene;
+        const auto res = rs::io::importModelIntoScene(objPath, scene);
+        REQUIRE(res.isOk());
+        REQUIRE(res.value().addedMaterials.size() == 3u);
+        REQUIRE(res.value().addedTextures.size() == 2u);
+
+        const auto findByName = [&](std::string_view name) -> const rs::scene::Material* {
+            for (const auto matId : res.value().addedMaterials) {
+                const auto* m = scene.findMaterial(matId);
+                if (m != nullptr && m->name == name) {
+                    return m;
+                }
+            }
+            return nullptr;
+        };
+
+        // 1. Combined map_Kd RGB + map_d luminance alpha
+        const auto* leafMat = findByName("LeafWithAlbedo");
+        REQUIRE(leafMat != nullptr);
+        REQUIRE(leafMat->alphaMode == rs::scene::AlphaMode::Mask);
+        REQUIRE(leafMat->alphaCutoff == Catch::Approx(0.5f).margin(kEps));
+        REQUIRE(leafMat->albedoTextureId.valid());
+        const auto leafTex = scene.findTexture(leafMat->albedoTextureId);
+        REQUIRE(leafTex != nullptr);
+        REQUIRE(leafTex->width == 4u);
+        REQUIRE(leafTex->height == 4u);
+        // Row 0, Col 0 -> red RGB from leaf_color.png, alpha 255 from left half of leaf_mask.png
+        REQUIRE(leafTex->rgba8[0] == 255u);
+        REQUIRE(leafTex->rgba8[1] == 0u);
+        REQUIRE(leafTex->rgba8[2] == 0u);
+        REQUIRE(leafTex->rgba8[3] == 255u);
+        // Row 0, Col 3 -> red RGB from leaf_color.png, alpha 0 from right half of leaf_mask.png
+        REQUIRE(leafTex->rgba8[3u * 4u + 0u] == 255u);
+        REQUIRE(leafTex->rgba8[3u * 4u + 3u] == 0u);
+        // Row 3, Col 0 -> blue RGB from leaf_color.png, alpha 255
+        REQUIRE(leafTex->rgba8[12u * 4u + 2u] == 255u);
+        REQUIRE(leafTex->rgba8[12u * 4u + 3u] == 255u);
+
+        // 2. map_d without map_Kd -> solid white RGB + opacity alpha, Kd preserved
+        const auto* maskOnlyMat = findByName("MaskOnly");
+        REQUIRE(maskOnlyMat != nullptr);
+        REQUIRE(maskOnlyMat->alphaMode == rs::scene::AlphaMode::Mask);
+        REQUIRE(maskOnlyMat->alphaCutoff == Catch::Approx(0.5f).margin(kEps));
+        REQUIRE(maskOnlyMat->albedo.g == Catch::Approx(0.7f).margin(kEps));
+        REQUIRE(maskOnlyMat->albedoTextureId.valid());
+        const auto maskOnlyTex = scene.findTexture(maskOnlyMat->albedoTextureId);
+        REQUIRE(maskOnlyTex != nullptr);
+        REQUIRE(maskOnlyTex->rgba8[0] == 255u);
+        REQUIRE(maskOnlyTex->rgba8[1] == 255u);
+        REQUIRE(maskOnlyTex->rgba8[2] == 255u);
+        REQUIRE(maskOnlyTex->rgba8[3] == 255u);
+        REQUIRE(maskOnlyTex->rgba8[3u * 4u + 0u] == 255u);
+        REQUIRE(maskOnlyTex->rgba8[3u * 4u + 3u] == 0u);
+
+        // 3. Traversal map_d rejected cleanly (remains Opaque with no texture)
+        const auto* blockedMat = findByName("TraversalBlocked");
+        REQUIRE(blockedMat != nullptr);
+        REQUIRE(blockedMat->alphaMode == rs::scene::AlphaMode::Opaque);
+        REQUIRE_FALSE(blockedMat->albedoTextureId.valid());
+        REQUIRE_FALSE(res.value().warnings.empty());
+    }
+}

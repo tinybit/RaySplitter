@@ -722,6 +722,35 @@ reconstructionFilterFromString(std::string_view text, std::string_view context) 
         "' (expected mitchell, blackman_harris, gaussian, tent, or box)");
 }
 
+[[nodiscard]] std::string_view alphaModeToString(scene::AlphaMode mode) noexcept {
+    switch (mode) {
+    case scene::AlphaMode::Opaque:
+        return "opaque";
+    case scene::AlphaMode::Mask:
+        return "mask";
+    case scene::AlphaMode::Blend:
+        return "blend";
+    }
+    return "opaque";
+}
+
+[[nodiscard]] core::Result<scene::AlphaMode> alphaModeFromString(std::string_view text,
+                                                                 std::string_view context) {
+    const std::string lower = toLowerAscii(text);
+    if (lower == "opaque") {
+        return core::Result<scene::AlphaMode>::ok(scene::AlphaMode::Opaque);
+    }
+    if (lower == "mask") {
+        return core::Result<scene::AlphaMode>::ok(scene::AlphaMode::Mask);
+    }
+    if (lower == "blend") {
+        return core::Result<scene::AlphaMode>::ok(scene::AlphaMode::Blend);
+    }
+    return core::Result<scene::AlphaMode>::err(std::string(context) + ": unknown alpha mode '" +
+                                               std::string(text) +
+                                               "' (expected opaque, mask, or blend)");
+}
+
 // -----------------------------------------------------------------------------
 // Serialization Helpers
 // -----------------------------------------------------------------------------
@@ -1085,6 +1114,14 @@ materialToJson(const scene::Material& material, size_t index,
     if (!volDistRes) {
         return core::Result<Json>::err(volDistRes.error());
     }
+    auto alphaCutoffRes = finiteFloatToJson(material.alphaCutoff, joinContext(ctx, "alphaCutoff"));
+    if (!alphaCutoffRes) {
+        return core::Result<Json>::err(alphaCutoffRes.error());
+    }
+    auto opacityRes = finiteFloatToJson(material.opacity, joinContext(ctx, "opacity"));
+    if (!opacityRes) {
+        return core::Result<Json>::err(opacityRes.error());
+    }
     auto normalStrengthRes =
         finiteFloatToJson(material.normalStrength, joinContext(ctx, "normalStrength"));
     if (!normalStrengthRes) {
@@ -1114,6 +1151,9 @@ materialToJson(const scene::Material& material, size_t index,
     out["clearcoatRoughness"] = clearcoatRoughRes.value();
     out["volumeAttenuationColor"] = std::move(volColorRes).value();
     out["volumeAttenuationDistance"] = volDistRes.value();
+    out["alphaMode"] = alphaModeToString(material.alphaMode);
+    out["alphaCutoff"] = alphaCutoffRes.value();
+    out["opacity"] = opacityRes.value();
     out["albedoTextureId"] = sanitizeTexId(material.albedoTextureId);
     out["normalTextureId"] = sanitizeTexId(material.normalTextureId);
     out["metallicRoughnessTextureId"] = sanitizeTexId(material.metallicRoughnessTextureId);
@@ -2124,6 +2164,26 @@ parseWhittedSettings(const Json& obj, scene::WhittedSettings& whitted, std::stri
         !res) {
         return core::Result<scene::Material>::err(res.error());
     }
+    if (obj.contains("alphaMode")) {
+        const std::string fieldCtx = joinContext(ctx, "alphaMode");
+        auto strRes = parseString(obj.at("alphaMode"), fieldCtx);
+        if (!strRes) {
+            return core::Result<scene::Material>::err(strRes.error());
+        }
+        auto modeRes = alphaModeFromString(strRes.value(), fieldCtx);
+        if (!modeRes) {
+            return core::Result<scene::Material>::err(modeRes.error());
+        }
+        material.alphaMode = modeRes.value();
+    }
+    if (auto res = readOptionalFloat(obj, "alphaCutoff", material.alphaCutoff, ctx); !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    material.alphaCutoff = std::clamp(material.alphaCutoff, 0.0f, 1.0f);
+    if (auto res = readOptionalFloat(obj, "opacity", material.opacity, ctx); !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    material.opacity = std::clamp(material.opacity, 0.0f, 1.0f);
     if (auto res = readOptionalTextureId(obj, "albedoTextureId", material.albedoTextureId, ctx);
         !res) {
         return core::Result<scene::Material>::err(res.error());

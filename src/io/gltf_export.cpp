@@ -1034,7 +1034,7 @@ private:
                 static_cast<double>(clampFinite(mat.albedo.r, 0.0f, 1.0f, 0.78f)),
                 static_cast<double>(clampFinite(mat.albedo.g, 0.0f, 1.0f, 0.78f)),
                 static_cast<double>(clampFinite(mat.albedo.b, 0.0f, 1.0f, 0.80f)),
-                1.0,
+                static_cast<double>(clampFinite(mat.opacity, 0.0f, 1.0f, 1.0f)),
             });
             pbr["metallicFactor"] =
                 static_cast<double>(clampFinite(mat.metallic, 0.0f, 1.0f, 0.0f));
@@ -1063,6 +1063,15 @@ private:
                 matHasTextures = true;
             }
             matJson["pbrMetallicRoughness"] = std::move(pbr);
+
+            // Alpha compositing mode (glTF 2.0 default is OPAQUE; emit alphaCutoff only for MASK)
+            if (mat.alphaMode == scene::AlphaMode::Mask) {
+                matJson["alphaMode"] = "MASK";
+                matJson["alphaCutoff"] =
+                    static_cast<double>(clampFinite(mat.alphaCutoff, 0.0f, 1.0f, 0.5f));
+            } else if (mat.alphaMode == scene::AlphaMode::Blend) {
+                matJson["alphaMode"] = "BLEND";
+            }
 
             // Normal map
             auto normalTexRes = ensureTexture(scene, mat.normalTextureId, result);

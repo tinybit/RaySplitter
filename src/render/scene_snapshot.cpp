@@ -708,6 +708,12 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
             safeClampFinite(mat.volumeAttenuationColor.b, 1e-4f, 1.0f, 1.0f),
         };
         mat.volumeAttenuationDistance = safeNonNegFinite(mat.volumeAttenuationDistance, 0.0f);
+        mat.alphaCutoff = safeClampFinite(mat.alphaCutoff, 0.0f, 1.0f, 0.5f);
+        mat.opacity = safeClampFinite(mat.opacity, 0.0f, 1.0f, 1.0f);
+        if (mat.alphaMode != scene::AlphaMode::Opaque && mat.alphaMode != scene::AlphaMode::Mask &&
+            mat.alphaMode != scene::AlphaMode::Blend) {
+            mat.alphaMode = scene::AlphaMode::Opaque;
+        }
         mat.normalStrength = safeClampFinite(mat.normalStrength, 0.0f, 4.0f, 1.0f);
         const float roundedShininess = std::round(mat.shininess);
         compiled.intShininess = (std::abs(mat.shininess - roundedShininess) < 1e-5f)
@@ -721,6 +727,9 @@ std::shared_ptr<const SceneSnapshot> SceneSnapshot::buildFromScene(const scene::
 
         if (compiled.material.transmission > 1e-4f) {
             snapshot->hasTransmissiveObjects = true;
+        }
+        if (compiled.material.alphaMode != scene::AlphaMode::Opaque) {
+            snapshot->hasAlphaObjects = true;
         }
         snapshot->worldAabbs.push_back(compiled.worldAabb);
         snapshot->objectIds.push_back(obj.id);

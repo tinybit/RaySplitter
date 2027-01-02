@@ -1989,3 +1989,170 @@ TEST_CASE("Audit Wave 2: glTF export & .raysplitter fidelity, escaping, ZIP64/bo
         REQUIRE_FALSE(loadedUvLessMesh->hasTexCoords);
     }
 }
+
+TEST_CASE("GLB export and .raysplitter archive round-trip alphaMode, alphaCutoff, and opacity",
+          "[io][gltf_export][scene_archive][alpha]") {
+    TempDirGuard tmp("alpha_roundtrip");
+
+    rs::scene::Scene original;
+
+    rs::scene::Material maskMat{};
+    maskMat.name = "Foliage Cutout";
+    maskMat.albedo = {0.20f, 0.72f, 0.24f};
+    maskMat.alphaMode = rs::scene::AlphaMode::Mask;
+    maskMat.alphaCutoff = 0.35f;
+    maskMat.opacity = 0.85f;
+    const auto maskMatId = original.addMaterial(maskMat);
+
+    rs::scene::Material blendMat{};
+    blendMat.name = "Translucent Veil";
+    blendMat.albedo = {0.88f, 0.90f, 0.96f};
+    blendMat.alphaMode = rs::scene::AlphaMode::Blend;
+    blendMat.alphaCutoff = 0.22f; // dormant in BLEND; preserved via studio.json
+    blendMat.opacity = 0.45f;
+    const auto blendMatId = original.addMaterial(blendMat);
+
+    rs::scene::Material opaqueMat{};
+    opaqueMat.name = "Solid Plaster";
+    opaqueMat.albedo = {0.75f, 0.74f, 0.72f};
+    opaqueMat.alphaMode = rs::scene::AlphaMode::Opaque;
+    opaqueMat.alphaCutoff = 0.65f; // dormant in OPAQUE; preserved via studio.json
+    opaqueMat.opacity = 0.90f;
+    const auto opaqueMatId = original.addMaterial(opaqueMat);
+
+    original.addObject(rs::scene::PrimitiveType::Plane, "Leaf", rs::core::Transform{}, maskMatId);
+    original.addObject(rs::scene::PrimitiveType::Box, "Veil", rs::core::Transform{}, blendMatId);
+    original.addObject(rs::scene::PrimitiveType::Sphere, "Plaster", rs::core::Transform{},
+                       opaqueMatId);
+
+    // 1. Standalone GLB export passes cgltf_validate and encodes alphaMode / alphaCutoff /
+    // baseColorFactor[3].
+    const auto glbRes = rs::io::serializeSceneToGlb(original);
+    REQUIRE(glbRes.isOk());
+    CgltfDataPtr data = parseAndValidateGlb(glbRes.value().glbBytes);
+
+    const uint32_t jsonChunkLen = readLeU32(glbRes.value().glbBytes, 12u);
+    const std::string jsonChunk(reinterpret_cast<const char*>(glbRes.value().glbBytes.data() + 20u),
+                                jsonChunkLen);
+    const auto glbJson = nlohmann::json::parse(jsonChunk);
+    REQUIRE(glbJson.contains("materials"));
+
+    auto findGltfMatIdx = [&](rs::core::MaterialId id) -> uint32_t {
+        for (const auto& m : glbRes.value().materials) {
+            if (m.materialId == id) {
+                return m.gltfMaterialIndex;
+            }
+        }
+        FAIL("MaterialId missing from GLB export mappings");
+        return 0u;
+    };
+
+    const uint32_t maskIdx = findGltfMatIdx(maskMatId);
+    const uint32_t blendIdx = findGltfMatIdx(blendMatId);
+    const uint32_t opaqueIdx = findGltfMatIdx(opaqueMatId);
+
+    REQUIRE(data->materials[maskIdx].alpha_mode == cgltf_alpha_mode_mask);
+    REQUIRE(data->materials[maskIdx].alpha_cutoff == Catch::Approx(0.35f).margin(kEps));
+    REQUIRE(data->materials[maskIdx].pbr_metallic_roughness.base_color_factor[3] ==
+            Catch::Approx(0.85f).margin(kEps));
+
+    REQUIRE(data->materials[blendIdx].alpha_mode == cgltf_alpha_mode_blend);
+    REQUIRE(data->materials[blendIdx].pbr_metallic_roughness.base_color_factor[3] ==
+            Catch::Approx(0.45f).margin(kEps));
+    REQUIRE_FALSE(glbJson["materials"][blendIdx].contains("alphaCutoff"));
+
+    REQUIRE(data->materials[opaqueIdx].alpha_mode == cgltf_alpha_mode_opaque);
+    REQUIRE(data->materials[opaqueIdx].pbr_metallic_roughness.base_color_factor[3] ==
+            Catch::Approx(0.90f).margin(kEps));
+    REQUIRE_FALSE(glbJson["materials"][opaqueIdx].contains("alphaMode"));
+    REQUIRE_FALSE(glbJson["materials"][opaqueIdx].contains("alphaCutoff"));
+
+    // 2. Full .raysplitter archive round-trip preserves active and dormant alpha fields losslessly.
+    const std::filesystem::path archivePath = tmp.dir / "alpha_project.raysplitter";
+    REQUIRE(rs::io::saveSceneArchiveToFile(original, archivePath).isOk());
+
+    const auto loadedRes = rs::io::loadSceneArchiveFromFile(archivePath);
+    REQUIRE(loadedRes.isOk());
+    const auto& loaded = loadedRes.value();
+
+    const auto* loadedMask = loaded.findMaterial(maskMatId);
+    REQUIRE(loadedMask != nullptr);
+    REQUIRE(loadedMask->alphaMode == rs::scene::AlphaMode::Mask);
+    REQUIRE(loadedMask->alphaCutoff == Catch::Approx(0.35f).margin(kStrictEps));
+    REQUIRE(loadedMask->opacity == Catch::Approx(0.85f).margin(kStrictEps));
+
+    const auto* loadedBlend = loaded.findMaterial(blendMatId);
+    REQUIRE(loadedBlend != nullptr);
+    REQUIRE(loadedBlend->alphaMode == rs::scene::AlphaMode::Blend);
+    REQUIRE(loadedBlend->alphaCutoff == Catch::Approx(0.22f).margin(kStrictEps));
+    REQUIRE(loadedBlend->opacity == Catch::Approx(0.45f).margin(kStrictEps));
+
+    const auto* loadedOpaque = loaded.findMaterial(opaqueMatId);
+    REQUIRE(loadedOpaque != nullptr);
+    REQUIRE(loadedOpaque->alphaMode == rs::scene::AlphaMode::Opaque);
+    REQUIRE(loadedOpaque->alphaCutoff == Catch::Approx(0.65f).margin(kStrictEps));
+    REQUIRE(loadedOpaque->opacity == Catch::Approx(0.90f).margin(kStrictEps));
+
+    // 3. Loading a .raysplitter archive whose studio.json omits material overrides still reads
+    // alphaMode, alphaCutoff, and baseColorFactor[3] directly from scene.glb.
+    {
+        const std::string minimalStudio = R"({"archiveVersion":1,"objects":[],"lights":[]})";
+        const std::filesystem::path glbOnlyArchive = tmp.dir / "alpha_glb_fallback.raysplitter";
+        struct ZipCleanup {
+            mz_zip_archive zip{};
+            bool active = false;
+            ZipCleanup() noexcept { mz_zip_zero_struct(&zip); }
+            ~ZipCleanup() noexcept {
+                if (active) {
+                    (void)mz_zip_writer_end(&zip);
+                }
+            }
+        } writer;
+        REQUIRE(mz_zip_writer_init_heap(&writer.zip, 0u, 4096u) != MZ_FALSE);
+        writer.active = true;
+        REQUIRE(mz_zip_writer_add_mem(&writer.zip, "scene.glb", glbRes.value().glbBytes.data(),
+                                      glbRes.value().glbBytes.size(),
+                                      static_cast<mz_uint>(MZ_DEFAULT_LEVEL)) != MZ_FALSE);
+        REQUIRE(mz_zip_writer_add_mem(&writer.zip, "studio.json", minimalStudio.data(),
+                                      minimalStudio.size(),
+                                      static_cast<mz_uint>(MZ_DEFAULT_LEVEL)) != MZ_FALSE);
+        void* rawMem = nullptr;
+        size_t memSize = 0u;
+        const mz_bool fin = mz_zip_writer_finalize_heap_archive(&writer.zip, &rawMem, &memSize);
+        MzHeapPtr heapMem(rawMem);
+        REQUIRE(fin != MZ_FALSE);
+        writer.active = false;
+        REQUIRE(mz_zip_writer_end(&writer.zip) != MZ_FALSE);
+        writeBinaryFile(glbOnlyArchive, heapMem.get(), memSize);
+
+        const auto fallbackRes = rs::io::loadSceneArchiveFromFile(glbOnlyArchive);
+        REQUIRE(fallbackRes.isOk());
+        REQUIRE(fallbackRes.value().materials().size() == original.materials().size());
+        const auto& fbMask = fallbackRes.value().materials()[maskIdx];
+        const auto& fbBlend = fallbackRes.value().materials()[blendIdx];
+        const auto& fbOpaque = fallbackRes.value().materials()[opaqueIdx];
+
+        REQUIRE(fbMask.alphaMode == rs::scene::AlphaMode::Mask);
+        REQUIRE(fbMask.alphaCutoff == Catch::Approx(0.35f).margin(kEps));
+        REQUIRE(fbMask.opacity == Catch::Approx(0.85f).margin(kEps));
+
+        REQUIRE(fbBlend.alphaMode == rs::scene::AlphaMode::Blend);
+        REQUIRE(fbBlend.alphaCutoff == Catch::Approx(0.5f).margin(kEps));
+        REQUIRE(fbBlend.opacity == Catch::Approx(0.45f).margin(kEps));
+
+        REQUIRE(fbOpaque.alphaMode == rs::scene::AlphaMode::Opaque);
+        REQUIRE(fbOpaque.opacity == Catch::Approx(0.90f).margin(kEps));
+    }
+
+    // 4. Invalid alphaMode string in studio.json is rejected cleanly.
+    {
+        const std::string badStudio =
+            R"({"archiveVersion":1,"materials":[{"gltfMaterialIndex":0,"alphaMode":"additive"}],"objects":[],"lights":[]})";
+        const std::filesystem::path badPath = tmp.dir / "bad_alpha_mode.raysplitter";
+        writeZipWithEntries(badPath, {{"scene.glb", std::string(reinterpret_cast<const char*>(
+                                                                    glbRes.value().glbBytes.data()),
+                                                                glbRes.value().glbBytes.size())},
+                                      {"studio.json", badStudio}});
+        REQUIRE(rs::io::loadSceneArchiveFromFile(badPath).isErr());
+    }
+}

@@ -44,6 +44,10 @@ struct MeshDrawItem {
     std::shared_ptr<const scene::Texture> albedoTexture; // Resolved valid LDR texture (or null)
     bool albedoTextureIsSrgb = false;
 
+    scene::AlphaMode alphaMode = scene::AlphaMode::Opaque;
+    float alphaCutoff = 0.5f;
+    float opacity = 1.0f;
+
     glm::vec3 wireframeColor{0.58f, 0.63f, 0.72f};        // Standalone Wireframe shading mode
     glm::vec3 wireframeOverlayColor{0.10f, 0.12f, 0.15f}; // ShadedWireframe overlay pass
 };

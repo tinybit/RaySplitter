@@ -14,6 +14,7 @@
 #include <lua.h>
 #include <lualib.h>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -704,4 +705,81 @@ TEST_CASE("LuaEngine rs.scene.loadTexture and material texture slot bindings wor
     CHECK(mat->metallicRoughnessTextureId.valid());
     CHECK(mat->emissiveTextureId.valid());
     CHECK(mat->normalStrength == Catch::Approx(1.5f));
+}
+
+TEST_CASE("LuaEngine rs.scene.addMaterial supports alphaMode, alphaCutoff, and opacity",
+          "[lua][script][alpha]") {
+    rs::scene::Scene scene;
+    rs::script::LuaEngine engine(scene);
+
+    const auto res = engine.runString(R"lua(
+        local maskId = rs.scene.addMaterial({
+            name = "CutoutLeaf",
+            alphaMode = "mask",
+            alphaCutoff = 0.35,
+            opacity = 0.9,
+        })
+        assert(maskId > 0)
+
+        local blendId = rs.scene.addMaterial({
+            name = "GlassCurtain",
+            alphaMode = "BLEND",
+            opacity = 0.45,
+        })
+        assert(blendId > 0)
+
+        local opaqueId = rs.scene.addMaterial({
+            name = "SolidWall",
+            alphaMode = "Opaque",
+        })
+        assert(opaqueId > 0)
+
+        local defaultId = rs.scene.addMaterial({
+            name = "DefaultAlpha",
+        })
+        assert(defaultId > 0)
+
+        -- Invalid alphaMode / out-of-range alphaCutoff / opacity must error cleanly
+        assert(not pcall(rs.scene.addMaterial, { alphaMode = "additive" }))
+        assert(not pcall(rs.scene.addMaterial, { alphaMode = 42 }))
+        assert(not pcall(rs.scene.addMaterial, { alphaCutoff = -0.1 }))
+        assert(not pcall(rs.scene.addMaterial, { alphaCutoff = 1.5 }))
+        assert(not pcall(rs.scene.addMaterial, { opacity = -0.05 }))
+        assert(not pcall(rs.scene.addMaterial, { opacity = 1.25 }))
+    )lua");
+    INFO((res.isErr() ? res.error() : std::string{}));
+    REQUIRE(res.isOk());
+
+    const auto findByName = [&](std::string_view name) -> const rs::scene::Material* {
+        for (const auto& m : scene.materials()) {
+            if (m.name == name) {
+                return &m;
+            }
+        }
+        return nullptr;
+    };
+
+    const auto* maskMat = findByName("CutoutLeaf");
+    REQUIRE(maskMat != nullptr);
+    CHECK(maskMat->alphaMode == rs::scene::AlphaMode::Mask);
+    CHECK(maskMat->alphaCutoff == Catch::Approx(0.35f));
+    CHECK(maskMat->opacity == Catch::Approx(0.9f));
+
+    const auto* blendMat = findByName("GlassCurtain");
+    REQUIRE(blendMat != nullptr);
+    CHECK(blendMat->alphaMode == rs::scene::AlphaMode::Blend);
+    CHECK(blendMat->alphaCutoff == Catch::Approx(0.5f));
+    CHECK(blendMat->opacity == Catch::Approx(0.45f));
+
+    const auto* opaqueMat = findByName("SolidWall");
+    REQUIRE(opaqueMat != nullptr);
+    CHECK(opaqueMat->alphaMode == rs::scene::AlphaMode::Opaque);
+    CHECK(opaqueMat->alphaCutoff == Catch::Approx(0.5f));
+    CHECK(opaqueMat->opacity == Catch::Approx(1.0f));
+
+    const auto* defaultMat = findByName("DefaultAlpha");
+    REQUIRE(defaultMat != nullptr);
+    CHECK(defaultMat->alphaMode == rs::scene::AlphaMode::Opaque);
+    CHECK(defaultMat->alphaCutoff == Catch::Approx(0.5f));
+    CHECK(defaultMat->opacity == Catch::Approx(1.0f));
 }

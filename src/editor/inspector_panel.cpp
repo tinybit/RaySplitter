@@ -1343,6 +1343,85 @@ bool InspectorPanel::drawObjectInspector(scene::Scene& scene, scene::SceneObject
                 trackLazyFieldUndo(scene, mat->roughness, prev, edited, undoStack, "Edit Material");
             }
 
+            {
+                constexpr std::array<std::pair<scene::AlphaMode, const char*>, 3> kAlphaModes = {{
+                    {scene::AlphaMode::Opaque, "Opaque"},
+                    {scene::AlphaMode::Mask, "Mask (Cutout)"},
+                    {scene::AlphaMode::Blend, "Blend (Opacity)"},
+                }};
+                const char* currentAlphaLabel = "Opaque";
+                for (const auto& [mode, label] : kAlphaModes) {
+                    if (mode == mat->alphaMode) {
+                        currentAlphaLabel = label;
+                        break;
+                    }
+                }
+                if (ImGui::BeginCombo("Alpha Mode", currentAlphaLabel)) {
+                    for (const auto& [mode, label] : kAlphaModes) {
+                        const bool isSelected = (mode == mat->alphaMode);
+                        if (ImGui::Selectable(label, isSelected)) {
+                            if (mode != mat->alphaMode) {
+                                flushPendingEdit(scene, undoStack);
+                                undoStack.pushUndoState(scene, "Change Alpha Mode");
+                                mat->alphaMode = mode;
+                                mutated = true;
+                            }
+                        }
+                        if (isSelected) {
+                            ImGui::SetItemDefaultFocus();
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                    ImGui::SetTooltip(
+                        "Opaque = ignore alpha; Mask = hard cutout; Blend = stochastic opacity");
+                }
+            }
+
+            if (mat->alphaMode != scene::AlphaMode::Opaque) {
+                {
+                    const float prev = mat->opacity;
+                    bool edited = ImGui::SliderFloat("Opacity", &mat->opacity, 0.0f, 1.0f, "%.2f",
+                                                     ImGuiSliderFlags_AlwaysClamp);
+                    if (edited) {
+                        mat->opacity = sanitizeClampedFloat(mat->opacity, prev, 0.0f, 1.0f);
+                        if (mat->opacity != prev) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
+                    }
+                    trackLazyFieldUndo(scene, mat->opacity, prev, edited, undoStack,
+                                       "Edit Material Opacity");
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip(
+                            "Scalar alpha multiplier combined with Albedo Map alpha channel");
+                    }
+                }
+
+                if (mat->alphaMode == scene::AlphaMode::Mask) {
+                    const float prev = mat->alphaCutoff;
+                    bool edited = ImGui::SliderFloat("Alpha Cutoff", &mat->alphaCutoff, 0.0f, 1.0f,
+                                                     "%.2f", ImGuiSliderFlags_AlwaysClamp);
+                    if (edited) {
+                        mat->alphaCutoff = sanitizeClampedFloat(mat->alphaCutoff, prev, 0.0f, 1.0f);
+                        if (mat->alphaCutoff != prev) {
+                            mutated = true;
+                        } else {
+                            edited = false;
+                        }
+                    }
+                    trackLazyFieldUndo(scene, mat->alphaCutoff, prev, edited, undoStack,
+                                       "Edit Alpha Cutoff");
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                        ImGui::SetTooltip(
+                            "Hard cutout threshold: ray passes through when opacity * alpha < "
+                            "cutoff");
+                    }
+                }
+            }
+
             ImGui::Spacing();
             if (ImGui::TreeNodeEx("Advanced PBR (Path Tracer)",
                                   ImGuiTreeNodeFlags_SpanAvailWidth)) {

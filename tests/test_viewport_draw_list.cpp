@@ -1085,3 +1085,133 @@ TEST_CASE("Audit Wave 5: image_utils overflow/precision and viewport_draw_list "
         CHECK(list.selectionCageLines.size() % 2u == 0u);
     }
 }
+
+TEST_CASE("buildViewportDrawList propagates and sanitizes alpha cutout and opacity",
+          "[gfx][viewport_draw_list]") {
+    using rs::gfx::buildViewportDrawList;
+    using rs::gfx::ViewportDrawList;
+    using rs::gfx::ViewportRenderRequest;
+    using rs::scene::AlphaMode;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+    using rs::scene::Texture;
+    using rs::scene::TextureColorSpace;
+    using rs::scene::TriangleMesh;
+
+    Scene scene;
+    const auto meshId = scene.addMesh(TriangleMesh::makeUnitCube());
+
+    Texture tex = Texture::makeCheckerboard(4u, 4u, 2u);
+    tex.colorSpace = TextureColorSpace::Srgb;
+    const auto texId = scene.addTexture(std::move(tex));
+
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+
+    // 0: Default material values
+    Material matDefault;
+    const auto matDefaultId = scene.addMaterial(matDefault);
+
+    // 1: AlphaMode::Mask with valid cutoff/opacity and albedo texture
+    Material matMask;
+    matMask.alphaMode = AlphaMode::Mask;
+    matMask.alphaCutoff = 0.35f;
+    matMask.opacity = 0.80f;
+    matMask.albedoTextureId = texId;
+    const auto matMaskId = scene.addMaterial(matMask);
+
+    // 2: AlphaMode::Blend with valid translucent opacity and boundary cutoff
+    Material matBlend;
+    matBlend.alphaMode = AlphaMode::Blend;
+    matBlend.alphaCutoff = 0.0f;
+    matBlend.opacity = 0.40f;
+    const auto matBlendId = scene.addMaterial(matBlend);
+
+    // 3: Out-of-range low values clamp to 0.0f
+    Material matLowClamp;
+    matLowClamp.alphaMode = AlphaMode::Mask;
+    matLowClamp.alphaCutoff = -0.5f;
+    matLowClamp.opacity = -1.25f;
+    const auto matLowClampId = scene.addMaterial(matLowClamp);
+
+    // 4: Out-of-range high values clamp to 1.0f
+    Material matHighClamp;
+    matHighClamp.alphaMode = AlphaMode::Blend;
+    matHighClamp.alphaCutoff = 2.5f;
+    matHighClamp.opacity = 3.0f;
+    const auto matHighClampId = scene.addMaterial(matHighClamp);
+
+    // 5: NaN values fall back to defaults (cutoff = 0.5f, opacity = 1.0f)
+    Material matNan;
+    matNan.alphaMode = AlphaMode::Mask;
+    matNan.alphaCutoff = kNan;
+    matNan.opacity = kNan;
+    const auto matNanId = scene.addMaterial(matNan);
+
+    // 6: +Inf / -Inf values fall back to defaults (cutoff = 0.5f, opacity = 1.0f)
+    Material matInf;
+    matInf.alphaMode = AlphaMode::Blend;
+    matInf.alphaCutoff = kInf;
+    matInf.opacity = -kInf;
+    const auto matInfId = scene.addMaterial(matInf);
+
+    // 7: Invalid raw AlphaMode enum value sanitizes safely to Opaque
+    Material matBadEnum;
+    matBadEnum.alphaMode = static_cast<AlphaMode>(99u);
+    matBadEnum.alphaCutoff = -kInf;
+    matBadEnum.opacity = kInf;
+    const auto matBadEnumId = scene.addMaterial(matBadEnum);
+
+    scene.addObject(PrimitiveType::Sphere, "DefaultObj", {}, matDefaultId);
+    scene.addMeshObject(meshId, "MaskMesh", {}, matMaskId);
+    scene.addObject(PrimitiveType::Plane, "BlendPlane", {}, matBlendId);
+    scene.addObject(PrimitiveType::Box, "LowClampBox", {}, matLowClampId);
+    scene.addObject(PrimitiveType::Cylinder, "HighClampCyl", {}, matHighClampId);
+    scene.addObject(PrimitiveType::Cone, "NanCone", {}, matNanId);
+    scene.addObject(PrimitiveType::Sphere, "InfSphere", {}, matInfId);
+    scene.addObject(PrimitiveType::Box, "BadEnumBox", {}, matBadEnumId);
+
+    ViewportRenderRequest req{};
+    req.showGrid = false;
+    req.showLightGizmos = false;
+    req.showRenderCameraFrustum = false;
+
+    ViewportDrawList list{};
+    buildViewportDrawList(scene, req, list);
+
+    REQUIRE(list.meshItems.size() == 8u);
+
+    CHECK(list.meshItems[0].alphaMode == AlphaMode::Opaque);
+    CHECK(list.meshItems[0].alphaCutoff == Catch::Approx(0.5f));
+    CHECK(list.meshItems[0].opacity == Catch::Approx(1.0f));
+
+    CHECK(list.meshItems[1].alphaMode == AlphaMode::Mask);
+    CHECK(list.meshItems[1].alphaCutoff == Catch::Approx(0.35f));
+    CHECK(list.meshItems[1].opacity == Catch::Approx(0.80f));
+    CHECK(list.meshItems[1].albedoTexture != nullptr);
+
+    CHECK(list.meshItems[2].alphaMode == AlphaMode::Blend);
+    CHECK(list.meshItems[2].alphaCutoff == Catch::Approx(0.0f));
+    CHECK(list.meshItems[2].opacity == Catch::Approx(0.40f));
+
+    CHECK(list.meshItems[3].alphaMode == AlphaMode::Mask);
+    CHECK(list.meshItems[3].alphaCutoff == Catch::Approx(0.0f));
+    CHECK(list.meshItems[3].opacity == Catch::Approx(0.0f));
+
+    CHECK(list.meshItems[4].alphaMode == AlphaMode::Blend);
+    CHECK(list.meshItems[4].alphaCutoff == Catch::Approx(1.0f));
+    CHECK(list.meshItems[4].opacity == Catch::Approx(1.0f));
+
+    CHECK(list.meshItems[5].alphaMode == AlphaMode::Mask);
+    CHECK(list.meshItems[5].alphaCutoff == Catch::Approx(0.5f));
+    CHECK(list.meshItems[5].opacity == Catch::Approx(1.0f));
+
+    CHECK(list.meshItems[6].alphaMode == AlphaMode::Blend);
+    CHECK(list.meshItems[6].alphaCutoff == Catch::Approx(0.5f));
+    CHECK(list.meshItems[6].opacity == Catch::Approx(1.0f));
+
+    CHECK(list.meshItems[7].alphaMode == AlphaMode::Opaque);
+    CHECK(list.meshItems[7].alphaCutoff == Catch::Approx(0.5f));
+    CHECK(list.meshItems[7].opacity == Catch::Approx(1.0f));
+}

@@ -27,6 +27,7 @@ constexpr float kZeroNormalSqEps = 1e-30f;
 constexpr float kTiltedNormalCosThreshold = 0.81915204f; // cos(35 deg)
 constexpr size_t kMaxSceneWarnings = 64u;
 constexpr double kExactMatchPsnrDb = 999.0; // Strictly exceeds any possible non-zero 8-bit PSNR
+constexpr uint32_t kMaxAlphaPassThroughs = 32u;
 
 [[nodiscard]] inline bool isFiniteVec3(const glm::vec3& v) noexcept {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
@@ -287,132 +288,201 @@ struct DiagAreaLightHit {
     return best;
 }
 
+[[nodiscard]] inline float evalSurfaceAlpha(const SceneSnapshot& snap, const CompiledObject& obj,
+                                            const glm::vec2& texCoord, bool hasTexCoord) noexcept {
+    const float baseOpacity =
+        std::isfinite(obj.material.opacity) ? std::clamp(obj.material.opacity, 0.0f, 1.0f) : 1.0f;
+    float texAlpha = 1.0f;
+    if (hasTexCoord && obj.albedoTexIndex >= 0 &&
+        static_cast<size_t>(obj.albedoTexIndex) < snap.textures.size()) {
+        const auto& albedoTex = snap.textures[static_cast<size_t>(obj.albedoTexIndex)];
+        if (albedoTex) {
+            const float sampledA = albedoTex->sampleBilinear(texCoord).a;
+            texAlpha = std::isfinite(sampledA) ? std::clamp(sampledA, 0.0f, 1.0f) : 1.0f;
+        }
+    }
+    const float effAlpha = baseOpacity * texAlpha;
+    return std::isfinite(effAlpha) ? std::clamp(effAlpha, 0.0f, 1.0f) : 1.0f;
+}
+
+[[nodiscard]] inline bool isAlphaMaskDiscarded(const SceneSnapshot& snap, const CompiledObject& obj,
+                                               const glm::vec2& texCoord,
+                                               bool hasTexCoord) noexcept {
+    if (obj.material.alphaMode != scene::AlphaMode::Mask) {
+        return false;
+    }
+    const float cutoff = std::isfinite(obj.material.alphaCutoff)
+                             ? std::clamp(obj.material.alphaCutoff, 0.0f, 1.0f)
+                             : 0.5f;
+    return evalSurfaceAlpha(snap, obj, texCoord, hasTexCoord) < cutoff;
+}
+
 [[nodiscard]] DiagHit intersectSnapshot(const SceneSnapshot& snap, const core::Ray& worldRay,
                                         float tMin, float tMax) noexcept {
-    DiagHit best{};
-    best.t = tMax;
-    bool found = false;
-    uint32_t bestIdx = 0;
-    glm::vec3 bestLocalGeomN{0.0f, 1.0f, 0.0f};
-    glm::vec3 bestLocalShadingN{0.0f, 1.0f, 0.0f};
-    glm::vec2 bestUv{0.0f};
-    glm::vec4 bestLocalTangent{1.0f, 0.0f, 0.0f, 1.0f};
-    bool bestFrontFace = true;
-    bool bestHasUv = false;
-    bool bestHasTangent = false;
+    core::Ray curRay = worldRay;
+    float curTMin = tMin;
+    float remainingT = tMax;
+    float accumT = 0.0f;
+    uint32_t passThroughs = 0u;
 
-    auto testObject = [&](uint32_t idx, float& curBestT) noexcept {
-        if (idx >= snap.objects.size()) {
-            return;
+    for (;;) {
+        if (curTMin >= remainingT) {
+            return DiagHit{};
         }
-        const CompiledObject& obj = snap.objects[idx];
-        const core::Ray localRay{
-            obj.invLinear * worldRay.origin + obj.invTranslation,
-            obj.invLinear * worldRay.dir,
-        };
-        if (obj.primitive == scene::PrimitiveType::Mesh) {
-            if (obj.meshIndex < 0 || static_cast<size_t>(obj.meshIndex) >= snap.meshes.size() ||
-                !snap.meshes[static_cast<size_t>(obj.meshIndex)]) {
+
+        bool found = false;
+        uint32_t bestIdx = 0;
+        float bestT = remainingT;
+        glm::vec3 bestLocalGeomN{0.0f, 1.0f, 0.0f};
+        glm::vec3 bestLocalShadingN{0.0f, 1.0f, 0.0f};
+        glm::vec2 bestUv{0.0f};
+        glm::vec4 bestLocalTangent{1.0f, 0.0f, 0.0f, 1.0f};
+        bool bestFrontFace = true;
+        bool bestHasUv = false;
+        bool bestHasTangent = false;
+
+        auto testObject = [&](uint32_t idx, float& curBestT) noexcept {
+            if (idx >= snap.objects.size()) {
                 return;
             }
-            const auto& mesh = snap.meshes[static_cast<size_t>(obj.meshIndex)];
-            const scene::MeshHit mh = mesh->intersectLocalClosest(localRay, tMin, curBestT);
-            if (mh.hit && mh.t < curBestT) {
-                curBestT = mh.t;
-                found = true;
-                bestIdx = idx;
-                bestLocalGeomN = mh.geometricNormal;
-                bestLocalShadingN = mh.shadingNormal;
-                bestUv = mh.texCoord;
-                bestLocalTangent = mh.tangent;
-                bestFrontFace = mh.frontFace;
-                bestHasUv = mesh->hasTexCoords;
-                bestHasTangent = mesh->hasTangents;
+            const CompiledObject& obj = snap.objects[idx];
+            const core::Ray localRay{
+                obj.invLinear * curRay.origin + obj.invTranslation,
+                obj.invLinear * curRay.dir,
+            };
+            if (obj.primitive == scene::PrimitiveType::Mesh) {
+                if (obj.meshIndex < 0 || static_cast<size_t>(obj.meshIndex) >= snap.meshes.size() ||
+                    !snap.meshes[static_cast<size_t>(obj.meshIndex)]) {
+                    return;
+                }
+                const auto& mesh = snap.meshes[static_cast<size_t>(obj.meshIndex)];
+                const scene::MeshHit mh = mesh->intersectLocalClosest(localRay, curTMin, curBestT);
+                if (mh.hit && mh.t < curBestT) {
+                    curBestT = mh.t;
+                    found = true;
+                    bestIdx = idx;
+                    bestLocalGeomN = mh.geometricNormal;
+                    bestLocalShadingN = mh.shadingNormal;
+                    bestUv = mh.texCoord;
+                    bestLocalTangent = mh.tangent;
+                    bestFrontFace = mh.frontFace;
+                    bestHasUv = mesh->hasTexCoords;
+                    bestHasTangent = mesh->hasTangents;
+                }
+            } else {
+                const scene::LocalHit lh =
+                    scene::intersectUnitPrimitive(obj.primitive, localRay, curTMin, curBestT);
+                if (lh.hit && lh.t < curBestT) {
+                    curBestT = lh.t;
+                    found = true;
+                    bestIdx = idx;
+                    bestLocalGeomN = lh.normal;
+                    bestLocalShadingN = lh.normal;
+                    bestUv = glm::vec2{0.0f};
+                    bestLocalTangent = glm::vec4{1.0f, 0.0f, 0.0f, 1.0f};
+                    bestFrontFace = lh.frontFace;
+                    bestHasUv = false;
+                    bestHasTangent = false;
+                }
             }
+        };
+
+        if (!snap.bvh4.empty()) {
+            snap.bvh4.traverseClosest(curRay, curTMin, bestT, testObject);
         } else {
-            const scene::LocalHit lh =
-                scene::intersectUnitPrimitive(obj.primitive, localRay, tMin, curBestT);
-            if (lh.hit && lh.t < curBestT) {
-                curBestT = lh.t;
-                found = true;
-                bestIdx = idx;
-                bestLocalGeomN = lh.normal;
-                bestLocalShadingN = lh.normal;
-                bestUv = glm::vec2{0.0f};
-                bestLocalTangent = glm::vec4{1.0f, 0.0f, 0.0f, 1.0f};
-                bestFrontFace = lh.frontFace;
-                bestHasUv = false;
-                bestHasTangent = false;
+            for (uint32_t i = 0; i < static_cast<uint32_t>(snap.objects.size()); ++i) {
+                testObject(i, bestT);
             }
         }
-    };
 
-    float bestT = tMax;
-    if (!snap.bvh4.empty()) {
-        snap.bvh4.traverseClosest(worldRay, tMin, bestT, testObject);
-    } else {
-        for (uint32_t i = 0; i < static_cast<uint32_t>(snap.objects.size()); ++i) {
-            testObject(i, bestT);
+        if (!found) {
+            return DiagHit{};
         }
-    }
 
-    if (!found) {
+        const CompiledObject& hitObj = snap.objects[bestIdx];
+        const glm::vec3 hitPos = curRay.at(bestT);
+        const glm::vec3 V = safeNormalize(-curRay.dir, glm::vec3{0.0f, 1.0f, 0.0f});
+        glm::vec3 worldGeomN = safeNormalize(hitObj.normalMatrix * bestLocalGeomN, V);
+        if (glm::dot(worldGeomN, V) < 0.0f) {
+            worldGeomN = -worldGeomN;
+        }
+
+        if (snap.hasAlphaObjects && isAlphaMaskDiscarded(snap, hitObj, bestUv, bestHasUv)) {
+            if (passThroughs >= kMaxAlphaPassThroughs) {
+                return DiagHit{};
+            }
+            const float hitMaxCoord = maxAbsComponent(hitPos);
+            const float passBias =
+                kBaseRayBias * (std::isfinite(hitMaxCoord) ? std::max(1.0f, hitMaxCoord) : 1.0f);
+            const float forwardAdvance =
+                std::max(0.0f, -glm::dot(worldGeomN, curRay.dir)) * passBias;
+            accumT += bestT + forwardAdvance;
+            if (std::isfinite(remainingT)) {
+                remainingT -= (bestT + forwardAdvance);
+                if (remainingT <= kBiasedRayTMin) {
+                    return DiagHit{};
+                }
+            }
+            curRay.origin = hitPos - worldGeomN * passBias;
+            curTMin = kBiasedRayTMin;
+            ++passThroughs;
+            continue;
+        }
+
+        DiagHit best{};
+        best.hit = true;
+        best.t = accumT + bestT;
+        best.objectIndex = bestIdx;
+        best.position = hitPos;
+        best.frontFace = bestFrontFace;
+        best.texCoord = bestUv;
+        best.hasTexCoord = bestHasUv;
+        best.hasTangent = bestHasTangent;
+
+        glm::vec3 worldRawShadingN =
+            safeNormalize(hitObj.normalMatrix * bestLocalShadingN, worldGeomN);
+        if (glm::dot(worldRawShadingN, worldGeomN) < 0.0f) {
+            worldRawShadingN = -worldRawShadingN;
+        }
+
+        // Apply tangent-space normal map when present (matches PathTracerCpuEngine)
+        if (hitObj.normalTexIndex >= 0 &&
+            static_cast<size_t>(hitObj.normalTexIndex) < snap.textures.size() &&
+            snap.textures[static_cast<size_t>(hitObj.normalTexIndex)] && best.hasTexCoord &&
+            best.hasTangent) {
+            const glm::vec3 worldT =
+                safeNormalize(glm::mat3(hitObj.modelMatrix) * glm::vec3(bestLocalTangent),
+                              glm::vec3{1.0f, 0.0f, 0.0f});
+            const glm::vec3 orthoT =
+                safeNormalize(worldT - worldRawShadingN * glm::dot(worldT, worldRawShadingN),
+                              glm::vec3{1.0f, 0.0f, 0.0f});
+            const float handedness = (bestLocalTangent.w < 0.0f) ? -1.0f : 1.0f;
+            const glm::vec3 worldB = glm::cross(worldRawShadingN, orthoT) * handedness;
+            const glm::vec4 nSample =
+                snap.textures[static_cast<size_t>(hitObj.normalTexIndex)]->sampleBilinear(
+                    best.texCoord);
+            const float strength = std::clamp(hitObj.material.normalStrength, 0.0f, 4.0f);
+            const glm::vec3 tsN = safeNormalize(glm::vec3{(nSample.r * 2.0f - 1.0f) * strength,
+                                                          (nSample.g * 2.0f - 1.0f) * strength,
+                                                          std::max(1e-4f, nSample.b * 2.0f - 1.0f)},
+                                                glm::vec3{0.0f, 0.0f, 1.0f});
+            worldRawShadingN = safeNormalize(
+                orthoT * tsN.x + worldB * tsN.y + worldRawShadingN * tsN.z, worldGeomN);
+        }
+
+        best.geomN = worldGeomN;
+        best.rawShadingN = worldRawShadingN;
+        best.shadingN = ensureValidShadingNormal(worldGeomN, V, worldRawShadingN);
         return best;
     }
-
-    const CompiledObject& hitObj = snap.objects[bestIdx];
-    best.hit = true;
-    best.t = bestT;
-    best.objectIndex = bestIdx;
-    best.position = worldRay.at(bestT);
-    best.frontFace = bestFrontFace;
-    best.texCoord = bestUv;
-    best.hasTexCoord = bestHasUv;
-    best.hasTangent = bestHasTangent;
-
-    const glm::vec3 V = safeNormalize(-worldRay.dir, glm::vec3{0.0f, 1.0f, 0.0f});
-    glm::vec3 worldGeomN = safeNormalize(hitObj.normalMatrix * bestLocalGeomN, V);
-    if (glm::dot(worldGeomN, V) < 0.0f) {
-        worldGeomN = -worldGeomN;
-    }
-    glm::vec3 worldRawShadingN = safeNormalize(hitObj.normalMatrix * bestLocalShadingN, worldGeomN);
-    if (glm::dot(worldRawShadingN, worldGeomN) < 0.0f) {
-        worldRawShadingN = -worldRawShadingN;
-    }
-
-    // Apply tangent-space normal map when present (matches PathTracerCpuEngine)
-    if (hitObj.normalTexIndex >= 0 &&
-        static_cast<size_t>(hitObj.normalTexIndex) < snap.textures.size() &&
-        snap.textures[static_cast<size_t>(hitObj.normalTexIndex)] && best.hasTexCoord &&
-        best.hasTangent) {
-        const glm::vec3 worldT =
-            safeNormalize(glm::mat3(hitObj.modelMatrix) * glm::vec3(bestLocalTangent),
-                          glm::vec3{1.0f, 0.0f, 0.0f});
-        const glm::vec3 orthoT =
-            safeNormalize(worldT - worldRawShadingN * glm::dot(worldT, worldRawShadingN),
-                          glm::vec3{1.0f, 0.0f, 0.0f});
-        const float handedness = (bestLocalTangent.w < 0.0f) ? -1.0f : 1.0f;
-        const glm::vec3 worldB = glm::cross(worldRawShadingN, orthoT) * handedness;
-        const glm::vec4 nSample =
-            snap.textures[static_cast<size_t>(hitObj.normalTexIndex)]->sampleBilinear(
-                best.texCoord);
-        const float strength = std::clamp(hitObj.material.normalStrength, 0.0f, 4.0f);
-        const glm::vec3 tsN = safeNormalize(glm::vec3{(nSample.r * 2.0f - 1.0f) * strength,
-                                                      (nSample.g * 2.0f - 1.0f) * strength,
-                                                      std::max(1e-4f, nSample.b * 2.0f - 1.0f)},
-                                            glm::vec3{0.0f, 0.0f, 1.0f});
-        worldRawShadingN =
-            safeNormalize(orthoT * tsN.x + worldB * tsN.y + worldRawShadingN * tsN.z, worldGeomN);
-    }
-
-    best.geomN = worldGeomN;
-    best.rawShadingN = worldRawShadingN;
-    best.shadingN = ensureValidShadingNormal(worldGeomN, V, worldRawShadingN);
-    return best;
 }
 
 [[nodiscard]] bool isShadowOccluded(const SceneSnapshot& snap, const core::Ray& worldRay,
                                     float tMin, float tMax) noexcept {
+    if (snap.hasAlphaObjects) {
+        return intersectSnapshot(snap, worldRay, tMin, tMax).hit;
+    }
+
     auto testObj = [&](uint32_t idx) noexcept -> bool {
         if (idx >= snap.objects.size()) {
             return false;
@@ -1378,7 +1448,8 @@ namespace {
                             const float nDotL = glm::dot(hit.shadingN, toLight);
                             const float gDotL = glm::dot(hit.geomN, toLight);
                             const float cosL = std::abs(glm::dot(outwardN, -toLight));
-                            if (nDotL > 0.0f && gDotL > 0.0f && cosL > 1e-4f) {
+                            if (nDotL > 0.0f && gDotL > 0.0f && cosL > 1e-4f &&
+                                !isAlphaMaskDiscarded(snap, emObj, sampleUv, hasUv)) {
                                 glm::vec3 emRad = glm::max(emMat.emission, glm::vec3{0.0f}) *
                                                   std::max(0.0f, emMat.emissiveStrength);
                                 if (hasUv && emObj.emissiveTexIndex >= 0 &&

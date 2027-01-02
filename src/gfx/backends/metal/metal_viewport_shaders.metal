@@ -30,8 +30,9 @@ struct MeshObjectUniforms {
     float4 albedoAndShininess;   // xyz = albedo, w = shininess
     float4 specularAndHasTex;    // xyz = specular, w = hasAlbedoTex (0 or 1)
     float4 emissionAndTexSrgb;   // xyz = emission, w = albedoTexIsSrgb (0 or 1)
-    float4 wireframeColorAndPad; // xyz = wireframeColor, w = 0
-    float4 flags;                // x = selected (0 or 1), y = wireframeOverlay (0 or 1)
+    float4 wireframeColorAndPad; // xyz = wireframeColor, w = opacity [0, 1]
+    float4 flags; // x = selected (0 or 1), y = wireframeOverlay (0 or 1), z = alphaMode (0/1/2),
+                  // w = alphaCutoff [0, 1]
 };
 
 struct MeshVertexOut {
@@ -148,12 +149,19 @@ fragment float4 meshFragmentMain(MeshVertexOut in [[stage_in]],
     // linear RGB during hardware filtering & mipmap generation, matching linear material albedo.
     // `obj.emissionAndTexSrgb.w` stays 0 for hardware-sRGB textures (software decode fallback).
     float3 baseAlbedo = obj.albedoAndShininess.xyz;
+    float texAlpha = 1.0;
     if (obj.specularAndHasTex.w > 0.5) {
         float4 texSample = albedoTex.sample(albedoSampler, in.texCoord);
         float3 texRgb = (obj.emissionAndTexSrgb.w > 0.5)
                             ? pow(max(texSample.rgb, float3(0.0)), float3(2.2))
                             : texSample.rgb;
         baseAlbedo *= texRgb;
+        texAlpha = texSample.a;
+    }
+
+    float effAlpha = clamp(obj.wireframeColorAndPad.w * texAlpha, 0.0, 1.0);
+    if (obj.flags.z > 0.5 && obj.flags.z < 1.5 && effAlpha < obj.flags.w) {
+        discard_fragment();
     }
 
     float3 N = safeNormalize(in.worldNormal, float3(0.0, 1.0, 0.0));
@@ -232,7 +240,8 @@ fragment float4 meshFragmentMain(MeshVertexOut in [[stage_in]],
         displayLinear = mix(displayLinear, selTint, 0.16) + selTint * (0.55 * fresnel);
     }
 
-    return float4(linearToSrgb(displayLinear), 1.0);
+    float outAlpha = (obj.flags.z >= 1.5) ? effAlpha : 1.0;
+    return float4(linearToSrgb(displayLinear), outAlpha);
 }
 
 // -----------------------------------------------------------------------------

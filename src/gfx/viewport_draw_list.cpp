@@ -673,6 +673,16 @@ void appendSelectedObjectCageLines(std::vector<LineVertex>& lines, const scene::
     }
 }
 
+[[nodiscard]] scene::AlphaMode sanitizeAlphaMode(scene::AlphaMode mode) noexcept {
+    switch (mode) {
+    case scene::AlphaMode::Opaque:
+    case scene::AlphaMode::Mask:
+    case scene::AlphaMode::Blend:
+        return mode;
+    }
+    return scene::AlphaMode::Opaque;
+}
+
 } // namespace
 
 void buildViewportDrawList(const scene::Scene& scene, const ViewportRenderRequest& request,
@@ -802,6 +812,10 @@ void buildViewportDrawList(const scene::Scene& scene, const ViewportRenderReques
             item.emission = mat.emission * emissiveStrength;
             item.shininess = mat.shininess;
             item.selected = selected;
+            item.alphaMode = sanitizeAlphaMode(mat.alphaMode);
+            item.alphaCutoff =
+                std::isfinite(mat.alphaCutoff) ? std::clamp(mat.alphaCutoff, 0.0f, 1.0f) : 0.5f;
+            item.opacity = std::isfinite(mat.opacity) ? std::clamp(mat.opacity, 0.0f, 1.0f) : 1.0f;
 
             if (item.mesh && item.mesh->hasTexCoords && mat.albedoTextureId.valid()) {
                 if (const auto texIt = textureById.find(mat.albedoTextureId.value);
