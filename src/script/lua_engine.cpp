@@ -1665,6 +1665,12 @@ struct LuaEngine::Impl {
                        static_cast<double>(s.pathTracer.volumeNoiseStrength));
         setNumberField(L, "volumeNoiseScale", static_cast<double>(s.pathTracer.volumeNoiseScale));
         setIntField(L, "maxVolumeBounces", static_cast<lua_Integer>(s.pathTracer.maxVolumeBounces));
+        setBoolField(L, "enableCaustics", s.pathTracer.enableCaustics);
+        setIntField(L, "causticPhotonCount",
+                    static_cast<lua_Integer>(s.pathTracer.causticPhotonCount));
+        setNumberField(L, "causticGatherRadius",
+                       static_cast<double>(s.pathTracer.causticGatherRadius));
+        setNumberField(L, "causticIntensity", static_cast<double>(s.pathTracer.causticIntensity));
         lua_setfield(L, -2, "pathTracer");
 
         lua_newtable(L);
@@ -1766,7 +1772,15 @@ struct LuaEngine::Impl {
                             !readOptionalFloatField(L, ptIdx, "volumeNoiseScale",
                                                     pt.volumeNoiseScale, err, 0.01f, 50.0f) ||
                             !readOptionalUintField(L, ptIdx, "maxVolumeBounces",
-                                                   pt.maxVolumeBounces, err, 1u, 16u)) {
+                                                   pt.maxVolumeBounces, err, 1u, 16u) ||
+                            !readOptionalBoolFieldStrict(L, ptIdx, "enableCaustics",
+                                                         pt.enableCaustics, err) ||
+                            !readOptionalUintField(L, ptIdx, "causticPhotonCount",
+                                                   pt.causticPhotonCount, err, 1000u, 2000000u) ||
+                            !readOptionalFloatField(L, ptIdx, "causticGatherRadius",
+                                                    pt.causticGatherRadius, err, 0.005f, 2.0f) ||
+                            !readOptionalFloatField(L, ptIdx, "causticIntensity",
+                                                    pt.causticIntensity, err, 0.0f, 5.0f)) {
                             failed = true;
                         }
                         if (!failed) {
@@ -2365,6 +2379,13 @@ struct LuaEngine::Impl {
                                                 0.05f, 1e6f) ||
                         !readOptionalBoolFieldStrict(L, 1, "fog", cfg.enableFog, err) ||
                         !readOptionalBoolFieldStrict(L, 1, "volumetricFog", volFogTarget, err) ||
+                        !readOptionalBoolFieldStrict(L, 1, "caustics", cfg.ptEnableCaustics, err) ||
+                        !readOptionalUintField(L, 1, "causticPhotons", cfg.ptCausticPhotonCount,
+                                               err, 1000u, 2000000u) ||
+                        !readOptionalFloatField(L, 1, "causticRadius", cfg.ptCausticGatherRadius,
+                                                err, 0.005f, 2.0f) ||
+                        !readOptionalFloatField(L, 1, "causticIntensity", cfg.ptCausticIntensity,
+                                                err, 0.0f, 5.0f) ||
                         !readOptionalFloatField(L, 1, "exposure", cfg.exposure, err, 1e-4f, 1e4f) ||
                         !readOptionalBoolFieldStrict(L, 1, "acesToneMap", cfg.acesToneMap, err) ||
                         !readOptionalUintField(L, 1, "threads", cfg.threadCount, err, 0u, 256u)) {

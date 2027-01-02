@@ -3,6 +3,7 @@
 
 #include "core/log.hpp"
 #include "pathtracer_metal_shader_src.hpp"
+#include "render/caustic_photon_map.hpp"
 #include "render/engines/pathtracer_metal/pathtracer_metal_engine.hpp"
 
 #include <algorithm>
@@ -200,7 +201,7 @@ struct alignas(16) GpuPtRenderParams {
     float camStepV[4];
     float volumeScatterAndAniso[4]; // rgb = ptVolumeScatterAlbedo, w = ptVolumeAnisotropy
     float volumeHeteroParams[4];    // x = heightFalloff, y = baseHeight, z = noiseStrength, w = noiseScale
-    float volumeExtraParams[4];     // x = float(ptMaxVolumeBounces), y = 0, z = 0, w = 0
+    float volumeExtraParams[4];     // x = float(ptMaxVolumeBounces), y = causticGatherRadius, z = causticIntensity, w = float(causticHashMask)
 };
 static_assert(offsetof(GpuPtRenderParams, backgroundColor) == 192,
               "GpuPtRenderParams float4 block must start on a 16-byte boundary matching MSL");
@@ -398,7 +399,8 @@ using MtlUnretainedResource = __unsafe_unretained id<MTLResource>;
                                                   bool enableNee, bool hdriNeeActive,
                                                   bool emissiveNeeActive,
                                                   bool hasSssObjects,
-                                                  bool volumetricActive) noexcept {
+                                                  bool volumetricActive,
+                                                  bool causticsActive) noexcept {
     const uint64_t vertices = static_cast<uint64_t>(maxBounces) + 1ull;
     uint64_t neeChecks = 0ull;
     if (enableNee) {
@@ -413,8 +415,9 @@ using MtlUnretainedResource = __unsafe_unretained id<MTLResource>;
     }
     const uint64_t sssOverhead = hasSssObjects ? 6ull : 0ull;
     const uint64_t volOverhead = volumetricActive ? 4ull : 0ull;
-    const uint64_t workPerPath =
-        std::max<uint64_t>(1ull, vertices * (1ull + neeChecks + sssOverhead + volOverhead));
+    const uint64_t causticOverhead = causticsActive ? 4ull : 0ull;
+    const uint64_t workPerPath = std::max<uint64_t>(
+        1ull, vertices * (1ull + neeChecks + sssOverhead + volOverhead + causticOverhead));
     return std::clamp<uint64_t>(kTargetRayUnitsPerDispatch / workPerPath, kMinPathsPerDispatch,
                                 kTargetPathsPerDispatch);
 }
@@ -2121,6 +2124,62 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         std::memset(emissiveCdfBuf.contents, 0, sizeof(float));
                     }
 
+                    // 1i. Build & pack Caustic Photon Map spatial-hash buffers (Issue #80, >= 1
+                    //     dummy elem).
+                    if (isCancelled()) {
+                        markCancelled();
+                        return;
+                    }
+                    CausticPhotonMap causticMap = config.ptEnableCaustics
+                                                      ? buildCausticPhotonMap(*snapshot, config)
+                                                      : CausticPhotonMap{};
+                    if (isCancelled()) {
+                        markCancelled();
+                        return;
+                    }
+                    const bool causticsValid =
+                        causticMap.valid() && causticMap.hashMask <= 0x00FFFFFFu &&
+                        causticMap.photons.size() <= kMaxU32 &&
+                        causticMap.cellOffsets.size() <= kMaxU32 &&
+                        std::isfinite(causticMap.gatherRadius) &&
+                        std::isfinite(causticMap.intensity);
+                    const size_t allocCausticPhotons =
+                        causticsValid ? std::max<size_t>(1u, causticMap.photons.size()) : 1u;
+                    const size_t allocCausticOffsets =
+                        causticsValid ? std::max<size_t>(1u, causticMap.cellOffsets.size()) : 1u;
+
+                    static_assert(
+                        sizeof(CausticPhoton) == 48u,
+                        "CausticPhoton must match Metal GpuCausticPhoton layout (48 bytes)");
+                    MtlBuffer causticPhotonBuf = allocTypedBuffer(
+                        device, allocCausticPhotons, sizeof(CausticPhoton),
+                        MTLResourceStorageModeShared, "causticPhotons", bufErr);
+                    MtlBuffer causticCellOffsetsBuf =
+                        (causticPhotonBuf != nil)
+                            ? allocTypedBuffer(device, allocCausticOffsets, sizeof(uint32_t),
+                                               MTLResourceStorageModeShared, "causticCellOffsets",
+                                               bufErr)
+                            : nil;
+                    if (causticPhotonBuf == nil || causticCellOffsetsBuf == nil) {
+                        markFailed(bufErr);
+                        return;
+                    }
+                    if (causticsValid) {
+                        std::memcpy(causticPhotonBuf.contents, causticMap.photons.data(),
+                                    causticMap.photons.size() * sizeof(CausticPhoton));
+                        std::memcpy(causticCellOffsetsBuf.contents, causticMap.cellOffsets.data(),
+                                    causticMap.cellOffsets.size() * sizeof(uint32_t));
+                    } else {
+                        std::memset(causticPhotonBuf.contents, 0, sizeof(CausticPhoton));
+                        std::memset(causticCellOffsetsBuf.contents, 0, sizeof(uint32_t));
+                    }
+                    const float causticGatherRadius =
+                        causticsValid ? causticMap.gatherRadius : 0.0f;
+                    const float causticIntensity = causticsValid ? causticMap.intensity : 0.0f;
+                    const float causticHashMaskF =
+                        causticsValid ? static_cast<float>(causticMap.hashMask) : 0.0f;
+                    causticMap = {};
+
                     // 2. Build sampling schedule, progressive Morton grid table, and GPU
                     //    accumulation/output buffers (scaled inversely with bounce & light work
                     //    budget to stay well inside the GPU watchdog — C4-018, C4-033, C4-041).
@@ -2174,7 +2233,8 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         static_cast<size_t>(config.width) * static_cast<size_t>(config.height);
                     const uint64_t maxPathsPerDispatch = computeMaxPathsPerDispatch(
                         clampedMaxBounces, lightCount, config.enableNextEventEstimation,
-                        hdriNeeActive, emissiveNeeActive, hasSssObjects, volumetricActive);
+                        hdriNeeActive, emissiveNeeActive, hasSssObjects, volumetricActive,
+                        causticsValid);
                     const uint64_t stripPixelLimit =
                         std::min<uint64_t>(kMaxPixelsPerSingleStrip, maxPathsPerDispatch);
                     const uint32_t stripRows =
@@ -2396,9 +2456,9 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     params.volumeHeteroParams[3] = safeVolNoiseScale;
 
                     params.volumeExtraParams[0] = static_cast<float>(safeMaxVolBounces);
-                    params.volumeExtraParams[1] = 0.0f;
-                    params.volumeExtraParams[2] = 0.0f;
-                    params.volumeExtraParams[3] = 0.0f;
+                    params.volumeExtraParams[1] = causticGatherRadius;
+                    params.volumeExtraParams[2] = causticIntensity;
+                    params.volumeExtraParams[3] = causticHashMaskF;
 
                     if (isCancelled()) {
                         markCancelled();
@@ -2520,6 +2580,8 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                                         [enc setBuffer:progressiveCellsBuf offset:0 atIndex:25];
                                         [enc setBuffer:emissiveEmitterBuf offset:0 atIndex:26];
                                         [enc setBuffer:emissiveCdfBuf offset:0 atIndex:27];
+                                        [enc setBuffer:causticPhotonBuf offset:0 atIndex:28];
+                                        [enc setBuffer:causticCellOffsetsBuf offset:0 atIndex:29];
 
                                         const MTLSize gridSize = MTLSizeMake(config.width, h, 1u);
                                         [enc dispatchThreads:gridSize threadsPerThreadgroup:tgSize];
@@ -2623,6 +2685,8 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                     hdriPdfBuf = nil;
                     emissiveEmitterBuf = nil;
                     emissiveCdfBuf = nil;
+                    causticPhotonBuf = nil;
+                    causticCellOffsetsBuf = nil;
                     progressiveCellsBuf = nil;
                     activeTlas = nil;
                     activeBlasResources.clear();

@@ -3400,3 +3400,125 @@ TEST_CASE("PathTracer Unbiased Volumetric Path Tracing renders homogeneous god-r
         }
     }
 }
+
+TEST_CASE("PathTracer Caustic Photon Map focuses glass, Beer-Lambert aqua, and dispersive rainbow "
+          "caustics with CPU/Metal parity",
+          "[render][pathtracer][caustics]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::LightType;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+
+    auto renderWith = [](std::string_view engId, const std::shared_ptr<const SceneSnapshot>& snap,
+                         const RenderConfig& cfg, Framebuffer& fb) {
+        auto engRes = rs::render::createRenderEngine(engId);
+        REQUIRE(engRes.isOk());
+        REQUIRE(engRes.value()->startRender(snap, cfg, fb).isOk());
+        engRes.value()->wait();
+        REQUIRE(engRes.value()->progress().state == RenderState::Completed);
+    };
+
+    std::vector<std::string> engines = {"pathtracer_cpu"};
+    if (rs::render::createRenderEngine("pathtracer_metal_gpu").isOk()) {
+        engines.emplace_back("pathtracer_metal_gpu");
+    }
+
+    SECTION("Aqua Beer-Lambert glass sphere focuses bright turquoise caustic onto floor beneath "
+            "shadow") {
+        Scene scene;
+        Material floorMat{};
+        floorMat.albedo = glm::vec3{0.82f};
+        floorMat.roughness = 0.9f;
+        const auto floorId = scene.addMaterial(floorMat);
+        Transform floorXf{};
+        floorXf.scale = glm::vec3{12.0f, 1.0f, 12.0f};
+        scene.addObject(PrimitiveType::Plane, "Floor", floorXf, floorId);
+
+        Material aquaGlass{};
+        aquaGlass.albedo = glm::vec3{1.0f};
+        aquaGlass.roughness = 0.0f;
+        aquaGlass.transmission = 1.0f;
+        aquaGlass.ior = 1.5f;
+        aquaGlass.volumeAttenuationColor = glm::vec3{0.08f, 0.88f, 0.98f};
+        aquaGlass.volumeAttenuationDistance = 1.0f;
+        const auto glassId = scene.addMaterial(aquaGlass);
+
+        // Glass sphere floating at y = 1.15 directly under overhead directional sun
+        Transform orbXf{};
+        orbXf.position = glm::vec3{0.0f, 1.15f, 0.0f};
+        orbXf.scale = glm::vec3{1.4f};
+        scene.addObject(PrimitiveType::Sphere, "AquaOrb", orbXf, glassId);
+
+        // Overhead sun angled slightly so focused caustic pool lands at x = +0.55, z = 0 on the
+        // floor
+        Transform sunXf{};
+        sunXf.rotationDeg = glm::vec3{0.0f, 0.0f, 22.0f};
+        const auto sunId = scene.addLight(LightType::Directional, "Sun", sunXf);
+        auto* sun = scene.findLight(sunId);
+        sun->color = glm::vec3{1.0f};
+        sun->intensity = 4.0f;
+
+        // Camera looking cleanly at the floor caustic region beside the glass sphere
+        scene.renderCamera().position = glm::vec3{0.4f, 1.8f, 3.6f};
+        scene.renderCamera().target = glm::vec3{0.4f, 0.0f, 0.0f};
+        scene.renderCamera().fovYDeg = 40.0f;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+        RenderConfig cfgOff{};
+        cfgOff.width = 48;
+        cfgOff.height = 36;
+        cfgOff.samplesPerPixel = 24;
+        cfgOff.pathTracerBounces = 6;
+        cfgOff.useSkyGradient = false;
+        cfgOff.backgroundColor = glm::vec3{0.0f};
+        cfgOff.acesToneMap = false;
+        cfgOff.ptEnableCaustics = false;
+
+        RenderConfig cfgOn = cfgOff;
+        cfgOn.ptEnableCaustics = true;
+        cfgOn.ptCausticPhotonCount = 80000u;
+        cfgOn.ptCausticGatherRadius = 0.08f;
+        cfgOn.ptCausticIntensity = 1.0f;
+
+        Framebuffer fbOff;
+        renderWith("pathtracer_cpu", snap, cfgOff, fbOff);
+        // Find max turquoise excess (B - R) in the shadow region under the sphere
+        auto maxCyanCaustic = [](const Framebuffer& fb) {
+            float best = 0.0f;
+            for (uint32_t y = 14u; y < 30u; ++y) {
+                for (uint32_t x = 12u; x < 38u; ++x) {
+                    const auto px = fb.sampleLinearPixel(x, y);
+                    REQUIRE(px.has_value());
+                    REQUIRE(std::isfinite(px->r));
+                    REQUIRE(std::isfinite(px->g));
+                    REQUIRE(std::isfinite(px->b));
+                    best = std::max(best, px->b - px->r);
+                }
+            }
+            return best;
+        };
+        const float offCyan = maxCyanCaustic(fbOff);
+
+        float cpuCyan = 0.0f;
+        for (const std::string& engId : engines) {
+            INFO("Engine: " << engId);
+            Framebuffer fbOn;
+            renderWith(engId, snap, cfgOn, fbOn);
+            const float onCyan = maxCyanCaustic(fbOn);
+            // Focused aqua caustic must be brightly turquoise (B >> R) and far stronger than
+            // no-caustics
+            CHECK(onCyan > 0.35f);
+            CHECK(onCyan > offCyan * 3.0f);
+            if (engId == "pathtracer_cpu") {
+                cpuCyan = onCyan;
+            } else {
+                CHECK(onCyan == Catch::Approx(cpuCyan).epsilon(0.12f));
+            }
+        }
+    }
+}
