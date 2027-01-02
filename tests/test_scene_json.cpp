@@ -149,6 +149,8 @@ void requireSceneEquivalent(const rs::scene::Scene& actual, const rs::scene::Sce
                 Catch::Approx(e.iridescenceThicknessMin).margin(kFloatMargin));
         REQUIRE(a.iridescenceThicknessMax ==
                 Catch::Approx(e.iridescenceThicknessMax).margin(kFloatMargin));
+        REQUIRE(a.dispersion == Catch::Approx(e.dispersion).margin(kFloatMargin));
+        REQUIRE(a.mediumPriority == e.mediumPriority);
         REQUIRE(a.sheenColorTextureId == e.sheenColorTextureId);
         REQUIRE(a.sheenRoughnessTextureId == e.sheenRoughnessTextureId);
         REQUIRE(a.iridescenceTextureId == e.iridescenceTextureId);
@@ -1938,5 +1940,116 @@ TEST_CASE("Material sheen and iridescence fields and texture slots round-trip, d
         REQUIRE(rs::io::deserializeSceneFromJson(
                     R"({"schemaVersion": 1, "materials": [{"id": 1, "sheenColorTextureId": -1}]})")
                     .isErr());
+    }
+}
+
+TEST_CASE("Material dispersion and mediumPriority round-trip, default, clamp, and validate",
+          "[io][scene_json][dispersion][nested_dielectrics]") {
+    SECTION("Active dispersion and signed mediumPriority values round-trip losslessly") {
+        rs::scene::Scene scene;
+
+        rs::scene::Material diamond{};
+        diamond.name = "Diamond";
+        diamond.transmission = 1.0f;
+        diamond.ior = 2.417f;
+        diamond.dispersion = 0.45f;
+        diamond.mediumPriority = 15;
+        const auto diamondId = scene.addMaterial(std::move(diamond));
+
+        rs::scene::Material bubble{};
+        bubble.name = "AirBubble";
+        bubble.transmission = 1.0f;
+        bubble.ior = 1.0f;
+        bubble.dispersion = 0.0f;
+        bubble.mediumPriority = -12;
+        const auto bubbleId = scene.addMaterial(std::move(bubble));
+
+        const auto serialized = rs::io::serializeSceneToJson(scene);
+        REQUIRE(serialized.isOk());
+        REQUIRE(serialized.value().find("\"dispersion\"") != std::string::npos);
+        REQUIRE(serialized.value().find("\"mediumPriority\"") != std::string::npos);
+
+        const auto loadedRes = rs::io::deserializeSceneFromJson(serialized.value());
+        REQUIRE(loadedRes.isOk());
+        requireSceneEquivalent(loadedRes.value(), scene);
+
+        const auto* loadedDiamond = loadedRes.value().findMaterial(diamondId);
+        REQUIRE(loadedDiamond != nullptr);
+        REQUIRE(loadedDiamond->dispersion == Catch::Approx(0.45f).margin(kFloatMargin));
+        REQUIRE(loadedDiamond->mediumPriority == 15);
+
+        const auto* loadedBubble = loadedRes.value().findMaterial(bubbleId);
+        REQUIRE(loadedBubble != nullptr);
+        REQUIRE(loadedBubble->dispersion == 0.0f);
+        REQUIRE(loadedBubble->mediumPriority == -12);
+    }
+
+    SECTION("Omitted dispersion/mediumPriority default cleanly and out-of-range values clamp") {
+        constexpr std::string_view kJson = R"({
+            "schemaVersion": 1,
+            "materials": [
+                { "id": 1, "name": "LegacyMat" },
+                { "id": 2, "name": "ClampedHigh", "dispersion": 12.5, "mediumPriority": 500 },
+                { "id": 3, "name": "ClampedLow", "dispersion": -0.75, "mediumPriority": -500 }
+            ]
+        })";
+        const auto res = rs::io::deserializeSceneFromJson(kJson);
+        REQUIRE(res.isOk());
+
+        const auto* m1 = res.value().findMaterial(rs::core::MaterialId{1});
+        REQUIRE(m1 != nullptr);
+        REQUIRE(m1->dispersion == 0.0f);
+        REQUIRE(m1->mediumPriority == 0);
+
+        const auto* m2 = res.value().findMaterial(rs::core::MaterialId{2});
+        REQUIRE(m2 != nullptr);
+        REQUIRE(m2->dispersion == Catch::Approx(5.0f).margin(kFloatMargin));
+        REQUIRE(m2->mediumPriority == 100);
+
+        const auto* m3 = res.value().findMaterial(rs::core::MaterialId{3});
+        REQUIRE(m3 != nullptr);
+        REQUIRE(m3->dispersion == 0.0f);
+        REQUIRE(m3->mediumPriority == -100);
+    }
+
+    SECTION("Invalid dispersion and mediumPriority types or non-finite values are rejected") {
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "dispersion": "0.5"}]})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "dispersion": true}]})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "dispersion": 1e50}]})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "mediumPriority": 1.5}]})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "mediumPriority": 1.0}]})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "mediumPriority": "5"}]})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "mediumPriority": true}]})")
+                    .isErr());
+        REQUIRE(rs::io::deserializeSceneFromJson(
+                    R"({"schemaVersion": 1, "materials": [{"id": 1, "mediumPriority": null}]})")
+                    .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "materials": [{"id": 1, "mediumPriority": 999999999999}]})")
+                .isErr());
+        REQUIRE(
+            rs::io::deserializeSceneFromJson(
+                R"({"schemaVersion": 1, "materials": [{"id": 1, "mediumPriority": -999999999999}]})")
+                .isErr());
+
+        rs::scene::Scene badScene;
+        rs::scene::Material nanMat{};
+        nanMat.dispersion = std::nanf("");
+        badScene.addMaterial(std::move(nanMat));
+        REQUIRE(rs::io::serializeSceneToJson(badScene).isErr());
     }
 }

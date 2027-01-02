@@ -55,8 +55,8 @@ struct alignas(16) GpuPtObject {
     float modelRow0[4];
     float modelRow1[4];
     float modelRow2[4];
-    float aabbMin[4];
-    float aabbMax[4];
+    float aabbMin[4];       // xyz = world AABB min, w = dispersion ([0, 5.0])
+    float aabbMax[4];       // xyz = world AABB max, w = float(mediumPriority) ([-100, 100])
     float albedoMetallic[4];
     float emissionRoughness[4];
     float pbrParams[4];     // x = transmission, y = ior, z = anisotropy, w = anisotropyRotRad
@@ -1251,12 +1251,14 @@ PathTracerMetalEngine::startRender(std::shared_ptr<const SceneSnapshot> snapshot
                         dst.aabbMin[0] = src.worldAabb.min.x;
                         dst.aabbMin[1] = src.worldAabb.min.y;
                         dst.aabbMin[2] = src.worldAabb.min.z;
-                        dst.aabbMin[3] = 0.0f;
+                        dst.aabbMin[3] =
+                            std::clamp(sanitizeFinite(src.material.dispersion, 0.0f), 0.0f, 5.0f);
 
                         dst.aabbMax[0] = src.worldAabb.max.x;
                         dst.aabbMax[1] = src.worldAabb.max.y;
                         dst.aabbMax[2] = src.worldAabb.max.z;
-                        dst.aabbMax[3] = 0.0f;
+                        dst.aabbMax[3] = static_cast<float>(
+                            std::clamp(src.material.mediumPriority, int32_t{-100}, int32_t{100}));
 
                         // Clamp reflective albedo to [0, 1] for physical energy conservation
                         // (C4-021).

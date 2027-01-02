@@ -2889,3 +2889,227 @@ TEST_CASE("PathTracer Cloth Sheen and Thin-Film Iridescence conserve energy with
         }
     }
 }
+
+TEST_CASE(
+    "PathTracer Nested Dielectric Priority Stack and KHR_materials_dispersion match CPU/Metal",
+    "[render][pathtracer][nested][dispersion]") {
+    using rs::core::Transform;
+    using rs::render::RenderConfig;
+    using rs::render::RenderState;
+    using rs::render::SceneSnapshot;
+    using rs::scene::Framebuffer;
+    using rs::scene::Material;
+    using rs::scene::PrimitiveType;
+    using rs::scene::Scene;
+
+    auto renderWith = [](std::string_view engId, const std::shared_ptr<const SceneSnapshot>& snap,
+                         const RenderConfig& cfg, Framebuffer& fb) {
+        auto engRes = rs::render::createRenderEngine(engId);
+        REQUIRE(engRes.isOk());
+        REQUIRE(engRes.value()->startRender(snap, cfg, fb).isOk());
+        engRes.value()->wait();
+        REQUIRE(engRes.value()->progress().state == RenderState::Completed);
+    };
+
+    std::vector<std::string> engines = {"pathtracer_cpu"};
+    if (rs::render::createRenderEngine("pathtracer_metal_gpu").isOk()) {
+        engines.emplace_back("pathtracer_metal_gpu");
+    }
+
+    SECTION("Hollow concentric glass shell passes upright red-top/blue-bottom backdrop while solid "
+            "ball inverts it") {
+        Scene scene;
+        // Upper backdrop: bright red; lower backdrop: bright blue (behind z = -4)
+        Material redEm{};
+        redEm.albedo = glm::vec3{0.0f};
+        redEm.emission = glm::vec3{1.0f, 0.05f, 0.05f};
+        redEm.emissiveStrength = 2.0f;
+        const auto redId = scene.addMaterial(redEm);
+
+        Material blueEm{};
+        blueEm.albedo = glm::vec3{0.0f};
+        blueEm.emission = glm::vec3{0.05f, 0.1f, 1.0f};
+        blueEm.emissiveStrength = 2.0f;
+        const auto blueId = scene.addMaterial(blueEm);
+
+        Transform topXf{};
+        topXf.position = glm::vec3{0.0f, 3.0f, -4.5f};
+        topXf.rotationDeg = glm::vec3{90.0f, 0.0f, 0.0f};
+        topXf.scale = glm::vec3{16.0f, 1.0f, 6.0f};
+        scene.addObject(PrimitiveType::Plane, "TopRed", topXf, redId);
+
+        Transform botXf{};
+        botXf.position = glm::vec3{0.0f, -3.0f, -4.5f};
+        botXf.rotationDeg = glm::vec3{90.0f, 0.0f, 0.0f};
+        botXf.scale = glm::vec3{16.0f, 1.0f, 6.0f};
+        scene.addObject(PrimitiveType::Plane, "BotBlue", botXf, blueId);
+
+        Material glassMat{};
+        glassMat.albedo = glm::vec3{1.0f};
+        glassMat.roughness = 0.0f;
+        glassMat.transmission = 1.0f;
+        glassMat.ior = 1.5f;
+        glassMat.mediumPriority = 0;
+        const auto glassId = scene.addMaterial(glassMat);
+
+        Material airCavityMat{};
+        airCavityMat.albedo = glm::vec3{1.0f};
+        airCavityMat.roughness = 0.0f;
+        airCavityMat.transmission = 1.0f;
+        airCavityMat.ior = 1.0001f;
+        airCavityMat.mediumPriority = 1; // Higher priority overrides outer glass inside cavity
+        const auto cavityId = scene.addMaterial(airCavityMat);
+
+        // Left: Hollow glass shell (outer d=2.0, inner d=1.92) at x = -1.3
+        Transform hOutXf{};
+        hOutXf.position = glm::vec3{-1.3f, 0.0f, 0.0f};
+        hOutXf.scale = glm::vec3{2.0f};
+        scene.addObject(PrimitiveType::Sphere, "HollowOuter", hOutXf, glassId);
+
+        Transform hInXf{};
+        hInXf.position = glm::vec3{-1.3f, 0.0f, 0.0f};
+        hInXf.scale = glm::vec3{1.92f};
+        scene.addObject(PrimitiveType::Sphere, "HollowInnerAir", hInXf, cavityId);
+
+        // Right: Solid glass sphere (d=2.0) at x = +1.3
+        Transform sXf{};
+        sXf.position = glm::vec3{1.3f, 0.0f, 0.0f};
+        sXf.scale = glm::vec3{2.0f};
+        scene.addObject(PrimitiveType::Sphere, "SolidGlass", sXf, glassId);
+
+        scene.renderCamera().position = glm::vec3{0.0f, 0.0f, 5.0f};
+        scene.renderCamera().target = glm::vec3{0.0f, 0.0f, 0.0f};
+        scene.renderCamera().fovYDeg = 38.0f;
+
+        const auto snap = SceneSnapshot::buildFromScene(scene);
+        RenderConfig cfg{};
+        cfg.width = 64;
+        cfg.height = 40;
+        cfg.samplesPerPixel = 32;
+        cfg.pathTracerBounces = 8; // >= 4 interfaces for hollow glass shell
+        cfg.useSkyGradient = false;
+        cfg.backgroundColor = glm::vec3{0.0f};
+        cfg.acesToneMap = false;
+
+        for (const std::string& engId : engines) {
+            INFO("Engine: " << engId);
+            Framebuffer fb;
+            renderWith(engId, snap, cfg, fb);
+
+            // Hollow shell (left, x=15..20): upper half stays RED (upright, non-inverting!)
+            const glm::vec3 hollowTop = averageRegion(fb, 15, 13, 20, 17);
+            const glm::vec3 hollowBot = averageRegion(fb, 15, 22, 20, 26);
+            CHECK(hollowTop.r > hollowTop.b * 3.0f);
+            CHECK(hollowBot.b > hollowBot.r * 3.0f);
+
+            // Solid glass ball (right, x=43..48): upper half inverts to BLUE, lower inverts to RED!
+            const glm::vec3 solidTop = averageRegion(fb, 43, 13, 48, 17);
+            const glm::vec3 solidBot = averageRegion(fb, 43, 22, 48, 26);
+            CHECK(solidTop.b > solidTop.r * 3.0f);
+            CHECK(solidBot.r > solidBot.b * 3.0f);
+        }
+    }
+
+    SECTION("Dispersive prism splits white strip into chromatic R/B edges while conserving "
+            "white-furnace energy") {
+        // 1. White furnace unbiasedness: dispersive glass (dispersion=1.8) == non-dispersive glass
+        auto runFurnace = [&](const std::string& engId, float disp) {
+            Scene sc;
+            Material m{};
+            m.albedo = glm::vec3{1.0f};
+            m.roughness = 0.0f;
+            m.transmission = 1.0f;
+            m.ior = 1.55f;
+            m.dispersion = disp;
+            const auto mid = sc.addMaterial(m);
+            Transform xf{};
+            xf.scale = glm::vec3{1.8f};
+            sc.addObject(PrimitiveType::Sphere, "Orb", xf, mid);
+            sc.renderCamera().position = glm::vec3{0.0f, 0.0f, 3.2f};
+            sc.renderCamera().target = glm::vec3{0.0f};
+            sc.renderCamera().fovYDeg = 40.0f;
+            const auto snap = SceneSnapshot::buildFromScene(sc);
+            RenderConfig cfg{};
+            cfg.width = 24;
+            cfg.height = 24;
+            cfg.samplesPerPixel = 64;
+            cfg.pathTracerBounces = 6;
+            cfg.fireflyClamp = 0.0f;
+            cfg.useSkyGradient = false;
+            cfg.backgroundColor = glm::vec3{1.0f};
+            cfg.acesToneMap = false;
+            Framebuffer fb;
+            renderWith(engId, snap, cfg, fb);
+            return averageRegion(fb, 7, 7, 16, 16);
+        };
+
+        for (const std::string& engId : engines) {
+            INFO("Furnace engine: " << engId);
+            const glm::vec3 cNoDisp = runFurnace(engId, 0.0f);
+            const glm::vec3 cDisp = runFurnace(engId, 1.8f);
+            CHECK(cDisp.r == Catch::Approx(cNoDisp.r).epsilon(0.08f));
+            CHECK(cDisp.g == Catch::Approx(cNoDisp.g).epsilon(0.08f));
+            CHECK(cDisp.b == Catch::Approx(cNoDisp.b).epsilon(0.08f));
+        }
+
+        // 2. Chromatic fringe verification: dispersive tilted glass slab in front of narrow white
+        // bar
+        Scene sc;
+        Material barMat{};
+        barMat.albedo = glm::vec3{0.0f};
+        barMat.emission = glm::vec3{1.0f};
+        barMat.emissiveStrength = 4.0f;
+        const auto barId = sc.addMaterial(barMat);
+        Transform barXf{};
+        barXf.position = glm::vec3{0.0f, 0.0f, -5.0f};
+        barXf.scale = glm::vec3{0.45f, 4.0f, 0.1f};
+        sc.addObject(PrimitiveType::Box, "WhiteSlit", barXf, barId);
+
+        Material prismMat{};
+        prismMat.albedo = glm::vec3{1.0f};
+        prismMat.roughness = 0.0f;
+        prismMat.transmission = 1.0f;
+        prismMat.ior = 1.65f;
+        prismMat.dispersion = 2.5f;
+        const auto prismId = sc.addMaterial(prismMat);
+        // Rotated glass wedge/cone refracts horizontal slit into dispersed rainbow fringes
+        Transform prismXf{};
+        prismXf.position = glm::vec3{0.0f, 0.0f, 0.0f};
+        prismXf.rotationDeg = glm::vec3{0.0f, 0.0f, 90.0f};
+        prismXf.scale = glm::vec3{2.4f, 2.4f, 2.4f};
+        sc.addObject(PrimitiveType::Cone, "DispersiveWedge", prismXf, prismId);
+
+        sc.renderCamera().position = glm::vec3{0.0f, 0.0f, 4.2f};
+        sc.renderCamera().target = glm::vec3{0.0f};
+        sc.renderCamera().fovYDeg = 38.0f;
+        const auto snap = SceneSnapshot::buildFromScene(sc);
+
+        RenderConfig cfg{};
+        cfg.width = 48;
+        cfg.height = 32;
+        cfg.samplesPerPixel = 64;
+        cfg.pathTracerBounces = 6;
+        cfg.useSkyGradient = false;
+        cfg.backgroundColor = glm::vec3{0.0f};
+        cfg.acesToneMap = false;
+
+        for (const std::string& engId : engines) {
+            INFO("Dispersion fringe engine: " << engId);
+            Framebuffer fb;
+            renderWith(engId, snap, cfg, fb);
+            float maxRbSplit = 0.0f;
+            for (uint32_t y = 8u; y < 24u; ++y) {
+                for (uint32_t x = 4u; x < 44u; ++x) {
+                    const auto px = fb.sampleLinearPixel(x, y);
+                    REQUIRE(px.has_value());
+                    REQUIRE(std::isfinite(px->r));
+                    REQUIRE(std::isfinite(px->g));
+                    REQUIRE(std::isfinite(px->b));
+                    maxRbSplit = std::max(maxRbSplit, std::abs(px->r - px->b));
+                }
+            }
+            // Must produce strong chromatic R vs B separation from pure-white light!
+            CHECK(maxRbSplit > 0.35f);
+        }
+    }
+}

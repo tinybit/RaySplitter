@@ -1150,6 +1150,10 @@ materialToJson(const scene::Material& material, size_t index,
     if (!iridescenceThickMaxRes) {
         return core::Result<Json>::err(iridescenceThickMaxRes.error());
     }
+    auto dispersionRes = finiteFloatToJson(material.dispersion, joinContext(ctx, "dispersion"));
+    if (!dispersionRes) {
+        return core::Result<Json>::err(dispersionRes.error());
+    }
     auto normalStrengthRes =
         finiteFloatToJson(material.normalStrength, joinContext(ctx, "normalStrength"));
     if (!normalStrengthRes) {
@@ -1188,6 +1192,8 @@ materialToJson(const scene::Material& material, size_t index,
     out["iridescenceIor"] = iridescenceIorRes.value();
     out["iridescenceThicknessMin"] = iridescenceThickMinRes.value();
     out["iridescenceThicknessMax"] = iridescenceThickMaxRes.value();
+    out["dispersion"] = dispersionRes.value();
+    out["mediumPriority"] = material.mediumPriority;
     out["albedoTextureId"] = sanitizeTexId(material.albedoTextureId);
     out["normalTextureId"] = sanitizeTexId(material.normalTextureId);
     out["metallicRoughnessTextureId"] = sanitizeTexId(material.metallicRoughnessTextureId);
@@ -1615,6 +1621,26 @@ materialToJson(const scene::Material& material, size_t index,
     return core::Result<uint32_t>::ok(static_cast<uint32_t>(raw));
 }
 
+[[nodiscard]] core::Result<int32_t> parseInt32(const Json& value, std::string_view context) {
+    if (!value.is_number_integer()) {
+        return core::Result<int32_t>::err(std::string(context) + ": expected an integer");
+    }
+    if (value.is_number_unsigned()) {
+        const uint64_t raw = value.get<uint64_t>();
+        if (raw > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+            return core::Result<int32_t>::err(std::string(context) +
+                                              ": integer exceeds int32 range");
+        }
+        return core::Result<int32_t>::ok(static_cast<int32_t>(raw));
+    }
+    const int64_t raw = value.get<int64_t>();
+    if (raw < static_cast<int64_t>(std::numeric_limits<int32_t>::min()) ||
+        raw > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+        return core::Result<int32_t>::err(std::string(context) + ": integer out of int32 range");
+    }
+    return core::Result<int32_t>::ok(static_cast<int32_t>(raw));
+}
+
 [[nodiscard]] core::Result<uint64_t> parseUInt64(const Json& value, std::string_view context) {
     if (!value.is_number_integer()) {
         return core::Result<uint64_t>::err(std::string(context) +
@@ -1688,6 +1714,19 @@ materialToJson(const scene::Material& material, size_t index,
         return core::Result<void>::ok();
     }
     auto res = parseUInt32(obj.at(key), joinContext(parent, key));
+    if (!res) {
+        return core::Result<void>::err(res.error());
+    }
+    out = res.value();
+    return core::Result<void>::ok();
+}
+
+[[nodiscard]] core::Result<void> readOptionalInt32(const Json& obj, const char* key, int32_t& out,
+                                                   std::string_view parent) {
+    if (!obj.contains(key)) {
+        return core::Result<void>::ok();
+    }
+    auto res = parseInt32(obj.at(key), joinContext(parent, key));
     if (!res) {
         return core::Result<void>::err(res.error());
     }
@@ -2250,6 +2289,14 @@ parseWhittedSettings(const Json& obj, scene::WhittedSettings& whitted, std::stri
         return core::Result<scene::Material>::err(res.error());
     }
     material.iridescenceThicknessMax = std::clamp(material.iridescenceThicknessMax, 0.0f, 2000.0f);
+    if (auto res = readOptionalFloat(obj, "dispersion", material.dispersion, ctx); !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    material.dispersion = std::clamp(material.dispersion, 0.0f, 5.0f);
+    if (auto res = readOptionalInt32(obj, "mediumPriority", material.mediumPriority, ctx); !res) {
+        return core::Result<scene::Material>::err(res.error());
+    }
+    material.mediumPriority = std::clamp(material.mediumPriority, -100, 100);
     if (auto res = readOptionalTextureId(obj, "albedoTextureId", material.albedoTextureId, ctx);
         !res) {
         return core::Result<scene::Material>::err(res.error());
